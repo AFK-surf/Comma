@@ -1003,6 +1003,10 @@ export class TaskRequests {
             throw CoreError.invalid("people is required");
           const content = params.string(p, "content", 16_000).trim();
           if (!content) throw CoreError.invalid("content is required");
+          const title = params.optional(p, "title", 200)?.trim();
+          // The server takes letters, digits, `_` and `-` only, and refuses the start otherwise.
+          const key = params.string(p, "key", 128);
+          if (!/^[A-Za-z0-9_-]+$/.test(key)) throw CoreError.invalid("key is invalid");
           return change(
             "POST",
             ownerPath(workspace, "/collaborations"),
@@ -1015,7 +1019,8 @@ export class TaskRequests {
               people,
               ...(emails.length > 0 ? { emails } : {}),
               content,
-              client_request_id: params.string(p, "key", 128),
+              ...(title ? { title } : {}),
+              client_request_id: key,
             }
           );
         },

@@ -35,7 +35,7 @@ fn email_step(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       let _ = top.box(fn(g : view::View) -> Unit {
         let _ = g.gap(view::Live::Is(comma_tokens::space_sm))
         let pending = fn() { m.login.get() == comma_app_state::LoginStage::GooglePending }
-        let _ = plain_button(g, fn() { msg("auth_sign_in_google") }, fn() { m.act(comma_app_state::AppAction::ContinueWithGoogle) }, fn(b : view::View) {
+        let _ = plain_button(g, fn() { msg("auth_sign_in_google") }, fn() { if !signals::untracked(pending) { m.act(comma_app_state::AppAction::ContinueWithGoogle) } }, fn(b : view::View) {
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(comma_ui::Size::Lg.height()))).padding(view::Live::Is((comma_ui::Size::Lg.pad(), 0.0, comma_ui::Size::Lg.pad(), 0.0)))
           comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, false, comma_ui::is_dark()) })
           comma_ui::press_scale(b, comma_tokens::css_button_press_scale)
@@ -102,6 +102,11 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       // a hidden single-line field spans the cells to take real keyboard/paste input)
       let _ = top.box(fn(cells : view::View) -> Unit {
         let _ = cells.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        cells.reacts(code, fn(c : String) -> Unit {
+          if c == "" && field.text() != "" {
+            field.set("")
+          }
+        })
         let _ = cells.box(fn(h : view::View) -> Unit {
           let _ = h.over(view::Live::Is(true)).alpha(view::Live::Is(0.02))
           let t = ui::field(
@@ -181,6 +186,11 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
   // (CaptchaChallenge.tsx: a Dialog "Security check" holding the provider's frame (`h-11xl w-full`), Cancel)
   let check_open = signals::signal(false)
   root.reacts(fn() { m.trouble.get() == comma_app_state::LoginTrouble::SecurityCheck }, fn(on : Bool) -> Unit { check_open.set(on) })
+  root.reacts(fn() { check_open.get() }, fn(on : Bool) -> Unit {
+    if !on && signals::untracked(fn() { m.trouble.get() }) == comma_app_state::LoginTrouble::SecurityCheck {
+      m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::NoTrouble))
+    }
+  }, at_start=false)
   comma_ui::dialog_node(layer, check_open, fn() { msg("auth_captcha_title") }, body=fn(b : view::View) {
     let _ = b.box(fn(fr : view::View) -> Unit {
       let _ = fr.height(view::Live::Is(Some(comma_tokens::space_11xl))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))

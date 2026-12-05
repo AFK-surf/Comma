@@ -15,3 +15,31 @@ export function isDraftOnlyChange(
     keys.every((key) => key === "draft" || previous[key] === next[key])
   );
 }
+
+/**
+ * Whether an already-streaming assistant draft is the only field that moved
+ * (same draftId, both `"streaming"`). `replyState` and all other projection
+ * fields depend only on draft presence and status, so they remain unchanged.
+ */
+export function isStreamingAssistantDraftOnlyChange(
+  previous: ConversationChannelState,
+  next: ConversationChannelState
+) {
+  const prevDraft = previous.assistantDraft;
+  const nextDraft = next.assistantDraft;
+  if (
+    !prevDraft ||
+    !nextDraft ||
+    prevDraft === nextDraft ||
+    prevDraft.status !== "streaming" ||
+    nextDraft.status !== "streaming" ||
+    prevDraft.draftId !== nextDraft.draftId
+  ) {
+    return false;
+  }
+  const keys = Object.keys(next) as (keyof ConversationChannelState)[];
+  return (
+    keys.length === Object.keys(previous).length &&
+    keys.every((key) => key === "assistantDraft" || previous[key] === next[key])
+  );
+}

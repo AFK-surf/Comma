@@ -21,4 +21,18 @@ describe("SandboxKeepaliveBar", () => {
     render(<SandboxKeepaliveBar onStop={vi.fn()} until="soon" />);
     expect(screen.queryByTestId("sandbox-keepalive-bar")).toBeNull();
   });
+
+  it("renders Renew button when onRenew is provided and calls it on press", async () => {
+    const user = userEvent.setup();
+    const onRenew = vi.fn();
+    render(
+      <SandboxKeepaliveBar
+        onRenew={onRenew}
+        onStop={vi.fn()}
+        until="2026-12-31T08:00:00Z"
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Renew" }));
+    expect(onRenew).toHaveBeenCalledTimes(1);
+  });
 });

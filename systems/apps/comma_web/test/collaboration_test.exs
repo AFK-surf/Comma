@@ -74,17 +74,22 @@ defmodule CommaWeb.CollaborationTest do
     assert collab_group["hidden"] == true
     assert is_nil(collab_group["router_agent_id"])
 
-    # The host's Workspace task list and task_summaries include hosted collaboration tasks.
+    # The host's Workspace task list and task_summaries include hosted collaboration tasks
+    # along with their resolved model (queried in the collaboration Task's own Group).
     %{"data" => host_tasks} =
       req(host, :get, "/v1/comma/groups/#{home_group_id}/conversations") |> expect_status(200)
 
-    assert Enum.any?(host_tasks, &(&1["id"] == task_id and &1["group_id"] == group_id))
+    hosted_row = Enum.find(host_tasks, &(&1["id"] == task_id and &1["group_id"] == group_id))
+    assert hosted_row != nil
+    assert hosted_row["model"] == %{"kind" => "platform"}
 
     %{"data" => summaries} =
       req(host, :get, "/v1/comma/groups/#{home_group_id}/task-summaries?ids=#{task_id}")
       |> expect_status(200)
 
-    assert Enum.any?(summaries, &(&1["id"] == task_id and &1["group_id"] == group_id))
+    summary_row = Enum.find(summaries, &(&1["id"] == task_id and &1["group_id"] == group_id))
+    assert summary_row != nil
+    assert summary_row["model"] == %{"kind" => "platform"}
 
     # A retried start answers the same Task and same isolated Group.
     assert %{"task" => %{"id" => ^task_id, "group_id" => ^group_id}} =
@@ -1117,16 +1122,39 @@ defmodule CommaWeb.CollaborationTest do
     assert Req.Response.get_header(invalid, "content-range") == ["bytes */16"]
   end
 
-  test "host daily external invite email cap (20 / 24h) returns 429 invite_daily_limit_reached" do
+  test "host daily external invite email cap (20 / 24h) returns 429 invite_daily_limit_reached and allows retrying the 20th request" do
     host = person("quota-host", workspace: true)
     start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
 
-    for batch <- 1..4 do
-      emails = for i <- 1..5, do: "guest-#{batch}-#{i}@example.com"
+    last_batch =
+      for batch <- 1..4 do
+        emails = for i <- 1..5, do: "guest-#{batch}-#{i}@example.com"
 
-      req(host, :post, start, json: emailed(emails, "q-#{batch}"))
+        body =
+          req(host, :post, start, json: emailed(emails, "q-#{batch}"))
+          |> expect_status(201)
+
+        {emails, body["task"]["id"]}
+      end
+      |> List.last()
+
+    {batch4_emails, batch4_task_id} = last_batch
+
+    # Retrying the 20th request with the same client_request_id must succeed idempotently (not 429).
+    retried =
+      req(host, :post, start, json: emailed(batch4_emails, "q-4"))
       |> expect_status(201)
-    end
+
+    assert retried["task"]["id"] == batch4_task_id
+
+    assert Repo.aggregate(
+             from(s in Comma.Data.CollaborationInviteSend, where: s.host_user_id == ^host.user["id"]),
+             :count
+           ) == 20
+
+    # Retrying the 20th request with different recipients returns 409 conflict, not 429.
+    req(host, :post, start, json: emailed(["guest-diff@example.com"], "q-4"))
+    |> expect_status(409)
 
     # 21st external email invite in 24h is rejected with 429.
     limited =
@@ -1492,6 +1520,84 @@ defmodule CommaWeb.CollaborationTest do
 
     req(pending, :post, "/v1/comma/collaborations/#{pending_invite["id"]}/accept")
     |> expect_status(409)
+  end
+
+  test "start deduplicates emails against people before checking recipient limit and suspended host workspace hides collaborations" do
+    host = person("dedup-host", workspace: true)
+    members = for i <- 1..7, do: person("dedup-m#{i}")
+    for m <- members, do: linked!(host, m)
+    grant_credits!(host.workspace)
+
+    # Passing 7 linked people PLUS one of their own emails must deduplicate to 7 (not fail with 8 > 7).
+    %{"task" => %{"id" => task_id}} =
+      req(host, :post, "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations",
+        json: %{
+          "people" => Enum.map(members, & &1.user["id"]),
+          "emails" => [hd(members).user["email"]],
+          "content" => "Seven people with overlapping email",
+          "client_request_id" => "dedup-limit-1"
+        }
+      )
+      |> expect_status(201)
+
+    first = hd(members)
+    %{"data" => before_suspend} = req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+    assert Enum.any?(before_suspend, &(&1["task"]["id"] == task_id))
+
+    # Suspending the host workspace hides the task from the invitee's list.
+    Repo.update_all(from(w in Comma.Data.Workspace, where: w.id == ^host.workspace["id"]),
+      set: [status: "suspended"]
+    )
+
+    %{"data" => after_suspend} = req(first, :get, "/v1/comma/collaborations") |> expect_status(200)
+    refute Enum.any?(after_suspend, &(&1["task"]["id"] == task_id))
+  end
+
+  test "collaborations list sorts chronologically across month boundaries without dropping newer invites" do
+    host = person("month-host", workspace: true)
+    member = person("month-member")
+    linked!(host, member)
+    grant_credits!(host.workspace)
+
+    # Create a real invited collaboration and stamp it on Dec 1 (day = 1).
+    %{"task" => %{"id" => dec_task_id}} =
+      req(host, :post, "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations",
+        json: started([member.user["id"]], "month-dec-1")
+      )
+      |> expect_status(201)
+
+    dec_at = ~U[2026-12-01 00:00:00.000000Z]
+    nov_at = ~U[2026-11-30 12:00:00.000000Z]
+
+    Repo.update_all(
+      from(c in Comma.Data.TaskCollaborator, where: c.conversation_id == ^dec_task_id),
+      set: [inserted_at: dec_at, updated_at: dec_at]
+    )
+
+    # Insert 100 active rows stamped on Nov 30 (day = 30 > 1).
+    # Struct term order compares :day before :month and would drop the Dec 1 invite past the 100-row cap.
+    nov_rows =
+      for i <- 1..100 do
+        %{
+          id: "tcb_nov_#{String.pad_leading(Integer.to_string(i), 3, "0")}",
+          workspace_id: host.workspace["id"],
+          group_id: host.workspace["default_group_id"],
+          conversation_id: "cnv_nov_#{i}",
+          title: "Nov task #{i}",
+          host_user_id: host.user["id"],
+          user_id: member.user["id"],
+          status: "active",
+          open_membership: false,
+          inserted_at: nov_at,
+          updated_at: nov_at
+        }
+      end
+
+    Repo.insert_all(Comma.Data.TaskCollaborator, nov_rows)
+
+    %{"data" => items} = req(member, :get, "/v1/comma/collaborations") |> expect_status(200)
+    assert length(items) == 100
+    assert hd(items)["task"]["id"] == dec_task_id
   end
 
   defp started(people, request_id),

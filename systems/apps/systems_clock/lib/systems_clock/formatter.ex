@@ -4,8 +4,9 @@ defmodule SystemsClock.Formatter do
   that ran on a manual clock: the clock's moves and where each process in
   scope waited. It also prints each finished test file's duration, the sum of
   its tests' times, as `beam-test-file apps/APP/test/FILE SECONDS`, which
-  `scripts/ci/beam_test_shard.exs --timings` reads. Run it beside the CLI
-  formatter:
+  `scripts/ci/beam_test_shard.exs --timings` reads. Files with at least 30
+  seconds of test time also report their three longest tests. Run it beside
+  the CLI formatter:
 
       mix test --formatter ExUnit.CLIFormatter --formatter SystemsClock.Formatter
   """
@@ -38,6 +39,17 @@ defmodule SystemsClock.Formatter do
       [_, path] ->
         micros = tests |> Enum.map(&(&1.time || 0)) |> Enum.sum()
         IO.puts("beam-test-file #{path} #{Float.round(micros / 1_000_000, 1)}")
+
+        if micros >= 30_000_000 do
+          tests
+          |> Enum.filter(&((&1.time || 0) > 0))
+          |> Enum.sort_by(& &1.time, :desc)
+          |> Enum.take(3)
+          |> Enum.each(fn test ->
+            seconds = Float.round(test.time / 1_000_000, 3)
+            IO.puts("beam-slow-test #{path} #{seconds}s #{inspect(test.name)}")
+          end)
+        end
 
       nil ->
         :ok

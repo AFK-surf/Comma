@@ -8,17 +8,23 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import surf.comma.android.auth.AuthGraph
+import surf.comma.android.auth.AuthState
 import surf.comma.android.conversation.ChatMessage
 import surf.comma.android.conversation.ConversationState
 import surf.comma.android.conversation.TimelineEntry
+import surf.comma.android.people.PeopleModel
+import surf.comma.android.people.peopleScope
+import surf.comma.android.settings.SettingsGraph
 import surf.comma.android.tasks.TaskSummary
 import surf.comma.android.tasks.data.ServerTaskRepository
 import surf.comma.android.tasks.data.TaskGraph
 import surf.comma.android.tasks.pages.TaskPages
 import surf.comma.android.tasks.ui.KnownTasks
 import surf.comma.android.tasks.ui.TaskDemand
+import surf.comma.android.tasks.ui.TaskListUserAvatar
 import surf.comma.android.tasks.ui.TaskRefDirectory
 import surf.comma.android.tasks.ui.referencedTaskIds
 
@@ -46,6 +52,7 @@ internal class ChatTasks(
     private val created = TaskDemand<Pair<String, List<ChatMessage>>>(sessions, repository.state) { (id, messages) ->
         repository.setConversationMessages(id, messages)
     }
+    private var peopleModel: PeopleModel? = null
 
     /**
      * A task card in the transcript was tapped, with what the card shows about it. Unset, the
@@ -92,16 +99,69 @@ internal class ChatTasks(
     }
 
     fun bind() {
+        val account = SettingsGraph.account(activity)
+        val auth = AuthGraph.get(activity)
+        refs.avatarCore = AuthGraph.core(activity)
+        val onRefsChanged: () -> Unit = { ensurePeopleModel() }
         owner.lifecycleScope.launch {
             owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { refs.run() }
-                launch { created.run() }
+                refs.addListener(onRefsChanged)
+                try {
+                    launch { refs.run() }
+                    launch { created.run() }
+                    launch {
+                        combine(account.state, auth.state) { settings, session -> settings to session }
+                            .collect { (settings, session) ->
+                                val signedIn = (session as? AuthState.Connected)?.account ?: auth.savedAccount
+                                refs.selfUserId = signedIn?.id
+                                refs.avatarCore = AuthGraph.core(activity)
+                                val name = settings.profile?.displayName(signedIn?.name)
+                                    ?: signedIn?.name?.takeIf(String::isNotBlank)
+                                    ?: signedIn?.email.orEmpty()
+                                refs.userAvatar = if (name.isEmpty()) {
+                                    null
+                                } else {
+                                    TaskListUserAvatar(settings.avatar, name, settings.generation)
+                                }
+                                ensurePeopleModel()
+                            }
+                    }
+                    ensurePeopleModel()
+                } finally {
+                    refs.removeListener(onRefsChanged)
+                    closePeopleModel()
+                }
             }
         }
     }
 
+    private fun ensurePeopleModel() {
+        val needsPeople = refs.known.summaries.values.any { it.together.isNotEmpty() }
+        if (!needsPeople) return
+        val existing = peopleModel
+        if (existing != null && existing.scope.current) {
+            refs.peopleFaces = existing.faces()
+            return
+        }
+        closePeopleModel()
+        peopleModel = peopleScope(activity)?.let { scope ->
+            PeopleModel(scope, refs.selfUserId).also { model ->
+                scope.onChange { refs.peopleFaces = model.faces() }
+                model.follow()
+                refs.peopleFaces = model.faces()
+            }
+        }
+    }
+
+    private fun closePeopleModel() {
+        peopleModel?.scope?.close()
+        peopleModel = null
+        refs.peopleFaces = emptyMap()
+    }
+
     /** The chat page is gone: its references no longer need their tasks kept current. */
     fun release() {
+        closePeopleModel()
         val conversationId = transcript.value?.first
         val repository = repository
         ProcessLifecycleOwner.get().lifecycleScope.launch {

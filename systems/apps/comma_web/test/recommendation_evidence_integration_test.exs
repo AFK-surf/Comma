@@ -6,36 +6,18 @@ defmodule CommaWeb.RecommendationEvidenceIntegrationTest do
   alias CommaWeb.RecommendationSourceCollector
   alias SalixStore.Ids
 
-  defmodule Settings do
-    def settings(_tenant_id), do: {:ok, %{"api_key" => "test"}}
-  end
-
-  defmodule Client do
-    def execute_tool(_settings, _tool_slug, _group_id, _arguments, _opts) do
-      {:ok,
-       %{
-         "successful" => true,
-         "data" => SystemsRuntime.fetch_env!(:comma_web, :recommendation_evidence_provider_data)
-       }}
-    end
+  defmodule RuntimeStub do
+    def member_subjects_valid?(_profile, _subjects), do: true
   end
 
   setup do
-    keys = [
-      :recommendation_composio_client_mod,
-      :recommendation_composio_settings_mod,
-      :recommendation_evidence_provider_data
-    ]
-
-    previous = Map.new(keys, &{&1, SystemsRuntime.get_env(:comma_web, &1)})
-    SystemsRuntime.put_env(:comma_web, :recommendation_composio_client_mod, Client)
-    SystemsRuntime.put_env(:comma_web, :recommendation_composio_settings_mod, Settings)
+    previous_runtime = SystemsRuntime.get_env(:comma_core, :recommendation_runtime_mod)
+    SystemsRuntime.put_env(:comma_core, :recommendation_runtime_mod, RuntimeStub)
 
     on_exit(fn ->
-      Enum.each(previous, fn
-        {key, nil} -> SystemsRuntime.delete_env(:comma_web, key)
-        {key, value} -> SystemsRuntime.put_env(:comma_web, key, value)
-      end)
+      if previous_runtime,
+        do: SystemsRuntime.put_env(:comma_core, :recommendation_runtime_mod, previous_runtime),
+        else: SystemsRuntime.delete_env(:comma_core, :recommendation_runtime_mod)
     end)
 
     :ok
@@ -45,12 +27,12 @@ defmodule CommaWeb.RecommendationEvidenceIntegrationTest do
     urls = for index <- 0..279, do: "https://linear.app/cm/CM-#{pad(index)}"
     target_url = List.last(urls)
 
-    SystemsRuntime.put_env(:comma_web, :recommendation_evidence_provider_data, %{
+    provider_data = %{
       "issues" => %{
         "nodes" => Enum.map(urls, &%{"url" => &1})
       },
       "zzPadding" => String.duplicate("x", 30_000)
-    })
+    }
 
     {:ok, user} =
       Comma.Accounts.create_user(%{
@@ -60,15 +42,13 @@ defmodule CommaWeb.RecommendationEvidenceIntegrationTest do
 
     workspace = create_active_workspace!(user)
     assert {:ok, _envelope} = Recommendations.get(user, %{}, workspace["id"], "Etc/UTC")
-
-    assert {:ok, profile} =
-             Recommendations.set_relevance_mode(user, %{}, workspace["id"], "generic")
+    assert {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
 
     discovered = %{
       "appId" => "linear",
       "appName" => "Linear",
       "connectionId" => "ca-linear",
-      "kind" => "composio",
+      "kind" => "managed_oauth",
       "label" => "Linear",
       "toolkit" => "linear"
     }
@@ -79,13 +59,18 @@ defmodule CommaWeb.RecommendationEvidenceIntegrationTest do
     [source] = profile.sources
     assert source["enabled"] == true
 
-    assert {:ok, %{facts: [fact], failures: []}} =
-             RecommendationSourceCollector.collect(workspace, [source])
+    assert {:ok, fact, _warnings} =
+             RecommendationSourceCollector.member_fact(
+               source,
+               provider_data,
+               %{"provider_user_id" => "viewer"},
+               SystemsClock.utc_now()
+             )
 
     assert fact["data"]["_comma"]["truncated"] == true
-    assert fact["data"]["_comma"]["originalBytes"] > 12_000
+    assert fact["data"]["_comma"]["originalBytes"] > 20_000
     assert Jason.encode!(fact["data"]) =~ target_url
-    assert byte_size(Jason.encode!(fact["data"])) <= 12_000
+    assert byte_size(Jason.encode!(fact["data"])) <= 20_000
 
     assert {:ok, %{run: run}} =
              Recommendations.request_refresh(user, %{}, workspace["id"], "manual")

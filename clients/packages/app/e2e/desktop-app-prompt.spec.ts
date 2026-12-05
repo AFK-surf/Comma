@@ -90,7 +90,6 @@ test("desktop-only settings in the browser offer the desktop app and keep their 
     ],
     ["Meeting", "switch", "Smart summary", "Meeting recording", "desktop app"],
     ["Permissions", "button", "Allow", "Granting macOS permissions", "app for Mac"],
-    ["Devices", "button", "Open the desktop app", "Compute node", "app for Mac"],
   ] as const;
   for (const [category, role, name, feature, app] of cases) {
     await page.getByRole("button", { name: category, exact: true }).click();

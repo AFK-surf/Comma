@@ -13,7 +13,7 @@ import { SettingsCategory } from "../../test/settingsHarness";
 import { useDeviceSettingsCategory } from "../devices/useDeviceSettingsCategory";
 
 // Settings › Devices' compute environment where this computer cannot host one: the desktop app on Windows or an
-// Intel Mac shows none; a browser's Add device offers the desktop app for a Shell.
+// Intel Mac shows none; a browser's Add device keeps Shell creation out of More options.
 
 const workspace = "wsp_compute";
 
@@ -67,19 +67,17 @@ it("shows no compute environment in the desktop app on a computer that cannot ho
   ).not.toBeInTheDocument();
 });
 
-it("offers the desktop app in a browser", async () => {
+it("hides the Shell creation option under Add device More options in a browser", async () => {
   installNativeBridgeMock({ platform: "web" });
   const content = await openDevices();
-  // Add device's way to a Shell, under More options, says what to turn on first, and where.
   (await content.findByRole("button", { name: "Add device" })).click();
   const dialog = await screen.findByRole("dialog", { name: "Add device" });
   within(dialog).getByRole("button", { name: "More options" }).click();
-  const option = within(
-    await waitFor(() => {
-      const shell = dialog.querySelector<HTMLElement>('[data-slot="add-shell"]');
-      if (!shell) throw new Error("The Shell option is not open yet.");
-      return shell;
-    })
+  await waitFor(() =>
+    expect(within(dialog).getByText("Linux arm64 server")).toBeVisible()
   );
-  expect(option.getByRole("button", { name: "Open the desktop app" })).toBeVisible();
+  expect(dialog.querySelector('[data-slot="add-shell"]')).toBeNull();
+  expect(
+    within(dialog).queryByRole("button", { name: "Create Shell" })
+  ).not.toBeInTheDocument();
 });

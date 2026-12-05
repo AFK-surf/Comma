@@ -18,7 +18,13 @@ export const MCP_SERVER_KEYWORDS = ["MCP", "server", "custom", "服务器", "自
  * however they were added, and the way to add one. A sign-in opens in the browser;
  * the core follows it and the row turns connected by itself.
  */
-export function McpServers({ workspace }: { workspace: string }) {
+export function McpServers({
+  workspace,
+  searchQuery = "",
+}: {
+  workspace: string;
+  searchQuery?: string;
+}) {
   const call = useCall();
   const messages = useCommaMessages();
   const { value } = useTopic({ topic: "mcpServers", workspace });
@@ -58,13 +64,21 @@ export function McpServers({ workspace }: { workspace: string }) {
     }
   };
 
+  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  const filteredServers = (value?.servers ?? []).filter((server) => {
+    if (!normalizedQuery) return true;
+    return `${server.name} ${server.url} ${status(server)}`
+      .toLocaleLowerCase()
+      .includes(normalizedQuery);
+  });
+
   return (
     <PluginDetailSection
       title={messages.plugins_mcp_servers()}
       action={
         <Button
           className="h-7 px-lg py-xs"
-          hierarchy="tertiary-gray"
+          hierarchy="secondary-gray"
           onPress={() => setAdding(true)}
           size="sm"
         >
@@ -77,9 +91,9 @@ export function McpServers({ workspace }: { workspace: string }) {
           {messages.plugins_mcp_load_failed()}
         </output>
       ) : null}
-      {value?.servers?.length ? (
+      {filteredServers.length ? (
         <ul className="m-0 flex list-none flex-col gap-xs p-0">
-          {value.servers.map((server) => (
+          {filteredServers.map((server) => (
             <li key={server.id}>
               <PluginListItem
                 plugin={{
@@ -121,6 +135,12 @@ export function McpServers({ workspace }: { workspace: string }) {
             </li>
           ))}
         </ul>
+      ) : value?.servers ? (
+        <output className="block px-md py-3xl text-center text-sm text-quaternary">
+          {value.servers.length > 0
+            ? messages.plugins_mcp_no_results()
+            : messages.plugins_mcp_empty()}
+        </output>
       ) : null}
       {adding ? (
         <AddMcpServerDialog onClose={() => setAdding(false)} workspace={workspace} />

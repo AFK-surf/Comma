@@ -4,10 +4,18 @@ export function computerUseCiChanged(paths: string[]): boolean;
 export function electronCiChanged(paths: string[]): boolean;
 export function synchCiChanged(paths: string[]): boolean;
 export function raycastCiChanged(paths: string[]): boolean;
-export function androidCiChanged(paths: string[]): boolean;
-export function appleCiChanged(paths: string[]): boolean;
+/** `pullRequest`: messages-only changes to the phones' core bundle do not build the apps. */
+export function androidCiChanged(
+  paths: string[],
+  options?: { pullRequest?: boolean }
+): boolean;
+export function appleCiChanged(
+  paths: string[],
+  options?: { pullRequest?: boolean }
+): boolean;
 export function clientCiChanged(paths: string[]): boolean;
 export function clientBuildChanged(paths: string[]): boolean;
+export function electronBuildChanged(paths: string[]): boolean;
 export function websiteChanged(paths: string[]): boolean;
 export function storybookChanged(paths: string[]): boolean;
 export function workflowCiChanged(paths: string[]): boolean;

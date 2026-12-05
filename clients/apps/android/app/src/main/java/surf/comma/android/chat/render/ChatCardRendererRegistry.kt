@@ -73,11 +73,13 @@ internal object ChatCardRendererRegistry {
     private const val MINI_APP_VIEW_TYPE = 114
     private const val SUGGESTIONS_VIEW_TYPE = 115
     private const val DYNAMIC_UI_VIEW_TYPE = 116
+    private const val TASK_LIST_VIEW_TYPE = 117
     private val renderers: List<ChatCardRenderer> = listOf(
         surf.comma.android.settings.devices.DeviceSetupOfferCardRenderer(111),
         PhotoCardRenderer(TimelineBlockKinds.PHOTO_GRID, PHOTO_VIEW_TYPE),
         PhotoCardRenderer(TimelineBlockKinds.INLINE_PHOTO, PHOTO_VIEW_TYPE),
         TaskRefCardRenderer(TASK_REF_VIEW_TYPE),
+        surf.comma.android.chat.live.TaskListCardRenderer(TASK_LIST_VIEW_TYPE),
         AttachmentCardRenderer(ATTACHMENT_VIEW_TYPE),
         TaskInfoCardRenderer(TASK_INFO_VIEW_TYPE),
         CallLogCardRenderer(CALL_LOG_VIEW_TYPE),

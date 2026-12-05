@@ -203,13 +203,11 @@ export interface InboxRequestRow {
  */
 export function useRefreshRequestsOnReturn() {
   const call = useCall();
-  const peopleEnabled = usePeopleEnabled();
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== "hidden") {
         void call("taskRequests.refresh", {}).catch(() => undefined);
-        if (peopleEnabled)
-          void call("collaborations.refresh", {}).catch(() => undefined);
+        void call("collaborations.refresh", {}).catch(() => undefined);
       }
     };
     window.addEventListener("focus", refresh);
@@ -218,7 +216,7 @@ export function useRefreshRequestsOnReturn() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [call, peopleEnabled]);
+  }, [call]);
 }
 
 /** A sent request's result toast, by the request: raised once per result. */
@@ -735,21 +733,18 @@ export function InboxJoinedRowView({
 
 /** The person's invitations to Tasks others host, as Inbox rows. */
 export function useInboxInvitationRows(): InboxInvitationRow[] {
-  const peopleEnabled = usePeopleEnabled();
-  const { value } = useTopic(peopleEnabled ? { topic: "collaborations" } : null);
+  const { value } = useTopic({ topic: "collaborations" });
   return useMemo(
     () =>
-      peopleEnabled
-        ? (value?.items ?? [])
-            .filter((item) => item.status === "invited")
-            .map((invitation) => ({
-              kind: "collaboration_invite" as const,
-              id: `collaboration:${invitation.id}`,
-              updatedAt: invitation.invited_at ?? 0,
-              invitation,
-            }))
-        : [],
-    [peopleEnabled, value?.items]
+      (value?.items ?? [])
+        .filter((item) => item.status === "invited")
+        .map((invitation) => ({
+          kind: "collaboration_invite" as const,
+          id: `collaboration:${invitation.id}`,
+          updatedAt: invitation.invited_at ?? 0,
+          invitation,
+        })),
+    [value?.items]
   );
 }
 

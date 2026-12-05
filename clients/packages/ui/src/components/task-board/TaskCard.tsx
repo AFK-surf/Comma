@@ -111,9 +111,9 @@ export const TaskCard = ({
       </div>
     ) : null}
     {footer ? (
-      <p className={cx(taskCardFooter, footerClassName)} data-slot="task-card-footer">
+      <div className={cx(taskCardFooter, footerClassName)} data-slot="task-card-footer">
         {footer}
-      </p>
+      </div>
     ) : null}
   </div>
 );

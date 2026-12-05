@@ -30,6 +30,9 @@ fn new_chat(group : String, conv : String) -> ChatState {
     open: false,
     stopped: false,
     title: "",
+    history_known: false,
+    reply_to: None,
+    reply_for: Map::new(),
   }
 }
 
@@ -56,6 +59,8 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
         }
       }
       c.messages = ms
+      // (what this device kept shows at once: the thread is not loading from nothing)
+      c.history_known = ms.length() > 0
     }
     _ => ()
   }
@@ -63,6 +68,140 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
     Some(t) => c.composer = t
     None => ()
   }
+  // Sends the server had not taken when the core stopped come back under their own request ids, so a retry after the
+  // restart is the same request (Cue #6543): shown failed, sent again when the chat opens.
+  match self.kept_json("sends:" + c.conversation_id) {
+    Some(json::Json::Array(rows)) => {
+      for r in rows {
+        match r {
+          // ([request id, words, at] or, with the message it replies to, [request id, words, at, reply to])
+          json::Json::Array(f) =>
+            if f.length() == 3 || f.length() == 4 {
+              match (f[0], f[1], f[2]) {
+                (json::Json::Str(crid), json::Json::Str(text), at) => {
+                  let mut known = false
+                  for x in c.sends {
+                    if x.client_request_id == crid {
+                      known = true
+                    }
+                  }
+                  let created_at = match at {
+                    json::Json::Int(i) => i
+                    json::Json::Float(d) => d.to_int64()
+                    _ => 0L
+                  }
+                  if !known && crid != "" {
+                    c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Failed(RESTARTED), created_at })
+                    if f.length() == 4 {
+                      match f[3] {
+                        json::Json::Str(r) => if r != "" { c.reply_for.set(crid, r) }
+                        _ => ()
+                      }
+                    }
+                  }
+                }
+                _ => ()
+              }
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+// A send kept across a restart of the core.
+pub let RESTARTED : String = "core_restarted"
+
+// The sends the server has not taken, kept on the device with their request ids (a card's answer is not: it goes as
+// its question's answer, made again from the card).
+fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
+  let rows : Array[json::Json] = []
+  for s in c.sends {
+    // (a send the thread already shows as a message is taken, whatever its answer said)
+    let mut shown = false
+    for m in c.messages {
+      if m.client_request_id == Some(s.client_request_id) {
+        shown = true
+      }
+    }
+    match s.status {
+      SendStatus::Accepted(_) => ()
+      _ =>
+        if !shown && self.live.card_answers.get(s.client_request_id).is_none() {
+          let row = [comma_protocol::jstr(s.client_request_id), comma_protocol::jstr(s.text), comma_protocol::jint(s.created_at)]
+          match c.reply_for.get(s.client_request_id) {
+            Some(r) => row.push(comma_protocol::jstr(r))
+            None => ()
+          }
+          rows.push(json::Json::Array(row))
+        }
+    }
+  }
+  let k = self.acct_key("sends:" + c.conversation_id)
+  if rows.length() == 0 {
+    if self.kept.get(k).is_some() {
+      self.kept.remove(k)
+      self.emit(Effect::StoreDelete(k))
+    }
+  } else {
+    self.put_kept("sends:" + c.conversation_id, json::Json::Array(rows))
+  }
+}
+
+///|
+/// A conversation as this device kept it, read with no request (`chat.peekKept`, Cue #6554): its title as the Task list
+/// knows it, how many messages were kept and the newest.
+pub struct PeekedChat {
+  pub conversation_id : String
+  pub title : Option[String]
+  pub count : Int
+  pub last : Option[comma_protocol::SalixMessage]
+}
+
+pub let PEEK_MAX : Int = 6
+
+///|
+/// The kept snapshots of up to six conversations (group, conversation), for a Task stepped to without a flash: none is
+/// read from the server, an empty one is skipped.
+pub fn Core::peek_kept(self : Core, targets : Array[(String, String)]) -> Array[PeekedChat] {
+  let out : Array[PeekedChat] = []
+  for t in targets {
+    if out.length() >= PEEK_MAX {
+      break
+    }
+    let conv = t.1
+    let msgs : Array[comma_protocol::SalixMessage] = match self.chats.get(conv) {
+      Some(c) => c.messages
+      None => {
+        let ms : Array[comma_protocol::SalixMessage] = []
+        match self.kept_json("chat:" + conv) {
+          Some(json::Json::Array(rows)) => {
+            for r in rows {
+              match comma_protocol::decode_message(r, "$") {
+                Ok(m) => ms.push(m)
+                Err(_) => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        ms
+      }
+    }
+    if msgs.length() == 0 {
+      continue
+    }
+    let mut title : Option[String] = None
+    for task in self.tasks.items {
+      if task.id == conv && task.title != "" {
+        title = Some(task.title)
+      }
+    }
+    out.push(PeekedChat::{ conversation_id: conv, title, count: msgs.length(), last: Some(msgs[msgs.length() - 1]) })
+  }
+  out
 }
 
 fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
@@ -82,10 +221,16 @@ fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
   c.open = true
   c.stopped = false
   self.ver_chats = self.ver_chats + 1
-  if c.messages.length() == 0 || !c.loading {
+  if !c.loading {
     self.request_history(c, false)
   }
   self.open_chat_stream(c)
+  for x in c.sends.copy() {
+    match x.status {
+      SendStatus::Failed(why) => if why == RESTARTED { self.retry_send(conv, x.client_request_id) }
+      _ => ()
+    }
+  }
 }
 
 fn Core::close_chat(self : Core, conv : String) -> Unit {
@@ -171,25 +316,34 @@ fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage])
       c.messages.push(m)
     }
   }
-  // Stable insertion sort by seq (messages without seq keep their place relative to each other).
+  // Stable ordering: sequenced messages sorted ascending by seq, followed by unsequenced messages in arrival order.
+  let seqed : Array[comma_protocol::SalixMessage] = []
+  let unseqed : Array[comma_protocol::SalixMessage] = []
+  for m in c.messages {
+    if m.seq.is_some() {
+      seqed.push(m)
+    } else {
+      unseqed.push(m)
+    }
+  }
   let mut i = 1
-  while i < c.messages.length() {
+  while i < seqed.length() {
     let mut j = i
     while j > 0 {
-      let a = c.messages[j - 1].seq
-      let b = c.messages[j].seq
-      let swap = match (a, b) {
-        (Some(x), Some(y)) => x > y
-        _ => false
-      }
-      if !swap {
+      let a = seqed[j - 1].seq.unwrap_or(0L)
+      let b = seqed[j].seq.unwrap_or(0L)
+      if a <= b {
         break
       }
-      c.messages.swap(j - 1, j)
+      seqed.swap(j - 1, j)
       j = j - 1
     }
     i = i + 1
   }
+  for m in unseqed {
+    seqed.push(m)
+  }
+  c.messages = seqed
   // A send the server took shows as its canonical message: the pending copy goes.
   let keep : Array[PendingSend] = []
   for s in c.sends {
@@ -221,7 +375,9 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
       merge_messages(c, page.messages)
       c.has_older = page.has_older
       c.error = None
+      c.history_known = true
       self.keep_chat(c)
+      self.keep_sends(c)
     }
     Err(e) => c.error = Some("bad_response: " + e.to_string())
   }
@@ -276,8 +432,17 @@ fn Core::send(self : Core, conv : String) -> Unit {
   }
   let crid = self.random_id("cr")
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+  // (the reply target goes with this send, and with its retries, once)
+  match c.reply_to {
+    Some(r) => {
+      c.reply_for.set(crid, r)
+      c.reply_to = None
+    }
+    None => ()
+  }
   self.set_composer(conv, "")
   self.post_send(c, crid, text)
+  self.keep_sends(c)
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
@@ -285,7 +450,7 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
   // A card's answer goes as its `question_answer` (cards.pion), under the same request id each time.
   let body = match self.live.card_answers.get(crid) {
     Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
-    None => comma_protocol::send_text_body(text, crid, None, self.info.timezone)
+    None => comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone)
   }
   match self.api_request("POST", comma_protocol::send_message_path(c.group_id, c.conversation_id), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
     Some(_) => ()
@@ -294,12 +459,27 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
   self.ver_chats = self.ver_chats + 1
 }
 
+// The message the conversation's next send replies to (None: none); a message id outside 1..256 is refused.
+fn Core::set_reply_to(self : Core, conv : String, message : Option[String]) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) => {
+      c.reply_to = match message {
+        Some(m) => if m == "" || m.length() > 256 { None } else { Some(m) }
+        None => None
+      }
+      self.ver_chats = self.ver_chats + 1
+    }
+    None => ()
+  }
+}
+
 fn Core::set_send_status(self : Core, c : ChatState, crid : String, status : SendStatus) -> Unit {
   for i, s in c.sends {
     if s.client_request_id == crid {
       c.sends[i] = PendingSend::{ ..s, status }
     }
   }
+  self.keep_sends(c)
   self.ver_chats = self.ver_chats + 1
 }
 
@@ -434,8 +614,17 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
     if self.tasks.stream_id == Some(id) {
       if status < 200 || status >= 300 {
         match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
-          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
-          _ => self.tasks_stream_failed()
+          comma_protocol::SessionRefusal::Unauthorized => {
+            self.emit(Effect::CloseStream(id))
+            self.tasks.stream_id = None
+            self.product_unauthorized()
+          }
+          comma_protocol::SessionRefusal::SessionChanged => {
+            self.emit(Effect::CloseStream(id))
+            self.tasks.stream_id = None
+            self.product_session_changed()
+          }
+          comma_protocol::SessionRefusal::NotSession => self.tasks_stream_failed()
         }
       } else {
         self.tasks.retry = 0
@@ -488,7 +677,15 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
     None =>
     if self.tasks.stream_id == Some(id) {
       self.tasks.stream_id = None
-      self.tasks_stream_failed()
+      self.tasks.stream_reader.finish()
+      if reason.is_none() {
+        self.tasks.retry = 0
+        if self.lease().is_some() && self.tasks.stream_group != "" {
+          self.ensure_tasks_stream(self.tasks.stream_group)
+        }
+      } else {
+        self.tasks_stream_failed()
+      }
     } else {
       self.on_requests_stream_ended(id, reason)
     }
@@ -596,6 +793,9 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     Some(ms) => {
       merge_messages(c, ms)
       self.keep_chat(c)
+      self.keep_sends(c)
+      // (the stream's snapshot is the history too: the thread is no longer loading)
+      c.history_known = true
     }
     None => ()
   }

@@ -25,6 +25,14 @@
   --comma-hover-card-origin: bottom left;
 }
 
+.comma-hover-card[data-align="end"] {
+  --comma-hover-card-origin: top right;
+}
+
+.comma-hover-card[data-placement="top"][data-align="end"] {
+  --comma-hover-card-origin: bottom right;
+}
+
 .comma-hover-card[data-placement="left"] {
   --comma-hover-card-origin: top right;
 }
@@ -45,9 +53,12 @@
 /* Without motion: a card that takes over from another enters at once and the
    card it replaces leaves at once, so adjacent hovers read as one card moving.
    A card the person dismisses (a press, Escape, a menu) also leaves at once.
-   A card the pointer leaves fades out. */
+   A card the pointer leaves fades out. Use `transition: none` (not only
+   `transition-duration: 0ms`) so an in-flight enter `filter` transition whose
+   target value matches `[data-exiting]` is canceled immediately instead of
+   keeping the dismissed card mounted until enter finishes. */
 .comma-hover-card[data-instant="true"] {
-  transition-duration: 0ms;
+  transition: none;
 }
 
 /* HoverPanel enters like a card from the edge facing its trigger. It has no
@@ -67,6 +78,14 @@
   transform-origin: bottom left;
 }
 
+.comma-hover-panel[data-align="end"] {
+  transform-origin: top right;
+}
+
+.comma-hover-panel[data-placement="top"][data-align="end"] {
+  transform-origin: bottom right;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .comma-hover-card,
   .comma-hover-panel {
@@ -79,12 +98,6 @@
   .comma-hover-card[data-exiting] {
     transform: none;
     filter: none;
-  }
-}
-
-@starting-style {
-  .comma-hover-card[data-bounded="true"]:not([data-instant="true"]) {
-    opacity: 0;
   }
 }
 

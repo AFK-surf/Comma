@@ -147,6 +147,9 @@ pub enum CoreCmd {
   // A new Task in the current workspace (start.pion): its key (8..128 characters, made once under it) and its first
   // message.
   StartTask(String, String)
+  // A new Collaborative Task in `workspace` (start.pion): its key, workspace ("" = current), invited people user ids,
+  // and first message.
+  StartCollaboration(String, String, ImmArray[String], String)
   SetTheme(Theme)
   SetHue(Double)
   SetLocale(LocalePref)
@@ -203,6 +206,37 @@ pub enum CoreCmd {
   MiniApp(MiniAppCmd)
   // --- Settings' areas and People (workspace_extra.pion) ---
   Extra(ExtraCmd)
+  // --- Follow-up suggestions (suggestions.pion) ---
+  // A chat shows the follow-ups of (group, conversation) after a message ("" none) in a locale; no longer shows them.
+  ShowSuggestions(String, String, String, String)
+  HideSuggestions(String, String)
+  // --- Home's Routines (recommendations.pion) ---
+  // Shown for a workspace ("" the current) on a time zone ("" none); no longer shown; Home shown again; the window
+  // back; a refresh; a row handled or dismissed by its source (id, URL).
+  OpenRecommendations(String, String)
+  CloseRecommendations
+  VisitRecommendations
+  RevisitRecommendations
+  RefreshRecommendations
+  HandleRecommendation(String, String)
+  DismissRecommendation(String, String)
+  // --- Tasks and a new Task's place (task_places.pion) ---
+  // The Task list narrowed to labels, origins and client platforms (empty: none); its next page.
+  SetTaskFacets(ImmArray[String], ImmArray[String], ImmArray[String])
+  LoadMoreTasks
+  // A new Task: its key, its workspace ("" the current), its first message and where it runs.
+  StartTaskAt(String, String, String, comma_protocol::TaskPlace)
+  // The still.fail devices a plugin connected, with their stations.
+  ListTaskDevices(String)
+  // --- Chat (chat.pion) ---
+  // The message a conversation's next send replies to, or none.
+  SetReplyTo(String, Option[String])
+  // --- Channels and MCP servers (connectors.pion) ---
+  Connector(ConnectorCmd)
+  // --- The chat's files, search, mentions and Tasks together (chat_more.pion) ---
+  ChatMore(ChatMoreCmd)
+  // --- Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion) ---
+  Team(TeamCmd)
 }
 
 // What the host tells the core about itself at construction.

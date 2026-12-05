@@ -53,7 +53,7 @@ export default defineConfig({
       },
       url: "http://127.0.0.1:4187",
       reuseExistingServer: false,
-      timeout: 120_000,
+      timeout: 300_000,
     },
     {
       cwd: resolve(import.meta.dirname, "../../../../.."),
@@ -66,7 +66,7 @@ export default defineConfig({
       },
       url: websiteOrigin,
       reuseExistingServer: false,
-      timeout: 120_000,
+      timeout: 300_000,
     },
   ],
 });

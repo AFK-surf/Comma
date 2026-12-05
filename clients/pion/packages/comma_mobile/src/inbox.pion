@@ -8,6 +8,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
+import "comma_ui"
 import "comma_tokens"
 import "signals"
 import "view"
@@ -34,7 +35,7 @@ fn day_title(d : comma_app_state::InboxDay) -> String {
 ///|
 /// The Inbox in `parent` for `m`, `nav` opening a row's Task.
 pub fn inbox_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
-  let filters_open : signals::Signal[Bool] = signals::signal(false)
+  let actions_open = signals::signal(false)
   let _ = page_shell(parent, fn() { comma_app::msg("nav_inbox") }, fn(list : view::View) {
     let rows = fn() { m.inbox_shown() }
     list.switch_by(fn() { comma_app_state::inbox_groups(rows(), m.clock.get()) }, fn(all : view::View, groups : Array[(comma_app_state::InboxDay, Array[comma_app_state::TaskItem])]) -> Unit {
@@ -66,32 +67,43 @@ pub fn inbox_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
     })
   }, trailing=fn(r : view::View) {
     let _ = bar_group(r, [
-      (comma_icons::outlined_filter_2, comma_app::en_zh("Filters", "筛选"), fn() { filters_open.set(!signals::untracked(fn() { filters_open.get() })) }),
-      (comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::msg("inbox_actions"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }),
-    ])
+      (comma_icons::outlined_filter_2, comma_app::en_zh("Filters", "筛选"), fn() { comma_ui::cause(fn() { actions_open.set(false) }); nav.filters.toggle() }),
+      (comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::msg("inbox_actions"), fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }),
+    ]).alpha(view::Live::By(fn() { if nav.task_shown.get() || nav.app_shown.get() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !(nav.task_shown.get() || nav.app_shown.get()) }))
   }, label=comma_app::msg("inbox_region"))
-  // (InboxView's filters, as one choice: All, Unread only, Needs review)
-  pull_menu(parent, filters_open, fn() { safe_top() + nav_bar_height }, fn() { inbox_filters(m) }, label=comma_app::en_zh("Filters", "筛选"))
+  pull_menu(parent, actions_open, fn() { safe_top() + touch }, fn() {
+    [
+      menu_item(comma_app::msg("inbox_mark_all_read"), fn() {
+        if !signals::untracked(fn() { inbox_filtered(m) }) {
+          m.act(comma_app_state::AppAction::MarkAllRead)
+        } else {
+          for row in signals::untracked(fn() { m.inbox_shown() }) {
+            if signals::untracked(fn() { m.unread(row.id) }) {
+              m.act(comma_app_state::AppAction::MarkRead(row.id))
+            }
+          }
+        }
+      }, icon=Some(comma_icons::outlined_email_2_unread)),
+      menu_item(comma_app::en_zh("Clear read", "清除已读"), fn() {
+        let ids : Array[String] = []
+        signals::untracked(fn() {
+          for row in m.inbox_shown() {
+            if !m.unread(row.id) {
+              ids.push(row.id)
+            }
+          }
+        })
+        if ids.length() > 0 {
+          m.act(comma_app_state::AppAction::DeleteInbox(ids))
+        }
+      }),
+    ]
+  }, label=comma_app::msg("inbox_actions"))
 }
 
 ///|
 /// Whether the Inbox shows fewer rows than all (a status or Unread only).
 pub fn inbox_filtered(m : comma_app_state::AppModel) -> Bool {
   m.inbox_filter.get() != None || m.inbox_unread_only.get()
-}
-
-///|
-/// The Inbox filter menu's rows (InboxView's filter sheet, as one choice): All, Unread, Needs review.
-pub fn inbox_filters(m : comma_app_state::AppModel) -> Array[MenuItem] {
-  let unread = signals::untracked(fn() { m.inbox_unread_only.get() })
-  let status = signals::untracked(fn() { m.inbox_filter.get() })
-  let set = fn(only : Bool, s : Option[comma_app_state::TaskState]) {
-    m.act(comma_app_state::AppAction::SetInboxUnreadOnly(only))
-    m.act(comma_app_state::AppAction::SetInboxFilter(s))
-  }
-  [
-    menu_item(comma_app::en_zh("All", "全部"), fn() { set(false, None) }, checked=!unread && status == None),
-    menu_item(comma_app::en_zh("Unread", "未读"), fn() { set(true, None) }, icon=Some(comma_icons::outlined_email_2_unread), checked=unread && status == None),
-    menu_item(bucket_label(comma_app_state::TaskState::NeedsReview), fn() { set(false, Some(comma_app_state::TaskState::NeedsReview)) }, icon=Some(comma_icons::outlined_circle_check), checked=!unread && status == Some(comma_app_state::TaskState::NeedsReview)),
-  ]
 }

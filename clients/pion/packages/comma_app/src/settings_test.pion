@@ -7,15 +7,18 @@ import "comma_i18n"
 import "ui"
 import "view"
 
-fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsFeed = comma_app_state::settings_feed_empty) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsFeed = comma_app_state::settings_feed_empty, reset_locale~ : Bool = true) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
   let m = comma_app_state::AppModel::new()
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   m.act(comma_app_state::AppAction::OpenSettings(tab))
-  let t = page(m)
+  let t = page(m, reset_locale~)
   // (a dialog or a menu fades in over the page's words, as the pictures allow)
   ui::words_over_known([("", 8)])
+  // (a person's act is a transition's cause now (`AppModel::act`), so a toggle's knob is judged as it stretches: its
+  // two edges each on its own curve (check.pion, styles.css `--toggle-*`), the trailing one starting after the leading)
+  ui::sizes_across_known([("", 1)])
   t.run_shown(800.0)
   (m, t, fx)
 }
@@ -25,6 +28,7 @@ fn sent(fx : Array[comma_app_state::Effect], c : comma_app_state::SettingsCmd) -
 }
 
 test "Settings: all 17 categories draw a body of their own (none is blank)" {
+  set_locale(comma_i18n::Locale::En)
   let expect : Array[(comma_app_state::SettingsTab, String)] = [
     (comma_app_state::SettingsTab::General, msg("settings_reply_style")),
     (comma_app_state::SettingsTab::Privacy, msg("settings_usage_analytics")),
@@ -82,7 +86,7 @@ test "Settings: Language lists English and Chinese; choosing Chinese speaks it a
   let switched = locale() == comma_i18n::Locale::ZhCn
   debug_assert(switched && sent(fx, comma_app_state::SettingsCmd::SetLanguage("zh-CN")), "the locale, and the host keeps it")
   let said = msg("settings_reply_style")
-  let (_, z, _) = opened(comma_app_state::SettingsTab::General)
+  let (_, z, _) = opened(comma_app_state::SettingsTab::General, reset_locale=false)
   let zh = shows(z, said)
   z.dispose()
   set_locale(comma_i18n::Locale::En)

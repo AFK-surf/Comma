@@ -19,6 +19,7 @@ import {
 } from "@comma/test-utils/render";
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
+import { uiClock } from "@comma/ui/clock";
 import { Toaster, toast } from "@comma/ui/components/toast";
 import {
   useMemo,
@@ -43,6 +44,10 @@ import { CONVERSATION_TURN_WINDOW } from "../../thread/navigation/conversationTu
 import { ThreadWorkerVendorContext } from "../../thread/threadContexts";
 import { ConversationView, type ConversationViewActions } from "../ConversationView";
 import { StaleChatSessionError } from "../../ChatProvider";
+import {
+  TaskSequenceSourceProvider,
+  usePublishTaskSequence,
+} from "../../../tasks/taskSequence";
 import {
   ChatSidebarProvider,
   useChatSidebar,
@@ -213,6 +218,34 @@ vi.mock("@comma/ui/components/markdown-stream", async (importOriginal) => {
   };
 });
 
+function SingleTaskSequencePublisher({
+  archiveVersion = 42,
+  conversationId = "cnv_from_list",
+  title,
+}: {
+  archiveVersion?: number | undefined;
+  conversationId?: string | undefined;
+  title: string;
+}) {
+  const seq = useMemo(
+    () => ({
+      entries: [
+        {
+          ...(archiveVersion !== undefined ? { archiveVersion } : {}),
+          conversationId,
+          groupId: "grp_1",
+          title,
+          workspaceId: "wsp_1",
+        },
+      ],
+      open: vi.fn(),
+    }),
+    [archiveVersion, conversationId, title]
+  );
+  usePublishTaskSequence(seq);
+  return null;
+}
+
 describe("ConversationView", () => {
   it("offers the media menu on a file in the transcript", async () => {
     const attachment = localImageAttachment(0);
@@ -346,6 +379,247 @@ describe("ConversationView", () => {
     expect(
       await screen.findByRole("heading", { name: "你起个头，剩下的交给 Comma" })
     ).toBeInTheDocument();
+  });
+
+  it("never flashes the empty state or default title on an idle route or a loading station Task", async () => {
+    const actions = createActions();
+    const idleRoute = renderConversation(
+      <ConversationViewWithDraft
+        actions={actions}
+        state={state({
+          connection: "idle",
+          conversation: undefined,
+          messages: [],
+          status: "idle",
+        })}
+      />
+    );
+    expect(await screen.findByRole("status", { name: "Loading…" })).toHaveAttribute(
+      "aria-busy",
+      "true"
+    );
+    expect(screen.getByTestId("chat-title-loading")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-empty")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Chat" })).toBeNull();
+    // Composer stays mounted while loading so task switching does not blink the input bar
+    // or drop workspace subscriptions (creditWarning, composer mention sources).
+    expect(
+      idleRoute.container.querySelector(".comma-chat-composer-zone")
+    ).not.toBeNull();
+    idleRoute.unmount();
+
+    const loadingStationTask = renderConversation(
+      <ConversationViewWithDraft
+        actions={actions}
+        conversationId="station:stn_1:chat_1"
+        state={state({
+          connection: "connecting",
+          conversation: {
+            group_id: "grp_1",
+            id: "station:stn_1:chat_1",
+            kind: "agent_task",
+            status: "active",
+            title: "Station Task",
+          },
+          messages: [],
+          status: "loading",
+        })}
+      />
+    );
+    expect(
+      await screen.findByRole("status", { name: "Loading task history…" })
+    ).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("heading", { name: "Station Task" })).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-empty")).toBeNull();
+    loadingStationTask.unmount();
+  });
+
+  it("reuses the adjacent Task list title on frame 0 and delays the visible loading mark by 150ms", async () => {
+    const actions = createActions();
+    const pendingTimers: { cb: () => void; ms: number }[] = [];
+    const afterSpy = vi.spyOn(uiClock, "after").mockImplementation((ms, cb) => {
+      const entry = { cb, ms };
+      pendingTimers.push(entry);
+      return () => {
+        const idx = pendingTimers.indexOf(entry);
+        if (idx >= 0) pendingTimers.splice(idx, 1);
+      };
+    });
+
+    try {
+      const view = renderConversation(
+        <TaskSequenceSourceProvider>
+          <SingleTaskSequencePublisher title="List Task Title" />
+          <ConversationViewWithDraft
+            actions={actions}
+            conversationId="cnv_from_list"
+            groupId="grp_1"
+            live
+            state={state({
+              connection: "connecting",
+              conversation: undefined,
+              messages: [],
+              status: "loading",
+            })}
+            variant="route"
+            workspaceId="wsp_1"
+          />
+        </TaskSequenceSourceProvider>
+      );
+
+      // Frame 0: title comes directly from the live sequence (no header skeleton, no "Chat"),
+      // public share stays hidden until canonical Task metadata resolves (so a Together Task
+      // never flashes a public share button), and the loading mark stays visually hidden
+      // until the 150ms delay elapses.
+      expect(
+        await screen.findByRole("heading", { name: "List Task Title" })
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-title-loading")).toBeNull();
+      expect(screen.queryByTestId("task-share-button")).toBeNull();
+      expect(screen.queryByTestId("chat-empty")).toBeNull();
+      const status = screen.getByRole("status", { name: "Loading…" });
+      expect(status.querySelector('[data-loading-visible="false"]')).not.toBeNull();
+
+      const delay = pendingTimers.find((timer) => timer.ms === 150);
+      expect(delay).toBeDefined();
+      act(() => {
+        delay!.cb();
+      });
+      expect(status.querySelector('[data-loading-visible="true"]')).not.toBeNull();
+
+      // Intermediate state: a locally prewarmed Together Task snapshot arrives before
+      // `taskMembers` loads; public share must remain hidden.
+      view.rerender(
+        <TaskSequenceSourceProvider>
+          <SingleTaskSequencePublisher title="List Task Title" />
+          <ConversationViewWithDraft
+            actions={actions}
+            conversationId="cnv_from_list"
+            groupId="grp_1"
+            live
+            state={state({
+              connection: "connecting",
+              conversation: {
+                group_id: "grp_1",
+                id: "cnv_from_list",
+                kind: "agent_task",
+                status: "active",
+                title: "List Task Title",
+                together: ["usr_peer"],
+                updated_at: 42,
+              },
+              messages: [message("msg_cached", "assistant", "Cached together reply")],
+              status: "loading",
+            })}
+            variant="route"
+            workspaceId="wsp_1"
+          />
+        </TaskSequenceSourceProvider>
+      );
+      expect(screen.getByText("Cached together reply")).toBeVisible();
+      expect(screen.queryByTestId("task-share-button")).toBeNull();
+
+      // Control: a non-together canonical Task renders the public share button.
+      view.rerender(
+        <TaskSequenceSourceProvider>
+          <SingleTaskSequencePublisher title="List Task Title" />
+          <ConversationViewWithDraft
+            actions={actions}
+            conversationId="cnv_from_list"
+            groupId="grp_1"
+            live
+            state={state({
+              connection: "live",
+              conversation: {
+                group_id: "grp_1",
+                id: "cnv_from_list",
+                kind: "agent_task",
+                status: "active",
+                title: "List Task Title",
+                updated_at: 42,
+              },
+              messages: [message("msg_cached", "assistant", "Cached solo reply")],
+              status: "ready",
+            })}
+            variant="route"
+            workspaceId="wsp_1"
+          />
+        </TaskSequenceSourceProvider>
+      );
+      expect(await screen.findByTestId("task-share-button")).toBeInTheDocument();
+      view.unmount();
+    } finally {
+      afterSpy.mockRestore();
+    }
+  });
+
+  it("prefers a newer adjacent list title over a stale local snapshot without hiding cached messages", async () => {
+    const actions = createActions();
+    const view = renderConversation(
+      <TaskSequenceSourceProvider>
+        <SingleTaskSequencePublisher
+          archiveVersion={20}
+          conversationId="cnv_renamed"
+          title="Renamed List Title"
+        />
+        <ConversationViewWithDraft
+          actions={actions}
+          conversationId="cnv_renamed"
+          groupId="grp_1"
+          state={state({
+            conversation: {
+              group_id: "grp_1",
+              id: "cnv_renamed",
+              kind: "agent_task",
+              status: "active",
+              title: "Old Cached Title",
+              updated_at: 10,
+            },
+            messages: [message("msg_cached", "assistant", "Cached message body")],
+            status: "loading",
+          })}
+          workspaceId="wsp_1"
+        />
+      </TaskSequenceSourceProvider>
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Renamed List Title" })
+    ).toBeInTheDocument();
+    expect(screen.getByText("Cached message body")).toBeVisible();
+
+    // Once the live conversation catches up with an even newer version, its title wins.
+    view.rerender(
+      <TaskSequenceSourceProvider>
+        <SingleTaskSequencePublisher
+          archiveVersion={20}
+          conversationId="cnv_renamed"
+          title="Renamed List Title"
+        />
+        <ConversationViewWithDraft
+          actions={actions}
+          conversationId="cnv_renamed"
+          groupId="grp_1"
+          state={state({
+            conversation: {
+              group_id: "grp_1",
+              id: "cnv_renamed",
+              kind: "agent_task",
+              status: "active",
+              title: "Live Newer Title",
+              updated_at: 30,
+            },
+            messages: [message("msg_cached", "assistant", "Cached message body")],
+            status: "ready",
+          })}
+          workspaceId="wsp_1"
+        />
+      </TaskSequenceSourceProvider>
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Live Newer Title" })
+    ).toBeInTheDocument();
+    view.unmount();
   });
 
   it("keeps the transcript its height when a shown conversation is refused", async () => {
@@ -684,6 +958,42 @@ describe("ConversationView", () => {
       vi.unstubAllGlobals();
       rendered.unmount();
     }
+  });
+
+  it("keeps the composer mounted and focused when a loading route resolves into a Task", async () => {
+    const actions = createActions();
+    const loading = state({
+      conversation: undefined,
+      messages: [],
+      status: "loading",
+    });
+    const rendered = renderStatefulConversation(loading, actions);
+
+    const prompt = await screen.findByRole("textbox", { name: "AI prompt" });
+    expect(screen.queryByTestId("task-conversation-body")).toBeNull();
+    prompt.focus();
+    expect(document.activeElement).toBe(prompt);
+
+    act(() => {
+      rendered.setState(
+        state({
+          conversation: {
+            id: "cnv_task_loaded",
+            kind: "agent_task",
+            status: "active",
+            title: "Loaded task",
+            group_id: "grp_1",
+            updated_at: 2,
+          },
+          messages: [],
+          status: "ready",
+        })
+      );
+    });
+
+    expect(screen.getByTestId("task-conversation-body")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "AI prompt" })).toBe(prompt);
+    expect(document.activeElement).toBe(prompt);
   });
 
   it("keeps the chosen status after success until the canonical Task catches up", async () => {
@@ -2305,8 +2615,7 @@ describe("ConversationView", () => {
       />
     );
 
-    const card = await screen.findByTestId("chat-ref-card-cnv_task");
-    expect(card).toHaveTextContent("Task");
+    const card = await screen.findByTestId("chat-task-card-cnv_task");
     expect(card).toHaveTextContent("部署报告");
     const fileCard = screen
       .getByText("report.pdf")
@@ -2425,9 +2734,7 @@ describe("ConversationView", () => {
       />
     );
 
-    const card = await screen.findByRole("button", {
-      name: "Task: 核对上线清单",
-    });
+    const card = await screen.findByTestId("chat-task-card-cnv_child_task");
     fireEvent.click(card);
 
     expect(onOpenConversationRef).toHaveBeenCalledOnce();
@@ -9423,11 +9730,17 @@ function renderConversation(
     path: "/inbox/$workspaceId/$groupId/$conversationId",
     component: TargetConversationRoute,
   });
+  const targetTaskRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/tasks/$workspaceId/$groupId/$conversationId",
+    component: TargetConversationRoute,
+  });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       conversationRoute,
       inboxRoute,
       targetConversationRoute,
+      targetTaskRoute,
     ]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });

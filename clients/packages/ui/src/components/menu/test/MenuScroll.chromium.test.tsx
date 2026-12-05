@@ -46,15 +46,35 @@ it("an anchored menu taller than the window scrolls inside it, down to its last 
 
   const last = page.getByRole("menuitem", { name: "Computer 40", exact: true });
   const surface = popover();
+  const menu = page.getByRole("menu").element();
+  const surfaceStyle = getComputedStyle(surface);
+  const menuStyle = getComputedStyle(menu);
   expect(surface.getBoundingClientRect().bottom).toBeLessThanOrEqual(
     window.innerHeight
   );
+  // The popover shell owns the surface chrome outside ScrollArea so overflowing
+  // menus keep their drop shadow, rounded corners, and hairline border unclipped.
+  expect(surfaceStyle.overflow).toBe("hidden");
+  expect(surfaceStyle.boxShadow).not.toBe("none");
+  expect(Number.parseFloat(surfaceStyle.borderRadius)).toBeGreaterThan(0);
+  expect(Number.parseFloat(surfaceStyle.borderTopWidth)).toBeGreaterThan(0);
+  expect(Number.parseFloat(surfaceStyle.borderBottomWidth)).toBeGreaterThan(0);
+  expect(menuStyle.boxShadow).toBe("none");
+  expect(menuStyle.borderTopWidth).toBe("0px");
+  expect(menuStyle.borderBottomWidth).toBe("0px");
   await expect.element(last).not.toBeInViewport();
 
   await userEvent.hover(
     page.getByRole("menuitem", { name: "Computer 3", exact: true })
   );
+  let focusChangesDuringScroll = 0;
+  const onFocusIn = () => {
+    focusChangesDuringScroll += 1;
+  };
+  menu.addEventListener("focusin", onFocusIn);
   await commands.mouseWheel(0, 10_000);
+  menu.removeEventListener("focusin", onFocusIn);
+  expect(focusChangesDuringScroll).toBe(0);
 
   // Clipped by the menu's own scroll area, the row is in view only once the
   // menu has scrolled to it, inside the popover.
@@ -63,6 +83,10 @@ it("an anchored menu taller than the window scrolls inside it, down to its last 
   const box = surface.getBoundingClientRect();
   expect(row.top).toBeGreaterThanOrEqual(box.top);
   expect(row.bottom).toBeLessThanOrEqual(box.bottom);
+
+  // Moving the pointer after scrolling immediately restores row hover/focus.
+  await userEvent.hover(last);
+  await expect.element(last).toHaveFocus();
 });
 
 it("a short anchored menu keeps its natural size with nothing to scroll or clip", async () => {
@@ -70,13 +94,20 @@ it("a short anchored menu keeps its natural size with nothing to scroll or clip"
   await expect.element(page.getByRole("menu")).toBeVisible();
   finishMotion();
 
-  const scrollArea = popover().querySelector<HTMLElement>('[data-slot="scroll-area"]')!;
+  const surface = popover();
+  const scrollArea = surface.querySelector<HTMLElement>('[data-slot="scroll-area"]')!;
   await expect
     .element(page.elementLocator(scrollArea))
     .toHaveAttribute("data-has-overflow-y", "false");
-  expect(popover().getBoundingClientRect().height).toBe(
-    page.getByRole("menu").element().getBoundingClientRect().height
+  const surfaceStyle = getComputedStyle(surface);
+  const borderY =
+    (Number.parseFloat(surfaceStyle.borderTopWidth) || 0) +
+    (Number.parseFloat(surfaceStyle.borderBottomWidth) || 0);
+  expect(surface.getBoundingClientRect().height).toBeCloseTo(
+    page.getByRole("menu").element().getBoundingClientRect().height + borderY,
+    0
   );
-  // The menu's own shadow stays visible around it.
+  // The popover surface keeps its shadow and border around the menu.
+  expect(surfaceStyle.boxShadow).not.toBe("none");
   expect(getComputedStyle(scrollArea).overflow).toBe("visible");
 });

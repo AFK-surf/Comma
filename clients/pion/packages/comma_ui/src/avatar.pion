@@ -6,7 +6,6 @@
 import "comma_icons"
 import "mbt_compat"
 import "comma_tokens"
-import "signals"
 import "view"
 
 ///|
@@ -137,18 +136,23 @@ pub fn avatar_node(
       .lies_along(view::Live::Is(view::Lies::Middle))
       .ground(view::Live::By(fn() { colors().avatar_bg }))
       .ring(view::Live::By(fn() { (comma_tokens::border_width_default, 0.0, colors().avatar_profile_photo_border) }))
-      let n = signals_untracked_name(name)
-      if n == email_seat_name {
-        let _ = icon_node(c, comma_icons::filled_user, side * 0.62, fn() { colors().text_tertiary })
-      } else if n == "" {
-        let _ = icon_node(c, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { colors().text_tertiary })
-      } else {
-        let _ = c.box(fn(w : view::View) -> Unit {
-          let _ = w
-          .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
-          .ink(view::Live::By(fn() { colors().text_tertiary }))
-        })
-      }
+      let _ = c.pick(fn() {
+        let n = name()
+        if n == email_seat_name { 0 } else if initials(n) == "" { 1 } else { 2 }
+      }, fn(slot : view::View, mode : Int) -> Unit {
+        let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        if mode == 0 {
+          let _ = icon_node(slot, comma_icons::filled_user, side * 0.62, fn() { colors().text_tertiary })
+        } else if mode == 1 {
+          let _ = icon_node(slot, comma_icons::outlined_placeholder, if small(size) { tw(4.0) } else { tw(5.0) }, fn() { colors().text_tertiary })
+        } else {
+          let _ = slot.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
+            .ink(view::Live::By(fn() { colors().text_tertiary }))
+          })
+        }
+      })
     })
     match online {
       Some(online) =>
@@ -172,8 +176,4 @@ pub fn avatar_node(
       None => ()
     }
   })
-}
-
-fn signals_untracked_name(name : () -> String) -> String {
-  signals::untracked(name)
 }

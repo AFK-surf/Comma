@@ -48,6 +48,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::OpenTask(_) => "OpenTask"
     comma_core::CoreCmd::CloseChat(_) => "CloseChat"
     comma_core::CoreCmd::StartTask(_, _) => "StartTask"
+    comma_core::CoreCmd::StartCollaboration(_, _, _, _) => "StartCollaboration"
     comma_core::CoreCmd::UploadGroupFile(_, _, _) => "UploadGroupFile"
     comma_core::CoreCmd::RefreshTasks => "RefreshTasks"
     comma_core::CoreCmd::SelectWorkspace(_) => "SelectWorkspace"
@@ -391,6 +392,29 @@ test "New task: the panel opened in the window, Create makes the Task once on th
   debug_assert(m.new_task.get() == None, "the panel closed")
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-new")), "the Task opens beside the board")
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-new/messages") == 1, "its conversation read")
+  t.dispose()
+}
+
+test "People Task together: submits POST /collaborations with the selected colleague and workspace" {
+  let r = signed_in()
+  let m = r.b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  m.act(comma_app_state::AppAction::OpenCollaborationTask("ws_demo", "u_maya", "Maya"))
+  t.frame()
+  m.act(comma_app_state::AppAction::NewTaskType("Draft the Q4 rollout"))
+  m.act(comma_app_state::AppAction::NewTaskSubmit)
+  t.frame()
+  let collabs = "/v1/comma/workspaces/ws_demo/collaborations"
+  debug_assert(sent(r, "StartCollaboration") == 1 && asked(r, "POST", collabs) == 1, "collab started once: \{sent(r, "StartCollaboration")} \{asked(r, "POST", collabs)}")
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == collabs {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body.contains("\"people\":[\"u_maya\"]") && body.contains("\"content\":\"Draft the Q4 rollout\"") && body.contains("\"client_request_id\":\"collab_"), body)
+  debug_assert(m.new_task.get() == None, "collab panel closed after start")
   t.dispose()
 }
 

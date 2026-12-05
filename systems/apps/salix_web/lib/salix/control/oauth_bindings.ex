@@ -44,6 +44,25 @@ defmodule Salix.Control.OAuthBindings do
     end
   end
 
+  def get_by_alias(group_id, provider, alias_name)
+      when is_binary(group_id) and is_binary(provider) and is_binary(alias_name) do
+    case SalixStore.S3.list(Keys.ctl_oauth_group_bindings_prefix(group_id), max_keys: 64) do
+      {:ok, %{objects: objects}} ->
+        Enum.reduce_while(objects, {:error, :not_found}, fn %{key: key}, acc ->
+          case Store.get_record(key) do
+            {:ok, %{"provider" => ^provider, "alias" => ^alias_name} = binding} ->
+              {:halt, {:ok, binding}}
+
+            _ ->
+              {:cont, acc}
+          end
+        end)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   @doc """
   Points the binding `binding_id`, whose id its caller derives from what it
   binds, at `connection_id`: creates it, or repoints it. Lists nothing.

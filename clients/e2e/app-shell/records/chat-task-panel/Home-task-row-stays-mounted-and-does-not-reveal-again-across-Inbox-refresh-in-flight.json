@@ -1630,6 +1630,7 @@
     "call": "chatView.send",
     "params": {
      "text": "创建可归档任务",
+     "clientRequestId": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1707,7 +1708,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "152633ec-5f3d-4c5f-996f-3329ad2db162"
+      "set": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef"
      },
      {
       "path": [
@@ -1732,11 +1733,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "152633ec-5f3d-4c5f-996f-3329ad2db162",
+       "clientRequestId": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:152633ec-5f3d-4c5f-996f-3329ad2db162",
+       "messageId": "pending:a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
        "display": {
         "body": "创建可归档任务",
         "quotes": [],
@@ -1765,7 +1766,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "152633ec-5f3d-4c5f-996f-3329ad2db162",
+       "clientRequestId": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "创建可归档任务"
@@ -1856,7 +1857,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "152633ec-5f3d-4c5f-996f-3329ad2db162",
+        "clientRequestId": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1961,7 +1962,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "152633ec-5f3d-4c5f-996f-3329ad2db162",
+        "clientRequestId": "a3434394-fe20-4bb7-a5c2-e01a20eef9ef",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -2330,6 +2331,16 @@
    "dir": "out",
    "data": {
     "id": 43,
+    "subscribe": {
+     "topic": "collaborations"
+    }
+   }
+  },
+  {
+   "at": 208,
+   "dir": "out",
+   "data": {
+    "id": 44,
     "call": "taskRequests.refresh",
     "params": {}
    }
@@ -2338,7 +2349,16 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 45,
+    "call": "collaborations.refresh",
+    "params": {}
+   }
+  },
+  {
+   "at": 208,
+   "dir": "out",
+   "data": {
+    "id": 46,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -2377,8 +2397,19 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 46,
     "ok": null
+   }
+  },
+  {
+   "at": 208,
+   "dir": "in",
+   "data": {
+    "id": 43,
+    "value": {
+     "items": null,
+     "error": true
+    }
    }
   },
   {
@@ -2389,7 +2420,15 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
+    "ok": null
+   }
+  },
+  {
+   "at": 208,
+   "dir": "in",
+   "data": {
+    "id": 45,
     "ok": null
    }
   },
@@ -2493,7 +2532,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 47,
     "subscribe": {
      "topic": "mentionTasks",
      "group": "grp-smoke"
@@ -2504,7 +2543,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 48,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -2516,7 +2555,7 @@
    "at": 576,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 49,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -2533,7 +2572,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 47,
     "value": [
      {
       "id": "cnv_public_task_smoke",
@@ -2548,7 +2587,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 48,
     "value": {
      "requests": [],
      "loading": false,
@@ -2560,7 +2599,7 @@
    "at": 576,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 49,
     "value": null
    }
   },

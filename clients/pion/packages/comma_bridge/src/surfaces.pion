@@ -52,6 +52,15 @@ pub fn SurfaceLink::new() -> SurfaceLink {
   }
 }
 
+fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
+  self.waiting.clear()
+  self.sent.clear()
+  self.saves.clear()
+  self.drive_ver = -1
+  self.workspaces_seen = []
+  self.workspace_seen = ""
+}
+
 ///|
 /// How the host saves a file where downloads go (the desktop: `hostapi::save_file`).
 pub fn Bridge::on_save(self : Bridge, f : (String, Bytes) -> Result[String, String]) -> Unit {

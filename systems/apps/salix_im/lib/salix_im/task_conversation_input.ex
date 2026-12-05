@@ -871,6 +871,7 @@ defmodule SalixIM.TaskConversationInput do
   def station_starts(worker, participants, conversation_id, attrs) do
     worker_agent_id = worker["agent_id"]
     person = canonical_person(attrs)
+    station = get_in(attrs, ["runs_on", "station"])
 
     workers =
       participants
@@ -900,7 +901,8 @@ defmodule SalixIM.TaskConversationInput do
                 attrs["mini_app"],
                 slot: "lead",
                 is_primary: true,
-                person: person
+                person: person,
+                station: station
               )
           }
         ]
@@ -969,7 +971,7 @@ defmodule SalixIM.TaskConversationInput do
                 model,
                 repo,
                 if(primary?, do: attrs["mini_app"], else: nil),
-                start_opts
+                [{:station, station} | start_opts]
               )
           }
         end)
@@ -1056,6 +1058,8 @@ defmodule SalixIM.TaskConversationInput do
   coding Task's start names its repository, and a Mini App build's its app
   (`mini_app {app_id}`), which gives its Session the app tools. The station
   keeps the start with its Session, so an invite again carries them too.
+  A Monoid workspace's station (`station:`, the Task's `runs_on.station`)
+  names which of the workspace's stations runs the Session.
   """
   def station_start(agent_id, session_model, repo \\ nil, mini_app \\ nil, opts \\ []) do
     model = if is_map(session_model), do: session_model, else: %{}
@@ -1075,6 +1079,7 @@ defmodule SalixIM.TaskConversationInput do
     |> put_present("slot", opts[:slot])
     |> put_present("participant_id", opts[:participant_id])
     |> put_present("person", opts[:person])
+    |> put_present("station", opts[:station])
     |> then(
       &if(is_boolean(opts[:is_primary]),
         do: Map.put(&1, "is_primary", opts[:is_primary]),

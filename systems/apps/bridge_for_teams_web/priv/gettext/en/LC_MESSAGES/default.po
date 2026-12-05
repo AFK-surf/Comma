@@ -3047,3 +3047,45 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 msgid "This organization already has an Agent Swarm of this type."
 msgstr ""
+
+msgid "There are no always-on sandbox seats available."
+msgstr "There are no always-on sandbox seats available."
+
+msgid "Always-on sandbox not found."
+msgstr "Always-on sandbox not found."
+
+msgid "Only organization owners and admins can manage these seats."
+msgstr "Only organization owners and admins can manage these seats."
+
+msgid "Only Agent Swarm managers can change this lease."
+msgstr "Only Agent Swarm managers can change this lease."
+
+msgid "Privacy Swarms cannot use always-on sandboxes."
+msgstr "Privacy Swarms cannot use always-on sandboxes."
+
+msgid "Collaborative tasks cannot use always-on sandboxes."
+msgstr "Collaborative tasks cannot use always-on sandboxes."
+
+msgid "Choose a whole number of days from 1 to 30."
+msgstr "Choose a whole number of days from 1 to 30."
+
+msgid "This task needs a running sandbox to use always-on."
+msgstr "This task needs a running sandbox to use always-on."
+
+msgid "Ask your organization admin to contact platform support to switch to a monthly credit pool."
+msgstr "Ask your organization admin to contact platform support to switch to a monthly credit pool."
+
+msgid "Sandbox metering is unavailable. Contact platform support."
+msgstr "Sandbox metering is unavailable. Contact platform support."
+
+msgid "This workspace is inactive."
+msgstr "This workspace is inactive."
+
+msgid "The organization pool cannot cover this sandbox. Check billing and try again."
+msgstr "The organization pool cannot cover this sandbox. Check billing and try again."
+
+msgid "The organization pool is being renewed. Try again shortly."
+msgstr "The organization pool is being renewed. Try again shortly."
+
+msgid "Could not update or read always-on sandbox leases. Try again shortly."
+msgstr "Could not update or read always-on sandbox leases. Try again shortly."

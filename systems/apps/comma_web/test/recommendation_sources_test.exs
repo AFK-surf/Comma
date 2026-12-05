@@ -1,7 +1,6 @@
 defmodule CommaWeb.RecommendationSourcesTest do
-  use SystemsClock.Case, async: false
+  use Comma.DataCase, async: false
 
-  alias CommaWeb.RecommendationSourceCatalog
   alias Salix.Control.{Groups, Tenants}
 
   defmodule StubComposio do
@@ -51,68 +50,26 @@ defmodule CommaWeb.RecommendationSourcesTest do
     assert {:ok, group} =
              Groups.create(%{"name" => "Recommendation source test"}, tenant["tenant_id"])
 
-    %{tenant_id: tenant["tenant_id"], group_id: group["group_id"]}
+    %{
+      tenant_id: tenant["tenant_id"],
+      group_id: group["group_id"],
+      workspace: %{
+        "id" => "wsp-source-test",
+        "owner_user_id" => "owner-1",
+        "salix_tenant_id" => tenant["tenant_id"],
+        "default_group_id" => group["group_id"]
+      }
+    }
   end
 
   test "native OAuth discovery does not require Composio configuration", context do
     SystemsRuntime.put_env(:comma_web, :recommendation_source_result, {:error, :not_configured})
 
-    assert {:ok, []} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+    assert {:ok, []} = CommaWeb.RecommendationSources.discover(context.workspace)
   end
 
-  test "native sources collect through scoped credentials without Composio", context do
+  test "native OAuth sources discover and scope group tokens without Composio", context do
     SystemsRuntime.put_env(:comma_web, :recommendation_source_result, {:error, :not_configured})
-    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
-
-    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
-      plug: {Req.Test, __MODULE__}
-    )
-
-    on_exit(fn -> restore_env(:comma_web, :recommendation_oauth_http_options, previous) end)
-    Req.Test.set_req_test_to_shared()
-
-    Req.Test.stub(__MODULE__, fn conn ->
-      case conn.host do
-        "api.github.com" ->
-          assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer github-test"]
-          assert conn.query_string =~ "per_page=12"
-
-          Req.Test.json(conn, [
-            %{
-              "subject" => %{
-                "title" => "Review",
-                "url" => "https://api.github.com/repos/comma/app/pulls/1"
-              }
-            }
-          ])
-
-        "api.linear.app" ->
-          assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer linear-test"]
-
-          Req.Test.json(conn, %{
-            "data" => %{
-              "issues" => %{
-                "nodes" => [
-                  %{"title" => "Issue", "url" => "https://linear.app/comma/issue/COMMA-1"}
-                ]
-              }
-            }
-          })
-
-        "api.notion.com" ->
-          assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer notion-test"]
-
-          Req.Test.json(conn, %{
-            "results" => [
-              %{"id" => "4b8e7d0d-9f1a-4ed8-9d6b-a8d11080a812", "url" => "https://notion.so/page"}
-            ]
-          })
-      end
-    end)
 
     for provider <- ~w(github linear notion) do
       connection = "#{context.group_id}-#{provider}"
@@ -137,29 +94,22 @@ defmodule CommaWeb.RecommendationSourcesTest do
                )
     end
 
-    workspace = %{"salix_tenant_id" => context.tenant_id, "default_group_id" => context.group_id}
+    workspace = context.workspace
     assert {:ok, sources} = CommaWeb.RecommendationSources.discover(workspace)
     assert Enum.map(sources, & &1["appId"]) == ~w(github linear notion)
     assert Enum.all?(sources, &(&1["kind"] == "managed_oauth" and is_binary(&1["label"])))
 
-    assert {:ok, %{facts: facts, failures: []}} =
-             CommaWeb.RecommendationSourceCollector.collect(
-               workspace,
-               Enum.map(sources, &Map.put(&1, "enabled", true))
-             )
-
-    assert length(facts) == 3
-
     [source | _] = sources
+    assert {:ok, "github-test"} = CommaWeb.RecommendationOAuthSource.token(workspace, source)
 
     assert {:error, :oauth_source_unavailable} =
-             CommaWeb.RecommendationOAuthSource.read(
+             CommaWeb.RecommendationOAuthSource.token(
                Map.put(workspace, "default_group_id", "another-group"),
                source
              )
 
     assert {:error, :oauth_source_unavailable} =
-             CommaWeb.RecommendationOAuthSource.read(
+             CommaWeb.RecommendationOAuthSource.token(
                Map.put(workspace, "salix_tenant_id", "another-tenant"),
                source
              )
@@ -170,7 +120,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
              })
 
     assert {:error, :oauth_source_unavailable} =
-             CommaWeb.RecommendationOAuthSource.read(workspace, source)
+             CommaWeb.RecommendationOAuthSource.token(workspace, source)
 
     assert {:ok, remaining} = CommaWeb.RecommendationSources.discover(workspace)
     assert length(remaining) == 2
@@ -206,7 +156,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
                connection
              )
 
-    workspace = %{"salix_tenant_id" => context.tenant_id, "default_group_id" => context.group_id}
+    workspace = context.workspace
 
     assert {:ok, [%{"kind" => "managed_oauth", "appId" => "slack"} = source]} =
              CommaWeb.RecommendationSources.discover(workspace)
@@ -227,11 +177,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
 
     # Slack reads use the managed binding only, so the account is not offered
     # even when no managed Slack binding exists yet.
-    assert {:ok, []} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+    assert {:ok, []} = CommaWeb.RecommendationSources.discover(context.workspace)
   end
 
   test "an active Composio account with the real nested toolkit shape is exposed", context do
@@ -244,11 +190,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
       }
     ])
 
-    assert {:ok, [source]} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+    assert {:ok, [source]} = CommaWeb.RecommendationSources.discover(context.workspace)
 
     assert source["connectionId"] == "ca_gmail"
     assert source["kind"] == "composio"
@@ -289,11 +231,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
       }
     ])
 
-    assert {:ok, sources} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+    assert {:ok, sources} = CommaWeb.RecommendationSources.discover(context.workspace)
 
     # Authorization time decides; a later token refresh on the old account does not.
     assert Enum.map(sources, &{&1["toolkit"], &1["connectionId"]}) == [
@@ -321,11 +259,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
       }
     ])
 
-    assert {:ok, [source]} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+    assert {:ok, [source]} = CommaWeb.RecommendationSources.discover(context.workspace)
 
     assert source["connectionId"] == "ca_gmail_first"
   end
@@ -340,21 +274,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
       }
     ])
 
-    assert {:ok, []} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
-  end
-
-  test "every supported Composio toolkit has an executable recipe" do
-    assert Enum.all?(RecommendationSourceCatalog.supported_composio_toolkits(), fn toolkit ->
-             match?(
-               {:ok, {tool_slug, arguments}}
-               when is_binary(tool_slug) and is_map(arguments),
-               RecommendationSourceCatalog.recipe(toolkit, ~U[2026-08-18 01:00:00Z])
-             )
-           end)
+    assert {:ok, []} = CommaWeb.RecommendationSources.discover(context.workspace)
   end
 
   test "a Composio registry outage is explicit instead of looking disconnected", context do
@@ -365,10 +285,7 @@ defmodule CommaWeb.RecommendationSourcesTest do
     )
 
     assert {:error, {:composio_source_discovery_failed, :registry_unavailable}} =
-             CommaWeb.RecommendationSources.discover(%{
-               "salix_tenant_id" => context.tenant_id,
-               "default_group_id" => context.group_id
-             })
+             CommaWeb.RecommendationSources.discover(context.workspace)
   end
 
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)

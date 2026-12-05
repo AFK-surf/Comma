@@ -1,10 +1,18 @@
 import { cancel } from "../../env";
 import { ChatError } from "../../api";
-import type { ChatLeasedTarget, ChatTarget } from "@comma/chat-contract";
+import type {
+  ChatLeasedTarget,
+  ChatMessage as ContractChatMessage,
+  ChatTarget,
+} from "@comma/chat-contract";
 import { baseLocale } from "@comma/i18n";
-import { isDraftOnlyChange } from "../../runtime";
+import { draftMarkdown } from "../../../markdown/stream";
+import { isDraftOnlyChange, isStreamingAssistantDraftOnlyChange } from "../../runtime";
 import type { ChatCoordinatorOptions } from "../hostContract";
-import { withSessionDraft } from "../projection/draftProjection";
+import {
+  withSessionAssistantDraft,
+  withSessionDraft,
+} from "../projection/draftProjection";
 import {
   chatKey,
   createChatEntry,
@@ -184,6 +192,35 @@ export class ChatEntries {
         );
       }
       this.publisher.publishDrafts();
+      return;
+    }
+    if (
+      entry.boundary.isCurrent() &&
+      entry.projection &&
+      isStreamingAssistantDraftOnlyChange(previous, next)
+    ) {
+      const nextDraft = next.assistantDraft!;
+      const assistantDraft = {
+        ...nextDraft,
+        markdown: draftMarkdown(
+          nextDraft.draftId,
+          nextDraft.text,
+          false
+        ) as ContractChatMessage["markdown"],
+      };
+      entry.revision += 1;
+      entry.projection = { ...entry.projection, assistantDraft };
+      if (entry.runtimeProjection) {
+        entry.runtimeProjection = withSessionAssistantDraft(
+          entry.runtimeProjection,
+          assistantDraft,
+          entry.revision
+        );
+      }
+      this.publisher.publish();
+      if (!entry.boundary.isCurrent()) {
+        this.quarantine(entry.key, entry);
+      }
       return;
     }
     this.touch(entry);

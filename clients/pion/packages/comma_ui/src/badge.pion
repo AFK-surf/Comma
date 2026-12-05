@@ -134,8 +134,10 @@ pub fn badge_node(
     .shrink(view::Live::Is(0.0))
     .gap(view::Live::Is(if status { comma_tokens::space_sm } else { tw(1.0) }))
     if !status {
-      let _ = b.padding(view::Live::Is((px, py, px, py)))
       let bordered = kind == BadgeKind::PillOutline || kind == BadgeKind::BadgeModern
+      // (a bordered badge's `border` sits outside its padding, as the browser's box adds it)
+      let bw = if bordered { comma_tokens::border_width_default } else { 0.0 }
+      let _ = b.padding(view::Live::Is((px + bw, py + bw, px + bw, py + bw)))
       face(
         b,
         fn() { corner },
@@ -199,7 +201,9 @@ pub fn tag_node(
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .shrink(view::Live::Is(0.0))
     .gap(view::Live::Is(gap))
-    .padding(view::Live::Is((px, py, px, py)))
+    // (the gray tag's `border` sits outside its padding, as the browser's box adds it)
+    let bw = if tone == Tone::Gray { comma_tokens::border_width_default } else { 0.0 }
+    let _ = b.padding(view::Live::Is((px + bw, py + bw, px + bw, py + bw)))
     face(
       b,
       fn() { 5.0 },

@@ -1,0 +1,321 @@
+// Channels and MCP servers end to end through `FakeHost` (ported from clients/packages/core/test: imessage.test.ts,
+// line.test.ts, telegram.test.ts, linear.test.ts, tailnet.test.ts, router-keys.test.ts, plugins.test.ts's MCP writes):
+// each page read when shown and polled only while it waits on the person, each change one request on the real path
+// with the real body, and a sign-in page answered once. No network, no sleep: time moves only by `advance`.
+
+import "comma_protocol"
+
+fn cx(c : ConnectorCmd) -> CoreCmd {
+  CoreCmd::Connector(c)
+}
+
+fn cx_asked(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+let CX_WS : String = "/v1/comma/workspaces/ws_1"
+
+let IM_IDLE : String = "{\"photon_configured\":true,\"connection_active\":false,\"photon_online\":true,\"pending_claim\":null,\"link\":null}"
+
+// (expires 1700000600 s: ten minutes after the test clock's start)
+let IM_WAITING : String = "{\"photon_configured\":true,\"connection_active\":false,\"photon_online\":true,\"pending_claim\":{\"code\":\"CM-1234\",\"expires_at\":1700000600,\"transport\":\"photon\",\"sender_handle\":\"+15550100\",\"line_handle\":\"+15550199\"},\"link\":null}"
+
+let IM_LINKED : String = "{\"photon_configured\":true,\"connection_active\":true,\"photon_online\":true,\"pending_claim\":null,\"link\":{\"sender_handle\":\"+15550100\",\"transport\":\"photon\",\"connection_id\":\"conn_1\",\"connected_at\":1700000100}}"
+
+test "imessage: starts with the phone, reads every 3 s while the code waits, stops once connected, and disconnects" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_IDLE), "read when shown")
+  h.cmd(cx(ConnectorCmd::StartIMessage(" +15550100 ")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/integrations/imessage/connect") == "{\"handle\":\"+15550100\"}", "the handle, trimmed")
+  debug_assert(h.core.connectors().busy.contains("imessage"), "busy while it goes")
+  debug_assert(h.respond("POST", CX_WS + "/integrations/imessage/connect", 200, "{}"), "started")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_WAITING), "read after the change")
+  match h.core.connectors().imessage {
+    Some(i) => debug_assert(om(i.pending, fn(a : comma_protocol::IMessageAttempt) { a.code }) == Some("CM-1234"), "the code shown")
+    None => debug_assert(false, "imessage shown")
+  }
+  // (no read before 3 s; one at 3 s)
+  h.advance(2999L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/imessage"), "nothing before 3 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_LINKED), "read at 3 s")
+  h.advance(10000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/imessage"), "no more reads once connected")
+  h.cmd(cx(ConnectorCmd::DisconnectIMessage))
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/imessage", 200, "{\"disconnected\":true}"), "disconnected")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_IDLE), "read after")
+  debug_assert(om(h.core.connectors().imessage, fn(i : comma_protocol::IMessageIntegration) { i.link.is_none() }) == Some(true), "no link now")
+}
+
+test "imessage: a dedicated line asks with no handle; a refusal keeps its code; cancel names the attempt's code; reading stops at expiry" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_IDLE), "read")
+  h.cmd(cx(ConnectorCmd::StartIMessage("")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/integrations/imessage/connect") == "{\"transport\":\"photon\"}", "a dedicated line")
+  debug_assert(h.respond("POST", CX_WS + "/integrations/imessage/connect", 409, "{\"error\":{\"code\":\"photon_unavailable\",\"message\":\"no line\"}}"), "refused")
+  debug_assert(h.core.connectors().failed == Some(("imessage", "photon_unavailable")), "the refusal's code kept")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_WAITING), "read all the same")
+  h.cmd(cx(ConnectorCmd::CancelIMessage))
+  debug_assert(wx_body(h, "DELETE", CX_WS + "/integrations/imessage/connect") == "{\"code\":\"CM-1234\"}", "cancel by its code")
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/imessage/connect", 200, "{\"cancelled\":true}"), "cancelled")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_WAITING), "read again")
+  // (past its expiry nothing is read)
+  h.advance(600000L)
+  let _ = h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_WAITING)
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/imessage"), "stopped at expiry")
+}
+
+test "imessage: a failed read stops the reads until the page is opened again; a closed page is not polled" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"x\"}}"), "failed")
+  debug_assert(h.core.connectors().errors.contains("imessage"), "failed read said")
+  h.advance(10000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/imessage"), "no reads after a failure")
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/imessage", 200, IM_WAITING), "a refresh reads")
+  debug_assert(!h.core.connectors().errors.contains("imessage"), "the failure cleared")
+  h.cmd(cx(ConnectorCmd::Close("imessage")))
+  h.advance(3000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/imessage"), "a page not shown is not polled")
+}
+
+test "line: starts, reads every 3 s while the code waits, stops once connected, cancels and disconnects" {
+  let h = wx_host()
+  let waiting = "{\"configured\":true,\"basic_id\":\"@comma\",\"add_friend_url\":null,\"connection_active\":false,\"pending_claim\":{\"code\":\"LN-77\",\"expires_at\":1700000600,\"message_url\":\"https://line.example.com/msg?text=link%20LN-77\"},\"link\":null}"
+  let linked = "{\"configured\":true,\"connection_active\":true,\"pending_claim\":null,\"link\":{\"line_user_id\":\"U1\",\"line_display_name\":\"Lin\",\"connection_id\":\"c1\",\"connected_at\":1700000100}}"
+  h.cmd(cx(ConnectorCmd::Open("line")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, "{\"configured\":true,\"connection_active\":false,\"pending_claim\":null,\"link\":null}"), "read")
+  h.cmd(cx(ConnectorCmd::StartLine))
+  debug_assert(om(h.find("POST", CX_WS + "/integrations/line/connect"), fn(r : SentRequest) { r.req.body.is_none() }) == Some(true), "no body")
+  debug_assert(h.respond("POST", CX_WS + "/integrations/line/connect", 200, "{}"), "started")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, waiting), "waiting")
+  h.cmd(cx(ConnectorCmd::CancelLine))
+  debug_assert(wx_body(h, "DELETE", CX_WS + "/integrations/line/connect") == "{\"code\":\"LN-77\"}", "cancel names the code")
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/line/connect", 200, "{\"cancelled\":true}"), "cancelled")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, waiting), "read again")
+  h.advance(3000L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/line", 200, linked), "polled at 3 s")
+  h.advance(9000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/line"), "stopped once connected")
+  h.cmd(cx(ConnectorCmd::DisconnectLine))
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/line", 200, "{\"disconnected\":true}"), "disconnected")
+}
+
+let TG_NONE : String = "{\"bot_url\":\"https://t.example.com/bot\",\"bot_username\":\"comma_bot\",\"configured\":true,\"link\":null,\"official_login_available\":true,\"workspace_id\":\"ws_1\",\"workspace_name\":\"Lin's workspace\"}"
+let TG_LINKED : String = "{\"bot_url\":\"https://t.example.com/bot\",\"bot_username\":\"comma_bot\",\"configured\":true,\"link\":{\"telegram_user_id\":\"42\",\"telegram_username\":\"lin\",\"connection_id\":\"c9\",\"connected_at\":1700000100,\"updated_at\":1700000100},\"connection_active\":true,\"official_login_available\":true,\"workspace_id\":\"ws_1\",\"workspace_name\":\"Lin's workspace\"}"
+
+test "telegram: the login page opens once, the link is followed every 1.5 s until a new one shows" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("telegram")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/telegram", 200, TG_NONE), "read")
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/integrations/telegram/connect") == "{\"environment\":\"staging\"}", "environment")
+  debug_assert(h.respond("POST", CX_WS + "/integrations/telegram/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg?state=st_1&x=1\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_1\"}"), "the page")
+  debug_assert(h.core.connectors().authorization == Some(("telegram", "https://login.example.com/tg?state=st_1&x=1")), "the page to open")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/telegram", 200, TG_NONE), "first follow read")
+  debug_assert(h.core.connectors().busy.contains("telegram") && h.core.connectors().checks == 1, "still waiting")
+  h.advance(1499L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/telegram"), "not before 1.5 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/telegram", 200, TG_LINKED), "linked")
+  let v = h.core.connectors()
+  debug_assert(!v.busy.contains("telegram") && v.authorization.is_none() && v.checks == 2, "done")
+  h.advance(5000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/telegram"), "no more reads")
+}
+
+test "telegram: a cancel tells the server by the attempt's state; a closed window is a failure; a bad page fails" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("telegram")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/telegram", 200, TG_NONE), "read")
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(h.respond("POST", CX_WS + "/integrations/telegram/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg?state=st_2\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_1\"}"), "page")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/telegram", 200, TG_NONE), "follow")
+  h.cmd(cx(ConnectorCmd::CancelTelegram(true)))
+  debug_assert(wx_body(h, "DELETE", CX_WS + "/integrations/telegram/connect") == "{\"state\":\"st_2\"}", "cancel by state")
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/telegram/connect", 200, "{\"cancelled\":true}"), "cancelled")
+  debug_assert(h.core.connectors().errors.contains("telegram"), "a closed window is a failure")
+  h.advance(3000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/telegram"), "no longer followed")
+  // (a page with no state is a bad answer)
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(h.respond("POST", CX_WS + "/integrations/telegram/connect", 200, "{\"authorization_url\":\"https://login.example.com/tg\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_1\"}"), "no state")
+  debug_assert(h.core.connectors().failed == Some(("telegram", "bad_response")), "bad_response")
+}
+
+let LN_NONE : String = "{\"configured\":true,\"installation\":null,\"member\":null,\"completion_state_policies\":[\"unchanged\",\"in_review\",\"done\"],\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}"
+let LN_LINKED : String = "{\"configured\":true,\"installation\":{\"id\":\"i1\",\"organization_id\":\"o1\",\"organization_name\":\"Acme\",\"organization_url_key\":\"acme\",\"installer\":true,\"revoked\":false,\"installed_at\":\"2026-01-01\",\"updated_at\":\"2026-01-01\"},\"member\":{\"id\":\"m1\",\"linear_user_id\":\"lu1\",\"linear_user_name\":\"Lin\",\"linear_user_email\":\"lin@example.com\",\"completion_state_policy\":\"unchanged\",\"linked_at\":\"2026-01-01\",\"updated_at\":\"2026-01-01\"},\"completion_state_policies\":[\"unchanged\",\"in_review\",\"done\"],\"workspace_id\":\"ws_1\",\"workspace_name\":\"W\"}"
+
+test "linear: follows a connect through failed reads, gives up after 3 in a row" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("linear")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_NONE), "read")
+  h.cmd(cx(ConnectorCmd::ConnectLinear("staging")))
+  debug_assert(h.respond("POST", CX_WS + "/integrations/linear/connect", 200, "{\"authorization_url\":\"https://linear.example.com/oauth?state=ls1\",\"expires_at\":\"2030-01-01\"}"), "page")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"x\"}}"), "1st failed")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_NONE), "a good read resets the count")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 500, "{}"), "1")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 500, "{}"), "2")
+  debug_assert(h.core.connectors().busy.contains("linear"), "still following")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 500, "{}"), "3")
+  let v = h.core.connectors()
+  debug_assert(!v.busy.contains("linear") && v.errors.contains("linear"), "given up after 3 in a row")
+}
+
+test "linear: links, changes the completion policy, then disconnects from the organization; a plain cancel reads again" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("linear")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_NONE), "read")
+  h.cmd(cx(ConnectorCmd::ConnectLinear("staging")))
+  debug_assert(h.respond("POST", CX_WS + "/integrations/linear/connect", 200, "{\"authorization_url\":\"https://linear.example.com/oauth?state=ls2\",\"expires_at\":\"2030-01-01\"}"), "page")
+  h.cmd(cx(ConnectorCmd::CancelLinear(false)))
+  debug_assert(!h.core.connectors().busy.contains("linear") && !h.core.connectors().errors.contains("linear"), "a plain cancel is no failure")
+  // (the follow read under way is let go; the read after the cancel shows the link)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_NONE), "the follow read, let go")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_LINKED), "and reads again")
+  debug_assert(om(h.core.connectors().linear, fn(l : comma_protocol::LinearIntegration) { l.member.is_some() }) == Some(true), "linked shown")
+  h.cmd(cx(ConnectorCmd::SetLinearPolicy("done")))
+  debug_assert(wx_body(h, "PATCH", CX_WS + "/integrations/linear") == "{\"completion_state_policy\":\"done\"}", "policy body")
+  debug_assert(h.respond("PATCH", CX_WS + "/integrations/linear", 200, "{\"id\":\"m1\",\"linear_user_id\":\"lu1\",\"linear_user_name\":\"Lin\",\"linear_user_email\":null,\"completion_state_policy\":\"done\",\"linked_at\":\"2026-01-01\",\"updated_at\":\"2026-01-02\"}"), "saved")
+  match h.core.connectors().linear {
+    Some(l) => debug_assert(om(l.member, fn(m : comma_protocol::LinearMember) { m.completion_state_policy }) == Some("done"), "the member's policy")
+    None => debug_assert(false, "linear")
+  }
+  h.cmd(cx(ConnectorCmd::SetLinearPolicy("sometimes")))
+  debug_assert(h.core.connectors().failed == Some(("linear", "invalid")), "an unknown policy is refused without a request")
+  h.cmd(cx(ConnectorCmd::DisconnectLinear(true)))
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/linear?scope=organization", 200, "{\"disconnected\":true}"), "organization scope")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/linear", 200, LN_NONE), "read after")
+}
+
+let TN_WAIT : String = "{\"enabled\":true,\"state\":\"needs_login\",\"approved\":false,\"login_url\":\"https://login.example.com/a/1\",\"settings\":{\"tags\":[\"tag:comma\"],\"accept_routes\":true,\"expected_tailnet\":null}}"
+let TN_RUN : String = "{\"enabled\":true,\"state\":\"running\",\"approved\":true,\"tailnet\":\"example.ts.net\",\"addresses\":[\"100.64.0.2\"],\"settings\":{\"tags\":[\"tag:comma\"],\"accept_routes\":true,\"expected_tailnet\":null}}"
+
+test "tailscale: connects, reads every 3 s while the node waits, then reads the peers once it runs; refuses tags that are not tags" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("tailnet")))
+  debug_assert(h.respond("GET", CX_WS + "/integrations/tailnet", 200, "{\"enabled\":false,\"state\":\"disabled\",\"settings\":{\"tags\":[],\"accept_routes\":false,\"expected_tailnet\":null}}"), "read")
+  h.cmd(cx(ConnectorCmd::ConnectTailnet(["comma"].to_imm(), true, "")))
+  debug_assert(h.core.connectors().failed == Some(("tailnet", "invalid")) && !h.has_request("PUT", CX_WS + "/integrations/tailnet"), "not a tag: no request")
+  h.cmd(cx(ConnectorCmd::ConnectTailnet(["tag:comma"].to_imm(), true, " ")))
+  debug_assert(wx_body(h, "PUT", CX_WS + "/integrations/tailnet") == "{\"tags\":[\"tag:comma\"],\"accept_routes\":true,\"expected_tailnet\":null}", "settings body")
+  debug_assert(h.respond("PUT", CX_WS + "/integrations/tailnet", 200, TN_WAIT), "waits for login")
+  h.advance(3000L)
+  debug_assert(h.respond("GET", CX_WS + "/integrations/tailnet", 200, TN_RUN), "polled; running")
+  debug_assert(h.respond("GET", CX_WS + "/integrations/tailnet/peers", 200, "{\"peers\":[{\"name\":\"box\",\"ips\":[\"100.64.0.3\"],\"online\":true}],\"next\":0}"), "peers read once it runs")
+  debug_assert(om(h.core.connectors().peers, fn(p : Array[comma_protocol::TailnetPeer]) { p.length() }) == Some(1), "peers")
+  h.advance(6000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/integrations/tailnet"), "running: no more polls")
+  h.cmd(cx(ConnectorCmd::DisconnectTailnet))
+  debug_assert(h.respond("DELETE", CX_WS + "/integrations/tailnet", 200, "{\"enabled\":false,\"state\":\"disabled\",\"settings\":{\"tags\":[],\"accept_routes\":false}}"), "off")
+  debug_assert(h.core.connectors().peers.is_none(), "peers gone")
+}
+
+test "inbound api: lists the keys, answers a new key's secret once, and reads the list again after each change" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("inbound")))
+  debug_assert(h.respond("GET", CX_WS + "/router-api-keys", 200, "[{\"key_id\":\"k1\",\"name\":\"Zapier\",\"prefix\":\"cmk_1\",\"status\":\"active\"}]"), "list")
+  h.cmd(cx(ConnectorCmd::CreateRouterKey("  ")))
+  debug_assert(h.core.connectors().failed == Some(("inbound", "invalid")), "a blank name is refused")
+  h.cmd(cx(ConnectorCmd::CreateRouterKey(" CI ")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/router-api-keys") == "{\"name\":\"CI\"}", "trimmed name")
+  debug_assert(h.respond("POST", CX_WS + "/router-api-keys", 201, "{\"key_id\":\"k2\",\"name\":\"CI\",\"prefix\":\"cmk_2\",\"status\":\"active\",\"key\":\"cmk_secret_2\",\"post_message_url\":\"https://api.example.com/r/k2\"}"), "made")
+  match h.core.connectors().created_key {
+    Some(k) => debug_assert(k.secret == "cmk_secret_2" && k.post_message_url == "https://api.example.com/r/k2", "the secret, once")
+    None => debug_assert(false, "created")
+  }
+  debug_assert(h.respond("GET", CX_WS + "/router-api-keys", 200, "[{\"key_id\":\"k1\",\"name\":\"Zapier\",\"prefix\":\"cmk_1\",\"status\":\"active\"},{\"key_id\":\"k2\",\"name\":\"CI\",\"prefix\":\"cmk_2\",\"status\":\"active\"}]"), "read again")
+  h.cmd(cx(ConnectorCmd::ForgetCreatedKey))
+  debug_assert(h.core.connectors().created_key.is_none(), "let go")
+  h.cmd(cx(ConnectorCmd::SetRouterKeyActive("k1", false)))
+  debug_assert(wx_body(h, "PATCH", CX_WS + "/router-api-keys/k1") == "{\"status\":\"disabled\"}", "status body")
+  debug_assert(h.respond("PATCH", CX_WS + "/router-api-keys/k1", 200, "{\"key_id\":\"k1\",\"name\":\"Zapier\",\"prefix\":\"cmk_1\",\"status\":\"disabled\"}"), "disabled")
+  // (a failed read keeps the last list and says so)
+  debug_assert(h.respond("GET", CX_WS + "/router-api-keys", 503, "{}"), "failed read")
+  let v = h.core.connectors()
+  debug_assert(om(v.router_keys, fn(k : Array[comma_protocol::RouterKey]) { k.length() }) == Some(2) && v.errors.contains("inbound"), "kept, said")
+  h.cmd(cx(ConnectorCmd::DeleteRouterKey("k2")))
+  debug_assert(h.respond("DELETE", CX_WS + "/router-api-keys/k2", 200, "{\"deleted\":true}"), "deleted")
+  debug_assert(h.respond("GET", CX_WS + "/router-api-keys", 200, "[]"), "read again")
+}
+
+test "mcp: a custom server added, its sign-in page answered and read every 2 s until connected; a failed write reads what is true" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::AddMcp(" https://mcp.example.com/sse ", "Docs")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/mcp-servers") == "{\"url\":\"https://mcp.example.com/sse\",\"name\":\"Docs\"}", "add body")
+  debug_assert(h.respond("POST", CX_WS + "/mcp-servers", 200, "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"url\":\"https://mcp.example.com/sse\",\"status\":\"needs_authorization\",\"tools\":0}],\"authorizationUrl\":\"https://mcp.example.com/oauth\"}"), "added")
+  debug_assert(h.core.connectors().authorization == Some(("mcp", "https://mcp.example.com/oauth")), "the sign-in page")
+  debug_assert(h.core.plugins().mcp_servers.length() == 1, "the Group's servers shown")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", CX_WS + "/mcp-servers", 200, "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"status\":\"needs_authorization\",\"tools\":0}]}"), "still waiting")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", CX_WS + "/mcp-servers", 200, "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"status\":\"connected\",\"tools\":4}],\"organization_servers\":[{\"id\":\"o1\",\"name\":\"Org\",\"url\":null,\"transport\":null,\"bound\":false,\"bound_groups_count\":0}]}"), "connected")
+  let v = h.core.connectors()
+  debug_assert(v.authorization.is_none() && om(v.org_mcp, fn(o : Array[comma_protocol::OrgMcpServer]) { o.length() }) == Some(1), "done; the organization's servers")
+  h.advance(4000L)
+  debug_assert(!h.has_request("GET", CX_WS + "/mcp-servers"), "no more reads")
+  h.cmd(cx(ConnectorCmd::EditMcpDefinition("o1", "Org", "https://org.example.com/mcp", "streamable_http")))
+  debug_assert(wx_body(h, "PATCH", CX_WS + "/mcp-servers/o1/definition") == "{\"name\":\"Org\",\"url\":\"https://org.example.com/mcp\",\"transport\":\"streamable_http\"}", "definition body")
+  debug_assert(h.respond("PATCH", CX_WS + "/mcp-servers/o1/definition", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}"), "refused")
+  debug_assert(h.core.connectors().failed == Some(("mcp", "forbidden")), "the code kept")
+  debug_assert(h.respond("GET", CX_WS + "/mcp-servers", 200, "{\"servers\":[]}"), "what is true read")
+  h.cmd(cx(ConnectorCmd::RemoveMcp("s1")))
+  debug_assert(h.respond("DELETE", CX_WS + "/mcp-servers/s1", 200, "{\"servers\":[]}"), "removed")
+  h.cmd(cx(ConnectorCmd::BindMcp("o1")))
+  debug_assert(wx_body(h, "POST", CX_WS + "/mcp-servers/o1/bind") == "{}", "bind")
+}
+
+test "connectors: another account starts from nothing; a closed lease drops what was under way" {
+  let h = wx_host()
+  h.cmd(cx(ConnectorCmd::Open("inbound")))
+  debug_assert(h.respond("GET", CX_WS + "/router-api-keys", 200, "[{\"key_id\":\"k1\",\"name\":\"Zapier\",\"prefix\":\"cmk_1\",\"status\":\"active\"}]"), "list")
+  h.cmd(cx(ConnectorCmd::CreateRouterKey("Late")))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  // (the answer of the request made under the closed lease is not applied)
+  let _ = h.respond("POST", CX_WS + "/router-api-keys", 201, "{\"key_id\":\"k2\",\"name\":\"Late\",\"prefix\":\"p\",\"status\":\"active\",\"key\":\"secret\",\"post_message_url\":\"https://x.example.com\"}")
+  let v = h.core.connectors()
+  debug_assert(v.created_key.is_none() && v.router_keys.is_none() && v.busy.length() == 0, "nothing of the account before")
+  debug_assert(cx_asked(h, "GET", CX_WS + "/router-api-keys") == 1, "read once")
+}
+
+fn om[T, U](o : Option[T], f : (T) -> U) -> Option[U] {
+  match o {
+    Some(x) => Some(f(x))
+    None => None
+  }
+}
+
+test "connectors: Telegram is refused in a Team Workspace; another workspace's pages are read again; an older bind reads the organization's list" {
+  let h = team_host()
+  h.cmd(cx(ConnectorCmd::Open("imessage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/imessage", 200, IM_IDLE), "read in ws_1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(cx(ConnectorCmd::ConnectTelegram("staging")))
+  debug_assert(h.core.connectors().failed == Some(("telegram", "forbidden")) && !h.has_request("POST", "/v1/comma/workspaces/ws_t/integrations/telegram/connect"), "not in a Team Workspace")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_t/integrations/imessage"), "the page shown read for the new workspace")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_t/integrations/imessage", 200, IM_IDLE), "read")
+  h.cmd(cx(ConnectorCmd::EditMcpDefinition("o1", "Org", "https://org.example.com/mcp", "sse")))
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_t/mcp-servers/o1/definition", 200, "{\"servers\":[],\"organization_servers\":[{\"id\":\"o1\",\"name\":\"Org\",\"url\":null,\"transport\":null,\"bound\":false,\"bound_groups_count\":0}]}"), "edited")
+  h.cmd(cx(ConnectorCmd::BindMcp("o1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_t/mcp-servers/o1/bind", 200, "{\"servers\":[{\"id\":\"o1\",\"name\":\"Org\",\"status\":\"connected\",\"tools\":2}]}"), "an older answer: the Group's list alone")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_t/mcp-servers", 200, "{\"servers\":[{\"id\":\"o1\",\"name\":\"Org\",\"status\":\"connected\",\"tools\":2}],\"organization_servers\":[{\"id\":\"o1\",\"name\":\"Org\",\"url\":null,\"transport\":null,\"bound\":true,\"bound_groups_count\":1}]}"), "the organization's read again")
+  match h.core.connectors().org_mcp {
+    Some(o) => debug_assert(o.length() == 1 && o[0].bound, "bound shown")
+    None => debug_assert(false, "organization servers")
+  }
+}

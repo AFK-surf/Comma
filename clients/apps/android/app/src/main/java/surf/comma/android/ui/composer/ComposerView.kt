@@ -204,13 +204,16 @@ class ComposerView @JvmOverloads constructor(
 
     /** The text field, for the @ and / menus that read and edit the draft at the caret. */
     internal val field: EditText get() = editText
-    /** A physical keyboard's Tab in the field; true when it was taken. */
-    internal var onTabKey: (() -> Boolean)? = null
+    /** A physical keyboard's Tab or Right Arrow in the field; true when it was taken. */
+    internal var onAcceptSuggestionKey: (() -> Boolean)? = null
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        val tab = event.keyCode == android.view.KeyEvent.KEYCODE_TAB && event.action == android.view.KeyEvent.ACTION_DOWN &&
-            !event.isShiftPressed
-        if (tab && editText.hasFocus() && onTabKey?.invoke() == true) return true
+        val accept =
+            (event.keyCode == android.view.KeyEvent.KEYCODE_TAB ||
+                event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) &&
+                event.action == android.view.KeyEvent.ACTION_DOWN &&
+                event.hasNoModifiers()
+        if (accept && editText.hasFocus() && onAcceptSuggestionKey?.invoke() == true) return true
         return super.dispatchKeyEvent(event)
     }
 

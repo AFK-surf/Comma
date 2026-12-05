@@ -443,4 +443,85 @@ describe("TaskMembers in a Team Workspace's Task that takes people after it star
     await flush();
     expect(screen.queryByTestId("task-members-add")).toBeNull();
   });
+
+  it("drops a picked colleague who becomes blocked before submitting and disables confirm when none remain", async () => {
+    const core = setup();
+    await flush();
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    await user().click(screen.getByTestId("task-members-add"));
+    await flush();
+
+    // Pick both Lin and Sam while unblocked.
+    await user().click(screen.getByRole("menuitemcheckbox", { name: "Lin" }));
+    await user().click(screen.getByRole("menuitemcheckbox", { name: "Sam" }));
+    expect(screen.getByTestId("task-members-add-confirm")).toHaveTextContent(
+      "Add 2 people"
+    );
+
+    // Sam gets blocked while the picker stays open: count updates and only Lin is submitted.
+    core.emit("taskRequests", {
+      workspace: "w_me",
+      incoming: [],
+      grants: [],
+      targets: [],
+      sent: [],
+      links: [],
+      own: "review",
+      people: [
+        person("u_in0", "Member 0"),
+        person("u_lin", "Lin"),
+        { ...person("u_sam", "Sam"), blocked: true },
+      ],
+      error: false,
+    });
+    await flush();
+    expect(screen.getByTestId("task-members-add-confirm")).toHaveTextContent(
+      "Add 1 person"
+    );
+
+    // If Lin also becomes blocked, confirm becomes disabled.
+    core.emit("taskRequests", {
+      workspace: "w_me",
+      incoming: [],
+      grants: [],
+      targets: [],
+      sent: [],
+      links: [],
+      own: "review",
+      people: [
+        person("u_in0", "Member 0"),
+        { ...person("u_lin", "Lin"), blocked: true },
+        { ...person("u_sam", "Sam"), blocked: true },
+      ],
+      error: false,
+    });
+    await flush();
+    expect(screen.getByTestId("task-members-add-confirm")).toBeDisabled();
+
+    // Unblock Lin again (Sam stays blocked) and submit: only Lin is sent.
+    core.emit("taskRequests", {
+      workspace: "w_me",
+      incoming: [],
+      grants: [],
+      targets: [],
+      sent: [],
+      links: [],
+      own: "review",
+      people: [
+        person("u_in0", "Member 0"),
+        person("u_lin", "Lin"),
+        { ...person("u_sam", "Sam"), blocked: true },
+      ],
+      error: false,
+    });
+    await flush();
+    expect(screen.getByTestId("task-members-add-confirm")).not.toBeDisabled();
+    await user().click(screen.getByTestId("task-members-add-confirm"));
+    await flush();
+
+    expect(core.sentTo("collaborations.add")).toEqual([
+      { workspace: "w_me", task: "cnv_1", people: ["u_lin"] },
+    ]);
+  });
 });

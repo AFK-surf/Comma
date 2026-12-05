@@ -43,7 +43,7 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
   let open = signals::signal(false)
   let _ = r.box(fn(sw : view::View) -> Unit {
     let _ = sw.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
-    let face = plain_button(sw, fn() { m.account.get().workspace }, fn() { open.set(!signals::untracked(fn() { open.get() })) }, fn(b : view::View) {
+    let face = plain_button(sw, fn() { m.account.get().workspace }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
       let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
       let _ = comma_ui::avatar_node(b, fn() { m.account.get().workspace }, size=comma_ui::AvatarSize::AvatarSm, square=true)
     })
@@ -94,11 +94,12 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       fn() { m.act(comma_app_state::AppAction::Back) },
       fn() { m.act(comma_app_state::AppAction::Forward) },
       traffic_lights=traffic_lights,
-      can_back=fn() { m.can_back() },
-      can_forward=fn() { m.can_forward() },
+      can_back=fn() { let _ = m.route.get(); m.can_back() },
+      can_forward=fn() { let _ = m.route.get(); m.can_forward() },
+      search=fn() { m.act(comma_app_state::AppAction::OpenPalette) },
       trailing=fn(t : view::View) {
         // (Recent tasks: the tasks opened, the newest first; one opens beside the board)
-        let clock = comma_ui::shell_icon_button_node(t, ic("ClockIcon"), fn() { msg("nav_recent_tasks") }, fn() { recent_open.set(!signals::untracked(fn() { recent_open.get() })) })
+        let clock = comma_ui::shell_icon_button_node(t, ic("ClockIcon"), fn() { msg("nav_recent_tasks") }, fn() { comma_ui::cause(fn() { recent_open.set(!signals::untracked(fn() { recent_open.get() })) }) })
         comma_ui::menu_node(layer, clock, recent_open, fn() { recent_items(m) }, label=msg("nav_recent_tasks"), width=comma_ui::tw(72.0), side=view::Side::Bottom)
         let _ = comma_ui::shell_icon_button_node(t, ic("PanelRightIcon"), fn() { msg("settings_toggle_right_sidebar") }, fn() { m.act(comma_app_state::AppAction::ToggleRightSidebar) })
       },
@@ -107,7 +108,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
       body.show(fn() { m.rail_shown() }, fn(rail : view::View) -> Unit {
         let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-        rail.switch_by(fn() { (m.inbox_unread.get().length() > 0, m.router_unread.get() > 0L) }, fn(rail : view::View, dots : (Bool, Bool)) -> Unit {
+        rail.switch_by(fn() { (m.inbox_unread.get().length() > 0, m.router_unread.get() > 0L, locale()) }, fn(rail : view::View, dots : (Bool, Bool, comma_i18n::Locale)) -> Unit {
         let _ = rail.row(view::Live::Is(true))
         let rail_list : Array[comma_ui::RailItem] = []
         for e in rail_items(inbox_dot=dots.0, home_dot=dots.1) {
@@ -136,7 +137,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
             let _ = outlet.fill()
             page(outlet, frame)
           })
-          inner.show(fn() { m.right_sidebar_open.get() }, fn(side : view::View) -> Unit {
+          // (it slides in from the panel's edge and out over the route, its room taken and given back at once:
+          // RightSidebar.tsx, right-sidebar-tabs.css)
+          comma_ui::side_panel_node(inner, fn() { m.right_sidebar_open.get() }, fn() { m.sidebar_width.get() }, fn(side : view::View) {
             chat_sidebar_node(side, frame)
           })
         })
@@ -211,17 +214,18 @@ pub fn search_keys(m : comma_app_state::AppModel) -> String {
 }
 
 ///|
-/// The app's router in `inner`: the page the model's route names.
+/// The app's router in `inner`: the page the model's route names, coming in as it is chosen (`page_enter`: the page
+/// before gone at once, this one from nothing over state-swap-enter).
 pub fn route_page(inner : view::View, f : Frame) -> Unit {
   let m = f.model
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Home }, fn(v : view::View) -> Unit { let _ = v.fill(); home_page(v, f, m.chat.get()) })
-  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, None) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); tasks_page(v, f) })
-  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(_)) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); task_detail_page(v, f) })
-  inner.show(fn() { m.route.get().nav() == Some(comma_app_state::Nav::Inbox) }, fn(v : view::View) -> Unit { let _ = v.fill(); inbox_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) }, fn(v : view::View) -> Unit { let _ = v.fill(); drive_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins) }, fn(v : view::View) -> Unit { let _ = v.fill(); plugins_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps) }, fn(v : view::View) -> Unit { let _ = v.fill(); apps_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People) }, fn(v : view::View) -> Unit { let _ = v.fill(); people_page(v, f) })
+  inner.show(fn() { m.route.get() == comma_app_state::Route::Home }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); home_page(v, f, [], live=true) })
+  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, None) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); tasks_page(v, f) })
+  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(_)) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); task_detail_page(v, f) })
+  inner.show(fn() { m.route.get().nav() == Some(comma_app_state::Nav::Inbox) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); inbox_page(v, f) })
+  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); drive_page(v, f) })
+  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); plugins_page(v, f) })
+  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); apps_page(v, f) })
+  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); people_page(v, f) })
 }
 
 ///|
@@ -229,6 +233,8 @@ pub fn route_page(inner : view::View, f : Frame) -> Unit {
 /// `app_frame` takes it).
 pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights~ : Bool = false) -> Unit {
   follow_device_prefs(root, m)
+  // (the window's keys: Tab in a composer takes the turn's follow-up in)
+  let _ = root.keymap(view::Live::Is(accept_suggestion_keys()))
   // (the layer in the window's root itself: `over_all` puts it over the rest only there)
   let layer = own_layer(root, None)
   root.show(fn() { m.route.get() == comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
@@ -237,6 +243,9 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
   })
   root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
     let _ = v.fill()
+    // (signed in, the workspace comes in as the iOS app's does (CommaApp.swift: `CommaMotion.stageExit`, the login
+    // stage's exit on surface-smooth-out))
+    comma_ui::page_enter(v, ms=comma_tokens::ms_login_stage_exit)
     app_frame(v, m, route_page, traffic_lights~, layer~)
   })
 }
@@ -245,8 +254,11 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
 /// This device's Appearance preferences (`comma.client-prefs`) applied to the whole window as they change: Font size
 /// (`fontSize`: small 0.90, default the system's, large 1.12, `comma_app_state::font_scale_for`) the size every word is
 /// drawn at, Reduce motion (`reducedMotion`) every motion at its end at once over what the system says. Each app calls
-/// it once on its root.
+/// it once on its root. A person's act through the model (`AppModel::act`) is told as a transition's cause from then
+/// on (`view::transition`): the window moves only for one, and what it opens or closes makes its way.
 pub fn follow_device_prefs(root : view::View, m : comma_app_state::AppModel) -> Unit {
+  // (a person's act is a cause: what it opens or closes makes its way in a window that moves only for one)
+  comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
   root.reacts(fn() { m.pref("fontSize", "default") }, fn(size : String) {
     ui::set_font_scale(if size == "small" || size == "large" { Some(comma_app_state::font_scale_for(size)) } else { None })
   })

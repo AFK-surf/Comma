@@ -22,6 +22,21 @@ defmodule CommaWeb.Coding.EndpointsTest do
            }
          ]}
 
+    def repo_owners("ghu_x", 1) do
+      {:ok,
+       %{
+         owners: [
+           %{
+             login: "lin",
+             kind: "user",
+             avatar_url: "https://avatars.githubusercontent.com/u/1?v=4"
+           },
+           %{login: "acme", kind: "organization", avatar_url: "https://example.com/acme.png"}
+         ],
+         has_more: true
+       }}
+    end
+
     def repo_owners("ghu_x", 2),
       do: {:ok, %{owners: [%{login: "acme", kind: "organization"}], has_more: false}}
 
@@ -87,8 +102,21 @@ defmodule CommaWeb.Coding.EndpointsTest do
   end
 
   test "a member browses owners and searches within one owner", ctx do
-    assert %{status: 200, body: %{"owners" => [%{"login" => "acme"}], "has_more" => false}} =
-             get(ctx.base <> "/repo-owners?page=2", ctx.viewer)
+    # Each owner's avatar by a reference this server signed; none for a host it does not read.
+    assert %{status: 200, body: %{"owners" => [lin, acme], "has_more" => true}} =
+             get(ctx.base <> "/repo-owners", ctx.viewer)
+
+    assert %{"login" => "lin", "kind" => "user", "avatar_ref" => ref} = lin
+
+    assert CommaWeb.LinkPreviewAvatar.url(ref) ==
+             {:ok, "https://avatars.githubusercontent.com/u/1?v=4"}
+
+    assert %{"login" => "acme", "avatar_ref" => nil} = acme
+
+    assert %{
+             status: 200,
+             body: %{"owners" => [%{"login" => "acme", "avatar_ref" => nil}], "has_more" => false}
+           } = get(ctx.base <> "/repo-owners?page=2", ctx.viewer)
 
     assert %{status: 200, body: %{"repos" => [%{"owner" => "acme", "name" => "ios"}]}} =
              get(ctx.base <> "/repo-search?owner=acme&kind=organization&q=ios&page=2", ctx.viewer)

@@ -1630,6 +1630,7 @@
     "call": "chatView.send",
     "params": {
      "text": "创建可归档任务",
+     "clientRequestId": "5187ad31-56f2-4515-b6d6-975683669aae",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1707,7 +1708,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "82ebfcba-0006-4f7a-baef-a3a4f8a6426d"
+      "set": "5187ad31-56f2-4515-b6d6-975683669aae"
      },
      {
       "path": [
@@ -1732,11 +1733,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "82ebfcba-0006-4f7a-baef-a3a4f8a6426d",
+       "clientRequestId": "5187ad31-56f2-4515-b6d6-975683669aae",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:82ebfcba-0006-4f7a-baef-a3a4f8a6426d",
+       "messageId": "pending:5187ad31-56f2-4515-b6d6-975683669aae",
        "display": {
         "body": "创建可归档任务",
         "quotes": [],
@@ -1765,7 +1766,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "82ebfcba-0006-4f7a-baef-a3a4f8a6426d",
+       "clientRequestId": "5187ad31-56f2-4515-b6d6-975683669aae",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "创建可归档任务"
@@ -1856,7 +1857,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "82ebfcba-0006-4f7a-baef-a3a4f8a6426d",
+        "clientRequestId": "5187ad31-56f2-4515-b6d6-975683669aae",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1961,7 +1962,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "82ebfcba-0006-4f7a-baef-a3a4f8a6426d",
+        "clientRequestId": "5187ad31-56f2-4515-b6d6-975683669aae",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -2330,6 +2331,16 @@
    "dir": "out",
    "data": {
     "id": 43,
+    "subscribe": {
+     "topic": "collaborations"
+    }
+   }
+  },
+  {
+   "at": 208,
+   "dir": "out",
+   "data": {
+    "id": 44,
     "call": "taskRequests.refresh",
     "params": {}
    }
@@ -2338,7 +2349,16 @@
    "at": 208,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 45,
+    "call": "collaborations.refresh",
+    "params": {}
+   }
+  },
+  {
+   "at": 208,
+   "dir": "out",
+   "data": {
+    "id": 46,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -2377,8 +2397,19 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 46,
     "ok": null
+   }
+  },
+  {
+   "at": 208,
+   "dir": "in",
+   "data": {
+    "id": 43,
+    "value": {
+     "items": null,
+     "error": true
+    }
    }
   },
   {
@@ -2389,7 +2420,15 @@
    "at": 208,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
+    "ok": null
+   }
+  },
+  {
+   "at": 208,
+   "dir": "in",
+   "data": {
+    "id": 45,
     "ok": null
    }
   },
@@ -2489,7 +2528,7 @@
    "at": 288,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 47,
     "subscribe": {
      "topic": "mentionTasks",
      "group": "grp-smoke"
@@ -2500,7 +2539,7 @@
    "at": 288,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 48,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -2512,7 +2551,7 @@
    "at": 288,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 49,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -2529,7 +2568,7 @@
    "at": 288,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 47,
     "value": [
      {
       "id": "cnv_public_task_smoke",
@@ -2544,7 +2583,7 @@
    "at": 288,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 48,
     "value": {
      "requests": [],
      "loading": false,
@@ -2556,7 +2595,7 @@
    "at": 288,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 49,
     "value": null
    }
   },
@@ -2572,7 +2611,7 @@
    "at": 308,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 49,
     "value": {
      "browser": null
     }

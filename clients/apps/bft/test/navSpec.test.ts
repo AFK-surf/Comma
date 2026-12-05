@@ -71,7 +71,7 @@ describe("BFT navigation spec", () => {
     ]);
     // The palette lists sub-pages but not the "General", "Upcoming" and
     // "Overview" duplicates of their parent.
-    expect(flattenNav(nav)).toHaveLength(12 + 1 + 4 + 2 + 2 + 1);
+    expect(flattenNav(nav)).toHaveLength(12 + 1 + 5 + 2 + 2 + 1);
   });
 
   it("lists the Settings pages", () => {
@@ -84,6 +84,7 @@ describe("BFT navigation spec", () => {
     expect(settings?.children.map((child) => [child.label, child.href])).toEqual([
       ["General", "/orgs/acme/settings"],
       ["Billing & audit", "/orgs/acme/settings/billing"],
+      ["Always-on sandboxes", "/orgs/acme/settings/always-on"],
       ["AI models", "/orgs/acme/settings/models"],
       ["Single sign-on", "/orgs/acme/settings/sso"],
       ["Integrations", "/orgs/acme/settings/integrations"],

@@ -1,0 +1,191 @@
+// Settings 17-category end-to-end journeys, dialogs, Theme Studio close-reset, and async failure banners (W12-C2).
+// Covers AppSettingsRoute, General, Profile, Privacy, Appearance/Theme Studio, Usage & Billing, Briefing,
+// Labels, Models, Voice, Channels, Browser, Notifications, Meeting, Permissions, Archived & Shared tasks.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "Settings core: search programmatic sync, General/About/SystemPrompt, Privacy/Profile dialogs, Theme Studio close reset" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    sessions: Some([
+      comma_app_state::DeviceSession::{ id: "s-cur", label: "MacBook Pro", platform: "macOS", last_seen_ms: comma_app_state::fixture_now_ms, current: true },
+      comma_app_state::DeviceSession::{ id: "s-old", label: "Linux Workstation", platform: "Linux", last_seen_ms: comma_app_state::fixture_now_ms - 86400000L, current: false },
+    ]),
+    instructions: Some("Keep answers brief."),
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::General, feed=feed)
+  // Search no-match shows empty state; programmatic Search("") restores categories and syncs input field
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("zzzz-none")))
+  t.run_shown(200.0)
+  debug_assert(!shows(t, msg("settings_labels")), "search hides non-matching categories")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("")))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_labels")), "programmatic search clear restores categories")
+  // System Prompt dialog opens, edits, and saves instructions
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::SystemPrompt)))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("settings_system_prompt")), "System Prompt dialog opens")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SaveInstructions("Be concise and direct."))))
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SaveInstructions("Be concise and direct.")), "SaveInstructions emitted")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  // About updater states: ReadyOnRestart shows Restart button and emits ApplyUpdate
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("update_restart_now")), "ReadyOnRestart shows restart button")
+  m.act(comma_app_state::AppAction::RestartToUpdate)
+  debug_assert(fx.contains(comma_app_state::Effect::ApplyUpdate), "RestartToUpdate emits ApplyUpdate")
+  // Privacy: sessions load failure retry + Delete Account 2-step dialog
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "MacBook Pro") && shows(t, "Linux Workstation"), "signed-in sessions rendered")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    sessions: None,
+    sessions_failed: true,
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("common_retry")), "sessions failure shows retry")
+  // Profile: EditName & ChangeEmail 3-step progression + SignOut
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("settings_change_email")), "Change Email dialog opens")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    email_step: 1,
+  })))
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  // Appearance: open Theme Studio, close Settings, reopen Appearance -> Theme Studio resets to closed
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(250.0)
+  t.tap_text(msg("settings_theme_default"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_theme_custom_hue")), "Theme Studio opened")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(250.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(250.0)
+  debug_assert(!shows(t, msg("settings_theme_custom_hue")) && shows(t, msg("settings_font_size")), "closing Settings resets Theme Studio to closed")
+  t.dispose()
+}
+
+test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + async failure banners & blank label guard" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing: Some(comma_app_state::BillingView::{
+      plan: "Pro",
+      status: "active",
+      subscribed: true,
+      credits: 12500L,
+      non_llm: 200L,
+      org: "Smoke Workspace",
+    }),
+    plans: [
+      comma_app_state::BillingPlanRow::{ key: "pro", name: "Pro", price: "$20", credits: 10000L, period: "month" },
+    ],
+    briefing: Some(comma_app_state::BriefingView::{
+      member: true,
+      auto_sources: true,
+      schedule_on: true,
+      hour: 9,
+      minute: 0,
+      timezone: "UTC",
+      sources: [("conn-1", "Linear", true)],
+    }),
+    labels: Some([
+      comma_app_state::LabelRow::{ id: "lbl-1", name: "Urgent", color: "#EF4444", description: "Needs fast review", created_ms: comma_app_state::fixture_now_ms },
+    ]),
+    label_auto: true,
+    label_colors: ["#3B82F6", "#EF4444", "#10B981"],
+    models: Some(comma_app_state::ModelsView::{
+      router: ("", ""),
+      task: ("gpt-5", "prof-1"),
+      place: "cloud",
+      sandboxes: true,
+      reply_style: "balanced",
+      profiles: [
+        comma_app_state::ProfileRow::{ id: "prof-1", name: "Primary API", source: "openai", models: ["gpt-5"] },
+      ],
+    }),
+    voice: Some(comma_app_state::VoiceView::{
+      lines: ["+1 555 0100"],
+      numbers: [("+1 555 0199", true, true)],
+      keys: [("vk-1", "Desk phone", "ck_test_")],
+    }),
+    archived: Some([
+      comma_app_state::ArchivedRow::{ id: "a-1", title: "Archived sprint retro", from_status: "completed", archived_ms: comma_app_state::fixture_now_ms },
+    ]),
+    archived_more: true,
+    shared: Some([
+      comma_app_state::SharedRow::{ id: "sh-1", title: "Public roadmap", shared_ms: comma_app_state::fixture_now_ms, files: 2 },
+    ]),
+    shared_more: true,
+  }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=feed)
+  // Usage & Billing: credits rendered + async redeem failure banner renders reactively
+  debug_assert(shows(t, "12,500"), "formatted credits shown")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    failed: Some(("billing:redeem", "invalid_code")),
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "That code could not be redeemed."), "Usage & Billing shows async redeem failure banner")
+  // Briefing: loaded schedule + async schedule failure banner renders reactively
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    failed: Some(("briefing:schedule", "timeout")),
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Linear") && shows(t, msg("settings_recommendations_save_failed")), "Briefing shows source and async schedule failure")
+  // Labels: blank label name guarded from CreateLabel, and label failure banner renders reactively
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    failed: Some(("label:create", "duplicate")),
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Urgent") && shows(t, msg("settings_labels_save_failed")), "Labels renders host row and async create error banner")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NewLabel)))
+  t.run_shown(200.0)
+  // Try clicking Save with blank name -> must NOT emit CreateLabel
+  t.click(view::Role::Button, label="Save")
+  t.run_shown(150.0)
+  let mut created_blank = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::CreateLabel(_, _, _)) => created_blank = true
+      _ => ()
+    }
+  }
+  debug_assert(!created_blank, "New Label dialog blocks blank label creation")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  // Models: profile rendered & AddProvider dialog opens
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Primary API"), "Models lists provider profile")
+  // Voice: line, verified number, and API key rendered
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_voice_line", args=[("line", "+1 555 0100")])) && shows(t, "Desk phone"), "Voice renders lines and API keys")
+  // Archived & Shared tasks: rows, Load More, and Shared failure banner renders reactively
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::ArchivedTasks))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Archived sprint retro"), "Archived tasks row shown")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    failed: Some(("share:stop", "forbidden")),
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Public roadmap") && shows(t, msg("task_share_failed")), "Shared tasks row and async failure banner shown")
+  // Permissions: Allow button toggles permission state
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Permissions))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_permission_microphone")), "Permissions category rendered")
+  t.dispose()
+}

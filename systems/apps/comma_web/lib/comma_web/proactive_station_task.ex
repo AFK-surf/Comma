@@ -51,11 +51,8 @@ defmodule CommaWeb.ProactiveStationTask do
   # Unseen stops older than this belong in Routine, not as real-time Home
   # notifications.
   @handoff_max_age_ms 6 * 60 * 60 * 1000
-  # Unread `done` stops wait this long before notifying Home so owners who are
-  # already reading still.fail incur zero redundant notifications.
-  @done_grace_ms 3 * 60 * 1000
   # When a connected still.fail station reports owner activity within this
-  # window, ordinary `need`/`failed` stops defer for `@presence_defer_ms`
+  # window, ordinary `need` stops defer for `@presence_defer_ms`
   # anchored to `last_activity_at` so active in-app handling stays quiet.
   @presence_active_window_ms 2 * 60 * 1000
   @presence_defer_ms 2 * 60 * 1000
@@ -140,12 +137,7 @@ defmodule CommaWeb.ProactiveStationTask do
              "request_id" => request_id("station-task-answered", key, observation),
              "message_id" => observation
            }) do
-        {:ok, _} ->
-          CommaWeb.ProactiveNotebook.enqueue(group_id, owner)
-          :ok
-
-        _ ->
-          :ok
+        _ -> :ok
       end
     else
       _ -> :ok
@@ -266,10 +258,6 @@ defmodule CommaWeb.ProactiveStationTask do
         _ = enqueue_change_check(ctx.group_id, owner)
       end
 
-      # Routine's notebook lists the owner's matters, these among them.
-      if Enum.any?(results, &match?({:ok, _}, &1)),
-        do: CommaWeb.ProactiveNotebook.enqueue(ctx.group_id, owner)
-
       for {:error, reason} <- results,
           do: Logger.info("proactive_station_task skipped reason=#{inspect(reason)}")
     end
@@ -282,16 +270,7 @@ defmodule CommaWeb.ProactiveStationTask do
   still.fail station: the owner's Comma login email, plus any still.fail owner
   email bound to `row.device_id`.
   """
-  def matching_emails(row, owner_email, device_emails)
-      when is_binary(owner_email) and is_map(device_emails) do
-    case Map.get(device_emails, row.device_id) do
-      bound when is_binary(bound) and bound != "" and bound != owner_email ->
-        [owner_email, bound]
-
-      _ ->
-        [owner_email]
-    end
-  end
+  defdelegate matching_emails(row, owner_email, device_emails), to: CommaWeb.ProactiveOwner
 
   defp owner_active_in_stillfail?(owner_active_at, now) when is_map(owner_active_at) do
     owner_active_at
@@ -376,16 +355,11 @@ defmodule CommaWeb.ProactiveStationTask do
     |> Map.new()
   end
 
-  # Urgent interactive system cards never wait for grace or presence deferral.
+  # Urgent interactive system cards never wait for presence deferral.
   defp deferral(:code, _kind, _at, _now, _owner_active?), do: {nil, nil}
 
-  defp deferral(_pool, "done", at, now, _owner_active?)
-       when is_integer(at) and at > now - @done_grace_ms and at <= now + @max_clock_skew_ms do
-    {"done_grace", at + @done_grace_ms}
-  end
-
-  defp deferral(_pool, kind, at, now, true)
-       when kind in ~w(need failed) and is_integer(at) and at > now - @presence_defer_ms and
+  defp deferral(_pool, "need", at, now, true)
+       when is_integer(at) and at > now - @presence_defer_ms and
               at <= now + @max_clock_skew_ms do
     {"presence_defer", at + @presence_defer_ms}
   end
@@ -393,7 +367,7 @@ defmodule CommaWeb.ProactiveStationTask do
   defp deferral(_pool, _kind, _at, _now, _owner_active?), do: {nil, nil}
 
   defp schedule_deferred_rechecks(group_id, owner, concerning) do
-    for reason <- ~w(done_grace presence_defer) do
+    for reason <- ~w(presence_defer) do
       earliest =
         concerning
         |> Map.values()

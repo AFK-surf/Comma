@@ -60,8 +60,13 @@ class TaskRefCardLayout(
     private val bodyTypeface: Typeface,
 ) : ChatCardHeights {
     val metrics = TaskRefCardMetrics(theme)
+    val listMetrics = TaskListCardMetrics(theme)
 
     override fun bodyHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? {
+        if (message.cardKind == LiveRowKinds.TASK_LIST) {
+            val items = LiveRowKinds.decodeTaskList(message.cardPayload)
+            return listMetrics.heightPx(items.size)
+        }
         if (message.cardKind != LiveRowKinds.TASK_REF) return null
         val ref = LiveRowKinds.decodeTask(message.cardPayload)
         val width = cardWidth(rowWidthPx, sideMarginPx, ref.suffix)

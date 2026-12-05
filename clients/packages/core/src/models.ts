@@ -564,7 +564,7 @@ export class Models {
           ).pipe(
             Effect.tap(() =>
               Effect.sync(() => this.#signIns.delete(attempt)).pipe(
-                Effect.andThen(this.#reloadProfiles(workspace).pipe(Effect.ignore))
+                Effect.andThen(this.reloadProfiles(workspace))
               )
             ),
             Effect.map((profile): ModelProfile => profile)
@@ -800,7 +800,10 @@ export class Models {
   /** The first page of profiles again, on every page of the workspace. */
   /** The profiles again on every page of the workspace (a sign-in elsewhere added one); a failed read leaves them. */
   reloadProfiles(workspace: string): Effect.Effect<void> {
-    return this.#reloadProfiles(workspace).pipe(Effect.ignore);
+    return this.#reloadProfiles(workspace).pipe(
+      Effect.ignore,
+      Effect.andThen(this.#reloadLent(workspace))
+    );
   }
 
   #reloadProfiles(workspace: string): Effect.Effect<void, CoreError> {
@@ -1238,7 +1241,7 @@ export class Models {
         ).pipe(Effect.tapError(() => Effect.sync(() => this.#signIns.delete(id))));
         if ("id" in answer) {
           this.#signIns.delete(id);
-          yield* this.#reloadProfiles(workspace).pipe(Effect.ignore);
+          yield* this.reloadProfiles(workspace);
           return answer as ModelProfile;
         }
         interval = answer.interval;

@@ -686,6 +686,45 @@ defmodule Comma.Admin do
       ),
       do: {:error, :forbidden}
 
+  @doc """
+  Records `evidence` (`before`, `after`, and the `result` the command
+  answered) on the receipted command `command_id` while it runs. Call it from
+  the command's executor: it writes in the executor's transaction, so the
+  evidence commits with the command's `succeeded` outcome or not at all.
+  `receipt_result/1` answers a replay of the same idempotency key from it.
+  """
+  @spec record_receipt(String.t(), map()) :: :ok | {:error, :admin_command_in_progress}
+  def record_receipt(command_id, %{"result" => _result} = evidence) when is_binary(command_id) do
+    {updated, _rows} =
+      Repo.update_all(
+        from(event in AuditEvent,
+          where: event.id == ^command_id and event.outcome == "started",
+          update: [set: [evidence: fragment("? || ?::jsonb", event.evidence, ^evidence)]]
+        ),
+        []
+      )
+
+    if updated == 1, do: :ok, else: {:error, :admin_command_in_progress}
+  end
+
+  @doc """
+  The `result` that `record_receipt/2` recorded on the succeeded command
+  `command_id`: what a replay of its idempotency key answers, without
+  running the command again. `{:error, :unavailable}` when it has none.
+  """
+  @spec receipt_result(String.t()) :: {:ok, map()} | {:error, :unavailable}
+  def receipt_result(command_id) when is_binary(command_id) do
+    case Repo.one(
+           from(event in AuditEvent,
+             where: event.id == ^command_id and event.outcome == "succeeded",
+             select: event.evidence
+           )
+         ) do
+      %{"result" => result} when is_map(result) -> {:ok, result}
+      _ -> {:error, :unavailable}
+    end
+  end
+
   def create_support_session(user_id, attrs \\ %{}) do
     attrs = stringify(attrs)
     ttl_seconds = Map.get(attrs, "expires_in_seconds", @max_support_session_ttl_seconds)
@@ -1832,6 +1871,7 @@ defmodule Comma.Admin do
   defp rejected_reason(_value), do: "Rejected Admin command contract"
 
   defp public_error_code(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp public_error_code({:revision_conflict, _current}), do: "revision_conflict"
   defp public_error_code(%Ecto.Changeset{}), do: "validation_failed"
   defp public_error_code(_reason), do: "internal_error"
 

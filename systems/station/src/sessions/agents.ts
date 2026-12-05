@@ -351,7 +351,7 @@ export const AgentsLive = (control: Control, managed: boolean) =>
         status: (id) => { const h = accounts.health(id); return { check: h.check ?? null, quota: h.quota ?? null }; },
         changed: () => events.overviewChanged(),
         profilesChanged: () => hub.retryCannotStart(),
-        recheck: () => accounts.recheckBorrowed(),
+        recheck: (ids) => accounts.recheckBorrowed(ids),
       });
       remote.setShares((peer, request) => sharing!.handle(peer, request));
       sharing.start();

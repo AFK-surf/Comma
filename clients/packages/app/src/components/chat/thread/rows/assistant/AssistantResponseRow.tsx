@@ -51,7 +51,7 @@ import {
 } from "../../../forward/MessageForwarding";
 import { MessageReplyPreview } from "./MessageReplyPreview";
 import { useCompiledMessageMarkdown } from "./useCompiledMessageMarkdown";
-import { useFrameCoalescedContent } from "./useFrameCoalescedContent";
+import { useFrameCoalescedDraft } from "./useFrameCoalescedContent";
 import { pathImageStandIn } from "./messageMarkdownImages";
 
 const ChatMarkdownStream = memo(MarkdownStream);
@@ -99,12 +99,14 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   const relationshipId = message?.messageId ?? draft?.draftId;
   const streaming = Boolean(draft && !message);
   const activelyStreaming = streaming && draft?.status === "streaming";
-  const renderedContent = useFrameCoalescedContent(
+  const coalescedDraft = useFrameCoalescedDraft(
     message?.text ?? draft?.text ?? "",
+    streaming ? draft?.markdown : undefined,
     activelyStreaming
   );
+  const renderedContent = coalescedDraft.content;
   // A reply streaming in, as the core parsed it so far.
-  const draftTree = streaming ? draft?.markdown : undefined;
+  const draftTree = coalescedDraft.tree;
   const draftNodes = useMemo(
     () => (draftTree ? fromMarkdownTree(draftTree as MarkdownTree) : undefined),
     [draftTree]
@@ -194,29 +196,30 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         targetId={replyPreviewTargetId}
       />
     ) : null;
-  const markdown = (
-    <MarkdownStreamImageResolverContext.Provider value={pathImageStandIn}>
-      <ChatMarkdownStream
-        animation="reveal"
-        blockPresentation="bubbles"
-        className="text-sm leading-5"
-        clipboard={nativePlatformClipboard}
-        content={compiledMessage?.content ?? renderedContent}
-        final={!activelyStreaming}
-        onTablePresenceChange={setRenderedTable}
-        parsed={compiledMessage ? undefined : draftNodes}
-        showCursor={false}
-        smoothStreaming={false}
-        streamId={streamId}
-        {...(compiledMessage
-          ? {
-              inlineElements: compiledMessage.inlineElements,
-              nodes: compiledMessage.nodes,
-            }
-          : {})}
-      />
-    </MarkdownStreamImageResolverContext.Provider>
-  );
+  const markdown =
+    compiledMessage && compiledMessage.nodes.length === 0 ? null : (
+      <MarkdownStreamImageResolverContext.Provider value={pathImageStandIn}>
+        <ChatMarkdownStream
+          animation="reveal"
+          blockPresentation="bubbles"
+          className="text-sm leading-5"
+          clipboard={nativePlatformClipboard}
+          content={compiledMessage?.content ?? renderedContent}
+          final={!activelyStreaming}
+          onTablePresenceChange={setRenderedTable}
+          parsed={compiledMessage ? undefined : draftNodes}
+          showCursor={false}
+          smoothStreaming={false}
+          streamId={streamId}
+          {...(compiledMessage
+            ? {
+                inlineElements: compiledMessage.inlineElements,
+                nodes: compiledMessage.nodes,
+              }
+            : {})}
+        />
+      </MarkdownStreamImageResolverContext.Provider>
+    );
   const extras = message ? (
     <>
       <MessageBlockExtras
@@ -227,7 +230,12 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         referenceMode={referenceMode}
         workspaceId={workspaceId}
       />
-      <MessageTaskCards groupId={groupId} message={message} workspaceId={workspaceId} />
+      <MessageTaskCards
+        groupId={groupId}
+        live={live}
+        message={message}
+        workspaceId={workspaceId}
+      />
       <MessageQuestionCards message={message} />
       <MessageMacAppItemCards message={message} />
       <MessageAgentRequestCards messageId={message.messageId} />

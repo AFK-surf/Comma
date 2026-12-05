@@ -36,7 +36,10 @@ export function connectWebCore(
 export function wirePageToCore(core: CoreClient, apiBaseUrl: string): () => void {
   const reconcile = () =>
     void core.call("session.reconcile", { reason: "focus" }).catch(() => undefined);
-  const onPageHide = () => core.suspend();
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted) core.suspend();
+    else core.close();
+  };
   const onPageShow = (event: PageTransitionEvent) => {
     if (!event.persisted) return;
     core.resume();

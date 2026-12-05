@@ -277,8 +277,16 @@ export const MessageRow = memo(function MessageRow({
         section="images"
         workspaceId={workspaceId}
       />
-      <MessageQuoteBlocks messageId={message.messageId} quotes={parsed.quotes} />
-      <MessageAttachedTexts messageId={message.messageId} texts={parsed.texts ?? []} />
+      <MessageQuoteBlocks
+        align={otherWriter ? "start" : "end"}
+        messageId={message.messageId}
+        quotes={parsed.quotes}
+      />
+      <MessageAttachedTexts
+        align={otherWriter ? "start" : "end"}
+        messageId={message.messageId}
+        texts={parsed.texts ?? []}
+      />
       <MessageBlockExtras
         groupId={groupId}
         message={messageForExtras}

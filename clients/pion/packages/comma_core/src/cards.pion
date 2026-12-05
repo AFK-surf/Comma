@@ -12,6 +12,7 @@
 //   (a second while one is under way, or for a request no longer pending, sends nothing: the first decision wins on
 //   the server).
 
+import "comma_i18n"
 import "comma_protocol"
 import "json"
 
@@ -172,7 +173,11 @@ fn Core::answer_words(self : Core) -> (String, String, String) {
     LocalePref::En => false
     LocalePref::SystemLocale =>
     match self.profile {
-      Some(p) => p.locale == Some("zh")
+      Some(p) =>
+        match p.locale {
+          Some(tag) => comma_i18n::locale_of(tag) == comma_i18n::Locale::ZhCn
+          None => false
+        }
       None => false
     }
   }
@@ -201,17 +206,24 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
     // One answer per card: under way or answered, nothing more goes.
     _ => return
   }
-  // Only the card's own choices, one unless it takes several.
+  // Only the card's own choices, deduplicated, one unless it takes several.
   let picks : Array[String] = []
   for id in answer.choice_ids {
+    let mut found = false
     for ch in card.choices {
       if ch.id == id {
-        picks.push(id)
+        found = true
         break
       }
     }
+    if !found {
+      return
+    }
+    if !picks.contains(id) {
+      picks.push(id)
+    }
   }
-  if picks.length() != answer.choice_ids.length() || (!card.multi_select && picks.length() > 1) {
+  if !card.multi_select && picks.length() > 1 {
     return
   }
   let other = if answer.skipped {

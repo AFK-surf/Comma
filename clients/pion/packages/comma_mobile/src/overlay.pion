@@ -9,6 +9,7 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "lg"
 import "signals"
 import "view"
 
@@ -35,30 +36,57 @@ let pull_menu_width : Double = 250.0
 /// The pull-down menu of a bar button in `parent` (the page's whole box) while `open` holds: under the navigation bar
 /// (`top` from the page's top), 16 in from its end, `items` its rows (read as it opens); a row's press shuts it, then
 /// does what it says; a press anywhere outside shuts it. `label` what it is read out as.
+///|
+/// Opens the first pull-down menu made with `label` as it is made ("" none): the phone app's pictures of a menu open
+/// (`COMMA_MOBILE_PAGE`), which no finger opens.
+pub fn open_menu_first(label : String) -> Unit {
+  menu_first.clear()
+  if label != "" {
+    menu_first.push(label)
+  }
+}
+
+let menu_first : Array[String] = []
+
 pub fn pull_menu(parent : view::View, open : signals::Signal[Bool], top : () -> Double, items : () -> Array[MenuItem], label~ : String = "") -> Unit {
+  if menu_first.length() > 0 && menu_first[0] == label {
+    menu_first.clear()
+    open.set(true)
+  }
   parent.show(fn() { open.get() }, fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true))
-    let _ = comma_app::plain_button(layer, fn() { comma_app::en_zh("Close menu", "关闭菜单") }, fn() { open.set(false) }, fn(s : view::View) {
+    let _ = comma_app::plain_button(layer, fn() { comma_app::en_zh("Close menu", "关闭菜单") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, fn(s : view::View) {
       let _ = s.fill()
     })
   })
-  parent.show(fn() { open.get() }, fn(layer : view::View) -> Unit {
+  // (the menu grows out of its button's corner on GlassTabBar's morph spring and folds back into it, showing by its
+  // scale (`seen_at`): a UIMenu's way)
+  parent.show(fn() { open.get() }, leave=spring_settle_ms(menu_close_response, 1.0), fn(layer : view::View) -> Unit {
+    let grow = comma_ui::Eased::new(menu_from)
+    layer.reacts(fn() { open.get() }, fn(now : Bool) {
+      if now {
+        grow.spring(layer, 1.0, stiffness_of(menu_morph_response), 1.0 - menu_morph_bounce)
+      } else {
+        grow.spring(layer, menu_from, stiffness_of(menu_close_response), 1.0)
+      }
+    })
     let _ = layer
     .over(view::Live::Is(true))
     .points(view::Live::Is(false))
     .lines_up(view::Live::Is(Some(view::Along::End)))
     .padding(view::Live::By(fn() { (grouped_margin, top() + comma_tokens::space_md, grouped_margin, 0.0) }))
-    let _ = layer.box(fn(panel : view::View) -> Unit {
+    let _ = lg::liquid_panel_shell_node(layer, fn(panel : view::View) -> Unit {
       let _ = panel
+      .scale(view::Live::By(fn() { grow.shown(panel) }), about=view::Pivot::At(1.0, 0.0))
+      .alpha(view::Live::By(fn() { comma_ui::seen_at(grow.shown(panel)) }))
       .width(view::Live::Is(Some(pull_menu_width)))
       .points(view::Live::Is(true))
       .padding(view::Live::Is((menu_padding, menu_padding, menu_padding, menu_padding)))
       .says(view::Live::Is(Some(view::said(view::Role::Menu, label~))))
-      floating_face(panel, fn() { menu_row / 2.0 + menu_padding })
       for it in signals::untracked(items) {
         let item = it
         let ink = fn() { if item.danger { error() } else { ink_primary() } }
-        let _ = comma_app::plain_button(panel, fn() { item.label }, fn() { open.set(false); (item.press)() }, fn(r : view::View) {
+        let _ = comma_app::plain_button(panel, fn() { item.label }, fn() { comma_ui::cause(fn() { open.set(false) }); (item.press)() }, fn(r : view::View) {
           let _ = r
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -81,7 +109,7 @@ pub fn pull_menu(parent : view::View, open : signals::Signal[Bool], top : () -> 
           }
         })
       }
-    })
+    }, radius=menu_row / 2.0 + menu_padding)
   })
 }
 
@@ -101,9 +129,10 @@ fn notice_icon(t : comma_app_state::NoticeTone) -> comma_icons::Icon {
 }
 
 ///|
-/// The model's newest notice in `parent` (the screen's whole box): a glass capsule 8 under the status bar, 16 in from
-/// the sides, its glyph 24 (errorPrimary for a failure, brandSolid for one done), its title (`.subheadline` semibold)
-/// over its words (`.footnote` textTertiary); gone 4 s after it came, or at a press.
+/// The model's newest notice in `parent` (the screen's whole box): a solid high-contrast elevated capsule 8 under the
+/// status bar, 16 in from the sides, its glyph 24 (errorPrimary for a failure, brandSolid for one done), its title
+/// (`.subheadline` semibold) over its words (`.footnote` textTertiary); solid so it never stacks glass over a bar's
+/// glass pills; gone 4 s after it came, or at a press.
 pub fn notice_toast(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let gone : signals::Signal[Int] = signals::signal(0)
   let shown = fn() {
@@ -132,7 +161,10 @@ pub fn notice_toast(parent : view::View, m : comma_app_state::AppModel) -> Unit 
           .max_width(view::Live::Is(Some(login_column)), within=true)
           .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_2xl, comma_tokens::space_md)))
           .says(view::Live::Is(Some(view::said(view::Role::Status, label=notice_title(n)))))
-          floating_face(c, fn() { (touch + comma_tokens::space_md) / 2.0 })
+          .radius(view::Live::Is((touch + comma_tokens::space_md) / 2.0))
+          .ground(view::Live::By(card))
+          .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, border()) }))
+          .shadow(view::Live::By(fn() { if comma_ui::is_dark() { (12.0, 4.0, 0x00000058L) } else { (14.0, 4.0, 0x00000018L) } }))
           let _ = comma_ui::icon_node(c, notice_icon(n.tone), tab_glyph, fn() {
             match n.tone {
               comma_app_state::NoticeTone::NoticeFailed => error()

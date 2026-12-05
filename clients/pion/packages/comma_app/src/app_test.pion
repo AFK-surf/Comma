@@ -2,13 +2,18 @@
 // classes; Settings opens over the shell and closes on Escape; sign-in moves between its steps.
 
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
+import "markdown"
 import "signals"
 import "ui"
 import "view"
 
-fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, reset_locale~ : Bool = true) -> ui::Tester {
+  if reset_locale {
+    set_locale(comma_i18n::Locale::En)
+  }
   comma_ui::set_dark(Some(false))
   ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
 }
@@ -312,7 +317,10 @@ test "web view slots: the host mounts the security check, a running Mini App and
   let asked : Array[WebSlot] = []
   set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
     asked.push(what)
-    let _ = words_node(slot, fn() { "host web view" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+    let _ = slot.box(fn(w : view::View) -> Unit {
+      let _ = w.fill().fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label="host-web-view"))))
+      let _ = words_node(w, fn() { "host web view" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+    })
     true
   }))
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
@@ -326,6 +334,11 @@ test "web view slots: the host mounts the security check, a running Mini App and
   let ta = page(a)
   ta.run_shown(800.0)
   debug_assert(asked.contains(WebSlot::MiniAppSlot("a-standup")), "the Mini App's view")
+  // (the host's view spans the app's slot, never collapsed to its own width)
+  match ta.query(view::Role::Group, label="host-web-view") {
+    Some(n) => { let (_x, _y, w, h) = n.rect; debug_assert(w > 500.0 && h > 300.0, "the web view's size: \{w}x\{h}") }
+    None => debug_assert(false, "the host's web view in the slot")
+  }
   ta.dispose()
   let d = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   d.act(comma_app_state::AppAction::PreviewFile(Some("f-plan")))
@@ -384,4 +397,97 @@ test "Apps: the search filters as it is typed; New app opens Router Chat with it
   t.run_shown(100.0)
   debug_assert(t.field_words() == msg("mini_apps_new_prompt"), "the prompt in Router Chat's composer: \{t.field_words()}")
   t.dispose()
+}
+
+test "Chat table: one continuous header fill and full-width row rules without per-column seams" {
+  let doc = markdown::parse_document("| 模块 | 状态 | 负责人 |\n| --- | --- | --- |\n| Web | 已完成 | Lin |\n| Desktop | 进行中 | Kai |", markdown::Options::gfm())
+  let (head, rows) = match doc.blocks[0] {
+    markdown::Block::Table(_, h, r) => (h, r)
+    _ => ([], [])
+  }
+  debug_assert(head.length() == 3 && rows.length() == 2, "parsed 3x2 table")
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows) }, w=600.0, h=400.0, dark~, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(200.0)
+    let c = comma_ui::colors()
+    let mut surf_w = 0.0
+    let mut head_fills = 0
+    let mut head_w = 0.0
+    let mut head_h = 0.0
+    let rule_ws : Array[Double] = []
+    for d in t.drawn() {
+      if d.alpha <= 0.5 { continue }
+      if d.ground == c.markdown_bg_tool && d.w > surf_w {
+        surf_w = d.w
+      }
+      if d.ground == c.markdown_bg_table {
+        head_fills += 1
+        head_w = d.w
+        head_h = d.h
+      }
+      if d.ground == c.markdown_border_table && (d.h - comma_tokens::border_width_0_5).abs() < 0.05 {
+        rule_ws.push(d.w)
+      }
+    }
+    let mut rules_full = true
+    for rw in rule_ws {
+      if (rw - surf_w).abs() > 0.5 {
+        rules_full = false
+      }
+    }
+    debug_assert(surf_w > 100.0, "table surface laid out: \{surf_w}")
+    debug_assert(head_fills == 1, "one continuous header fill (dark=\{dark}), got \{head_fills}")
+    debug_assert((head_w - surf_w).abs() < 0.5, "header fill spans full table width: \{head_w} vs \{surf_w}")
+    debug_assert(head_h >= comma_tokens::type_small.line + 2.0 * comma_tokens::space_md - 0.5, "header fill covers header height: \{head_h}")
+    debug_assert(rule_ws.length() == 2 && rules_full, "one full-width rule per body row (dark=\{dark}): count=\{rule_ws.length()} full=\{rules_full}")
+    t.dispose()
+  }
+  // (multi-line wrapping header in a narrow width: still one continuous fill covering the wrapped height)
+  let wrap_doc = markdown::parse_document("| Long Wrapping Column Header | State |\n| --- | --- |\n| Web | Done |", markdown::Options::gfm())
+  let (whead, wrows) = match wrap_doc.blocks[0] {
+    markdown::Block::Table(_, h, r) => (h, r)
+    _ => ([], [])
+  }
+  comma_ui::set_dark(Some(false))
+  let wt = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, whead, wrows) }, w=180.0, h=400.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  wt.run_shown(200.0)
+  let wc = comma_ui::colors()
+  let mut w_head_fills = 0
+  let mut w_head_w = 0.0
+  let mut w_head_h = 0.0
+  for d in wt.drawn() {
+    if d.alpha > 0.5 && d.ground == wc.markdown_bg_table {
+      w_head_fills += 1
+      w_head_w = d.w
+      w_head_h = d.h
+    }
+  }
+  let single_h = comma_tokens::type_small.line + 2.0 * comma_tokens::space_md
+  debug_assert(w_head_fills == 1 && w_head_w <= 180.5 && w_head_h > single_h + 4.0, "wrapped header stays one band within container and grows: fills=\{w_head_fills} w=\{w_head_w} h=\{w_head_h} single=\{single_h}")
+  wt.dispose()
+  // (wide=true mobile mode: full-width header and rules span the container)
+  let mt = ui::Tester::tree(fn(root : view::View) { let _ = table_node(root, head, rows, wide=true) }, w=400.0, h=400.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  mt.run_shown(200.0)
+  let mut m_head_fills = 0
+  let mut m_head_w = 0.0
+  let mut m_rules = 0
+  let mut m_rules_full = true
+  for d in mt.drawn() {
+    if d.alpha <= 0.5 { continue }
+    if d.ground == wc.markdown_bg_table {
+      m_head_fills += 1
+      m_head_w = d.w
+    }
+    if d.ground == wc.markdown_border_table && (d.h - comma_tokens::border_width_0_5).abs() < 0.05 {
+      m_rules += 1
+      if (d.w - 400.0).abs() > 0.5 {
+        m_rules_full = false
+      }
+    }
+  }
+  debug_assert(m_head_fills == 1 && (m_head_w - 400.0).abs() < 0.5, "wide table header fills container: fills=\{m_head_fills} w=\{m_head_w}")
+  debug_assert(m_rules == 2 && m_rules_full, "wide table rules fill container: count=\{m_rules} full=\{m_rules_full}")
+  mt.dispose()
+  comma_ui::set_dark(Some(false))
 }

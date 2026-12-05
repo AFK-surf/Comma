@@ -15,8 +15,12 @@ struct CollaborateSheet: View {
     @State private var failure: String?
     @State private var addingEmail = false
     @State private var emailDraft = ""
-    @State private var key = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    @State private var key = Self.newKey()
     @FocusState private var writing: Bool
+
+    private static func newKey() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
 
     init(store: CommaStore, model: PeopleModel, initial: [String]) {
         self.store = store
@@ -24,9 +28,10 @@ struct CollaborateSheet: View {
         _chosen = State(initialValue: initial)
     }
 
-    private var people: [PeoplePerson] { chosen.compactMap(model.person) }
+    private var people: [PeoplePerson] { chosen.compactMap(model.person).filter { !$0.blocked } }
+    private var activeEmails: [String] { model.isTeamWorkspace ? [] : emails }
     private var body_: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var canStart: Bool { !pending && !body_.isEmpty && !(people.isEmpty && emails.isEmpty) && model.scope.current }
+    private var canStart: Bool { !pending && !body_.isEmpty && !(people.isEmpty && activeEmails.isEmpty) && model.scope.current }
 
     var body: some View {
         NavigationStack {
@@ -59,6 +64,8 @@ struct CollaborateSheet: View {
         .commaSheet([.large])
         .interactiveDismissDisabled(pending || !body_.isEmpty)
         .onAppear { writing = true }
+        .onChange(of: chosen) { _, _ in key = Self.newKey() }
+        .onChange(of: emails) { _, _ in key = Self.newKey() }
         .alert("Invite someone not on Comma", isPresented: $addingEmail) {
             TextField("Email", text: $emailDraft).keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -77,7 +84,7 @@ struct CollaborateSheet: View {
                 ForEach(people) { person in
                     chip(person.name, source: person.avatar) { chosen.removeAll { $0 == person.id } }
                 }
-                ForEach(emails, id: \.self) { email in
+                ForEach(activeEmails, id: \.self) { email in
                     chip(email, source: nil) { emails.removeAll { $0 == email } }
                 }
                 addMenu
@@ -102,17 +109,19 @@ struct CollaborateSheet: View {
         .accessibilityLabel(Text("Remove \(name)"))
     }
 
-    /// More people from People, checked as they are in; or someone by email.
+    /// More people from People, checked as they are in; or someone by email (personal workspaces only).
     private var addMenu: some View {
         Menu {
-            ForEach(model.people) { person in
+            ForEach(model.people.filter { !$0.blocked }) { person in
                 Toggle(isOn: Binding(get: { chosen.contains(person.id) }, set: { on in
                     failure = nil
                     if on { chosen.append(person.id) } else { chosen.removeAll { $0 == person.id } }
                 })) { Text(verbatim: person.name) }
             }
-            Divider()
-            Button { addingEmail = true } label: { Label("Invite someone not on Comma", image: "central-plus-small") }
+            if !model.isTeamWorkspace {
+                Divider()
+                Button { addingEmail = true } label: { Label("Invite someone not on Comma", image: "central-plus-small") }
+            }
         } label: {
             CentralIcon("central-plus-small", size: 18)
                 .foregroundStyle(CommaTheme.textSecondary)
@@ -152,7 +161,7 @@ struct CollaborateSheet: View {
                     Text("You pay. No one can join once it starts.")
                 }
             } icon: { CentralIcon("central-people", size: 14) }
-            if !emails.isEmpty {
+            if !activeEmails.isEmpty {
                 Label { Text("We email them an invite: they join by signing up to Comma with that email.") } icon: {
                     CentralIcon("central-share-os", size: 14)
                 }
@@ -175,7 +184,7 @@ struct CollaborateSheet: View {
         pending = true
         failure = nil
         var params: [String: Any] = ["workspace": model.workspace.id, "people": people.map(\.id), "content": body_, "key": key]
-        if !emails.isEmpty { params["emails"] = emails }
+        if !activeEmails.isEmpty { params["emails"] = activeEmails }
         Task {
             do {
                 let answer = try await model.scope.call("collaborations.start", params, workspaceParameter: false)

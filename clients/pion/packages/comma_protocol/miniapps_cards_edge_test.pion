@@ -1,0 +1,176 @@
+// Ported edge-case tests for MiniApps broker validation (miniapps.test.ts, miniapp-sdk decision/devices/web-search),
+// Question cards, Dynamic UI blocks, Agent requests, and Abuse challenges.
+
+import "json"
+import "tar"
+
+fn mj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "miniapps: calendar.events validates real ISO-8601 dates, timezones and 366-day max span" {
+  // Exact range from miniapps.test.ts:1373.
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2026-10-01T00:00:00Z\",\"to\":\"2026-10-08T00:00:00Z\"}")).is_none(),
+    "valid 7-day range",
+  )
+  // Exact failure case from miniapps.test.ts:1391 (> 366 days!).
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2027-02-01T00:00:00Z\"}")).is_some(),
+    "range > 366 days refused",
+  )
+  // Exact 366-day boundary accepted; 366 days + 1ms refused.
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2024-01-01T00:00:00Z\",\"to\":\"2025-01-01T00:00:00Z\"}")).is_none(),
+    "leap year 366 days accepted",
+  )
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2024-01-01T00:00:00Z\",\"to\":\"2025-01-01T00:00:00.001Z\"}")).is_some(),
+    "366 days + 1ms refused",
+  )
+  // Timezone offset ordering: 10:00+02:00 is 08:00Z, which is BEFORE 09:00Z!
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2026-06-01T10:00:00+02:00\",\"to\":\"2026-06-01T09:00:00Z\"}")).is_none(),
+    "timezone offset normalized to UTC",
+  )
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2026-06-01T08:00:00Z\",\"to\":\"2026-06-01T10:00:00+02:00\"}")).is_some(),
+    "equal UTC instants refused",
+  )
+  // Invalid calendar dates and times refused.
+  for bad in [
+    "{\"from\":\"2026-02-29\",\"to\":\"2026-03-01\"}",
+    "{\"from\":\"2026-13-01\",\"to\":\"2026-13-02\"}",
+    "{\"from\":\"2026-04-31\",\"to\":\"2026-05-01\"}",
+    "{\"from\":\"2026-01-01T25:00:00Z\",\"to\":\"2026-01-02T00:00:00Z\"}",
+    "{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2026-01-01T00:00:00Z\"}",
+    "{\"from\":\"2026-10-01T10:00:00\",\"to\":\"2026-10-02T10:00:00Z\"}",
+    "{\"from\":\"not-a-date\",\"to\":\"2026-01-02\"}",
+  ] {
+    debug_assert(mini_app_check_args("calendar.events", mj(bad)).is_some(), "bad calendar args: " + bad)
+  }
+  // Valid leap day accepted.
+  debug_assert(
+    mini_app_check_args("calendar.events", mj("{\"from\":\"2024-02-29\",\"to\":\"2024-03-01\"}")).is_none(),
+    "valid leap day accepted",
+  )
+}
+
+test "miniapps: ai.decide, ai.chat, devices, share, drive, files.pick and capability matrix" {
+  // ai.decide: all 3 question types (choice, noul, score) + malformed rejections (miniapp-sdk/decision.test.ts).
+  let valid_decide = "{\"state\":{\"msg\":\"hi\"},\"questions\":{\"route\":{\"type\":\"choice\",\"instructions\":\"pick\",\"criteria\":{\"a\":\"A\",\"b\":\"B\"}},\"rel\":{\"type\":\"noul\",\"instructions\":\"yes?\",\"criteria\":{\"true\":\"Y\",\"false\":\"N\"}},\"urg\":{\"type\":\"score\",\"instructions\":\"rate\",\"criteria\":[\"low\",\"high\"]}}}"
+  debug_assert(mini_app_check_args("ai.decide", mj(valid_decide)).is_none(), "valid full decision")
+  debug_assert(mini_app_check_args("ai.decide", mj("{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"instructions\":\"pick\",\"criteria\":{\"only\":\"one\"}}}}")).is_some(), "choice needs >= 2")
+  debug_assert(mini_app_check_args("ai.decide", mj("{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"score\",\"instructions\":\"rate\",\"criteria\":[\"one\"]}}}")).is_some(), "score needs >= 2")
+  debug_assert(mini_app_check_args("ai.decide", mj("{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"y?\",\"extra\":1}}}")).is_some(), "extra key refused")
+  debug_assert(mini_app_check_args("ai.decide", mj("{\"state\":\"s\",\"extra\":1,\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"y?\"}}}")).is_some(), "top-level extra key refused")
+
+  // ai.chat roles & extra keys.
+  debug_assert(mini_app_check_args("ai.chat", mj("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")).is_none(), "valid ai.chat")
+  debug_assert(mini_app_check_args("ai.chat", mj("{\"messages\":[{\"role\":\"tool\",\"content\":\"hi\"}]}")).is_some(), "invalid role")
+  debug_assert(mini_app_check_args("ai.chat", mj("{\"messages\":[]}")).is_some(), "empty messages")
+
+  // microphone.startChannels (miniapp-sdk/devices.test.ts).
+  debug_assert(mini_app_check_args("microphone.startChannels", mj("{\"channelCount\":4,\"channels\":[0,2]}")).is_none(), "valid channels")
+  debug_assert(mini_app_check_args("microphone.startChannels", mj("{\"channelCount\":4,\"channels\":[1,1]}")).is_some(), "duplicate channel")
+  debug_assert(mini_app_check_args("microphone.startChannels", mj("{\"channelCount\":2,\"channels\":[2]}")).is_some(), "out-of-range channel")
+  debug_assert(mini_app_check_args("microphone.startChannels", mj("{\"channelCount\":0}")).is_some(), "0 channels")
+  debug_assert(mini_app_check_args("microphone.startChannels", mj("{\"channelCount\":33}")).is_some(), "> 32 channels")
+
+  // camera, screen, share, haptics, drive, files.pick.
+  debug_assert(mini_app_check_args("camera.capture", mj("{\"facing\":\"environment\"}")).is_none(), "camera ok")
+  debug_assert(mini_app_check_args("camera.capture", mj("{\"facing\":\"side\"}")).is_some(), "camera bad facing")
+  debug_assert(mini_app_check_args("screen.fullscreen", mj("{\"on\":true}")).is_none(), "screen ok")
+  debug_assert(mini_app_check_args("screen.fullscreen", mj("{\"on\":1}")).is_some(), "screen non-bool")
+  debug_assert(mini_app_check_args("share", mj("{}")).is_some(), "empty share")
+  debug_assert(mini_app_check_args("share", mj("{\"url\":\"javascript:alert(1)\"}")).is_some(), "non-https share")
+  debug_assert(mini_app_check_args("share", mj("{\"title\":\"Hi\",\"url\":\"https://example.com\"}")).is_none(), "valid share")
+  debug_assert(mini_app_check_args("haptics", mj("{\"pattern\":[100,200]}")).is_none(), "valid haptics")
+  debug_assert(mini_app_check_args("haptics", mj("{\"pattern\":[-1]}")).is_some(), "negative haptics")
+  debug_assert(mini_app_check_args("drive.write", mj("{\"path\":\"notes.txt\",\"data\":\"hi\"}")).is_none(), "drive write text")
+  debug_assert(mini_app_check_args("drive.write", mj("{\"path\":\"bin\",\"data\":{\"$bytes\":\"AA==\"}}")).is_none(), "drive write bytes")
+  debug_assert(mini_app_check_args("drive.write", mj("{\"path\":\"\",\"data\":\"hi\"}")).is_some(), "drive write empty path refused")
+  debug_assert(mini_app_check_args("drive.read", mj("{\"path\":\"a\\\\b\"}")).is_some(), "drive backslash refused")
+  debug_assert(mini_app_check_args("files.pick", mj("{\"accept\":[\"image/*\"],\"multiple\":true}")).is_none(), "files.pick ok")
+  debug_assert(mini_app_check_args("files.pick", mj("{\"multiple\":\"yes\"}")).is_some(), "files.pick bad multiple")
+
+  // Full capability platform matrix.
+  debug_assert(mini_app_capability_supported("calendar.read", "mac", false, false), "mac calendar ok")
+  debug_assert(!mini_app_capability_supported("calendar.read", "mac", true, false), "guest calendar refused")
+  debug_assert(!mini_app_capability_supported("calendar.read", "web", false, false), "web calendar refused")
+  debug_assert(mini_app_capability_supported("drive.app_folder", "web", false, false), "web drive ok")
+  debug_assert(!mini_app_capability_supported("drive.app_folder", "web", true, false), "guest drive refused")
+  debug_assert(!mini_app_capability_supported("drive.app_folder", "web", false, true), "link drive refused")
+  debug_assert(mini_app_capability_supported("location", "web", false, false), "web location ok")
+  debug_assert(!mini_app_capability_supported("location", "mac", false, false), "mac location refused")
+  debug_assert(!mini_app_capability_supported("haptics", "mac", false, false), "mac haptics refused")
+  debug_assert(mini_app_capability_supported("haptics", "web", false, false), "web haptics ok")
+  debug_assert(!mini_app_capability_supported("microphone", "android", false, false), "android mic refused")
+}
+
+test "cards: question edge cases, dynamic_ui blob bounds and agent request limits" {
+  // Question card: 6 choices ok, 7 choices rejected, 0 choices rejected, empty message_id rejected.
+  let c6 = "[{\"id\":\"1\",\"label\":\"A\"},{\"id\":\"2\",\"label\":\"B\"},{\"id\":\"3\",\"label\":\"C\"},{\"id\":\"4\",\"label\":\"D\"},{\"id\":\"5\",\"label\":\"E\"},{\"id\":\"6\",\"label\":\"F\"}]"
+  debug_assert(decode_question(mj("{\"type\":\"question\",\"prompt\":\"P\",\"choices\":" + c6 + "}"), "m1").is_some(), "6 choices ok")
+  let c7 = "[{\"id\":\"1\",\"label\":\"A\"},{\"id\":\"2\",\"label\":\"B\"},{\"id\":\"3\",\"label\":\"C\"},{\"id\":\"4\",\"label\":\"D\"},{\"id\":\"5\",\"label\":\"E\"},{\"id\":\"6\",\"label\":\"F\"},{\"id\":\"7\",\"label\":\"G\"}]"
+  debug_assert(decode_question(mj("{\"type\":\"question\",\"prompt\":\"P\",\"choices\":" + c7 + "}"), "m1").is_none(), "7 choices rejected")
+  debug_assert(decode_question(mj("{\"type\":\"question\",\"prompt\":\"P\",\"choices\":[]}"), "m1").is_none(), "0 choices rejected")
+  debug_assert(decode_question(mj("{\"type\":\"question\",\"prompt\":\"P\",\"choices\":[{\"id\":\"1\",\"label\":\"A\"}]}"), "").is_none(), "empty msg id rejected")
+
+  // Skip behavior without dismiss uses skip_reply.
+  let q_normal = match decode_question(mj("{\"type\":\"question\",\"prompt\":\"P\",\"choices\":[{\"id\":\"a\",\"label\":\"A\",\"reply\":\"Reply A\"}]}"), "m1") {
+    Some(q) => q
+    None => panic("expected question")
+  }
+  let skipped = QuestionAnswer::{ question_message_id: "m1", choice_ids: [], other: None, skipped: true }
+  debug_assert(question_answer_text(q_normal, skipped, "Skipped", "Dismissed", ", ") == "Skipped", "non-dismiss skip")
+  let other_only = QuestionAnswer::{ question_message_id: "m1", choice_ids: [], other: Some("  custom  "), skipped: false }
+  debug_assert(question_answer_text(q_normal, other_only, "Skipped", "Dismissed", ", ") == "custom", "other only trimmed")
+
+  // Dynamic UI rejects user messages, uppercase hex, negative size; collapses whitespace-only title to None.
+  let u_msg = match decode_message(mj("{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u1\",\"content\":[]}"), "$") {
+    Ok(m) => m
+    Err(e) => panic(e.to_string())
+  }
+  let a_msg = match decode_message(mj("{\"message_id\":\"m2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag1\",\"content\":[]}"), "$") {
+    Ok(m) => m
+    Err(e) => panic(e.to_string())
+  }
+  let valid_ui = mj("{\"type\":\"dynamic_ui\",\"title\":\"   \",\"text\":\"Fallback text\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":0}}")
+  debug_assert(decode_dynamic_ui(valid_ui, u_msg, 0).is_none(), "user message never yields dynamic_ui")
+  match decode_dynamic_ui(valid_ui, a_msg, 0) {
+    Some(ui) => debug_assert(ui.title.is_none() && ui.summary == "Fallback text" && ui.ui_ref == "unavailable", "whitespace title & text fallback")
+    None => debug_assert(false, "agent dynamic_ui expected")
+  }
+  let upper_hex = mj("{\"type\":\"dynamic_ui\",\"summary\":\"s\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789ABCDEF0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":1}}")
+  debug_assert(decode_dynamic_ui(upper_hex, a_msg, 0).is_none(), "uppercase hex rejected")
+  let neg_size = mj("{\"type\":\"dynamic_ui\",\"summary\":\"s\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":-1}}")
+  debug_assert(decode_dynamic_ui(neg_size, a_msg, 0).is_none(), "negative size rejected")
+
+  // Agent request: computer_use_start, location, open/paste inputs, non-regular tar entry skipped.
+  let phone = mj("{\"id\":\"rq_p\",\"type\":\"computer_use_start\",\"status\":\"completed\",\"outcome\":\"allowed\",\"phone\":{\"title\":\"My Mac\",\"target\":\"mac\",\"device_id\":\"d1\"}}")
+  match decode_agent_request(phone) {
+    Some(r) => debug_assert(!r.pending() && r.outcome == Some("allowed"), "computer_use_start decoded")
+    None => debug_assert(false, "expected computer_use_start")
+  }
+  debug_assert(decode_agent_request(mj("{\"id\":\"rq_l\",\"type\":\"location\",\"status\":\"completed\",\"outcome\":\"connected\",\"location\":{\"reason\":\"r\"}}")).is_none(), "wrong outcome for location")
+
+  // Non-regular tar entry (directory) skipped cleanly in untar_mini_app_bundle.
+  let dir_hdr = tar::Header::{ ..tar::Header::new("assets/", 0L), typeflag: tar::type_dir() }
+  let idx_data = "<h1>ok</h1>".to_bytes()
+  let idx_hdr = tar::Header::new("index.html", idx_data.length().to_int64())
+  let packed = match tar::write_all([tar::Entry::new(dir_hdr, Bytes::new(0)), tar::Entry::new(idx_hdr, idx_data)]) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  match mini_app_bundle(packed) {
+    Ok(files) => debug_assert(files.length() == 1 && files[0].path == "index.html", "directory entry skipped")
+    Err(e) => debug_assert(false, e)
+  }
+}

@@ -104,8 +104,15 @@ export { HOVER_PANEL_ITEM, HoverCard, HoverPanel } from "./hover-card";
 export { SelectionBar, selectionBarButtonClasses } from "./selection-bar";
 export type { SelectionBarProps } from "./selection-bar";
 export type { HoverCardProps, HoverPanelProps } from "./hover-card";
-export { OverlayPortalProvider } from "./portal";
-export type { OverlayPortalProviderProps } from "./portal";
+export {
+  OverlayBoundaryProvider,
+  OverlayPortalProvider,
+  useOverlayBoundary,
+} from "./portal";
+export type {
+  OverlayBoundaryProviderProps,
+  OverlayPortalProviderProps,
+} from "./portal";
 export { InlineTask } from "./inline-task";
 export type { InlineTaskProps } from "./inline-task";
 export { Indicator } from "./indicator";
@@ -410,6 +417,7 @@ export {
   PluginDetail,
   PluginDetailSection,
   PluginInstalledCard,
+  PluginInstalledList,
   PluginListItem,
   PluginShowAll,
   SkillFileBrowser,
@@ -426,6 +434,7 @@ export type {
   PluginDetailProps,
   PluginDetailSectionProps,
   PluginInstalledCardProps,
+  PluginInstalledListProps,
   PluginListItemProps,
   PluginOpenTrigger,
   PluginResource,

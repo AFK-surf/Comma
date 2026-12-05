@@ -160,7 +160,7 @@ test("web app opens Chat and completes a conversation against a /v1 stub", async
     expect(
       (stub.messageBodies[0] as { message?: { text?: string } }).message?.text
     ).toContain(stub.uploads[0]!.path);
-    await content.getByTestId(`chat-ref-card-${chatSmokeTaskConversation.id}`).click();
+    await content.getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`).click();
     await content
       .getByTestId("chat-sidebar")
       .getByRole("button", { name: "Open task", exact: true })
@@ -215,7 +215,7 @@ test("Comma Center sends through its single assistant conversation and keeps his
       }),
     ]);
 
-    await content.getByTestId(`chat-ref-card-${chatSmokeTaskConversation.id}`).click();
+    await content.getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`).click();
     await expect(page).toHaveURL(/#\/$|\/$/);
     const chatSidebar = content.getByTestId("chat-sidebar");
     await expect(chatSidebar).toBeVisible();

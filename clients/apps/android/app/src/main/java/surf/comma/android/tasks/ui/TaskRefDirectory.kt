@@ -10,8 +10,16 @@ import kotlinx.coroutines.launch
 import surf.comma.android.R
 import surf.comma.android.conversation.ChatMessage
 import surf.comma.android.conversation.MessagePart
+import surf.comma.android.settings.AvatarSource
 import surf.comma.android.tasks.TaskSummary
 import surf.comma.android.tasks.data.TaskDataState
+
+/** Signed-in person's avatar data for compact Task list rows. */
+data class TaskListUserAvatar(
+    val source: AvatarSource,
+    val name: String,
+    val generation: Long?,
+)
 
 /**
  * Keeps one request standing with the shared task data layer across session changes.
@@ -101,6 +109,38 @@ class TaskRefDirectory(
 
     /** A card was tapped. */
     var onOpenTask: ((String) -> Unit)? = null
+
+    /** The signed-in person's avatar shown on compact Task list rows, when available. */
+    var userAvatar: TaskListUserAvatar? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyListeners()
+        }
+
+    /** Known people faces (user id -> name + optional `files.read` avatar JSON) for collaborative Task rows. */
+    var peopleFaces: Map<String, surf.comma.android.chat.live.WriterFace> = emptyMap()
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyListeners()
+        }
+
+    /** Signed-in user's id, used to resolve self in a collaborative Task's `together` list. */
+    var selfUserId: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyListeners()
+        }
+
+    /** Core API handle used to fetch person/requester avatar photos when available. */
+    var avatarCore: surf.comma.android.core.CoreApi? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            notifyListeners()
+        }
 
     init {
         requests.onTaken = { ids ->

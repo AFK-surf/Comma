@@ -71,6 +71,7 @@ import {
   PullRequestEditDialog,
   PullRequestMergeDialog,
 } from "./CodingPullRequestDialogs";
+import { CodingKeepaliveSection } from "./CodingKeepaliveSection";
 
 /** The message catalog as the hook hands it out; the catalog exports no type of its own. */
 type CommaMessages = ReturnType<typeof useCommaMessages>;
@@ -464,12 +465,16 @@ export function CodingSandboxRows({
   coding,
   onOpenTerminal,
   place,
+  shown = true,
+  working,
 }: {
   /** Where the panel's actions go; without it the rows only show. */
   coding?: CodingPanelTarget | undefined;
   /** Shows the terminal inside the app (a browser tab of the sidebar); without it, it opens in the browser outside. */
   onOpenTerminal?: ((url: string) => void) | undefined;
   place: SandboxPlace;
+  shown?: boolean | undefined;
+  working?: boolean | undefined;
 }) {
   const messages = useCommaMessages();
   const call = useCall();
@@ -574,6 +579,14 @@ export function CodingSandboxRows({
       ) : null}
       {coding && place.state === "ready" && place.screenOwner ? (
         <CodingScreenRow coding={coding} owner={place.screenOwner} />
+      ) : null}
+      {coding ? (
+        <CodingKeepaliveSection
+          coding={coding}
+          place={place}
+          shown={shown}
+          working={working}
+        />
       ) : null}
       {hint && !branchNote ? (
         <p

@@ -136,6 +136,97 @@ describe("a conversation read ahead of its opening", () => {
     await stale;
     expect(t.api.seen("GET", path)).toHaveLength(0);
   });
+
+  it("reads locally persisted snapshots through chat.peekKept without hitting the network, while keeping chat.prepare server-backed", async () => {
+    const t = setup();
+    const otherPath = "/v1/comma/groups/grp_1/conversations/cnv_2";
+    t.api
+      .onStream(`${path}/events`)
+      .onStream("/v1/comma/groups/grp_1/conversations/events");
+    t.api.on("GET", path, conversation([message("m1", "Persisted reply")]));
+    t.api.on("GET", otherPath, conversation([]));
+
+    // Populate ChatStore by opening cnv_1 once and letting the 1s persist flush settle.
+    const unsub = t.client.subscribe(
+      {
+        topic: "chatView",
+        workspace: "wsp_1",
+        group: "grp_1",
+        conversation: "cnv_1",
+        surface: "win_1",
+      },
+      () => undefined,
+      () => undefined
+    );
+    await t.time.pass(1_500);
+    unsub();
+    await t.time.pass(100);
+    const readsAfterPersist = t.api.seen("GET", path).length;
+    expect(readsAfterPersist).toBeGreaterThan(0);
+
+    // Local peek answers from ChatStore with zero network calls, deduplicates targets, and skips unkept ids.
+    const peeked = t.client.call("chat.peekKept", {
+      session,
+      targets: [
+        { groupId: "grp_1", conversationId: "cnv_1" },
+        { groupId: "grp_1", conversationId: "cnv_1" },
+        { groupId: "grp_1", conversationId: "cnv_2" },
+      ],
+    });
+    await t.time.pass(50);
+    expect(await peeked).toMatchObject([
+      {
+        conversation: { id: "cnv_1", title: "Prepared Task", messages: [] },
+        messages: [{ messageId: "m1", text: "Persisted reply" }],
+      },
+    ]);
+    expect(t.api.seen("GET", path)).toHaveLength(readsAfterPersist);
+    expect(t.api.seen("GET", otherPath)).toHaveLength(0);
+
+    // chat.prepare keeps its server-backed contract even when cnv_1 is locally persisted:
+    // if the server tail is all private delivery records, chat.prepare still returns null.
+    t.api.on(
+      "GET",
+      path,
+      conversation(
+        Array.from({ length: 24 }, (_, i) => ({
+          message_id: `msg_status_${i}`,
+          kind: "app_event",
+          actor_type: "system",
+          content: [],
+          metadata: { event_type: "provider.status" },
+        })),
+        { message_count: 25 }
+      )
+    );
+    const prepared = t.client.call("chat.prepare", ask);
+    await t.time.pass(100);
+    expect(await prepared).toBeNull();
+    expect(t.api.seen("GET", path).length).toBeGreaterThan(readsAfterPersist);
+
+    // Stale sessions and >6 targets are refused.
+    const stale = expect(
+      t.client.call("chat.peekKept", {
+        session: { ...session, sessionId: "obsolete" },
+        targets: [{ groupId: "grp_1", conversationId: "cnv_1" }],
+      })
+    ).rejects.toMatchObject({ code: "session_changed" });
+    const tooMany = expect(
+      t.client.call("chat.peekKept", {
+        session,
+        targets: Array.from({ length: 7 }, (_, i) => ({
+          groupId: "grp_1",
+          conversationId: `cnv_${i}`,
+        })),
+      })
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await t.time.pass(100);
+    await stale;
+    await tooMany;
+
+    t.client.close();
+    await t.core.close();
+  });
 });
 
 describe("a conversation read ahead of its opening, recorded", () => {

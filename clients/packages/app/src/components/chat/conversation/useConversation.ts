@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type {
   ChatDraftEntry,
   ChatConversationFile,
@@ -20,6 +27,15 @@ import {
   type ComposerDraftSource,
 } from "../composer/conversationDraft";
 
+type PendingDraft = {
+  registry: ReturnType<typeof useChatRegistry>;
+  workspaceId: string;
+  groupId: string;
+  conversationId: string;
+  draft: string;
+  entry?: ChatDraftEntry;
+};
+
 export function useConversation(
   workspaceId: string | undefined,
   groupId: string | undefined,
@@ -33,6 +49,15 @@ export function useConversation(
     conversationId: string;
     channel: ChatChannel | null;
   } | null>(null);
+  const activeLeaseRef = useRef<{
+    registry: typeof registry;
+    workspaceId: string;
+    groupId: string;
+    conversationId: string;
+    channel: ChatChannel;
+  } | null>(null);
+  const pendingDraftRef = useRef<PendingDraft | null>(null);
+  const pendingDraftListenersRef = useRef(new Set<() => void>());
   const current =
     retained?.registry === registry &&
     retained.workspaceId === workspaceId &&
@@ -41,9 +66,12 @@ export function useConversation(
       ? retained
       : null;
   const channel = current?.channel ?? null;
+  const sessionStale = current !== null && channel === null;
 
   useEffect(() => {
     if (!workspaceId || !groupId || !conversationId) {
+      pendingDraftRef.current = null;
+      activeLeaseRef.current = null;
       setRetained(null);
       return undefined;
     }
@@ -53,10 +81,34 @@ export function useConversation(
       lease = registry.retain(workspaceId, groupId, conversationId);
     } catch (error) {
       if (isStaleChatSessionError(error)) {
+        pendingDraftRef.current = null;
+        activeLeaseRef.current = null;
         setRetained({ registry, workspaceId, groupId, conversationId, channel: null });
         return undefined;
       }
       throw error;
+    }
+    activeLeaseRef.current = {
+      registry,
+      workspaceId,
+      groupId,
+      conversationId,
+      channel: lease.channel,
+    };
+    const pending = pendingDraftRef.current;
+    pendingDraftRef.current = null;
+    if (
+      pending &&
+      pending.registry === registry &&
+      pending.workspaceId === workspaceId &&
+      pending.groupId === groupId &&
+      pending.conversationId === conversationId
+    ) {
+      ignoreStaleSession(() =>
+        pending.entry
+          ? lease.channel.setDraft(pending.draft, pending.entry)
+          : lease.channel.setDraft(pending.draft)
+      );
     }
     setRetained({
       registry,
@@ -67,6 +119,18 @@ export function useConversation(
     });
 
     return () => {
+      if (activeLeaseRef.current?.channel === lease.channel) {
+        activeLeaseRef.current = null;
+      }
+      if (
+        pendingDraftRef.current &&
+        pendingDraftRef.current.registry === registry &&
+        pendingDraftRef.current.workspaceId === workspaceId &&
+        pendingDraftRef.current.groupId === groupId &&
+        pendingDraftRef.current.conversationId === conversationId
+      ) {
+        pendingDraftRef.current = null;
+      }
       setRetained(null);
       lease.release();
     };
@@ -97,8 +161,31 @@ export function useConversation(
   );
   const state = useSyncExternalStore(subscribe, getViewState, getViewState);
   const draftSource = useMemo<ComposerDraftSource>(
-    () => ({ getSnapshot: () => getSnapshot().draft, subscribe }),
-    [getSnapshot, subscribe]
+    () => ({
+      getSnapshot: () => {
+        if (!channel) {
+          const pending = pendingDraftRef.current;
+          if (
+            pending &&
+            pending.registry === registry &&
+            pending.workspaceId === workspaceId &&
+            pending.groupId === groupId &&
+            pending.conversationId === conversationId
+          ) {
+            return pending.draft;
+          }
+        }
+        return getSnapshot().draft;
+      },
+      subscribe: (listener) => {
+        if (channel) return channel.subscribe(listener);
+        pendingDraftListenersRef.current.add(listener);
+        return () => {
+          pendingDraftListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    [channel, conversationId, getSnapshot, groupId, registry, workspaceId]
   );
 
   // Keep every action identity stable per channel. These callbacks feed
@@ -150,12 +237,37 @@ export function useConversation(
       answerQuestion: (answer: QuestionCardAnswer) =>
         channel?.answerQuestion?.(answer) ?? Promise.resolve(undefined),
       send: (text: string, options?: ChatSendOptions) => channel?.send(text, options),
-      setDraft: (draft: string, entry?: ChatDraftEntry) =>
-        ignoreStaleSession(() =>
-          entry ? channel?.setDraft(draft, entry) : channel?.setDraft(draft)
-        ),
+      setDraft: (draft: string, entry?: ChatDraftEntry) => {
+        const targetChannel =
+          channel ??
+          (activeLeaseRef.current &&
+          activeLeaseRef.current.registry === registry &&
+          activeLeaseRef.current.workspaceId === workspaceId &&
+          activeLeaseRef.current.groupId === groupId &&
+          activeLeaseRef.current.conversationId === conversationId
+            ? activeLeaseRef.current.channel
+            : null);
+        if (targetChannel) {
+          return ignoreStaleSession(() =>
+            entry ? targetChannel.setDraft(draft, entry) : targetChannel.setDraft(draft)
+          );
+        }
+        if (sessionStale || !workspaceId || !groupId || !conversationId) {
+          return undefined;
+        }
+        pendingDraftRef.current = {
+          registry,
+          workspaceId,
+          groupId,
+          conversationId,
+          draft,
+          ...(entry ? { entry } : {}),
+        };
+        pendingDraftListenersRef.current.forEach((listener) => listener());
+        return undefined;
+      },
     }),
-    [channel]
+    [channel, conversationId, groupId, registry, sessionStale, workspaceId]
   );
 
   return useMemo(

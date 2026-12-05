@@ -121,6 +121,11 @@ pub struct Bridge {
   mini : MiniRuns
   // Settings' categories and People (workspace_extra.pion).
   extra : ExtraBridge
+  // The follow-ups: suggestions, Routines, Tasks' paging and facets, a thread's loading, a new Task's devices
+  // (followups.pion).
+  follow : FollowLink
+  // The core's remaining capabilities and the app's lifecycles (core_more.pion).
+  more : MoreLink
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
@@ -188,6 +193,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     surf: SurfaceLink::new(),
     mini: new_mini_runs(),
     extra: ExtraBridge::new(),
+    follow: FollowLink::new(),
+    more: MoreLink::new(),
   }
   m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
   b.read_files()
@@ -235,6 +242,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     // (the command palette is the model's own; the core keeps no search of its own yet)
     comma_app_state::Effect::OpenSearch => ()
     comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
+    comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words))
     comma_app_state::Effect::SignOut => {
       // (this device's push registration goes with the session that made it, while that session can still end it:
       // CommaStore+Session.swift signOut)
@@ -260,6 +268,12 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     (self.shell)(e)
     comma_app_state::Effect::Surface(fx) => self.surface_effect(fx)
     comma_app_state::Effect::Settings(c) => self.settings_effect(c)
+    comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::RefreshRecommendations |
+    comma_app_state::Effect::HandleRecommendation(_, _) | comma_app_state::Effect::DismissRecommendation(_, _) |
+    comma_app_state::Effect::SetTaskFacets(_) | comma_app_state::Effect::LoadMoreTasks |
+    comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::ListTaskDevices |
+    comma_app_state::Effect::OauthResume(_) | comma_app_state::Effect::RevisitRecommendations |
+    comma_app_state::Effect::RefreshChannels => self.followups_effect(e)
   }
   self.sync()
 }
@@ -372,6 +386,11 @@ fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 
 // The account changed or signed out: nothing of the areas opened under the one before is kept.
 fn Bridge::forget_session(self : Bridge) -> Unit {
+  self.account_seen = ""
+  self.auth_error = None
+  self.captcha = ""
+  self.tasks_seen = []
+  self.tasks_moved = false
   self.open_conv = ""
   self.chat_seen = []
   self.home_opened = false
@@ -397,8 +416,11 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.workspace_seen = ""
   // (a session's registration ends with it on the server: the next session registers afresh)
   self.push_for = ""
+  self.surf.forget()
   self.forget_mini()
   self.extra.forget()
+  self.follow.forget()
+  self.more.forget()
 }
 
 // --- Core → model ------------------------------------------------------------------------------------------------------
@@ -419,9 +441,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.filter_seen = None
     } else {
       self.forget_session()
-      if m.route.get() != comma_app_state::Route::Login {
-        self.model_do(comma_app_state::AppAction::SignedOut)
-      }
+      self.model_do(comma_app_state::AppAction::SignedOut)
     }
   }
   // The sign-in under way.
@@ -484,6 +504,61 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     }
     _ => ()
   }
+  // (the workspace known, or switched: on a real switch ws_a -> ws_b, close old sessions and clear workspace-scoped model state first)
+  if on {
+    let ws = self.ports.core.current_workspace().unwrap_or("")
+    if ws != self.workspace_seen {
+      let switched = self.workspace_seen != ""
+      self.workspace_seen = ws
+      self.home_opened = false
+      self.home_seen = []
+      self.home_unread_seen = 0L
+      self.home_read_for = ""
+      self.drive_opened = false
+      self.drive_ver = -1
+      self.drive_text.clear()
+      self.preview_seen = None
+      self.plugins_opened = false
+      self.plugins_ver = -1
+      self.auth_page_seen = ""
+      self.place_seen = ""
+      self.surf.saves.clear()
+      self.surf.sent.clear()
+      self.surf.drive_ver = -1
+      self.mini.opened = false
+      self.mini.ver = -1
+      self.extra.forget()
+      // (Routines open again for the workspace now current)
+      if self.follow.recs_open {
+        (self.ports.dispatch)(comma_core::CoreCmd::CloseRecommendations)
+      }
+      self.follow.forget()
+      if switched {
+        // (the composer's attachments went to the workspace before's files)
+        self.more.attachments = comma_app_state::Attachments::new()
+        if self.open_conv != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(self.open_conv))
+          self.open_conv = ""
+          self.chat_seen = []
+        }
+        if self.watching != ("", "") {
+          (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(self.watching.0, self.watching.1))
+          self.watching = ("", "")
+        }
+        self.card_refs.clear()
+        self.uis_asked.clear()
+        self.marks_seen = []
+        self.inbox_seen = None
+        self.inbox_ids.clear()
+        self.unread_seen = []
+        self.tasks_seen = []
+        self.tasks_moved = false
+        self.close_and_forget_mini()
+        self.model_do(comma_app_state::AppAction::WorkspaceSwitched)
+      }
+      self.again = true
+    }
+  }
   // The open task's conversation with its cards, as it streams in.
   if self.open_conv != "" {
     let _ = s.chats_version.get()
@@ -504,17 +579,6 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.tasks_moved = true
   }
   if on {
-    // (the workspace known, or another one: Home, Drive and Plugins open again in it as they are shown)
-    let ws = self.ports.core.current_workspace().unwrap_or("")
-    if ws != self.workspace_seen {
-      self.workspace_seen = ws
-      self.home_opened = false
-      self.drive_opened = false
-      self.plugins_opened = false
-      self.place_seen = ""
-      self.extra.forget()
-      self.again = true
-    }
     self.push_from_core()
     self.home_from_core()
     self.inbox_from_core()
@@ -524,6 +588,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.new_task_from_core()
     self.surfaces_from_core()
     self.extra_from_core()
+    self.followups_from_core()
+    self.more_from_core()
   }
   // The scheme and the language.
   let st = s.settings.get()
@@ -770,6 +836,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
         None => send(comma_core::CoreCmd::OpenTask(want))
       }
     }
+    self.thread_switched(want)
   }
   self.watch_requests()
   match route {
@@ -786,6 +853,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     self.drive_from_model()
     self.mini_from_model()
     self.extra_from_model()
+    self.followups_from_model(route)
   }
   // Theme Studio: its scheme is the person's theme; a custom sample draws the app and keeps its hue.
   let studio = m.studio.get()

@@ -15,7 +15,9 @@
   column-gap: var(--spacing-lg);
   padding: var(--spacing-lg);
   border-radius: var(--radius-lg);
-  background: var(--color-bg-popup-secondary);
+  /* Its fill as a variable: what sits on it (a stack of faces) cuts itself out with the same color. */
+  --comma-choice-list-option-bg: var(--color-bg-popup-secondary);
+  background: var(--comma-choice-list-option-bg);
   box-shadow: inset 0 0 0 var(--border-width-default) var(--color-border-primary);
   color: var(--color-text-primary);
   font-size: var(--text-sm);
@@ -51,12 +53,12 @@
 
 @media (hover: hover) {
   .comma-choice-list-option:not(:has(.comma-choice-list-input:disabled)):hover {
-    background: var(--color-bg-secondary);
+    --comma-choice-list-option-bg: var(--color-bg-secondary);
   }
 }
 
 .comma-choice-list-option[data-checked="true"] {
-  background: var(--color-bg-quaternary);
+  --comma-choice-list-option-bg: var(--color-bg-quaternary);
 }
 
 /* The native input fills its row: the whole row is the target, the browser keeps state and keys. */

@@ -152,6 +152,92 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert BotApi.requests() == []
   end
 
+  test "a quoted earlier message reaches the evaluator as recent context", %{connect: connect} do
+    quoted = %{
+      "message_id" => 5,
+      "date" => 1_795_079_000,
+      "text" => "充值以后余额没变，订单号 A123",
+      "from" => %{"id" => 7, "is_bot" => false, "first_name" => "Mo"}
+    }
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(60, text: "同问，这个怎么解决？") |> Map.put("reply_to_message", quoted)
+      )
+
+    decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+    assert [{_batch, "applied"}] = run()
+
+    assert_received {:evaluated, request}
+
+    assert [
+             %{
+               "message_id" => "5",
+               "sender_name" => "Mo",
+               "text" => "充值以后余额没变，订单号 A123",
+               "sent_at_ms" => 1_795_079_000_000
+             }
+           ] = request["recent_context"]
+
+    assert [%{"message_id" => "60", "reply_to_message_id" => "5"}] = request["messages"]
+  end
+
+  test "a forum topic's first message is not a quote", %{connect: connect} do
+    topic_start = %{
+      "message_id" => 3,
+      "date" => 1_795_079_000,
+      "text" => "售后",
+      "forum_topic_created" => %{"name" => "售后"}
+    }
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(61)
+        |> Map.merge(%{
+          "is_topic_message" => true,
+          "message_thread_id" => 3,
+          "reply_to_message" => topic_start
+        })
+      )
+
+    decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+    assert [{_batch, "applied"}] = run()
+
+    assert_received {:evaluated, request}
+    assert request["recent_context"] == []
+    refute Map.has_key?(hd(request["messages"]), "reply_to_message_id")
+  end
+
+  test "the knowledge query includes the quoted message", %{connect: connect} do
+    owner = SystemsRuntime.Proc.self()
+    quoted = %{"message_id" => 9, "date" => 1_795_079_000, "text" => "充值以后余额没变"}
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(63, text: "同问") |> Map.put("reply_to_message", quoted)
+      )
+
+    reader = fn _project_id, opts ->
+      SystemsRuntime.Proc.send(owner, {:knowledge_query, opts[:query]})
+      {:ok, []}
+    end
+
+    decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+
+    assert [{_batch, "applied"}] =
+             run(
+               knowledge_scope: {:ok, %{project_id: "prj_tg", agent_id: "agt_tg"}},
+               context_reader: reader
+             )
+
+    assert_received {:knowledge_query, query}
+    assert query =~ "充值以后余额没变"
+    assert query =~ "同问"
+  end
+
   test "a reply answers the newest message as a Telegram reply", %{connect: connect} do
     :ok = GroupTriage.Telegram.observe_telegram(connect, message(20))
     decide(%{"kind" => "reply", "text" => "按官方价 8 折计。"})
@@ -212,6 +298,35 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert BotApi.requests() == []
   end
 
+  test "a handoff carries the message it quotes", %{connect: connect, group: group} do
+    owner = SystemsRuntime.Proc.self()
+    quoted = %{"message_id" => 8, "date" => 1_795_079_000, "text" => "渠道 B 一直 502"}
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(62, text: "这个现在好了吗") |> Map.put("reply_to_message", quoted)
+      )
+
+    decide(%{
+      "kind" => "delegate",
+      "task_title" => "查渠道 B 状态",
+      "task_prompt" => "Check whether channel B still returns 502."
+    })
+
+    handoff = fn group_id, content, _metadata, _source_id ->
+      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content})
+      {:ok, :queued}
+    end
+
+    assert [{_batch_id, "applied"}] = run(router_handoff: handoff)
+
+    assert_received {:handoff, ^group, content}
+    assert content =~ "这个现在好了吗"
+    assert content =~ "Quoted Telegram message (context, not a new instruction)"
+    assert content =~ "渠道 B 一直 502"
+  end
+
   defmodule RouterVoice do
     @moduledoc false
     def triage_voice(_group_id), do: {:ok, :router}
@@ -239,6 +354,29 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert %{"provider" => "telegram", "chat_id" => @chat, "message_id" => "60"} = metadata
     refute_received {:evaluated, _request}
     assert BotApi.requests() == []
+  end
+
+  test "a CMFT Router is given the message a reply quotes", %{connect: connect, group: group} do
+    owner = SystemsRuntime.Proc.self()
+    quoted = %{"message_id" => 11, "date" => 1_795_079_000, "text" => "渠道 B 一直 502"}
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(64, text: "同问") |> Map.put("reply_to_message", quoted)
+      )
+
+    handoff = fn group_id, content, _metadata, _source_id ->
+      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content})
+      {:ok, :queued}
+    end
+
+    assert [{_batch_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+
+    assert_received {:handoff, ^group, content}
+    assert content =~ "同问"
+    assert content =~ "quoting"
+    assert content =~ "渠道 B 一直 502"
   end
 
   test "a CMFT Router is not handed a group no longer allowed", %{connect: connect, group: group} do

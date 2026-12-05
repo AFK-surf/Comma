@@ -86,4 +86,108 @@ final class PhoneLaunchTests: XCTestCase {
         await activity.stop()
         await activity.settleRegistrations()
     }
+
+    func testChooseWorkspaceWaitsForCorePublicationAndIgnoresStaleOrRejectedSwitches() async throws {
+        let harness = try StoreHarness()
+        await harness.start()
+        XCTAssertEqual(harness.store.workspace?.id, "w1")
+
+        var publishedWorkspaceIDs: [String] = []
+        harness.store.onWorkspaceChanged = { ws in publishedWorkspaceIDs.append(ws.id) }
+
+        // 1. Delayed Core confirmation: native workspace stays on w1 until Core publishes activeWorkspaceId == w2.
+        harness.core.on("chat.resolveWorkspaceChat") { params in
+            let id = params["workspaceId"] as? String ?? "w1"
+            return ["status": "ready", "workspaceId": id, "groupId": "g-\(id)", "conversationId": "router-\(id)"]
+        }
+        harness.core.on("workspace.select") { _ in nil }
+        harness.core.serve("workspaces") { _ in
+            [
+                "status": "ready",
+                "activeWorkspaceId": "w1",
+                "workspaces": [
+                    ["id": "w1", "groupId": "g-w1", "name": "Personal"],
+                    ["id": "w2", "groupId": "g-w2", "name": "Acme"],
+                ],
+            ]
+        }
+
+        let switching = Task {
+            await harness.store.chooseWorkspace(Workspace(id: "w2", groupID: "g-w2", name: "Acme", kind: "team"))
+        }
+        _ = await harness.core.first("workspace.select") { ($0["workspace"] as? String) == "w2" }
+        await until { !harness.core.topics("workspaces").isEmpty }
+        XCTAssertEqual(harness.store.workspace?.id, "w1")
+        XCTAssertTrue(publishedWorkspaceIDs.isEmpty)
+
+        harness.core.publish("workspaces", [
+            "status": "ready",
+            "activeWorkspaceId": "w2",
+            "workspaces": [
+                ["id": "w1", "groupId": "g-w1", "name": "Personal"],
+                ["id": "w2", "groupId": "g-w2", "name": "Acme"],
+            ],
+        ])
+        await switching.value
+        XCTAssertEqual(harness.store.workspace?.id, "w2")
+        XCTAssertEqual(publishedWorkspaceIDs, ["w2"])
+
+        // 2. Rejected switch: Core refuses w3; native workspace stays on w2 and does not notify downstream.
+        harness.core.on("workspace.select") { params in
+            if (params["workspace"] as? String) == "w3" {
+                throw NSError(domain: "Core", code: 400, userInfo: [NSLocalizedDescriptionKey: "workspace is not in active list"])
+            }
+            return nil
+        }
+        await harness.store.chooseWorkspace(Workspace(id: "w3", groupID: "g-w3", name: "Missing", kind: "team"))
+        XCTAssertEqual(harness.store.workspace?.id, "w2")
+        XCTAssertEqual(publishedWorkspaceIDs, ["w2"])
+
+        // 3. Rapid A -> B -> A reselection: Core receives workspace.select(A) to cancel pending B, so both stay on A.
+        harness.core.on("workspace.select") { [weak core = harness.core] params in
+            let id = params["workspace"] as? String ?? ""
+            if id == "w2" {
+                core?.publish("workspaces", [
+                    "status": "ready",
+                    "activeWorkspaceId": "w2",
+                    "workspaces": [
+                        ["id": "w1", "groupId": "g-w1", "name": "Personal"],
+                        ["id": "w2", "groupId": "g-w2", "name": "Acme"],
+                    ],
+                ])
+            }
+            return nil
+        }
+        harness.core.serve("workspaces") { _ in
+            [
+                "status": "ready",
+                "activeWorkspaceId": "w2",
+                "workspaces": [
+                    ["id": "w1", "groupId": "g-w1", "name": "Personal"],
+                    ["id": "w2", "groupId": "g-w2", "name": "Acme"],
+                ],
+            ]
+        }
+
+        let beforeReselect = harness.core.calls("workspace.select").count
+        let pendingSwitchToW1 = Task {
+            await harness.store.chooseWorkspace(Workspace(id: "w1", groupID: "g-w1", name: "Personal"))
+        }
+        await until {
+            harness.core.calls("workspace.select").dropFirst(beforeReselect).contains {
+                ($0["workspace"] as? String) == "w1"
+            }
+        }
+        await until { !harness.core.topics("workspaces").isEmpty }
+
+        // User reselects w2 before Core confirms w1.
+        await harness.store.chooseWorkspace(Workspace(id: "w2", groupID: "g-w2", name: "Acme", kind: "team"))
+        await pendingSwitchToW1.value
+
+        let recentSelects = harness.core.calls("workspace.select").dropFirst(beforeReselect)
+            .compactMap { $0["workspace"] as? String }
+        XCTAssertEqual(harness.store.workspace?.id, "w2")
+        XCTAssertEqual(recentSelects, ["w1", "w2"])
+        XCTAssertEqual(publishedWorkspaceIDs, ["w2"])
+    }
 }

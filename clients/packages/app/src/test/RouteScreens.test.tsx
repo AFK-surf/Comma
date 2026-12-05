@@ -14,7 +14,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HomeRoute } from "../components/RouteScreens";
 import { setHomeDeskEnabled } from "../components/home/homeDeskPreference";
 import type { ChatMessage } from "@comma/core/chat";
-import { ChatSidebarProvider } from "../components/chat-sidebar/ChatSidebarContext";
+import {
+  ChatSidebarProvider,
+  useChatSidebar,
+  type ChatSidebarMailPreview,
+} from "../components/chat-sidebar/ChatSidebarContext";
+import { MailPreviewPanel } from "../components/chat-sidebar/MailPreviewPanel";
 import { announceOnboardingHandoff } from "../components/onboarding/onboardingHandoff";
 import { useHoldOnboardingOpen } from "../components/onboarding/onboardingPresence";
 
@@ -1175,6 +1180,93 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     ]);
   });
 
+  it("marks a recommendation card as handled on the server when executed from Home", async () => {
+    const user = userEvent.setup();
+    const briefing = {
+      envelope: {
+        state: "fresh" as const,
+        settings: {
+          autoEnableNewSources: true,
+          schedule: { enabled: true, hour: 9, minute: 0, timezone: "UTC" },
+          sourceRevision: 1,
+          sourcesCheckedAt: null,
+          sources: [
+            {
+              appId: "slack",
+              appName: "Slack",
+              connectionId: "conn-slack",
+              enabled: true,
+              kind: "managed_oauth" as const,
+              label: "Slack",
+            },
+          ],
+        },
+        snapshot: {
+          protocolVersion: 1,
+          templateCatalogVersion: 1,
+          generation: 1,
+          sourceRevision: 1,
+          generatedAt: Date.now(),
+          summary: [],
+          warnings: [],
+          cards: [
+            {
+              id: "slack-1",
+              template: "text-list@1",
+              title: "Slack",
+              sourceIds: ["conn-slack"],
+              fallbackText: "Confirm empty project scope",
+              items: [
+                {
+                  id: "row-1",
+                  parts: [
+                    {
+                      kind: "inline-link",
+                      link: {
+                        label: "Confirm empty project scope",
+                        objective: "Confirm empty project scope",
+                        href: "https://team.slack.com/archives/C1/p1?thread_ts=1796363877.475179",
+                        sourceId: "conn-slack",
+                      },
+                    },
+                  ],
+                  action: {
+                    type: "send_to_comma",
+                    label: "Use prompt",
+                    prompt: "Confirm empty project scope",
+                    requiresConfirmation: true,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+      failure: null,
+      discovering: false,
+      refreshing: false,
+    };
+    const core = createScriptedCore({
+      owns: () => true,
+      values: (topic) => (topic.topic === "recommendations" ? briefing : undefined),
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
+    harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
+    render(homeUi("wsp_chat"), { wrapper });
+
+    const card = await screen.findByTestId("fp-card-routine:slack-1:row-1");
+    await user.click(within(card).getByTestId("fp-primary-routine:slack-1:row-1"));
+
+    expect(core.sentTo("recommendations.dismiss")).toEqual([
+      {
+        workspace: "wsp_chat",
+        sourceId: "conn-slack",
+        sourceUrl: "https://team.slack.com/archives/C1/p1?thread_ts=1796363877.475179",
+        reason: "handled",
+      },
+    ]);
+  });
+
   it("keeps needs_review Tasks out of the right-hand Home deck", () => {
     const core = createScriptedCore({ owns: () => true });
     const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
@@ -1186,5 +1278,176 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     render(homeUi("wsp_chat"), { wrapper });
     expect(screen.getByTestId("home-first-principles")).toBeVisible();
     expect(screen.queryByTestId("fp-card-task:wsp_chat:cnv_review")).toBeNull();
+  });
+
+  it("forwards exact Gmail sourceId for draft cards and clears it when reopening the same URL with app-level sourceId", async () => {
+    const user = userEvent.setup();
+    const sharedHref = "https://mail.google.com/mail/u/0/#inbox/msg-shared";
+    const workSource = {
+      appId: "gmail",
+      appName: "Gmail",
+      connectionId: "ca-gmail-work",
+      enabled: true,
+      kind: "composio",
+      label: "Work Gmail",
+    };
+    const personalSource = {
+      appId: "gmail",
+      appName: "Gmail",
+      connectionId: "ca-gmail-personal",
+      enabled: true,
+      kind: "composio",
+      label: "Personal Gmail",
+    };
+    const briefing = {
+      workspace: "wsp_chat",
+      envelope: {
+        state: "fresh",
+        settings: {
+          autoEnableNewSources: true,
+          schedule: { enabled: true, hour: 8, minute: 0, timezone: "UTC" },
+          sourceRevision: 1,
+          sourcesCheckedAt: "2026-12-03T00:00:00Z",
+          sources: [workSource, personalSource],
+        },
+        snapshot: {
+          cards: [
+            {
+              fallbackText: "Gmail",
+              id: "gmail-1",
+              items: [
+                {
+                  action: {
+                    label: "Reply",
+                    prompt:
+                      "Hi Support,\n\nPlease review our refund appeal for this account.\n\nThanks,\nLin",
+                    requiresConfirmation: true,
+                    type: "send_to_comma",
+                  },
+                  id: "row-draft",
+                  parts: [
+                    {
+                      kind: "inline-link",
+                      link: {
+                        href: sharedHref,
+                        label: "Support",
+                        objective: "Reply to personal support email",
+                        sourceId: personalSource.connectionId,
+                      },
+                    },
+                  ],
+                },
+                {
+                  action: {
+                    label: "Reply",
+                    prompt: "Follow up on billing email",
+                    requiresConfirmation: true,
+                    type: "send_to_comma",
+                  },
+                  id: "row-app-level",
+                  parts: [
+                    {
+                      kind: "inline-link",
+                      link: {
+                        href: sharedHref,
+                        label: "Billing",
+                        objective: "Follow up on billing email",
+                        sourceId: "gmail",
+                      },
+                    },
+                  ],
+                },
+              ],
+              sourceIds: [workSource.connectionId, personalSource.connectionId],
+              template: "text-list@1",
+              title: "Gmail",
+            },
+          ],
+          generatedAt: 1_796_256_000_000,
+          generation: 1,
+          protocolVersion: 1,
+          sourceRevision: 1,
+          summary: [],
+          templateCatalogVersion: 1,
+          warnings: [],
+        },
+      },
+      failure: null,
+      discovering: false,
+      refreshing: false,
+    };
+    const askedPreviews: Record<string, unknown>[] = [];
+    const core = createScriptedCore({
+      onSubscribe: (topic) => {
+        if (topic.topic === "linkPreview") askedPreviews.push(topic);
+      },
+      owns: () => true,
+      values: (topic) => (topic.topic === "recommendations" ? briefing : undefined),
+    });
+    let latestMailPreviews: readonly ChatSidebarMailPreview[] | undefined;
+    function SidebarObserver() {
+      const activeSession = useChatSidebar().activeSession;
+      latestMailPreviews = activeSession?.mailPreviews;
+      const activePreview = activeSession?.mailPreviews?.find(
+        (preview) => preview.id === activeSession.activeMailPreviewId
+      );
+      return activePreview ? <MailPreviewPanel active preview={activePreview} /> : null;
+    }
+    const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
+    harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
+
+    render(
+      <WorkspaceChatStateContext.Provider value={harness.chatState}>
+        <Toaster />
+        <ChatSidebarProvider>
+          <HomeRoute workspaceId="wsp_chat" />
+          <SidebarObserver />
+        </ChatSidebarProvider>
+      </WorkspaceChatStateContext.Provider>,
+      { wrapper }
+    );
+
+    const draftSourceLink = await screen.findByTestId(
+      "fp-source-routine:gmail-1:row-draft"
+    );
+    await user.click(draftSourceLink);
+
+    await waitFor(() => {
+      expect(latestMailPreviews).toEqual([
+        {
+          id: sharedHref,
+          href: sharedHref,
+          sourceId: "ca-gmail-personal",
+          workspaceId: "wsp_chat",
+        },
+      ]);
+      expect(askedPreviews.at(-1)).toMatchObject({
+        href: sharedHref,
+        source: "ca-gmail-personal",
+        topic: "linkPreview",
+        workspace: "wsp_chat",
+      });
+    });
+
+    const appLevelLink = await screen.findByTestId(
+      "fp-source-routine:gmail-1:row-app-level"
+    );
+    await user.click(appLevelLink);
+
+    await waitFor(() => {
+      expect(latestMailPreviews).toEqual([
+        {
+          id: sharedHref,
+          href: sharedHref,
+          workspaceId: "wsp_chat",
+        },
+      ]);
+      expect(askedPreviews.at(-1)).toMatchObject({
+        href: sharedHref,
+        source: "",
+        topic: "linkPreview",
+        workspace: "wsp_chat",
+      });
+    });
   });
 });

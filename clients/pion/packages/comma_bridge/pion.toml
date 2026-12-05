@@ -21,7 +21,7 @@ comma_app_state = { path = "../comma_app_state" }
 comma_app = { path = "../comma_app" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
 # AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/hostapi" }

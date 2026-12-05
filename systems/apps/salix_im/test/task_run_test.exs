@@ -235,6 +235,24 @@ defmodule SalixIM.TaskRunTest do
     assert [_notice] = messages_of_type(ctx, conversation_id, @switched)
   end
 
+  test "a Task switched onto one station of a Monoid workspace names it in the station's start",
+       ctx do
+    {conversation_id, _worker} = start_task(ctx, "monoid-station", nil)
+    model = %{"kind" => "runtime", "provider" => "codex"}
+    place = %{"kind" => "station", "device_id" => "dev-b", "station" => "st_linux"}
+
+    assert {:ok, %{"runs_on" => ^place}} =
+             TaskRun.switch(
+               ctx.group_id,
+               conversation_id,
+               %{"runs_on" => place, "model" => model},
+               "usr_ann"
+             )
+
+    assert [{:invite, %{device_id: "dev-b", start: %{"station" => "st_linux"}}} | _] =
+             Stations.asked()
+  end
+
   test "a Task switched onto the Group's Cloud VM while it sleeps moves there: its station is expected",
        ctx do
     {conversation_id, _worker} = start_task(ctx, "to-sleeping-vm", nil)

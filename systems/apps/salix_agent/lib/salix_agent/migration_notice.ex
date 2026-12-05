@@ -1,7 +1,7 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 78
+  @version 79
   @superseded_versions [
     71,
     73,
@@ -22,6 +22,7 @@ defmodule SalixAgent.MigrationNotice do
     13,
     14,
     15,
+    16,
     17,
     20,
     30,
@@ -82,6 +83,13 @@ defmodule SalixAgent.MigrationNotice do
       "content" => content(version)
     }
   end
+
+  defp summary(79),
+    do:
+      "Output or list Tasks in Comma chat as block-level conversation_ref blocks without inline Task chips in the bubble"
+
+  defp summary(78),
+    do: "Routers batch every queued message in one activation and end only when every waiting person has an outcome"
 
   defp summary(77),
     do:
@@ -185,6 +193,10 @@ defmodule SalixAgent.MigrationNotice do
   defp summary(47), do: "Router delivery requires separate completion"
 
   defp summary(_version), do: "migration notice changed"
+
+  defp content(79),
+    do:
+      "Version 79 supersedes version 16's Task-reference guidance. In internal Comma chats, clients render 1-2 output Tasks as Task cards and more than 2 Tasks (3+) as a compact list view. Whenever a reply outputs or lists Tasks (creating 1+ Tasks or listing existing Tasks for the user), write one concise intro sentence in a text block without inline Task chips in the bubble and follow it with block-level {\"type\":\"conversation_ref\",\"conversation_id\":\"<exact known id>\",\"kind\":\"agent_task\"} blocks (omitting presentation) via im_api.internal.send_message instead of inline chips or a Markdown list. Use presentation=\"inline\" only when incidentally mentioning an existing Task mid-sentence in explanatory prose without listing Tasks. Never create a ref for generic uses of task, quoted or code examples, ambiguous titles, or unresolved names; never guess an ID, never use marker syntax, and never put raw conversation, message, participant, group, or agent IDs in visible text. Continue silently; this notice requests no new work."
 
   defp content(78),
     do:

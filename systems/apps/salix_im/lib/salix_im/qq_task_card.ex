@@ -155,11 +155,15 @@ defmodule SalixIM.QQTaskCard do
   defp description("blocked:" <> issue), do: {"任务执行受阻", issue_hint(issue)}
 
   defp safe_issue(issue)
-       when issue in ~w(authentication_required model_unavailable quota_exhausted provider_quota_exhausted rate_limited insufficient_credits team_member_cap team_pool team_pool_exhausted account_inactive missing_account runtime_failed recovery_exhausted),
+       when issue in ~w(authentication_required subscription_authentication_required model_unavailable quota_exhausted provider_quota_exhausted rate_limited insufficient_credits team_member_cap team_pool team_pool_exhausted account_inactive missing_account runtime_failed recovery_exhausted),
        do: issue
 
   defp safe_issue(_issue), do: "runtime_error"
   defp issue_hint("authentication_required"), do: "Worker 需要重新登录或授权，任务尚未完成。"
+
+  defp issue_hint("subscription_authentication_required"),
+    do: "模型订阅需要在 Settings > Model & API 中重新授权，任务尚未完成。"
+
   defp issue_hint("provider_quota_exhausted"), do: "模型服务的额度不足，需要补充额度或提高限额。"
   defp issue_hint("team_member_cap"), do: "本月团队工作空间个人额度已用完，请联系组织管理员调整限额。"
 

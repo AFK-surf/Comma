@@ -46,7 +46,7 @@ defmodule Comma.AccountDeletion do
     WorkspaceMembership
   }
 
-  alias Comma.{AuthChallenges, Operations, Repo}
+  alias Comma.{AuthChallenges, Collaborations, Operations, Repo, TaskRequests, TeamWorkspaces}
   alias Comma.Ports.CftBridge
   alias Ecto.Multi
 
@@ -163,9 +163,17 @@ defmodule Comma.AccountDeletion do
       since = SystemsClock.system_time(:second)
 
       case Repo.transaction(fn -> delete_locked(user_id, hash, now) end) do
-        {:ok, {avatar_ids, guest_collaborator_ids}} ->
+        {:ok, {avatar_ids, guest_collaborator_ids, notices}} ->
           Comma.Stations.Revocations.publish_since(user_id, since)
           Enum.each(guest_collaborator_ids, &Comma.CollaborationGuests.broadcast_revoked/1)
+          Enum.each(notices.org_ids, &TeamWorkspaces.colleagues_changed/1)
+          Enum.each(notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
+
+          Enum.each(notices.sent_notices, fn {uid, org_id} ->
+            TaskRequests.broadcast_sent_changed(uid, org_id)
+          end)
+
+          Enum.each(notices.collab_user_ids, &Collaborations.broadcast_changed/1)
           Enum.each(avatar_ids, &enqueue_avatar_cleanup/1)
           Comma.Analytics.identify(user_id)
           :ok
@@ -406,10 +414,12 @@ defmodule Comma.AccountDeletion do
     # Only suspend currently active/provisioning team workspaces. Historical
     # already-suspended seats are left untouched so we never overwrite a
     # rebound successor's binding watermark.
-    team_guest_collaborator_ids =
-      Enum.flat_map(active_team_workspaces, fn team_ws ->
+    team_results =
+      Enum.map(active_team_workspaces, fn team_ws ->
         suspend_team_workspace_on_account_deletion!(team_ws, user_id, now)
       end)
+
+    team_guest_collaborator_ids = Enum.flat_map(team_results, & &1.guest_ids)
 
     # Personal links to Comma for Teams organizations end with the account,
     # with or without a Team Workspace. A deployment without Comma for Teams
@@ -457,7 +467,26 @@ defmodule Comma.AccountDeletion do
     guest_collaborator_ids =
       Enum.uniq(personal_guest_collaborator_ids ++ team_guest_collaborator_ids)
 
-    delete_personal_domain_rows!(user_id)
+    personal_notices = delete_personal_domain_rows!(user_id, workspace_ids, now)
+
+    notices = %{
+      org_ids:
+        team_results
+        |> Enum.map(& &1.org_id)
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq(),
+      incoming_ws_ids:
+        (Enum.flat_map(team_results, & &1.incoming_ws_ids) ++ personal_notices.incoming_ws_ids)
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq(),
+      sent_notices:
+        (Enum.flat_map(team_results, & &1.sent_notices) ++ personal_notices.sent_notices)
+        |> Enum.uniq(),
+      collab_user_ids:
+        (Enum.flat_map(team_results, & &1.collab_user_ids) ++ personal_notices.collab_user_ids)
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq()
+    }
 
     # Revoked auth sessions remain to fence old tokens; clear their
     # `login_identity_id` before deleting `comma_user_identities` (`ON DELETE RESTRICT`).
@@ -508,7 +537,7 @@ defmodule Comma.AccountDeletion do
     )
     |> Repo.transaction()
     |> case do
-      {:ok, _changes} -> {avatar_ids, guest_collaborator_ids}
+      {:ok, _changes} -> {avatar_ids, guest_collaborator_ids, notices}
       {:error, _step, reason, _changes} -> Repo.rollback(reason)
     end
   end
@@ -579,13 +608,35 @@ defmodule Comma.AccountDeletion do
       )
     end
 
-    from(g in TaskRequestGrant,
-      where:
-        g.org_id == ^team_ws.org_id and
-          (g.workspace_id == ^team_ws.id or g.grantee_user_id == ^user_id) and
-          g.status != "revoked"
-    )
-    |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+    {_revoked_count, revoked_grantees} =
+      from(g in TaskRequestGrant,
+        where:
+          g.org_id == ^team_ws.org_id and
+            (g.workspace_id == ^team_ws.id or g.grantee_user_id == ^user_id) and
+            g.status in ["invited", "active"],
+        select: g.grantee_user_id
+      )
+      |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+
+    {_declined_count, declined_requests} =
+      from(r in TaskRequest,
+        where:
+          r.org_id == ^team_ws.org_id and r.status == "pending" and
+            (r.workspace_id == ^team_ws.id or r.sender_user_id == ^user_id),
+        select: {r.workspace_id, r.sender_user_id}
+      )
+      |> Repo.update_all(set: [status: "declined", decided_at: now, updated_at: now])
+
+    hosted_collab_user_ids =
+      Repo.all(
+        from(c in TaskCollaborator,
+          where:
+            c.workspace_id == ^team_ws.id and c.status in ["invited", "active"] and
+              not is_nil(c.user_id),
+          distinct: true,
+          select: c.user_id
+        )
+      )
 
     collab_ids =
       Repo.all(
@@ -660,30 +711,92 @@ defmodule Comma.AccountDeletion do
       )
     end
 
-    collab_ids
+    sent_user_ids =
+      (revoked_grantees ++ Enum.map(declined_requests, &elem(&1, 1)))
+      |> Enum.filter(&(is_binary(&1) and &1 != user_id))
+      |> Enum.uniq()
+
+    %{
+      guest_ids: collab_ids,
+      org_id: team_ws.org_id,
+      incoming_ws_ids:
+        Enum.map(declined_requests, &elem(&1, 0))
+        |> Enum.filter(&(is_binary(&1) and &1 != team_ws.id))
+        |> Enum.uniq(),
+      sent_notices: Enum.map(sent_user_ids, &{&1, team_ws.org_id}),
+      collab_user_ids: Enum.reject(hosted_collab_user_ids, &(&1 == user_id))
+    }
   end
 
-  defp delete_personal_domain_rows!(user_id) do
+  defp delete_personal_domain_rows!(user_id, personal_workspace_ids, now) do
     from(r in Comma.SwarmTaskRequests.Request, where: r.requester_user_id == ^user_id)
     |> Repo.delete_all()
 
+    incoming_ws_ids =
+      Repo.all(
+        from(r in TaskRequest,
+          where: r.sender_user_id == ^user_id and is_nil(r.org_id) and r.status == "pending",
+          distinct: true,
+          select: r.workspace_id
+        )
+      )
+
     from(r in TaskRequest, where: r.sender_user_id == ^user_id and is_nil(r.org_id))
     |> Repo.delete_all()
+
+    declined_incoming_senders =
+      if personal_workspace_ids != [] do
+        {_count, senders} =
+          from(r in TaskRequest,
+            where:
+              r.workspace_id in ^personal_workspace_ids and is_nil(r.org_id) and
+                r.status == "pending",
+            select: r.sender_user_id
+          )
+          |> Repo.update_all(set: [status: "declined", decided_at: now, updated_at: now])
+
+        senders
+      else
+        []
+      end
+
+    revoked_grantees =
+      Repo.all(
+        from(g in TaskRequestGrant,
+          where: g.created_by == ^user_id and is_nil(g.org_id) and g.status == "active",
+          distinct: true,
+          select: g.grantee_user_id
+        )
+      )
 
     from(g in TaskRequestGrant,
       where: (g.grantee_user_id == ^user_id or g.created_by == ^user_id) and is_nil(g.org_id)
     )
     |> Repo.delete_all()
 
-    personal_collab_ids =
+    personal_collab_rows =
       Repo.all(
         from(c in TaskCollaborator,
           join: w in Workspace,
           on: w.id == c.workspace_id,
           where: w.kind != "team" and (c.user_id == ^user_id or c.host_user_id == ^user_id),
-          select: c.id
+          select: {c.id, c.host_user_id, c.user_id, c.status}
         )
       )
+
+    personal_collab_ids = Enum.map(personal_collab_rows, &elem(&1, 0))
+
+    collab_user_ids =
+      personal_collab_rows
+      |> Enum.flat_map(fn {_id, host_id, member_id, status} ->
+        if status in ["invited", "active"] do
+          [host_id, member_id]
+        else
+          []
+        end
+      end)
+      |> Enum.filter(&(is_binary(&1) and &1 != user_id))
+      |> Enum.uniq()
 
     if personal_collab_ids != [] do
       from(c in TaskCollaborator, where: c.id in ^personal_collab_ids) |> Repo.delete_all()
@@ -700,6 +813,17 @@ defmodule Comma.AccountDeletion do
       where: s.created_by == ^user_id and s.workspace_id not in subquery(team_ws_subquery)
     )
     |> Repo.delete_all()
+
+    sent_user_ids =
+      (revoked_grantees ++ declined_incoming_senders)
+      |> Enum.filter(&(is_binary(&1) and &1 != user_id))
+      |> Enum.uniq()
+
+    %{
+      incoming_ws_ids: Enum.reject(incoming_ws_ids, &(&1 in personal_workspace_ids)),
+      sent_notices: Enum.map(sent_user_ids, &{&1, nil}),
+      collab_user_ids: collab_user_ids
+    }
   end
 
   defp placeholder_email do

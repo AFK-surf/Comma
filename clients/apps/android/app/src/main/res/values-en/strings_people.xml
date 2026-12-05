@@ -7,6 +7,10 @@
     <string name="people_no_workspace_detail">Choose or create a workspace to see your people.</string>
     <string name="people_empty">No one here yet</string>
     <string name="people_empty_detail">Share your invite link, or use one someone sent you.</string>
+    <string name="people_empty_team">Colleagues in your organization show here.</string>
+    <string name="people_block">Block %1$s</string>
+    <string name="people_unblock">Unblock %1$s</string>
+    <string name="people_blocked_note">Blocked: %1$s cannot send you requests.</string>
     <string name="people_add">Add</string>
     <string name="people_share_invite">Share invite link</string>
     <string name="people_enter_invite">Use an invite link</string>

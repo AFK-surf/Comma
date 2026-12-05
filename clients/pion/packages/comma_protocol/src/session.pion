@@ -312,8 +312,16 @@ pub fn remote_of(e : OpError) -> RemoteError {
 }
 
 fn parse_retry_after(v : String) -> Option[Int64] {
-  match v.trim().to_double() {
+  let trimmed = v.trim()
+  if trimmed == "" {
+    return None
+  }
+  match trimmed.to_double() {
     Some(d) => {
+      // Reject NaN and non-finite / out-of-range values before converting to Int64.
+      if !(d == d) || d > 1000000000000.0 || d < -1000000000000.0 {
+        return None
+      }
       let ms = (d * 1000.0).to_int64()
       if ms < 1L { Some(1L) } else { Some(ms) }
     }
@@ -401,10 +409,15 @@ pub fn decode_session_projection(v : json::Json, path : String) -> Result[Sessio
     None => return Err(DecodeError::new(path + ".user", "expected object"))
   }
   let email = req_str(user, "email", path + ".user")?
-  if email.index_of("@") <= 0 {
+  let at = email.index_of("@")
+  if at <= 0 || at >= email.length() - 1 {
     return Err(DecodeError::new(path + ".user.email", "expected email"))
   }
   let kind = nullish_str(user, "kind", path + ".user")?
+  match kind {
+    Some(k) => if k.length() > 64 { return Err(DecodeError::new(path + ".user.kind", "string out of bounds")) }
+    None => ()
+  }
   let credential = match v.get("credential") {
     None => None
     Some(_) => Some(req_str_bounded(v, "credential", path, 1, 256)?)
@@ -465,6 +478,10 @@ pub fn decode_google_result(v : json::Json, path : String) -> Result[GoogleResul
     Some("otp_required") => {
       let challenge = req_str_bounded(v, "challenge_id", path, 1, 256)?
       let email = req_str(v, "email", path)?
+      let at = email.index_of("@")
+      if at <= 0 || at >= email.length() - 1 {
+        return Err(DecodeError::new(path + ".email", "expected email"))
+      }
       Ok(GoogleResult::LinkChallenge(challenge, email))
     }
     _ => Ok(GoogleResult::Issued(decode_session_projection(v, path)?))

@@ -3,6 +3,7 @@
 // is what an event stream needs. One request per connection (`connection: close`); bodies are asked uncompressed
 // (`accept-encoding: identity`), so no gzip decoding is needed on this path.
 
+import "comma_protocol"
 import "http1"
 
 pub struct Origin {
@@ -62,7 +63,7 @@ pub fn encode_request(
 ) -> Result[Bytes, String] {
   let hs : Array[http1::Header] = [http1::Header::new("host", origin.host_header())]
   for h in headers {
-    let lower = h.0
+    let lower = comma_protocol::ascii_lower(h.0)
     // A credential never comes from the core: one the core named is dropped here (Main strips renderer auth).
     if lower == "authorization" || lower == "cookie" {
       continue

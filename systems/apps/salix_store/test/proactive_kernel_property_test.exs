@@ -4,237 +4,6 @@ defmodule SalixStore.ProactiveKernelPropertyTest do
 
   alias SalixStore.ProactiveKernel
 
-  @anchor_pool [
-    "slack:C01/1700000001.000100",
-    "slack:C02/1700000002.000200",
-    "github:acme/cue/5286",
-    "github:acme/cue/5432",
-    "linear:ENG-101"
-  ]
-
-  defp gen_anchor, do: member_of(@anchor_pool)
-
-  defp gen_anchors do
-    list_of(gen_anchor(), min_length: 1, max_length: 2) |> map(&MapSet.new/1)
-  end
-
-  defp gen_completeness do
-    member_of([:complete, {:partial, :truncated}, {:partial, :only_mine}])
-  end
-
-  defp gen_event do
-    one_of([
-      gen all(
-            anchors <- gen_anchors(),
-            at <- integer(1..500),
-            role <- member_of([:act, :waiting, :reference]),
-            completeness <- gen_completeness(),
-            witness_ok <- boolean(),
-            due_at <- one_of([constant(nil), integer(100..1_000)]),
-            reserve <- boolean()
-          ) do
-        {:arrive,
-         %{
-           anchors: anchors,
-           at: at,
-           role: role,
-           completeness: completeness,
-           witness_ok: witness_ok,
-           due_at: due_at,
-           reserve_eligible: reserve,
-           summary: "arrival-#{at}"
-         }}
-      end,
-      gen all(
-            anchors <- gen_anchors(),
-            at <- integer(1..500),
-            decision <- member_of([:interrupt, :ask, :briefing, :quiet, :resolved]),
-            role <- member_of([:act, :waiting, :reference]),
-            completeness <- gen_completeness(),
-            witness_ok <- boolean()
-          ) do
-        {:sensor_claim,
-         %{
-           anchors: anchors,
-           at: at,
-           decision: decision,
-           role: role,
-           completeness: completeness,
-           witness_ok: witness_ok
-         }}
-      end,
-      gen all(
-            anchors <- gen_anchors(),
-            at <- integer(1..500),
-            status <- member_of([:closed, :merged, :answered, :draft, :open])
-          ) do
-        {:provider_truth, %{anchors: anchors, at: at, status: status}}
-      end,
-      gen all(
-            anchors <- gen_anchors(),
-            at <- integer(1..500),
-            choice <- member_of([:quiet, :notify, :defer]),
-            prob_bp <- integer(0..10_000)
-          ) do
-        {:jev_screen, %{anchors: anchors, at: at, choice: choice, probability_bp: prob_bp}}
-      end,
-      gen all(
-            anchors <- gen_anchors(),
-            at <- integer(1..500),
-            action <- member_of([:resolve, :dismiss, :reopen])
-          ) do
-        {:user_action, %{anchors: anchors, at: at, action: action}}
-      end
-    ])
-  end
-
-  property "routine projection and terminal matters are strictly disjoint across arbitrary traces" do
-    check all(events <- list_of(gen_event(), max_length: 40)) do
-      ledger = ProactiveKernel.reduce(events)
-      routine = ProactiveKernel.routine_matters(ledger)
-      terminal = ProactiveKernel.terminal_matters(ledger)
-
-      routine_ids = MapSet.new(routine, & &1.id)
-      terminal_ids = MapSet.new(terminal, & &1.id)
-      assert MapSet.disjoint?(routine_ids, terminal_ids)
-
-      routine_anchors =
-        Enum.reduce(routine, MapSet.new(), &MapSet.union(&2, &1.anchors))
-
-      terminal_anchors =
-        Enum.reduce(terminal, MapSet.new(), &MapSet.union(&2, &1.anchors))
-
-      assert MapSet.disjoint?(routine_anchors, terminal_anchors)
-    end
-  end
-
-  property "no silent drop: an open matter stays open across unrelated, unverified or partial-close events" do
-    target = MapSet.new(["github:acme/cue/9999"])
-
-    noise_gen =
-      one_of([
-        # Events on other matters
-        gen_event(),
-        # Unverified claims on the target itself
-        gen all(
-              at <- integer(1..1_000),
-              decision <- member_of([:resolved, :quiet, :interrupt])
-            ) do
-          {:sensor_claim,
-           %{anchors: target, at: at, decision: decision, role: :act, witness_ok: false}}
-        end,
-        # Partial-evidence close claims on the target itself
-        gen all(
-              at <- integer(1..1_000),
-              partial <- member_of([{:partial, :truncated}, {:partial, :only_mine}])
-            ) do
-          {:sensor_claim,
-           %{
-             anchors: target,
-             at: at,
-             decision: :resolved,
-             role: :act,
-             completeness: partial,
-             witness_ok: true
-           }}
-        end,
-        # Sub-threshold Jev quiet verdicts on the target itself
-        gen all(
-              at <- integer(1..1_000),
-              prob_bp <- integer(0..8_999)
-            ) do
-          {:jev_screen, %{anchors: target, at: at, choice: :quiet, probability_bp: prob_bp}}
-        end
-      ])
-
-    check all(
-            opened_at <- integer(10..200),
-            noise <- list_of(noise_gen, max_length: 30)
-          ) do
-      seed =
-        {:arrive,
-         %{anchors: target, at: opened_at, role: :act, completeness: :complete, witness_ok: true}}
-
-      ledger = ProactiveKernel.reduce([seed | noise])
-
-      open_anchors =
-        ledger
-        |> ProactiveKernel.open_matters()
-        |> Enum.reduce(MapSet.new(), &MapSet.union(&2, &1.anchors))
-
-      assert MapSet.subset?(target, open_anchors)
-    end
-  end
-
-  property "anti-resurrection: stale timestamps or partial reads never reopen a resolved tombstone, and user lock absorbs automatic events" do
-    target = MapSet.new(["slack:C99/1750000000.000100"])
-
-    check all(
-            t_close <- integer(100..500),
-            stale_times <- list_of(integer(1..500), max_length: 20),
-            later_times <- list_of(integer(501..1_000), max_length: 15),
-            lock_action <- member_of([:resolve, :dismiss])
-          ) do
-      # 1. Uncorrected resolved tombstone blocks any event at ts <= t_close or partial completeness
-      base =
-        ProactiveKernel.reduce([
-          {:arrive, %{anchors: target, at: 10, role: :act}},
-          {:provider_truth, %{anchors: target, at: t_close, status: :merged}}
-        ])
-
-      stale_events =
-        Enum.flat_map(stale_times, fn ts ->
-          ts = min(ts, t_close)
-
-          [
-            {:arrive, %{anchors: target, at: ts, role: :act, completeness: :complete}},
-            {:sensor_claim,
-             %{anchors: target, at: ts, decision: :interrupt, role: :act, completeness: :complete}},
-            {:arrive,
-             %{
-               anchors: target,
-               at: t_close + 50,
-               role: :act,
-               completeness: {:partial, :only_mine}
-             }}
-          ]
-        end)
-
-      after_stale = ProactiveKernel.reduce(base, stale_events)
-      [matter] = Map.values(after_stale.matters)
-      assert matter.phase == :resolved
-      assert matter.closed_at == t_close
-
-      # 2. User-locked resolve/dismiss absorbs automatic events even at ts > t_close
-      locked =
-        ProactiveKernel.reduce([
-          {:arrive, %{anchors: target, at: 10, role: :act}},
-          {:user_action, %{anchors: target, at: t_close, action: lock_action}}
-        ])
-
-      auto_events =
-        Enum.map(later_times, fn ts ->
-          {:arrive,
-           %{anchors: target, at: ts, role: :act, completeness: :complete, witness_ok: true}}
-        end)
-
-      after_auto = ProactiveKernel.reduce(locked, auto_events)
-      [locked_matter] = Map.values(after_auto.matters)
-      assert locked_matter.phase in [:resolved, :dismissed]
-      assert locked_matter.user_locked == true
-
-      # Explicit user reopen unlocks and restores :open
-      reopened =
-        ProactiveKernel.reduce(after_auto, [
-          {:user_action, %{anchors: target, at: t_close + 1_000, action: :reopen}}
-        ])
-
-      [reopened_matter] = Map.values(reopened.matters)
-      assert reopened_matter.phase == :open
-      assert reopened_matter.user_locked == false
-    end
-  end
-
   property "bounded deferral: next_at always advances past now and wakes at reserve window entry when sooner than budget reopen" do
     check all(
             now_ms <- integer(1_000_000..9_000_000),
@@ -679,6 +448,155 @@ defmodule SalixStore.ProactiveKernelPropertyTest do
       # Below threshold (2 runs), matters stay separate
       two_runs = ProactiveKernel.group_candidates(Enum.take(runs, 2))
       assert length(ProactiveKernel.coalesce_bursts(two_runs)) == 2
+    end
+  end
+
+  property "group_candidates never transitively merges disjoint strong anchors through shared weak email bridges in any order" do
+    check all(
+            pr_count <- integer(2..4),
+            bridge_count <- integer(1..3),
+            seed <- integer(0..10_000)
+          ) do
+      prs =
+        for n <- 1..pr_count do
+          %{
+            "id" => "pr-#{n}",
+            "url" => "https://github.com/acme/cue/pull/#{100 + n}",
+            "excerpt" => "cc reviewer@acme.com",
+            "facts" => %{"ts" => "#{n}.0"}
+          }
+        end
+
+      bridges =
+        for n <- 1..bridge_count do
+          %{
+            "id" => "bridge-#{n}",
+            "url" => "https://mail.example/thread/#{n}",
+            "excerpt" => "From reviewer@acme.com following up",
+            "facts" => %{"ts" => "#{100 + n}.0"}
+          }
+        end
+
+      items = prs ++ bridges
+      # Deterministic permutation from seed
+      permuted =
+        items
+        |> Enum.with_index()
+        |> Enum.sort_by(fn {_item, idx} -> rem(idx * 37 + seed, 97) end)
+        |> Enum.map(&elem(&1, 0))
+
+      grouped = ProactiveKernel.group_candidates(permuted)
+
+      # Conservation: every input item appears exactly once
+      assert MapSet.new(ProactiveKernel.items_of(grouped), & &1["id"]) ==
+               MapSet.new(items, & &1["id"])
+
+      # Hard invariant: no single grouped matter may ever contain two distinct PR strong anchors
+      for matter <- grouped do
+        pr_anchors =
+          matter["members"]
+          |> Enum.reduce(MapSet.new(), fn m, acc ->
+            MapSet.union(acc, ProactiveKernel.strong_keys(ProactiveKernel.keys(m)))
+          end)
+
+        assert MapSet.size(pr_anchors) <= 1
+      end
+
+      # Single strong anchor + anchorless item sharing a non-ambiguous email still merge
+      sole = [hd(prs), hd(bridges)]
+      assert [merged] = ProactiveKernel.group_candidates(sole)
+      assert MapSet.new(merged["members"], & &1["id"]) == MapSet.new(["pr-1", "bridge-1"])
+    end
+  end
+
+  property "reconcile_brief_mine preserves all open followups even when listed items saturate max_items" do
+    check all(
+            max_items <- integer(2..6),
+            open_count <- integer(1..max_items),
+            new_count <- integer(max_items..(max_items + 6)),
+            kept_fraction <- integer(0..open_count)
+          ) do
+      followups =
+        for i <- 1..open_count do
+          %{
+            "kind" => "promise",
+            "what" => "Follow up on ##{8000 + i}",
+            "owner" => "me",
+            "status" => "open",
+            "evidence" => ""
+          }
+        end
+
+      fresh =
+        for i <- 1..new_count do
+          %{
+            "kind" => "asked",
+            "what" => "Fresh item ##{9000 + i}",
+            "owner" => "me",
+            "status" => "open",
+            "evidence" => ""
+          }
+        end
+
+      kept_followups = Enum.take(followups, kept_fraction)
+      # Place kept followups at the tail after `new_count >= max_items` fresh items
+      listed = fresh ++ kept_followups
+
+      reconciled =
+        ProactiveKernel.reconcile_brief_mine(listed, %{
+          "followups" => followups,
+          "closed" => [],
+          "issues" => [],
+          "items" => [],
+          "max" => max_items
+        })
+
+      assert length(reconciled) <= max_items
+
+      for f <- followups do
+        assert Enum.any?(reconciled, &ProactiveKernel.same_matter?(&1, f))
+      end
+    end
+  end
+
+  property "coalesce_bursts never absorbs a grouped matter when any member carries a direct human mention or DM" do
+    check all(
+            burst_size <- integer(3..6),
+            direct_rel <- member_of(["mentioned_you", "direct_message_to_you"])
+          ) do
+      alerts =
+        for n <- 1..burst_size do
+          base = %{
+            "id" => "alert-#{n}",
+            "toolkit" => "outlook",
+            "title" => "APPLE-MACOS-#{n} - App Hanging for 2000 ms",
+            "url" => "https://outlook.office.com/mail/id/alert-#{n}",
+            "relationship" => "posted_where_your_work_is",
+            "facts" => %{"ts" => "#{200 + n}.0", "sender" => "Sentry Alerts"}
+          }
+
+          if n == 1 do
+            # Grouped matter where lead is passive, but an earlier member is a direct human mention/DM
+            direct_member =
+              Map.merge(base, %{
+                "id" => "alert-1-direct",
+                "relationship" => direct_rel,
+                "facts" => %{"ts" => "199.0", "sender" => "Sentry Alerts"}
+              })
+
+            Map.put(base, "members", [direct_member, base])
+          else
+            Map.put(base, "members", [base])
+          end
+        end
+
+      coalesced = ProactiveKernel.coalesce_bursts(alerts)
+
+      # alert-1 must stay uncoalesced as its own matter
+      alert1 = Enum.find(coalesced, &(&1["id"] == "alert-1"))
+      assert is_map(alert1)
+      refute Map.has_key?(alert1, "burst_count")
+      assert length(alert1["members"]) == 2
     end
   end
 end

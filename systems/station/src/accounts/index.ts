@@ -91,7 +91,7 @@ export type AccountsDeps = {
   /// The hub, whose account pool picks profiles by their checks and allowances (and knows which ran out lately).
   /// Starts reviewing the done chats no decision has answered (review.ts): how many, or null without a usable model.
   reviewUndecided?: () => number | null;
-  hub?: { accounts: { setHealth(health: (id: string) => ProfileHealth): void; healthOf(id: string): ProfileHealth } };
+  hub?: { accounts: { setHealth(health: (id: string) => ProfileHealth): void; healthOf(id: string): ProfileHealth; clearSpent?(id: string): void } };
   /// The codex driver, once there.
   codex?: () => CodexAccess | undefined;
   /// Whether someone follows the events (allowances are asked again on a round only then).
@@ -1048,10 +1048,16 @@ export class Accounts {
     }
   }
 
-  /// Copies of other stations' subscriptions checked again (their host answers again, or may).
-  recheckBorrowed() {
+  /// Copies of other stations' subscriptions checked again (all borrowed when `onlyIds` is omitted, or only the changed ids).
+  recheckBorrowed(onlyIds?: string[]) {
+    const only = onlyIds ? new Set(onlyIds) : null;
     for (const p of this.profiles()) {
-      if (borrowed(p) && accessKind(p) === "subscription") this.background.spawn(() => this.check(p.id).catch(() => {}));
+      if (only && !only.has(p.id)) continue;
+      if (borrowed(p) && accessKind(p) === "subscription") {
+        if (this.checks.get(p.id)?.state === "failed") this.checks.delete(p.id);
+        this.deps.hub?.accounts.clearSpent?.(p.id);
+        this.background.spawn(() => this.check(p.id).catch(() => {}));
+      }
     }
   }
 

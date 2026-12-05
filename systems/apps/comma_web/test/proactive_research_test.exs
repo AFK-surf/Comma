@@ -1384,13 +1384,77 @@ defmodule CommaWeb.ProactiveResearchTest do
     now_ms = 10 * 24 * 60 * 60 * 1000
     hour_ms = 60 * 60 * 1000
     dismissed_url = "https://mail.google.com/mail/#inbox/promo-1"
+    handled_url = "https://mail.google.com/mail/#inbox/handled-1"
 
     dismissed_key =
       :crypto.hash(:sha256, ["ca-gmail", 0, dismissed_url]) |> Base.url_encode64(padding: false)
 
+    handled_key =
+      :crypto.hash(:sha256, ["ca-gmail", 0, handled_url]) |> Base.url_encode64(padding: false)
+
     profile = %Comma.Data.RecommendationProfile{
-      dismissed_items: %{dismissed_key => now_ms - hour_ms}
+      dismissed_items: %{
+        dismissed_key => now_ms - hour_ms,
+        handled_key => %{"at" => now_ms - 30 * 60 * 1000, "reason" => "handled"}
+      }
     }
+
+    assert Comma.Recommendations.dismissed?(profile, "ca-gmail", dismissed_url)
+    assert Comma.Recommendations.dismissed?(profile, "ca-gmail", handled_url)
+    assert Comma.Recommendations.dismissed?(profile, "ca-gmail", dismissed_url, now_ms)
+    assert Comma.Recommendations.dismissed?(profile, "ca-gmail", handled_url, now_ms - hour_ms)
+    refute Comma.Recommendations.dismissed?(profile, "ca-gmail", handled_url, now_ms)
+    assert Comma.Recommendations.dismissed_as_negative?(profile, "ca-gmail", dismissed_url)
+    refute Comma.Recommendations.dismissed_as_negative?(profile, "ca-gmail", handled_url)
+
+    later_dt = DateTime.from_unix!(now_ms, :millisecond)
+
+    slack_item = %Comma.Data.MemberSourceItem{
+      toolkit: "slack",
+      changed_at: later_dt,
+      first_seen_at: later_dt
+    }
+
+    gmail_item = %Comma.Data.MemberSourceItem{
+      toolkit: "gmail",
+      changed_at: later_dt,
+      first_seen_at: later_dt
+    }
+
+    outlook_mail = %Comma.Data.MemberSourceItem{
+      toolkit: "outlook",
+      provider_ids: %{"messageId" => "AAMk1"},
+      changed_at: later_dt,
+      first_seen_at: later_dt
+    }
+
+    outlook_event = %Comma.Data.MemberSourceItem{
+      toolkit: "outlook",
+      provider_ids: %{},
+      changed_at: later_dt,
+      first_seen_at: later_dt
+    }
+
+    lark_item = %Comma.Data.MemberSourceItem{
+      toolkit: "feishu",
+      changed_at: later_dt,
+      first_seen_at: later_dt
+    }
+
+    assert Comma.Recommendations.handled_item_version_ms(slack_item) == nil
+    assert Comma.Recommendations.handled_item_version_ms(gmail_item) == nil
+    assert Comma.Recommendations.handled_item_version_ms(outlook_mail) == nil
+    assert Comma.Recommendations.handled_item_version_ms(outlook_event) == now_ms
+    assert Comma.Recommendations.handled_item_version_ms(lark_item) == now_ms
+
+    # Message-level Slack/Gmail items stay suppressed even after changed_at advances
+    # (e.g. when Slack neighbor context shifts after a bot reply).
+    assert Comma.Recommendations.dismissed?(
+             profile,
+             "ca-gmail",
+             handled_url,
+             Comma.Recommendations.handled_item_version_ms(gmail_item)
+           )
 
     pool_items = [
       %Comma.Data.MemberSourceItem{
@@ -1400,6 +1464,15 @@ defmodule CommaWeb.ProactiveResearchTest do
         title: "Daily Crypto Roundup Newsletter",
         relationship: "awaiting_your_reply",
         url: dismissed_url,
+        facts: %{}
+      },
+      %Comma.Data.MemberSourceItem{
+        source_id: "ca-gmail",
+        toolkit: "gmail",
+        app: "Gmail",
+        title: "Release window confirmation already handled",
+        relationship: "awaiting_your_reply",
+        url: handled_url,
         facts: %{}
       },
       %Comma.Data.MemberSourceItem{
@@ -1498,6 +1571,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       )
 
     assert Enum.any?(signals, &(&1["signal"] == "dismissed" and &1["title"] =~ "Crypto Roundup"))
+    refute Enum.any?(signals, &(&1["url"] == handled_url))
     assert Enum.any?(signals, &(&1["signal"] == "dismissed_card" and &1["channel"] == "#random"))
 
     assert Enum.any?(

@@ -188,8 +188,9 @@ export function useTaskPanelFits(fold: TaskPanelFold): boolean {
 
 /**
  * The Task body: the centered thread/composer and the trailing overlay details
- * panel. `children` is the owner's element, so a fold or collapse reconciles
- * this wrapper and the panel only, leaving the conversation layout untouched.
+ * panel. `children` is the owner's element, so a fold, collapse, or Task
+ * details arriving reconciles this wrapper and the panel only, leaving the
+ * conversation layout and mounted composer untouched.
  */
 export function TaskPanelBody({
   children,
@@ -212,7 +213,7 @@ export function TaskPanelBody({
    * over the transcript's top-right corner instead of taking a row.
    */
   floatingTrigger: boolean;
-  panel: TaskDetailsPopoverProps;
+  panel?: TaskDetailsPopoverProps | undefined;
   panelId?: string | undefined;
 }) {
   const fits = useTaskPanelFits(fold);
@@ -220,18 +221,20 @@ export function TaskPanelBody({
   return (
     <div
       className="comma-chat-body"
-      data-panel-open={open ? "true" : "false"}
+      data-panel-open={panel && open ? "true" : "false"}
       data-panel-overlay={fold.overlay ? "true" : undefined}
-      data-testid="task-conversation-body"
+      data-testid={panel ? "task-conversation-body" : undefined}
     >
       <div className="comma-chat-main">{children}</div>
-      <TaskDetailsPanel
-        {...panel}
-        id={panelId}
-        key={panel.conversation.id}
-        open={open}
-      />
-      {floatingTrigger && (floatingActions || !open) ? (
+      {panel ? (
+        <TaskDetailsPanel
+          {...panel}
+          id={panelId}
+          key={panel.conversation.id}
+          open={open}
+        />
+      ) : null}
+      {panel && floatingTrigger && (floatingActions || !open) ? (
         <div className="comma-task-panel-float">
           {floatingActions}
           {!fits ? (

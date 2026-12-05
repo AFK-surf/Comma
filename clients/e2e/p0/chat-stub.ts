@@ -132,6 +132,7 @@ export async function startChatSmokeStub({
   externalActivityProvider,
   holdWorkspaceChatMessage = false,
   keepThinkingAfterReply = false,
+  thinkingChunk = "正在整理这一步的结果。",
   includeTaskInInbox = false,
   taskInboxSummaryOnly = false,
   includeWorkspaceChatInInboxList = false,
@@ -232,6 +233,7 @@ export async function startChatSmokeStub({
    * announcing turn from the Tasks panel.
    */
   keepThinkingAfterReply?: boolean;
+  thinkingChunk?: string;
   includeTaskInInbox?: boolean;
   /** Match the production list projection, which does not carry transcript bodies. */
   taskInboxSummaryOnly?: boolean;
@@ -1247,6 +1249,7 @@ export async function startChatSmokeStub({
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(sseFrame("snapshot", snapshot));
         res.write(participantStatusFrame());
+        notifyStreamingReplyReady?.();
         return;
       }
 
@@ -1432,7 +1435,7 @@ export async function startChatSmokeStub({
         let thinkingText = "";
         const thinkingTimer = setInterval(() => {
           if (res.destroyed) return;
-          thinkingText += "正在整理这一步的结果。";
+          thinkingText += thinkingChunk;
           res.write(
             sseFrame("message_draft_delta", {
               conversation_id: chatSmokeWorkspaceChat.id,

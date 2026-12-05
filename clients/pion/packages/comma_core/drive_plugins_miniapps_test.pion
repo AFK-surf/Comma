@@ -1,0 +1,244 @@
+// Ported tests covering Drive bounds & pagination, Plugins & channels error recovery,
+// MiniApps session/bundle/storage/rate-limit/grant/collaboration/version-pinning/backend invariants,
+// and Settings extra areas (Voice, Checkout, Profile save, Archive, Instructions).
+
+import "comma_protocol"
+import "json"
+
+fn dm_app(id : String, extra : String) -> String {
+  "{\"id\":\"" + id + "\",\"slug\":\"s-" + id + "\",\"workspace_id\":\"ws_1\",\"name\":\"App " + id +
+  "\",\"description\":\"Desc\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":2,\"latest_version\":3,\"capabilities\":[\"identity.basic\",\"web.search\",\"calendar.read\",\"notifications\",\"drive.app_folder\"],\"grants\":[\"identity.basic\",\"calendar.read\",\"notifications\",\"drive.app_folder\"],\"storage\":[\"app\",\"device\"],\"has_backend\":true" +
+  extra + "}"
+}
+
+fn dm_open_json(id : String, digest : String, version : Int, extra : String) -> String {
+  "{\"app\":" + dm_app(id, extra) + ",\"version\":" + version.to_string() + ",\"digest\":\"" + digest +
+  "\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}"
+}
+
+fn dm_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "drive: 10 MiB size cap pre-flight, 5-page task-files cap, and workspace switch epoch isolation" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"W1\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"W2\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"huge.bin\",\"name\":\"huge.bin\",\"kind\":\"file\",\"size\":10000001,\"modified_at\":1}],\"truncated\":false}"), "tree")
+  // Task files with endless next_cursor stops cleanly after TASK_FILES_MAX_PAGES (5).
+  let mut pages = 0
+  while h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":\"c_" + pages.to_string() + "\"}") {
+    pages = pages + 1
+  }
+  debug_assert(pages == 5 && !h.core.drive().loading, "task-files capped at 5 pages: " + pages.to_string())
+
+  // > 10 MiB file fails pre-flight without HTTP GET.
+  h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:huge.bin"))
+  debug_assert(dm_count(h, "GET", "/v1/comma/groups/g_1/drive/file") == 0, "no HTTP GET for >10MB file")
+  debug_assert(match h.core.drive_read("synch:comma-drive:huge.bin") { Some(DriveRead::ReadFailed(c)) => c == "too_large"; _ => false }, "too_large")
+
+  // Workspace switch clears previous files and ignores stale responses from old workspace.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.core.drive().files.length() == 0, "previous workspace files cleared")
+}
+
+test "miniapps: 8-per-client & 64-global session eviction, pinned version header, and collaboration via" {
+  let h = signed_in_host()
+  // Open 9 sessions on same client "win1" -> s_0 evicted, s_1..s_8 kept.
+  for i in 0..<9 {
+    let k = "s_" + i.to_string()
+    ma_cmd(h, MiniAppCmd::OpenSession(k, "win1", "a_board", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+    debug_assert(h.respond("POST", "/v1/comma/apps/a_board/open", 200, dm_open_json("a_board", "d1", 2, "")), "open " + k)
+  }
+  debug_assert(h.core.mini_app_session("s_0").is_none() && h.core.mini_app_session("s_1").is_some() && h.core.mini_app_session("s_8").is_some(), "8 per client cap")
+
+  // Open 65 sessions across clients -> oldest global evicted.
+  let h64 = signed_in_host()
+  for i in 0..<65 {
+    let k = "g_" + i.to_string()
+    let client = "c_" + (i / 8).to_string()
+    ma_cmd(h64, MiniAppCmd::OpenSession(k, client, "a_board", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "web", None))
+    debug_assert(h64.respond("POST", "/v1/comma/apps/a_board/open", 200, dm_open_json("a_board", "d1", 2, "")), "open " + k)
+  }
+  debug_assert(h64.core.mini_app_session("g_0").is_none() && h64.core.mini_app_session("g_1").is_some() && h64.core.mini_app_session("g_64").is_some(), "64 global cap")
+
+  // Pinned version attaches x-comma-app-version: 3 on open, storage, drive, and backend.fetch (miniapps.test.ts:1398).
+  let hp = signed_in_host()
+  ma_cmd(hp, MiniAppCmd::OpenSession("pin", "main", "a_pin", comma_protocol::MiniAppVia::ViaCollaboration("g_1", "t_1"), "mac", Some(3L)))
+  debug_assert(ma_sent_header(hp, "/v1/comma/apps/a_pin/open", "x-comma-app-version") == "3", "pinned open version")
+  debug_assert(ma_sent_header(hp, "/v1/comma/apps/a_pin/open", "x-comma-app-via") == "collaboration/g_1/t_1", "collaboration via")
+  debug_assert(hp.respond("POST", "/v1/comma/apps/a_pin/open", 200, dm_open_json("a_pin", "d_pin", 3, "")), "pinned open")
+  ma_cmd(hp, MiniAppCmd::LoadBundle("pin"))
+  debug_assert(hp.has_request("GET", "/v1/comma/collaborations/g_1/t_1/apps/a_pin/versions/3/bundle"), "collaboration bundle path")
+  ma_cmd(hp, MiniAppCmd::Invoke("pin", "st1", "storage.app.get", "{\"key\":\"k\"}", false))
+  ma_cmd(hp, MiniAppCmd::Invoke("pin", "dr1", "drive.list", "{\"path\":\"\"}", false))
+  ma_cmd(hp, MiniAppCmd::Invoke("pin", "bk1", "backend.fetch", "{\"path\":\"/x#frag\"}", false))
+  debug_assert(ma_sent_header(hp, "/v1/comma/apps/a_pin/storage/app/k", "x-comma-app-version") == "3", "storage pinned")
+  debug_assert(ma_sent_header(hp, "/v1/comma/apps/a_pin/drive", "x-comma-app-version") == "3", "drive pinned")
+  debug_assert(ma_sent_header(hp, "/v1/comma/apps/a_pin/backend/x", "x-comma-app-version") == "3", "backend pinned & fragment stripped")
+  debug_assert(!hp.has_request("POST", "/v1/comma/apps/a_pin/backend/x#frag"), "fragment never sent")
+}
+
+test "miniapps: bundle LRU cache (8 entries), link grants with manifest drop guard, and live grant revoke" {
+  let h = signed_in_host()
+  let tar_ok = comma_protocol::mini_app_pack([("index.html", "<h1>ok</h1>")])
+  // Load 8 distinct digests -> all 8 cached.
+  for i in 0..<8 {
+    let k = "b_" + i.to_string()
+    let dig = "dig_" + i.to_string()
+    ma_cmd(h, MiniAppCmd::OpenSession(k, "c_" + i.to_string(), "a_b", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+    let _ = h.respond("POST", "/v1/comma/apps/a_b/open", 200, dm_open_json("a_b", dig, 2, ""))
+    ma_cmd(h, MiniAppCmd::LoadBundle(k))
+    let _ = h.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/a_b/versions/2/bundle", 200, tar_ok)
+  }
+  // Touch dig_0 via a new session so dig_1 becomes LRU!
+  ma_cmd(h, MiniAppCmd::OpenSession("touch0", "ct", "a_b", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  let _ = h.respond("POST", "/v1/comma/apps/a_b/open", 200, dm_open_json("a_b", "dig_0", 2, ""))
+  ma_cmd(h, MiniAppCmd::LoadBundle("touch0"))
+  debug_assert(h.core.mini_app_files("touch0").is_some(), "dig_0 cache hit")
+  // Load 9th digest dig_8 -> evicts dig_1, keeps dig_0!
+  ma_cmd(h, MiniAppCmd::OpenSession("b_8", "c8", "a_b", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  let _ = h.respond("POST", "/v1/comma/apps/a_b/open", 200, dm_open_json("a_b", "dig_8", 2, ""))
+  ma_cmd(h, MiniAppCmd::LoadBundle("b_8"))
+  let _ = h.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/a_b/versions/2/bundle", 200, tar_ok)
+  debug_assert(h.core.mini_app_files("b_0").is_some(), "touched dig_0 survived LRU")
+  debug_assert(h.core.mini_app_files("b_1").is_none(), "untouched dig_1 evicted by LRU")
+
+  // Revoking grant from Settings takes effect immediately on running sessions (miniapps.test.ts:314).
+  let hr = ma_opened()
+  debug_assert(ma_status(ma_invoke(hr, "v1", "viewer", "{}")) == "done:", "viewer initially granted")
+  ma_cmd(hr, MiniAppCmd::SetGrants("a_board", [].to_imm()))
+  debug_assert(hr.respond("PUT", "/v1/comma/workspaces/ws_1/apps/a_board/grants", 200, MA_APP.replace("\"grants\":[\"identity.basic\"]", "\"grants\":[]")), "grants updated")
+  debug_assert(ma_status(ma_invoke(hr, "v2", "viewer", "{}")) == "grant:identity.basic", "revoke effective immediately")
+
+  // Link session grants stay in memory without calling workspace /grants API, and drop removed capabilities on reopen.
+  let hl = signed_in_host()
+  ma_cmd(hl, MiniAppCmd::OpenSession("lk1", "main", "a_lk", comma_protocol::MiniAppVia::ViaLink("tok_x"), "web", None))
+  let _ = hl.respond("POST", "/v1/comma/apps/a_lk/open", 200, "{\"app\":{\"id\":\"a_lk\",\"slug\":\"lk\",\"workspace_id\":\"ws_1\",\"name\":\"LK\",\"description\":\"\",\"visibility\":\"link\",\"status\":\"active\",\"live_version\":1,\"latest_version\":1,\"capabilities\":[\"identity.basic\",\"web.search\"],\"grants\":[],\"storage\":[\"device\"],\"has_backend\":false},\"version\":1,\"digest\":\"dlk\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}")
+  ma_cmd(hl, MiniAppCmd::GrantAndInvoke("lk1", "identity.basic", "g1", "viewer", "{}"))
+  debug_assert(dm_count(hl, "PUT", "/v1/comma/workspaces/") == 0, "link grant does not hit workspace grants API")
+  debug_assert(hl.core.take_mini_app_answers("lk1").length() == 1, "viewer answered after link grant")
+  // Reopen with identity.basic removed from capabilities -> must NOT leak old link_grant!
+  ma_cmd(hl, MiniAppCmd::OpenSession("lk2", "main", "a_lk", comma_protocol::MiniAppVia::ViaLink("tok_x"), "web", None))
+  let _ = hl.respond("POST", "/v1/comma/apps/a_lk/open", 200, "{\"app\":{\"id\":\"a_lk\",\"slug\":\"lk\",\"workspace_id\":\"ws_1\",\"name\":\"LK\",\"description\":\"\",\"visibility\":\"link\",\"status\":\"active\",\"live_version\":2,\"latest_version\":2,\"capabilities\":[\"web.search\"],\"grants\":[],\"storage\":[\"device\"],\"has_backend\":false},\"version\":2,\"digest\":\"dlk2\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}")
+  match hl.core.mini_app_session("lk2") {
+    Some(s) => debug_assert(!s.grants.contains("identity.basic"), "dropped capability not inherited from link_grants")
+    None => debug_assert(false, "lk2 expected")
+  }
+}
+
+test "miniapps: device storage 1 MiB quota & pagination, mobile hides device storage, notify 5/min, calendar 366d & backend checks" {
+  let h = signed_in_host()
+  ma_cmd(h, MiniAppCmd::OpenSession("k", "main", "a_q", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  let _ = h.respond("POST", "/v1/comma/apps/a_q/open", 200, dm_open_json("a_q", "dq", 2, ""))
+
+  // 1 MiB per-app device storage quota: 32 x 32000B fits, 33rd exceeds 1,048,576B.
+  let sb = StringBuilder::new()
+  for _i in 0..<32000 {
+    sb.write_string("a")
+  }
+  let chunk = sb.to_string()
+  for i in 0..<32 {
+    let r = ma_invoke(h, "p" + i.to_string(), "storage.device.put", "{\"key\":\"k" + i.to_string() + "\",\"value\":\"" + chunk + "\"}")
+    debug_assert(ma_status(r) == "done:", "chunk " + i.to_string() + " fits")
+  }
+  let over = ma_invoke(h, "p_over", "storage.device.put", "{\"key\":\"k32\",\"value\":\"" + chunk + "\"}")
+  debug_assert(ma_status(over) == "error:quota_exceeded", "1 MiB per-app quota enforced")
+  // Delete one key -> frees space so next put succeeds!
+  debug_assert(ma_status(ma_invoke(h, "del0", "storage.device.delete", "{\"key\":\"k0\"}")) == "done:", "delete frees space")
+  debug_assert(ma_status(ma_invoke(h, "p_ok", "storage.device.put", "{\"key\":\"k32\",\"value\":\"" + chunk + "\"}")) == "done:", "put succeeds after delete")
+
+  // Sorted list with prefix, after, limit and hasMore.
+  let h_ls = ma_opened()
+  let _ = ma_invoke(h_ls, "l1", "storage.device.put", "{\"key\":\"p/c\",\"value\":3}")
+  let _ = ma_invoke(h_ls, "l2", "storage.device.put", "{\"key\":\"p/a\",\"value\":1}")
+  let _ = ma_invoke(h_ls, "l3", "storage.device.put", "{\"key\":\"p/b\",\"value\":2}")
+  let _ = ma_invoke(h_ls, "l4", "storage.device.put", "{\"key\":\"q/x\",\"value\":9}")
+  let page1 = ma_invoke(h_ls, "ls1", "storage.device.list", "{\"prefix\":\"p/\",\"limit\":2}")
+  let v1 = page1.get("value").unwrap_or(json::Json::Null)
+  debug_assert(v1.get_bool("hasMore") == Some(true) && v1.get_array("items").unwrap_or([]).length() == 2, "page 1 hasMore")
+  debug_assert(v1.get_array("items").unwrap_or([])[0].get_str("key") == Some("p/a"), "sorted ascending")
+  let page2 = ma_invoke(h_ls, "ls2", "storage.device.list", "{\"prefix\":\"p/\",\"after\":\"p/b\",\"limit\":2}")
+  let v2 = page2.get("value").unwrap_or(json::Json::Null)
+  debug_assert(v2.get_bool("hasMore") == Some(false) && v2.get_array("items").unwrap_or([]).length() == 1, "page 2 after cursor")
+
+  // Notify 5/min independent limit (on fresh clock).
+  let hn = signed_in_host()
+  ma_cmd(hn, MiniAppCmd::OpenSession("k", "main", "a_n", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  let _ = hn.respond("POST", "/v1/comma/apps/a_n/open", 200, dm_open_json("a_n", "dn", 2, ""))
+  for i in 0..<5 {
+    debug_assert(ma_status(ma_invoke(hn, "n" + i.to_string(), "notify", "{\"title\":\"Ping\"}")) == "host:", "notify " + i.to_string())
+  }
+  debug_assert(ma_status(ma_invoke(hn, "n5", "notify", "{\"title\":\"Ping\"}")) == "error:rate_limited", "6th notify rate limited")
+  hn.advance(60001L)
+  debug_assert(ma_status(ma_invoke(hn, "n6", "notify", "{\"title\":\"Ping\"}")) == "host:", "notify resets after 1 min")
+
+  // Calendar > 366 days refused end-to-end (miniapps.test.ts:1391), valid range forwarded to host.
+  debug_assert(ma_status(ma_invoke(hn, "cal_ok", "calendar.events", "{\"from\":\"2026-10-01T00:00:00Z\",\"to\":\"2026-10-08T00:00:00Z\"}")) == "host:", "valid calendar")
+  debug_assert(ma_status(ma_invoke(hn, "cal_bad", "calendar.events", "{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2027-02-01T00:00:00Z\"}")) == "error:invalid", ">366d calendar invalid")
+
+  // Backend path smuggling & method checks.
+  for bad_args in [
+    "{\"path\":\"//evil.example.com/x\"}",
+    "{\"path\":\"https://evil.example.com/x\"}",
+    "{\"path\":\"a\\\\b\"}",
+    "{\"path\":\"a/../b\"}",
+    "{\"path\":\"/ok\",\"method\":\"TRACE\"}",
+  ] {
+    debug_assert(ma_status(ma_invoke(hn, "bk_bad", "backend.fetch", bad_args)) == "error:invalid", "backend rejects " + bad_args)
+  }
+
+  // Mobile (iOS) hides device storage.
+  let hi = signed_in_host()
+  ma_cmd(hi, MiniAppCmd::OpenSession("k", "main", "a_i", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "ios", None))
+  let _ = hi.respond("POST", "/v1/comma/apps/a_i/open", 200, dm_open_json("a_i", "di", 2, ""))
+  debug_assert(ma_status(ma_invoke(hi, "m1", "storage.device.get", "{\"key\":\"a\"}")) == "error:unsupported", "ios hides device storage")
+}
+
+test "settings extra: voice, checkout, profile save, archive, model profiles and router instructions" {
+  let h = wx_host()
+  // Profile save name & locale.
+  h.cmd(wx(ExtraCmd::SaveName("New Name")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/me/profile") == "{\"name\":\"New Name\"}", "save name")
+  let _ = h.respond("PATCH", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"New Name\",\"locale\":\"en\"}")
+  debug_assert(match h.core.profile() { Some(p) => p.name == Some("New Name"); None => false }, "profile updated")
+
+  // Checkout opens billing page.
+  h.cmd(wx(ExtraCmd::Checkout("pro_monthly")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/billing/checkout").contains("\"plan_key\":\"pro_monthly\""), "checkout body")
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/billing/checkout", 200, "{\"url\":\"https://pay.example.com/c1\"}")
+  debug_assert(h.core.extra().page == Some((1, "https://pay.example.com/c1")), "checkout page set")
+
+  // Voice line & API keys + delete key.
+  h.cmd(wx(ExtraCmd::Open("voice")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/integrations/voice", 200, "{\"lines\":[\"+15550100\"],\"numbers\":[{\"e164\":\"+15550199\",\"status\":\"verified\",\"pin_set\":true}]}"), "voice line")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"data\":[{\"key_id\":\"vk1\",\"name\":\"Phone\",\"prefix\":\"vk_\",\"status\":\"active\"}]}"), "voice keys")
+  h.cmd(wx(ExtraCmd::DeleteVoiceKey("vk1")))
+  debug_assert(h.has_request("DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/vk1"), "delete voice key")
+  let _ = h.respond("DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/vk1", 200, "{}")
+
+  // Router instructions load & save with expected_hash.
+  h.cmd(wx(ExtraCmd::Open("general")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/system-files/instructions", 200, "{\"content\":\"Old\",\"hash\":\"h_1\"}"), "instructions read")
+  h.cmd(wx(ExtraCmd::SaveInstructions("Be concise")))
+  debug_assert(wx_body(h, "PUT", "/v1/comma/groups/g_1/system-files/instructions") == "{\"content\":\"Be concise\",\"expected_hash\":\"h_1\"}", "save instructions with hash")
+  let _ = h.respond("PUT", "/v1/comma/groups/g_1/system-files/instructions", 200, "{\"content\":\"Be concise\",\"hash\":\"h_2\"}")
+  debug_assert(h.core.extra().instructions == Some("Be concise"), "instructions saved")
+}

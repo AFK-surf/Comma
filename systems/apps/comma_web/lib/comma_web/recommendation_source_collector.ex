@@ -3,9 +3,8 @@ defmodule CommaWeb.RecommendationSourceCollector do
 
   alias SalixAgent.DependencyJob
   alias Comma.RecommendationBudgets
-  alias CommaWeb.{RecommendationMemberRead, RecommendationSourceCatalog}
+  alias CommaWeb.RecommendationMemberRead
 
-  @max_data_bytes 12_000
   @max_member_data_bytes 20_000
   @message_preview_bytes 80
   @max_message_chars 1_200
@@ -20,21 +19,16 @@ defmodule CommaWeb.RecommendationSourceCollector do
 
     now = Keyword.get(opts, :now, SystemsClock.utc_now())
 
-    settings =
-      if is_nil(opts[:member_user_id]) and Enum.any?(selected, &(&1["kind"] == "composio")),
-        do: settings_store().settings(workspace["salix_tenant_id"]),
-        else: {:ok, %{}}
-
-    with {:ok, collection} <- collect_selected(selected, workspace, settings, now, opts) do
+    with {:ok, collection} <- collect_selected(selected, workspace, now, opts) do
       {:ok,
        Map.put(collection, :duration_ms, SystemsClock.monotonic_time(:millisecond) - started)}
     end
   end
 
-  defp collect_selected([], _workspace, _settings, _now, _opts),
+  defp collect_selected([], _workspace, _now, _opts),
     do: {:ok, %{facts: [], failures: []}}
 
-  defp collect_selected(sources, workspace, settings, now, opts) do
+  defp collect_selected(sources, workspace, now, opts) do
     max_concurrency =
       opts
       |> Keyword.get(:max_concurrency, RecommendationBudgets.max_source_concurrency())
@@ -79,7 +73,6 @@ defmodule CommaWeb.RecommendationSourceCollector do
                      collect_selected_source(
                        source,
                        workspace,
-                       settings,
                        now,
                        opts[:member_user_id],
                        deadline
@@ -135,10 +128,10 @@ defmodule CommaWeb.RecommendationSourceCollector do
      }}
   end
 
-  defp collect_selected_source(source, workspace, settings, now, nil, _deadline),
-    do: collect_source(source, workspace, settings, now)
+  defp collect_selected_source(_source, _workspace, _now, nil, _deadline),
+    do: {:error, :member_identity_required}
 
-  defp collect_selected_source(source, workspace, _settings, now, user_id, deadline) do
+  defp collect_selected_source(source, workspace, now, user_id, deadline) do
     with {:ok, data, subject} <-
            read_member(workspace, user_id, source, now, deadline) do
       member_fact(source, data, subject, now)
@@ -186,221 +179,10 @@ defmodule CommaWeb.RecommendationSourceCollector do
   defp read_member(workspace, user_id, source, _now, deadline),
     do: CommaWeb.RecommendationOAuthSource.read_member(workspace, user_id, source, deadline)
 
-  defp collect_source(%{"kind" => "composio"} = source, workspace, {:ok, settings}, now) do
-    toolkit = clean(source["toolkit"] || source["appId"])
-
-    with {:ok, {tool_slug, arguments}} <- RecommendationSourceCatalog.recipe(toolkit, now),
-         {:ok, envelope} <-
-           composio_client().execute_tool(
-             settings,
-             tool_slug,
-             workspace["default_group_id"],
-             arguments,
-             connected_account_id: source["connectionId"],
-             error_mode: :structured
-           ),
-         {:ok, data} <- successful_data(envelope) do
-      {bounded, bound} = data |> linked_data(toolkit) |> bound_data_with_counts()
-
-      {:ok,
-       %{
-         "appId" => source["appId"],
-         "appName" => source["appName"],
-         "bound" => bound,
-         "collectedAt" => DateTime.to_unix(now, :millisecond),
-         "data" => bounded,
-         "sourceId" => source["connectionId"],
-         "toolkit" => toolkit,
-         "toolSlug" => tool_slug
-       }}
-    end
-  end
-
-  defp collect_source(%{"kind" => "composio"}, _workspace, {:error, reason}, _now),
-    do: {:error, reason}
-
-  defp collect_source(%{"kind" => "managed_oauth"} = source, workspace, _settings, now) do
-    with {:ok, data} <- CommaWeb.RecommendationOAuthSource.read(workspace, source) do
-      {bounded, bound} = data |> linked_data(source["appId"]) |> bound_data_with_counts()
-
-      {:ok,
-       %{
-         "appId" => source["appId"],
-         "appName" => source["appName"],
-         "bound" => bound,
-         "collectedAt" => DateTime.to_unix(now, :millisecond),
-         "data" => bounded,
-         "sourceId" => source["connectionId"],
-         "toolkit" => source["appId"],
-         "toolSlug" => "oauth." <> source["appId"]
-       }}
-    end
-  end
-
-  defp collect_source(source, _workspace, _settings, _now),
-    do: {:error, {:unsupported_source_kind, source["kind"]}}
-
-  # Publication evidence only admits URLs that literally appear inside the
-  # fact data. Gmail and Notion reads return no self-referencing URL, and
-  # GitHub notifications only carry api.github.com subject URLs, so those
-  # records could never be cited as inline-links. Derive each record's stable
-  # web link here to make it citable — and slim the platforms whose records
-  # arrive with unbounded payloads so every record's link survives the fact
-  # byte budget.
-  defp linked_data(%{"messages" => messages} = data, "gmail") when is_list(messages),
-    do: Map.put(data, "messages", Enum.map(messages, &gmail_message/1))
-
-  defp linked_data(%{"values" => pages} = data, "notion") when is_list(pages),
-    do: Map.put(data, "values", Enum.map(pages, &notion_page/1))
-
-  defp linked_data(%{"files" => files} = data, "googledrive") when is_list(files),
-    do: Map.put(data, "files", Enum.map(files, &drive_file/1))
-
-  defp linked_data(data, "github") do
-    Enum.reduce(["notifications", "details"], data, fn key, acc ->
-      case acc do
-        %{^key => notifications} when is_list(notifications) ->
-          Map.put(acc, key, Enum.map(notifications, &github_notification/1))
-
-        _ ->
-          acc
-      end
-    end)
-  end
-
-  # Slack search matches carry their own citable `permalink`, but each match
-  # also drags rich blocks, attachments, surrounding-context messages, and a
-  # dozen channel flags — routinely more than the whole fact budget. Keep only
-  # the fields the renderer contract names (channel, sender, timestamp, text,
-  # permalink) so every message stays citable.
-  defp linked_data(data, "slack") do
-    case data do
-      %{"messages" => %{"matches" => matches} = messages} when is_list(matches) ->
-        Map.put(
-          data,
-          "messages",
-          Map.put(messages, "matches", Enum.map(matches, &slack_match/1))
-        )
-
-      _ ->
-        data
-    end
-  end
-
-  # Calendar events carry their citable `htmlLink` themselves; bound their
-  # one unbounded prose field so a verbose agenda cannot starve later events
-  # out of the fact budget.
-  defp linked_data(%{"items" => events} = data, "googlecalendar") when is_list(events),
-    do: Map.put(data, "items", Enum.map(events, &excerpt_field(&1, "description")))
-
-  defp linked_data(data, _toolkit), do: data
-
-  # Full message bodies routinely blow the fact byte budget; a bounded excerpt
-  # keeps every record inside the bound with room for its link.
-  @body_excerpt_chars 300
-
-  defp gmail_message(%{} = message) do
-    id = message["messageId"] || message["id"] || message["threadId"]
-
-    message
-    |> put_web_url(id, "https://mail.google.com/mail/#all/")
-    |> Map.delete("payload")
-    |> excerpt_field("messageText")
-  end
-
-  defp gmail_message(message), do: message
-
-  @slack_match_keys ~w(iid team type user username ts text permalink)
-
-  defp slack_match(%{} = match) do
-    slimmed = Map.take(match, @slack_match_keys)
-
-    slimmed =
-      case match["channel"] do
-        %{} = channel -> Map.put(slimmed, "channel", Map.take(channel, ~w(id name)))
-        _ -> slimmed
-      end
-
-    excerpt_field(slimmed, "text")
-  end
-
-  defp slack_match(match), do: match
-
-  defp excerpt_field(message, key) do
-    case message do
-      %{^key => text} when is_binary(text) ->
-        if String.length(text) > @body_excerpt_chars do
-          Map.put(message, key, String.slice(text, 0, @body_excerpt_chars) <> "…")
-        else
-          message
-        end
-
-      _ ->
-        message
-    end
-  end
-
-  defp notion_page(%{"id" => id} = page) when is_binary(id) do
-    hex = id |> String.replace("-", "") |> String.downcase()
-
-    if hex =~ ~r/^[0-9a-f]{32}$/ do
-      Map.put_new(page, "webUrl", "https://www.notion.so/#{hex}")
-    else
-      page
-    end
-  end
-
-  defp notion_page(page), do: page
-
-  defp github_notification(%{"subject" => %{"url" => api_url}} = notification)
-       when is_binary(api_url) do
-    case Regex.run(
-           ~r{^https://api\.github\.com/repos/([\w.-]+)/([\w.-]+)/(pulls|issues)/(\d+)$},
-           api_url
-         ) do
-      [_, owner, repo, "pulls", number] ->
-        Map.put_new(notification, "webUrl", "https://github.com/#{owner}/#{repo}/pull/#{number}")
-
-      [_, owner, repo, "issues", number] ->
-        Map.put_new(
-          notification,
-          "webUrl",
-          "https://github.com/#{owner}/#{repo}/issues/#{number}"
-        )
-
-      nil ->
-        notification
-    end
-  end
-
-  defp github_notification(notification), do: notification
-
-  defp drive_file(%{"webViewLink" => link} = file) when is_binary(link), do: file
-
-  defp drive_file(%{"id" => id} = file) when is_binary(id),
-    do: put_web_url(file, id, "https://drive.google.com/open?id=")
-
-  defp drive_file(file), do: file
-
-  defp put_web_url(record, id, prefix) do
-    if is_binary(id) and id =~ ~r/^[A-Za-z0-9_-]+$/ do
-      Map.put_new(record, "webUrl", prefix <> id)
-    else
-      record
-    end
-  end
-
-  defp successful_data(%{"successful" => true, "data" => data}) when is_map(data), do: {:ok, data}
-
-  defp successful_data(%{"successful" => false} = envelope),
-    do: {:error, {:provider_failed, envelope["error"] || "provider returned unsuccessful"}}
-
-  defp successful_data(_envelope), do: {:error, :invalid_provider_response}
-
   # The byte bound keeps list order and cuts from the tail. The counts tell how
   # many provider records the model reads whole: a record cut down to its link
   # or to an empty object counts as dropped.
-  defp bound_data_with_counts(data, max_bytes \\ @max_data_bytes, opts \\ []) do
+  defp bound_data_with_counts(data, max_bytes, opts) do
     encoded = Jason.encode!(data)
     normalized = Jason.decode!(encoded)
     original_bytes = byte_size(encoded)
@@ -684,72 +466,15 @@ defmodule CommaWeb.RecommendationSourceCollector do
 
   defp restore_message_bodies(bounded, _bodies), do: bounded
 
-  # Slack's, then Feishu's and Lark's: the sign-in lacks a scope, the app
-  # lacks one, or the token is invalid or expired.
-  @reconnect_codes ~w(missing_scope invalid_auth not_authed token_revoked token_expired account_inactive
-                      99991679 99991672 99991663 99991668 99991677)
-  # `Salix.Bindings.MCPCredentials` reports an unusable grant as text.
-  @reconnect_credential_errors [
-    "requires reauthorization",
-    "is revoked",
-    "is missing required scopes"
-  ]
-
   defp failure(source, reason) do
     %{
       "appId" => source["appId"],
-      "class" => failure_class(reason),
+      "class" => CommaWeb.ProactiveSourceError.failure_class(reason),
       "message" => reason |> inspect() |> String.slice(0, 240),
       "sourceId" => source["connectionId"]
     }
   end
 
-  defp failure_class(reason)
-       when reason in [
-              :member_identity_unavailable,
-              :member_identity_or_source_unavailable,
-              :member_source_identity_mismatch,
-              :member_source_changed
-            ],
-       do: "identity"
-
-  # Only the member can fix these, by reconnecting the source in Plugins: the
-  # grant lacks a scope, or the provider rejects or revoked the token.
-  defp failure_class(:reauthorization_required), do: "reconnect"
-
-  defp failure_class({:member_provider_error, code}) when code in @reconnect_codes,
-    do: "reconnect"
-
-  defp failure_class({kind, 401}) when kind in [:member_provider_http, :oauth_provider_http],
-    do: "reconnect"
-
-  defp failure_class({:missing_oauth, reason}) when is_binary(reason),
-    do: failure_class(reason)
-
-  defp failure_class(reason) when is_binary(reason) do
-    if String.contains?(reason, @reconnect_credential_errors), do: "reconnect", else: "read"
-  end
-
-  defp failure_class(_), do: "read"
-
-  defp settings_store,
-    do:
-      SystemsRuntime.get_env(
-        :comma_web,
-        :recommendation_composio_settings_mod,
-        SalixAgent.ComposioStore
-      )
-
-  defp composio_client,
-    do:
-      SystemsRuntime.get_env(
-        :comma_web,
-        :recommendation_composio_client_mod,
-        SystemsRuntime.get_env(:salix_agent, :composio_client_mod, SalixStore.Composio)
-      )
-
-  defp clean(nil), do: ""
-  defp clean(value), do: value |> to_string() |> String.trim() |> String.downcase()
   defp positive_integer(value, _default) when is_integer(value) and value > 0, do: value
   defp positive_integer(_value, default), do: default
   defp ceil_div(value, divisor), do: div(value + divisor - 1, divisor)

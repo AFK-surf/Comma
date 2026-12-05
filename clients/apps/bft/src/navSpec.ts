@@ -58,6 +58,7 @@ export function orgHref(org: string, path = "") {
 export const settingsPaths: Record<SettingsPage, string> = {
   general: "/settings",
   billing: "/settings/billing",
+  "always-on": "/settings/always-on",
   models: "/settings/models",
   sso: "/settings/sso",
   integrations: "/settings/integrations",
@@ -187,6 +188,7 @@ export function buildOrgNav({
       page("settings", "settings", t.settings, "/settings", [
         setting("general", t.settingsGeneral),
         setting("billing", t.settingsBilling),
+        setting("always-on", messages.alwaysOn.title),
         setting("models", t.settingsModels),
         setting("sso", t.settingsSso),
         setting("integrations", t.settingsIntegrations),

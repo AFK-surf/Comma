@@ -1,6 +1,9 @@
-// Floating parts as a person meets them: menus and dropdowns open and close by pointer and keys, a dialog is modal and
-// leaves on Escape, a toast shows and goes, a tooltip shows on keyboard focus.
+// Floating parts as a person meets them: menus and dropdowns open and close by pointer and keys, disabled menu rows are
+// skipped, a popup and a modal dialog close on outside press or Escape, a toast shows/stacks/pauses/updates/goes, and a
+// tooltip opens on hover delay or keyboard focus and wraps long text at 320px.
 
+import "comma_icons"
+import "comma_tokens"
 import "signals"
 import "ui"
 import "view"
@@ -44,6 +47,62 @@ test "menu: opens, a row acts and closes it, Escape closes it" {
   t.dispose()
 }
 
+test "menu: keyboard arrows skip disabled items, Enter activates, checked & separator roles exposed" {
+  let open = signals::signal(false)
+  let picked = ui::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Actions" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() {
+      [
+        menu_item("First", fn() { picked.v = "First" }, icon=comma_icons::outlined_plus_large),
+        menu_item("Locked", fn() { picked.v = "Locked" }, disabled=true),
+        menu_item("Checked", fn() { picked.v = "Checked" }, checked=true, divided=true),
+        menu_item("Danger", fn() { picked.v = "Danger" }, danger=true),
+      ]
+    }, label="Row actions")
+  })
+  t.click(view::Role::Button, label="Actions")
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::MenuItem, label="Locked").disabled, "disabled menu item reports disabled=true")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="Checked") is Some(_), "checked item exposes MenuItemCheckbox")
+  debug_assert(t.query(view::Role::Separator) is Some(_), "divided item inserts Separator")
+  // Clicking the disabled item must not invoke its callback or close the menu
+  let (lx, ly, lw, lh) = rect_of(t, view::Role::MenuItem, "Locked")
+  t.tap(lx + lw / 2.0, ly + lh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(picked.v == "" && open.get(), "clicking disabled menu item does nothing")
+  // ArrowDown -> First, ArrowDown -> skips Locked and lands on Checked, Enter activates Checked
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(picked.v == "Checked" && !open.get(), "arrows skip disabled item and Enter activates Checked: \{picked.v}")
+  t.dispose()
+}
+
+test "menu: outside click closes it and danger item uses error text color" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "OpenMenu" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() { [menu_item("Remove", fn() { () }, danger=true)] })
+  })
+  t.click(view::Role::Button, label="OpenMenu")
+  t.run_shown(400.0)
+  let mut danger_ink = 0L
+  for d in t.drawn() {
+    if d.words == "Remove" {
+      danger_ink = d.ink
+    }
+  }
+  debug_assert(danger_ink == colors().text_error_primary, "danger menu item uses text_error_primary")
+  t.tap(850.0, 650.0)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && t.query(view::Role::Menu, label="Menu") is None, "clicking outside closes menu")
+  t.dispose()
+}
+
 test "dropdown: choosing an option sets it and closes the list" {
   let chosen = signals::signal(-1)
   let t = layered(fn(p : view::View, layer : Layer) {
@@ -55,6 +114,70 @@ test "dropdown: choosing an option sets it and closes the list" {
   t.run_shown(400.0)
   debug_assert(chosen.get() == 1, "English chosen")
   debug_assert(t.query(view::Role::MenuItemRadio, label="English") is None, "the list closed")
+  t.dispose()
+}
+
+test "dropdown: sm vs md heights, placeholder, keyboard selection, Escape cancel and disabled trigger" {
+  let chosen = signals::signal(-1)
+  let disabled_chosen = signals::signal(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = dropdown_node(p, layer, ["Light", "Dark", "System"], chosen, label="Theme", placeholder="Choose theme", width=200.0, size=ControlSize::ControlSm)
+    let _ = dropdown_node(p, layer, ["LockedOption"], disabled_chosen, label="LockedSelect", width=200.0, size=ControlSize::ControlMd, disabled=fn() { true })
+  })
+  let (_, _, _, h_sm) = rect_of(t, view::Role::Button, "Theme")
+  let (_, _, _, h_md) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
+  debug_assert(h_sm < h_md, "sm dropdown is shorter than md dropdown: \{h_sm} vs \{h_md}")
+  debug_assert(t.find("Choose theme") is Some(_), "placeholder shown when nothing chosen")
+  // Disabled dropdown cannot open
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
+  t.tap(dx + dw / 2.0, dy + dh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItemRadio, label="LockedOption") is None, "disabled dropdown never opens")
+  // Open, Escape closes without changing selection
+  t.click(view::Role::Button, label="Theme")
+  t.run_shown(400.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == -1, "Escape closes dropdown without changing selection")
+  // Open, ArrowDown -> Dark, Enter commits
+  t.click(view::Role::Button, label="Theme")
+  t.run_shown(400.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == 1, "keyboard selects Dark (index 1): \{chosen.get()}")
+  debug_assert(t.query(view::Role::Button, label="Theme: Dark") is Some(_), "trigger label reflects chosen option")
+  t.dispose()
+}
+
+test "popup: sizes, dialog role, inside interaction and Escape/outside dismissal" {
+  let open = signals::signal(false)
+  let inner_clicks = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "OpenPopup" }, fn() { open.set(true) })
+    popup_node(layer, a, open, fn(b : view::View) {
+      let _ = text_node(b, fn() { "Popover details" })
+      let _ = button_node(b, fn() { "InsideAction" }, fn() { inner_clicks.v = inner_clicks.v + 1 })
+    }, label="Info popover", width=PopupWidth::PopupSm)
+  })
+  t.click(view::Role::Button, label="OpenPopup")
+  t.run_shown(400.0)
+  let pop = t.get(view::Role::Dialog, label="Info popover")
+  debug_assert((pop.rect.2 - 280.0).abs() < 0.5, "PopupSm width is 280: \{pop.rect.2}")
+  t.click(view::Role::Button, label="InsideAction")
+  t.run_shown(200.0)
+  debug_assert(inner_clicks.v == 1 && open.get(), "inside click works and keeps popup open")
+  t.tap(850.0, 650.0)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "outside click dismisses popup")
+  open.set(true)
+  t.run_shown(400.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape dismisses popup")
   t.dispose()
 }
 
@@ -74,6 +197,39 @@ test "dialog: modal, read out by its title, Escape closes it" {
   t.dispose()
 }
 
+test "dialog: scrim click closes, modal blocks underlying button, shortcuts resolve per hierarchy" {
+  debug_assert(dialog_shortcut_of(Hierarchy::SecondaryGray) == Some(DialogShortcut::Esc), "secondary-gray -> Esc")
+  debug_assert(dialog_shortcut_of(Hierarchy::Primary) == Some(DialogShortcut::Enter), "primary -> Enter")
+  debug_assert(dialog_shortcut_of(Hierarchy::Destructive) == Some(DialogShortcut::Enter), "destructive -> Enter")
+  debug_assert(dialog_shortcut_of(Hierarchy::TertiaryGray) == None, "tertiary -> None")
+
+  let open = signals::signal(true)
+  let bg_hits = ui::ref_new(0)
+  let confirmed = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = button_node(p, fn() { "Behind" }, fn() { bg_hits.v = bg_hits.v + 1 })
+    dialog_node(layer, open, fn() { "Confirm deploy" }, description=fn() { "Ships to staging." }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = dialog_action_node(f, fn() { "Deploy" }, fn() { confirmed.v = confirmed.v + 1; open.set(false) }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.run_shown(600.0)
+  debug_assert(t.find("ESC") is Some(_), "SecondaryGray dialog action renders ESC shortcut keycap")
+  let (_, _, _, bh) = rect_of(t, view::Role::Button, "Deploy")
+  debug_assert((bh - 32.0).abs() < 0.01, "dialog_action_node height is 32 (h-8): \{bh}")
+  // Tapping outside the dialog panel hits the scrim and closes without clicking Behind
+  t.tap(10.0, 10.0)
+  t.run_shown(600.0)
+  debug_assert(!open.get() && bg_hits.v == 0, "scrim click closes modal dialog without hitting underlying button")
+  // Reopen and click primary action
+  open.set(true)
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Deploy")
+  t.run_shown(600.0)
+  debug_assert(confirmed.v == 1 && !open.get(), "dialog primary action fires and closes")
+  t.dispose()
+}
+
 test "toast shows its title and goes after its time" {
   let toaster = Toaster::new()
   let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
@@ -83,6 +239,48 @@ test "toast shows its title and goes after its time" {
   t.run_shown(5000.0)
   debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "and gone after its time")
   t.dispose()
+}
+
+test "toast: all 4 intents, stacking, close button, dismiss_all and reactive in-place update" {
+  debug_assert(intent_glyph(Intent::Info).svg.length() > 0, "info glyph")
+  debug_assert(intent_glyph(Intent::Success).svg.length() > 0, "success glyph")
+  debug_assert(intent_glyph(Intent::Warning).svg.length() > 0, "warning glyph")
+  debug_assert(intent_glyph(Intent::Error).svg.length() > 0, "error glyph")
+  set_dark(Some(false))
+  let c = colors()
+  debug_assert(intent_look(Intent::Info).1 == c.toast_icon_primary, "info color")
+  debug_assert(intent_look(Intent::Success).1 == c.fg_success_primary, "success color")
+  debug_assert(intent_look(Intent::Warning).1 == c.fg_warning_primary, "warning color")
+  debug_assert(intent_look(Intent::Error).1 == c.fg_error_primary, "error color")
+
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  toaster.show("First toast", description="Details one", intent=Intent::Success, stays=10000.0)
+  toaster.show("Second toast", intent=Intent::Error, stays=10000.0)
+  t.run_shown(400.0)
+  debug_assert(t.find("First toast") is Some(_) && t.find("Details one") is Some(_), "first toast + description visible")
+  debug_assert(t.find("Second toast") is Some(_), "second stacked toast visible")
+  toaster.dismiss_all()
+  t.run_shown(600.0)
+  debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "dismiss_all clears all toasts")
+  // Close button dismisses a single toast immediately
+  toaster.show("Closable", stays=10000.0)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Close")
+  t.run_shown(500.0)
+  debug_assert(signals::untracked(fn() { toaster.shown.get() }).length() == 0, "Close button dismisses toast")
+  t.dispose()
+
+  // Reactive in-place toast_look update (description appears and intent updates dynamically)
+  let said = signals::signal(ToastSaid::{ id: 1, title: "Syncing", description: "", intent: Intent::Info })
+  let t2 = case(fn(p : view::View) {
+    toast_look(p, fn() { said.get() }, fn() { () }, fn(_v : view::View) { () })
+  })
+  debug_assert(t2.find("Syncing") is Some(_) && t2.find("Complete") is None, "initial toast without description")
+  said.set(ToastSaid::{ id: 1, title: "Synced", description: "Complete", intent: Intent::Success })
+  t2.run_shown(200.0)
+  debug_assert(t2.find("Synced") is Some(_) && t2.find("Complete") is Some(_), "reactive toast_look renders newly added description")
+  t2.dispose()
 }
 
 test "tooltip shows while the keyboard's focus is on its anchor" {
@@ -96,12 +294,55 @@ test "tooltip shows while the keyboard's focus is on its anchor" {
   t.dispose()
 }
 
+test "tooltip: hover delay opens after delay, pointer leave cancels before delay, controlled shown works" {
+  let force = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "HoverMe" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    tooltip_node(layer, a, fn() { "Delayed tip" }, delay=300.0, shown=fn() { force.get() })
+  })
+  let (x, y, w, h) = rect_of(t, view::Role::Button, "HoverMe")
+  // Hover briefly (< 300ms) and leave: pending timer must be cancelled
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Delayed tip") is None, "not shown before delay")
+  t.move_to(800.0, 600.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Delayed tip") is None, "leaving before delay cancels tooltip")
+  // Hover past delay: tooltip appears
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Delayed tip") is Some(_), "shown after hover delay")
+  // Leave: tooltip hides
+  t.move_to(800.0, 600.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Delayed tip") is None, "hides when pointer leaves")
+  // Controlled shown=true shows immediately
+  force.set(true)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Delayed tip") is Some(_), "controlled shown displays tooltip")
+  t.dispose()
+}
+
+test "tooltip: long label wraps within 320px max-width instead of overflowing one line" {
+  let long_tip = "This is a deliberately long tooltip description that must wrap cleanly across multiple lines inside the 320px maximum width cap."
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Info" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    tooltip_node(layer, a, fn() { long_tip }, side=view::Side::Bottom, shown=fn() { true })
+  })
+  t.run_shown(400.0)
+  let tip = t.get(view::Role::Tooltip, label=long_tip)
+  let single_line_h = comma_tokens::type_mini.line + 2.0 * comma_tokens::space_xs
+  debug_assert(tip.rect.2 <= 320.5, "tooltip width capped at 320px: \{tip.rect.2}")
+  debug_assert(tip.rect.3 > single_line_h + 6.0, "long tooltip wraps onto multiple lines: \{tip.rect.3} vs single \{single_line_h}")
+  t.dispose()
+}
+
 test "the gallery's toast shot shows its toasts at the window's bottom-right" {
   set_dark(Some(false))
   let t = ui::Tester::tree(fn(root : view::View) { gallery_page(root, open=GalleryOpen::Toast) }, w=1440.0, h=900.0, theme=ui_theme, platform=0)
   t.tap_text("Show toast")
   t.run_shown(1500.0)
-  let at = t.find("Saved")
+  let at = t.find("Title copied to clipboard")
   debug_assert(at is Some(_), "the toast is drawn")
   match at {
     Some((x, y)) => debug_assert(x > 900.0 && y > 600.0 && x < 1440.0 && y < 900.0, "at the bottom-right: \{x}, \{y}")
@@ -117,7 +358,7 @@ test "the gallery's toast is opaque once settled" {
   t.run_shown(1500.0)
   let mut seen = false
   for d in t.drawn() {
-    if d.words == "Saved" && d.alpha >= 0.999 {
+    if d.words == "Title copied to clipboard" && d.alpha >= 0.999 {
       seen = true
     }
   }

@@ -115,7 +115,7 @@ defmodule CommaWeb.OpenThreads do
     case refresh(workspace, profile) do
       {:ok, counts} ->
         Logger.info("open_threads refreshed open=#{counts.open}")
-        CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], profile.user_id)
+        :ok
 
       {:error, reason} ->
         Logger.warning("open_threads failed reason=#{inspect(reason, limit: 3)}")

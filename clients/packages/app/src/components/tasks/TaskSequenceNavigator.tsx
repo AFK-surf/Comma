@@ -4,9 +4,9 @@ import { ArrowDownIcon, ArrowUpIcon } from "@comma/ui/components/icons";
 import { isEditableTarget } from "@comma/ui/components/settings-shortcut";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { cx } from "@comma/ui/components/utils";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button as AriaButton } from "react-aria-components";
-import { useOptionalChatRegistry } from "../chat/ChatProvider";
+import { useOptionalChatRegistry, type ChatContextValue } from "../chat/ChatProvider";
 import { ConversationPreparation } from "../chat/prepareConversations";
 import { isOnboardingOpen } from "../onboarding/onboardingPresence";
 import { typeSelectPopoverSelector } from "../shortcuts/typeSelectPopover";
@@ -59,6 +59,9 @@ export function TaskSequenceNavigator({ conversationId }: { conversationId: stri
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [index, open, shown, total]);
 
+  const nearbyKeptTargets =
+    shown && sequence ? collectNearbyTargets(sequence.entries, index) : [];
+  usePeekKeptNeighbours(nearbyKeptTargets);
   usePrepareNeighbours(
     shown ? sequence.entries[index + 1] : undefined,
     shown ? sequence.entries[index - 1] : undefined
@@ -107,6 +110,140 @@ export function TaskSequenceNavigator({ conversationId }: { conversationId: stri
   );
 }
 
+const MAX_LOCAL_PEEK = 6;
+const MAX_PEEKED_MEMORY = 64;
+
+function collectNearbyTargets(
+  entries: readonly TaskSequenceEntry[],
+  index: number
+): TaskSequenceEntry[] {
+  const nearby: TaskSequenceEntry[] = [];
+  for (
+    let offset = 1;
+    offset < entries.length && nearby.length < MAX_LOCAL_PEEK;
+    offset += 1
+  ) {
+    for (const candidate of [entries[index + offset], entries[index - offset]]) {
+      if (
+        candidate &&
+        !candidate.conversationId.startsWith("station:") &&
+        nearby.length < MAX_LOCAL_PEEK
+      ) {
+        nearby.push(candidate);
+      }
+    }
+  }
+  return nearby;
+}
+
+/**
+ * Seeds the window with already-persisted local snapshots for nearby Tasks
+ * (`chat.peekKept`, zero network calls) so rapid M/K stepping paints cached
+ * Tasks on frame 0 without waiting for network `chat.prepare`.
+ */
+function usePeekKeptNeighbours(targets: readonly TaskSequenceEntry[]) {
+  const registry = useOptionalChatRegistry();
+  const call = useCall();
+  const stateRef = useRef<{
+    controller: AbortController;
+    disposed: boolean;
+    inFlight: Set<string>;
+    peeked: Set<string>;
+    registry: ChatContextValue | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const state = {
+      controller,
+      disposed: false,
+      inFlight: new Set<string>(),
+      peeked: new Set<string>(),
+      registry,
+    };
+    stateRef.current = state;
+    return () => {
+      state.disposed = true;
+      controller.abort();
+      if (stateRef.current === state) stateRef.current = null;
+    };
+  }, [call, registry]);
+
+  const targetsKey = targets
+    .map((entry) => `${entry.groupId}/${entry.conversationId}`)
+    .join(",");
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!registry || !state || state.registry !== registry || targets.length === 0) {
+      return;
+    }
+    const missing = targets.filter((entry) => {
+      const key = `${entry.groupId}/${entry.conversationId}`;
+      if (state.peeked.has(key) || state.inFlight.has(key)) return false;
+      if (registry.getRetainedSnapshot(entry.groupId, entry.conversationId)) {
+        return false;
+      }
+      return true;
+    });
+    if (missing.length === 0) return;
+
+    const askedKeys = missing.map(
+      (entry) => `${entry.groupId}/${entry.conversationId}`
+    );
+    for (const key of askedKeys) state.inFlight.add(key);
+
+    let attempt;
+    try {
+      attempt = registry.beginAttempt();
+    } catch {
+      for (const key of askedKeys) state.inFlight.delete(key);
+      return;
+    }
+    void attempt
+      .run((signal) =>
+        call(
+          "chat.peekKept",
+          {
+            session: registry.productLease,
+            targets: missing.map((entry) => ({
+              groupId: entry.groupId,
+              conversationId: entry.conversationId,
+            })),
+          },
+          AbortSignal.any([signal, state.controller.signal])
+        )
+      )
+      .then((kept) => {
+        if (
+          state.disposed ||
+          state.controller.signal.aborted ||
+          !attempt.isCurrent() ||
+          !Array.isArray(kept)
+        ) {
+          return;
+        }
+        for (const key of askedKeys) {
+          state.peeked.delete(key);
+          state.peeked.add(key);
+        }
+        while (state.peeked.size > MAX_PEEKED_MEMORY) {
+          state.peeked.delete(state.peeked.keys().next().value!);
+        }
+        for (const prepared of kept) {
+          registry.rememberConversationSnapshot(prepared);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        for (const key of askedKeys) state.inFlight.delete(key);
+        attempt.release();
+      });
+    // `targetsKey` uniquely identifies the nearby sequence entries.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [call, registry, targetsKey]);
+}
+
 /**
  * Reads the Tasks a step would open, so the next page paints from a snapshot
  * instead of waiting a round trip. One preparation per page, retargeted on
@@ -125,14 +262,25 @@ function usePrepareNeighbours(
     setPreparation(owner);
     return () => owner.dispose();
   }, [call, registry]);
-  const nextKey = next && `${next.groupId}/${next.conversationId}`;
-  const previousKey = previous && `${previous.groupId}/${previous.conversationId}`;
+  const nextKey =
+    next && `${next.groupId}/${next.conversationId}/${next.archiveVersion ?? ""}`;
+  const previousKey =
+    previous &&
+    `${previous.groupId}/${previous.conversationId}/${previous.archiveVersion ?? ""}`;
   useEffect(() => {
     // A Task a station hosts has no Salix conversation to prepare.
     preparation?.update(
       [next, previous].flatMap((entry) =>
         entry && !entry.conversationId.startsWith("station:")
-          ? [{ conversationId: entry.conversationId, groupId: entry.groupId }]
+          ? [
+              {
+                conversationId: entry.conversationId,
+                groupId: entry.groupId,
+                ...(entry.archiveVersion !== undefined
+                  ? { updatedAt: entry.archiveVersion }
+                  : {}),
+              },
+            ]
           : []
       )
     );

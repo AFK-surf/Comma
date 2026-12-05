@@ -5,8 +5,17 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
+import "comma_ui"
+import "lg"
 import "signals"
 import "view"
+
+///|
+/// Sets both Comma's UI theme and Invar's Liquid Glass theme together (None follows the system's appearance).
+pub fn set_dark(dark : Option[Bool]) -> Unit {
+  comma_ui::set_dark(dark)
+  lg::set_dark(dark)
+}
 
 ///|
 /// A model of the phone app on the made-up data (Lin in Smoke Workspace): the phone's Tasks, Home's chat with Comma,
@@ -21,17 +30,32 @@ pub fn mobile_model(route~ : comma_app_state::Route = comma_app_state::Route::Ho
 pub fn mobile_root(root : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms~ : Array[Platform] = fixture_platforms()) -> Unit {
   let _ = root.fill().ground(view::Live::By(page))
   comma_app::follow_device_prefs(root, m)
+  root.reacts(at_start=true, comma_ui::dark_override, fn(d : Option[Bool]) {
+    lg::set_dark(d)
+  })
   // (where the phone is becomes the model's route; signed out, the phone goes back to how it opens; signed in, while
   // the model still lands (this device's default Home view, `AppModel::landing`), the phone goes where it landed)
   let mut was_login = true
   let mut last_want : Option[comma_app_state::Route] = None
   root.reacts(fn() { (nav.route_wanted(), m.route.get()) }, fn(t : (Option[comma_app_state::Route], comma_app_state::Route)) {
     let (want, now) = t
+    // A successful create clears the draft before changing the route. Observe the route to handle the result together.
+    let created = signals::untracked(fn() { nav.new_task_requested.get() && m.new_task.get() == None })
     if now == comma_app_state::Route::Login {
       nav.reset()
       was_login = true
       last_want = None
       return
+    }
+    if created {
+      nav.new_task_requested.set(false)
+      match now {
+        comma_app_state::Route::Tasks(_, _, Some(id)) => {
+          nav.open_task(id)
+          return
+        }
+        _ => ()
+      }
     }
     let adopt = m.landing && (was_login || want == last_want)
     was_login = false
@@ -84,8 +108,10 @@ pub fn tab_for_route(r : comma_app_state::Route) -> Option[Tab] {
 
 fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[Platform]) -> Unit {
   let name = fn() { m.account.get().name }
-  // (covered by the router chat or a Task's sheet, the tabs and their bar are not drawn)
-  let covered = fn() { nav.router_open.get() || (match nav.task.get() { Some(_) => true; None => false }) || app_sheet_open(m) }
+  // (only full-screen covers — the router chat and a settled Mini App cover — hide the tabs underneath; a Task sheet
+  // leaves the dimmed page peeking above its 38pt top corners, so `tabs` stays visible while non-interactive)
+  let app_up = signals::signal(false)
+  let covered = fn() { nav.router_open.get() || (app_up.get() && app_sheet_open(m)) }
   // (an archive the server refused: said, as the row comes back)
   v.reacts(fn() { match m.settings_feed.get().failed { Some((k, _)) => if k.starts_with("archive:") { k } else { "" }; None => "" } }, fn(k : String) {
     if k != "" {
@@ -93,7 +119,10 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
     }
   }, at_start=false)
   let _ = v.box(fn(tabs : view::View) -> Unit {
-    let _ = tabs.fill().alpha(view::Live::By(fn() { if covered() { 0.0 } else { 1.0 } }))
+    let _ = tabs
+    .fill()
+    .alpha(view::Live::By(fn() { if covered() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !covered() && !nav.task_shown.get() && !nav.app_shown.get() }))
     tabs.switch_by(fn() { nav.tab.get() }, fn(pg : view::View, t : Tab) -> Unit {
       let _ = pg.fill()
       match t {
@@ -143,14 +172,19 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
     let _ = r.over(view::Live::Is(true))
     router_chat(r, m, nav)
   })
-  new_task_sheet(v, m, nav)
-  v.show(fn() { match nav.task.get() { Some(_) => true; None => false } }, fn(s : view::View) -> Unit {
-    let _ = s.over(view::Live::Is(true))
-    s.switch_by(fn() { nav.task.get().unwrap_or("") }, fn(sh : view::View, id : String) -> Unit {
+  new_task_sheet(v, m, nav, shown=Some(nav.new_shown))
+  inbox_filter_sheet(v, m, nav.filters)
+  archive_sheet(v, m, nav)
+  // (a Task's sheet rises on the Shell card's spring over the page dimmed round it (AppCardHost.swift), and goes down
+  // the same way, the Task it shows kept as it goes)
+  let task_kept : signals::Signal[String] = signals::signal("")
+  v.reacts(fn() { nav.task.get() }, fn(t : Option[String]) { match t { Some(id) => task_kept.set(id); None => () } })
+  sheet_node(v, fn() { nav.task.get() != None }, nav.task_up, fn() { m.window.get().1 }, fn(s : view::View) {
+    s.switch_by(fn() { task_kept.get() }, fn(sh : view::View, id : String) -> Unit {
       let _ = sh.fill()
       task_sheet(sh, m, nav, id)
     })
-  })
+  }, card=true, dim=task_gap, shown=Some(nav.task_shown))
   // (a Mini App run over everything, MiniAppRunView's full-screen cover)
-  app_sheet(v, m)
+  app_sheet(v, m, up=app_up, shown=Some(nav.app_shown))
 }

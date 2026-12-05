@@ -1,0 +1,73 @@
+// The workspace worked in lost, end to end through `FakeHost` (ported from clients/packages/core/test/
+// team-workspaces.test.ts "never falls back to personal bootstrap when an explicit or selected team workspace is
+// revoked" and workspaces.ts `#noteLost`; app/src/test/LostWorkspaceDialog.test.tsx): a Team Workspace gone from the
+// list leaves the core in no workspace until the person chooses one; a person's own gone is replaced at once; a
+// workspace made is worked in with its Tasks read at once.
+
+fn lost_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces", 200, LOST_BOTH), "workspaces")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+let LOST_BOTH : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Acme team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}"
+let LOST_MINE : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+
+// The account's list read again (after a change that reads it: an invitation answered).
+fn reread(h : FakeHost, list : String) -> Unit {
+  h.cmd(CoreCmd::Team(TeamCmd::AcceptInvitation("b" + h.sent.length().to_string())))
+  let _ = h.respond("POST", "/v1/comma/me/team-workspace-invitations/", 200, "{\"workspace\":{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"X\"}}")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces", 200, list), "the list read again")
+}
+
+test "lost: a Team Workspace gone keeps the core in no workspace, names it with its organization, until the person chooses" {
+  let h = lost_host()
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  debug_assert(h.core.current_workspace() == Some("ws_t"), "working in the team")
+  reread(h, LOST_MINE)
+  debug_assert(h.core.current_workspace().is_none(), "no workspace: nothing meant for the organization goes elsewhere")
+  debug_assert(h.core.lost_workspace() == Some(LostWorkspaceInfo::{ id: "ws_t", name: "Acme team", org_name: "Acme" }), "lost, with its organization")
+  // (another read leaves it lost: no workspace is picked for the person)
+  reread(h, LOST_MINE)
+  debug_assert(h.core.current_workspace().is_none() && h.core.lost_workspace().is_some(), "still lost")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.core.current_workspace() == Some("ws_1") && h.core.lost_workspace().is_none(), "the person chose: no longer lost")
+}
+
+test "lost: the only workspace gone is lost too; listed again, it is worked in again" {
+  let h = lost_host()
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  reread(h, "{\"data\":[]}")
+  debug_assert(lost_id(h.core.lost_workspace()) == "ws_t" && h.core.current_workspace().is_none(), "lost with nothing left")
+  reread(h, LOST_BOTH)
+  debug_assert(h.core.current_workspace() == Some("ws_t") && h.core.lost_workspace().is_none(), "back in it")
+}
+
+test "lost: a person's own workspace gone is replaced at once, with no notice" {
+  let h = lost_host()
+  reread(h, "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Acme team\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  debug_assert(h.core.lost_workspace().is_none() && h.core.current_workspace() == Some("ws_t"), "recovers by itself")
+}
+
+test "create: the new Team Workspace is worked in at once, its Tasks read and its kind known before the list comes" {
+  let h = lost_host()
+  h.cmd(CoreCmd::Team(TeamCmd::CreateTeam("New team", "")))
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspaces", 201, "{\"workspace\":{\"group_id\":\"g_new\",\"id\":\"ws_new\",\"name\":\"New team\"},\"organization\":{\"id\":\"o9\",\"name\":\"New team\",\"slug\":\"new-team\"}}"), "made")
+  debug_assert(h.core.current_workspace() == Some("ws_new") && h.core.workspace_kind("ws_new") == "team", "worked in, a team")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_new/conversations?archive=include"), "its Tasks read at once")
+}
+
+fn lost_id(o : Option[LostWorkspaceInfo]) -> String {
+  match o {
+    Some(l) => l.id
+    None => ""
+  }
+}

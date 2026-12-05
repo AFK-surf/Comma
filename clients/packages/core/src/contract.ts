@@ -783,6 +783,8 @@ export interface PluginStation {
   station: string | null;
   /** How many stations the workspace has; null where the station does not say. */
   stationCount: number | null;
+  /** Each station of the workspace (a Task can be sent to one); undefined where the station does not say. */
+  stations?: readonly { id: string; name: string }[];
   /** Runtimes and model ids the station accepts for new Tasks, when reported. */
   taskModels?: Record<string, string[]>;
 }
@@ -1005,6 +1007,8 @@ export interface ProductInboxItem extends TaskRef {
   scheduled?: boolean | undefined;
   /** For a Loop Task (one a Loop runs or ran) only. */
   loop?: TaskLoop | undefined;
+  /** The model the Task runs on, when known. */
+  model?: TaskModelSummary | undefined;
   /** When the Task's latest run started (Unix milliseconds); absent for a Task from before it was kept. */
   runStartedAt?: number | undefined;
   /** When the Task was created (Unix milliseconds); absent where its server did not say. */
@@ -1827,6 +1831,11 @@ export interface CollaborationForwardTarget {
   title: string;
   /** Its people, its host included. */
   memberCount: number;
+  /**
+   * Its first people, its host first (at most 8; `memberCount` says how many there are): their User id, and the name
+   * and avatar the Task gives them where it does (a Task the account joined; one it hosts names only the ids).
+   */
+  people: CollaborationForwardPerson[];
   /** The account hosts it. */
   hosted: boolean;
   /**
@@ -1834,6 +1843,13 @@ export interface CollaborationForwardTarget {
    * when the account was invited for one it joined (the memberships list says no more).
    */
   activeAt: number;
+}
+
+/** One of a `CollaborationForwardTarget`'s people. */
+export interface CollaborationForwardPerson {
+  id: string;
+  name: string | null;
+  avatar: FileSource | null;
 }
 
 /** `items` is null until the first read; `error`: the last read failed (`collaborations.refresh`). */
@@ -3081,7 +3097,7 @@ export type FileSource =
       user: string;
       revision: string;
     }
-  /** The avatar of a person on a link preview, by the reference the preview carries (`avatarRef`). */
+  /** The avatar of a person on a link preview or of a GitHub repository owner, by the reference the server signed (`avatarRef`). */
   | { source: "link-preview-avatar"; ref: string }
   /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
   | { source: "team-icon"; workspace: string; revision: string }
@@ -3415,6 +3431,8 @@ export interface WorkspaceSummary {
   /** For showing or hiding admin UI only: the server authorizes every org change itself. */
   orgRole?: "owner" | "admin" | "member" | undefined;
   orgStatus?: string | undefined;
+  /** Present only when the workspace is not yet ready (e.g. "provisioning" or "suspended"). */
+  status?: "provisioning" | "failed" | "suspended" | undefined;
   cftConnected?: boolean | undefined;
 }
 
@@ -4107,16 +4125,41 @@ export interface CodingSession {
   reason: string | null;
 }
 
+export interface CodingKeepaliveQuota {
+  limit: number;
+  occupied: number;
+}
+
 /**
  * The person's member sandbox keepalive in a workspace (`coding.keepalive`): `active` while the sandbox runs and one of
  * their active Tasks holds an unexpired keepalive lease, `until` (ISO 8601) the latest expiry, `taskCount` how many
- * Tasks hold one and `taskIds` the first 200 of them.
+ * Tasks hold one and `taskIds` the first 200 of them. For active Team Workspace managers, `eligible` is true and
+ * `quota` / member cap reference are included.
  */
 export interface CodingKeepalive {
   active: boolean;
   until: string | null;
   taskCount: number;
   taskIds: string[];
+  eligible?: boolean | undefined;
+  quota?: CodingKeepaliveQuota | null | undefined;
+  memberCapCredits?: number | null | undefined;
+  memberRemainingCredits?: number | null | undefined;
+}
+
+export interface CodingTaskKeepaliveResult {
+  keepaliveUntil: string | null;
+  quota?: CodingKeepaliveQuota | null | undefined;
+}
+
+export interface CodingTaskKeepalive {
+  active: boolean;
+  keepaliveUntil: string | null;
+  sandboxKind: "member_coding_sandbox" | "coding_sandbox" | null;
+  eligible: boolean;
+  quota?: CodingKeepaliveQuota | null | undefined;
+  memberCapCredits?: number | null | undefined;
+  memberRemainingCredits?: number | null | undefined;
 }
 
 /** How the Router writes to people: as it always has, or in a few short sentences. */
@@ -4405,6 +4448,14 @@ export interface QuotaReset {
 }
 
 /** A Task's facts as a reference to it shows them. */
+/** The model a Task runs on, as its summary and list carry it. */
+export interface TaskModelSummary {
+  kind: "platform" | "catalog" | "runtime";
+  name?: string | undefined;
+  provider?: string | undefined;
+  vendor?: string | undefined;
+}
+
 export interface TaskSummary {
   id: string;
   group_id: string;
@@ -4446,6 +4497,8 @@ export interface TaskSummary {
     | undefined;
   /** For a Loop Task only: the same value as a list item's `loop` (so camelCase inside). */
   loop?: TaskLoop | undefined;
+  /** The model the Task runs on, when known. */
+  model?: TaskModelSummary | undefined;
   /** When the Task's latest run started (Unix milliseconds); absent for a Task from before it was kept. */
   run_started_at?: number | undefined;
 }
@@ -6299,9 +6352,14 @@ export interface Calls {
     params: { workspace: string; patch: unknown };
     result: null;
   };
-  /** The member does not want to hear about one source item (a row's `sourceId` and URL) again. */
+  /** The member no longer needs to see one source item (dismissed or handled from Home). */
   "recommendations.dismiss": {
-    params: { workspace: string; sourceId: string; sourceUrl: string };
+    params: {
+      workspace: string;
+      sourceId: string;
+      sourceUrl: string;
+      reason?: "dismissed" | "handled" | undefined;
+    };
     result: null;
   };
   "proactive.set": { params: { prefer?: string; enabled: boolean }; result: null };
@@ -7228,6 +7286,8 @@ export interface Calls {
       /** People not yet on Comma, by the address they will sign in with. */
       emails?: string[] | undefined;
       content: string;
+      /** Its title; by default the server takes the first line of `content`. */
+      title?: string | undefined;
       key: string;
     };
     result: { task: { id: string; group_id: string } };
@@ -7686,6 +7746,18 @@ export interface Calls {
     result: { conversation: CommaConversation; messages: ChatMessage[] } | null;
   };
   /**
+   * Local-only snapshots for up to 6 conversations already kept on this device: no network request, returns only
+   * canonical kept entries with visible transcript messages. `chat.prepare` and live channels still reconcile with
+   * the server.
+   */
+  "chat.peekKept": {
+    params: {
+      session?: { sessionId: string; audience: string };
+      targets: { groupId: string; conversationId: string }[];
+    };
+    result: { conversation: CommaConversation; messages: ChatMessage[] }[];
+  };
+  /**
    * The messages around `messageId` (it among them), as a window shows them; read once for each call. A reply that
    * quotes a message the transcript has not loaded reads them.
    */
@@ -7766,7 +7838,13 @@ export interface Calls {
       key: string;
       /** Null chooses the built-in model explicitly in a Team Workspace. */
       model?: { id: string; name: string } | null;
-      stillfail?: { deviceId: string; provider?: string; model?: string };
+      /** `station`: the id of one of the workspace's stations to run it on; without it, the workspace's own. */
+      stillfail?: {
+        deviceId: string;
+        station?: string;
+        provider?: string;
+        model?: string;
+      };
       text: string;
       uploads?: { name: string; path: string }[];
     };
@@ -7785,6 +7863,8 @@ export interface Calls {
         login: string;
         kind: "user" | "organization";
         avatarUrl: string | null;
+        /** Their avatar, read as a `link-preview-avatar` file; none from an older server, or for a host Comma does not read. */
+        avatarRef?: string | null;
       }[];
       hasMore: boolean;
     };
@@ -7897,6 +7977,21 @@ export interface Calls {
   "coding.releaseKeepalive": {
     params: { workspaceId: string };
     result: CodingKeepalive & { released: number };
+  };
+  /** Reads a single Task's always-on keepalive status and Team Workspace quota/cap context. */
+  "coding.taskKeepalive": {
+    params: { workspaceId: string; taskId: string };
+    result: CodingTaskKeepalive;
+  };
+  /** Grants or renews a Task-level always-on keepalive lease (`days` 1..30, default 7) in a Team Workspace. */
+  "coding.setTaskKeepalive": {
+    params: { workspaceId: string; taskId: string; days?: number | undefined };
+    result: CodingTaskKeepaliveResult;
+  };
+  /** Releases a Task-level always-on keepalive lease in a Team Workspace. */
+  "coding.deleteTaskKeepalive": {
+    params: { workspaceId: string; taskId: string };
+    result: CodingTaskKeepaliveResult;
   };
   /** A single-use link (a minute) to the sandbox's web terminal; fails `sandbox_not_running` when it has none. */
   "coding.terminal": {
@@ -8085,6 +8180,9 @@ const MESSAGE: KeyedSpec = {
 /** A conversation's state, as `chat` and `chatView` give it. */
 const CHAT_STATE: KeyedSpec = {
   fields: {
+    assistantDraft: {
+      fields: { markdown: byIndex, sourceMessageIds: byIndex },
+    },
     messages: { key: ["messageId"], item: MESSAGE },
     serverMessages: { key: ["messageId"], item: MESSAGE },
     originMessages: { key: ["messageId"], item: MESSAGE },
@@ -8228,7 +8326,9 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
     },
   },
   pluginToolGroups: { fields: { groups: byId } },
-  pluginStations: { fields: { stations: byId } },
+  pluginStations: {
+    fields: { stations: { key: ["id"], item: { fields: { stations: byId } } } },
+  },
   mcpServers: { fields: { servers: byId, organizationServers: byId } },
   taskSummaries: { fields: { summaries: byId } },
   stationTasks: { fields: { tasks: byId } },

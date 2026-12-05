@@ -5062,3 +5062,66 @@ p.bft-health-reasons {
 .bft-governance-effects li + li {
   margin-top: 2px;
 }
+
+.bft-always-on h2 {
+  margin: 0 0 var(--spacing-lg);
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-always-on-list {
+  container-type: inline-size;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.bft-always-on-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--spacing-xl);
+  padding-block: var(--spacing-xl);
+}
+
+@container (min-width: 44rem) {
+  .bft-always-on-row {
+    display: grid;
+    grid-template-columns: minmax(12rem, 1fr) minmax(24rem, 2fr) 5rem;
+  }
+
+  .bft-always-on-row > button {
+    justify-self: end;
+  }
+}
+
+.bft-always-on-row + .bft-always-on-row {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-always-on-name {
+  display: grid;
+  flex: 1 1 12rem;
+  align-content: start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bft-always-on-name span,
+.bft-always-on-name code,
+.bft-always-on-facts dt {
+  color: var(--bft-text-3);
+}
+
+.bft-always-on-facts {
+  display: grid;
+  flex: 2 1 24rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+  gap: var(--spacing-lg);
+  min-width: 0;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-always-on-facts dd {
+  margin: 0;
+}

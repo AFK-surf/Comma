@@ -1,21 +1,11 @@
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, renderHook } from "@comma/test-utils/render";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HostMaintenanceState } from "@comma/native-bridge";
 
-const mock = vi.hoisted(() => ({ read: vi.fn(), maintain: vi.fn(), resume: vi.fn() }));
-vi.mock("@comma/native-bridge", async (original) => ({
-  ...(await original<object>()),
-  getNativeBridge: () => bridge,
-}));
-const bridge = {
-  platform: "electron",
-  computeNode: {
-    hostMaintenanceState: mock.read,
-    maintainHost: mock.maintain,
-    resumeHostMaintenance: mock.resume,
-  },
-};
 import { useHostMaintenanceCategory } from "../useHostMaintenanceCategory";
+
+const mock = { read: vi.fn(), maintain: vi.fn(), resume: vi.fn() };
 const installed: HostMaintenanceState = {
   installation: "installed",
   installedReleaseId: "old",
@@ -31,6 +21,14 @@ const operation: NonNullable<HostMaintenanceState["operation"]> = {
 };
 beforeEach(() => {
   mock.read.mockResolvedValue(installed);
+  installNativeBridgeMock({
+    platform: "electron",
+    computeNode: {
+      hostMaintenanceState: mock.read,
+      maintainHost: mock.maintain,
+      resumeHostMaintenance: mock.resume,
+    },
+  });
 });
 afterEach(() => {
   vi.restoreAllMocks();

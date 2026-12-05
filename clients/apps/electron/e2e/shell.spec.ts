@@ -795,7 +795,7 @@ test(
       await expect(railSlot).toHaveAttribute("data-collapsed", "true");
       // Collapsed, the slot keeps the window's own gutter; only the rail slides
       // out from under the content panel.
-      await expect.poll(railSlotWidth).toBe(8);
+      await expect.poll(railSlotWidth).toBe(4);
       await expect(homeLink).toBeHidden();
       await railToggle.click();
       await expect(railToggle).toHaveAttribute("aria-expanded", "true");
@@ -809,7 +809,7 @@ test(
       await expect(railSlot).toHaveAttribute("data-collapsed", "true");
       // Collapsed, the slot keeps the window's own gutter; only the rail slides
       // out from under the content panel.
-      await expect.poll(railSlotWidth).toBe(8);
+      await expect.poll(railSlotWidth).toBe(4);
       await appWindow.keyboard.press(railShortcut);
       await expect(railToggle).toHaveAttribute("aria-expanded", "true");
       await expect(railSlot).toHaveAttribute("data-collapsed", "false");

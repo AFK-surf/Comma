@@ -32,6 +32,7 @@ import {
   humanizeStatus,
 } from "./adminUi";
 import { AuditLogPanel } from "./AuditLogView";
+import { OrganizationSandboxesSection } from "./OrganizationSandboxesSection";
 import {
   blockedReasonLabel,
   formatCreditsUsd,
@@ -357,6 +358,14 @@ function OrganizationPage({ model }: { model: OrganizationDetailModel }) {
             <BillingSection detail={record.detail} />
             <GrantBatchesSection detail={record.detail} model={model} />
             <PoolWindowsSection detail={record.detail} />
+            <OrganizationSandboxesSection
+              model={model.sandboxes}
+              poolRemaining={
+                record.detail.pool?.exists
+                  ? record.detail.pool.remaining_credits
+                  : undefined
+              }
+            />
             {activity ? (
               <AuditLogPanel
                 model={activity}

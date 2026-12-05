@@ -32,9 +32,22 @@ type Reading = {
   footnotes: MarkdownNode[];
 };
 
-// A builder keeps the link definitions it has read: each document is read by its own.
-const syntaxOf = (text: string) =>
-  new MarkdownAstBuilder().parse(text).children as unknown as Syntax[];
+const EMPTY_DEFINITIONS: Definitions = new Map();
+
+// A builder keeps the link definitions it has read in `globalLinks`; clearing
+// them around each call lets one builder instance serve every parse without
+// rebuilding marked + custom tokenizer extensions per chunk.
+let sharedSyntaxBuilder: MarkdownAstBuilder | undefined;
+const syntaxOf = (text: string) => {
+  const builder = (sharedSyntaxBuilder ??= new MarkdownAstBuilder());
+  const state = builder as unknown as { globalLinks: Record<string, unknown> };
+  state.globalLinks = {};
+  try {
+    return builder.parse(text).children as unknown as Syntax[];
+  } finally {
+    state.globalLinks = {};
+  }
+};
 
 /** The nodes of a whole document. */
 export function parseMarkdown(text: string): MarkdownNode[] {
@@ -58,6 +71,10 @@ export class IncrementalMarkdown {
     ParsedBlock,
     { nodes: MarkdownNode[]; footnotes: MarkdownNode[] }
   >();
+  #settledCount = 0;
+  #settledNodes: MarkdownNode[] = [];
+  #settledFootnotes: MarkdownNode[] = [];
+  #settledDefinitions = new Map<string, { url: string; title: string | null }>();
   #definitionsKey = "";
 
   /** Forgets what was parsed: the next document starts afresh. */
@@ -67,6 +84,11 @@ export class IncrementalMarkdown {
     this.#final = false;
     this.#pending = [];
     this.#nodes = [];
+    this.#settledCount = 0;
+    this.#settledNodes = [];
+    this.#settledFootnotes = [];
+    this.#settledDefinitions.clear();
+    this.#definitionsKey = "";
   }
 
   parse({ content, final }: { content: string; final: boolean }): MarkdownNode[] {
@@ -88,18 +110,64 @@ export class IncrementalMarkdown {
 
   #read(): MarkdownNode[] {
     const settled = this.#parser.getCompletedBlocks();
-    // Every definition so far, a block still open included: a reference above links once its definition arrives.
-    const definitions = definitionsOf(
-      [...settled, ...this.#pending].map((parsed) => parsed.node as unknown as Syntax)
-    );
-    const definitionsKey = JSON.stringify([...definitions]);
-    if (definitionsKey !== this.#definitionsKey) {
-      this.#settled = new WeakMap();
-      this.#definitionsKey = definitionsKey;
+    // Scan only newly-settled blocks for link definitions instead of rescanning the whole document.
+    for (let index = this.#settledCount; index < settled.length; index += 1) {
+      const node = settled[index]!.node as unknown as Syntax;
+      if (node.type === "definition") {
+        const label = labelOf(node);
+        if (!this.#settledDefinitions.has(label)) {
+          this.#settledDefinitions.set(label, {
+            url: node.url as string,
+            title: (node.title as string | null) ?? null,
+          });
+        }
+      }
     }
-    const nodes: MarkdownNode[] = [];
-    const footnotes: MarkdownNode[] = [];
-    for (const parsed of settled) {
+
+    let pendingHasDefinition = false;
+    for (let index = 0; index < this.#pending.length; index += 1) {
+      if ((this.#pending[index]!.node as unknown as Syntax).type === "definition") {
+        pendingHasDefinition = true;
+        break;
+      }
+    }
+
+    let definitions: Definitions;
+    if (
+      this.#settledDefinitions.size === 0 &&
+      !pendingHasDefinition &&
+      this.#definitionsKey === ""
+    ) {
+      definitions = EMPTY_DEFINITIONS;
+    } else {
+      const combined = new Map(this.#settledDefinitions);
+      if (pendingHasDefinition) {
+        for (const pending of this.#pending) {
+          const node = pending.node as unknown as Syntax;
+          if (node.type === "definition") {
+            const label = labelOf(node);
+            if (!combined.has(label)) {
+              combined.set(label, {
+                url: node.url as string,
+                title: (node.title as string | null) ?? null,
+              });
+            }
+          }
+        }
+      }
+      definitions = combined;
+      const definitionsKey = JSON.stringify([...combined]);
+      if (definitionsKey !== this.#definitionsKey) {
+        this.#settled = new WeakMap();
+        this.#settledCount = 0;
+        this.#settledNodes = [];
+        this.#settledFootnotes = [];
+        this.#definitionsKey = definitionsKey;
+      }
+    }
+
+    for (let index = this.#settledCount; index < settled.length; index += 1) {
+      const parsed = settled[index]!;
       let read = this.#settled.get(parsed);
       if (!read) {
         const reading: Reading = { definitions, footnotes: [] };
@@ -109,17 +177,24 @@ export class IncrementalMarkdown {
         };
         this.#settled.set(parsed, read);
       }
-      nodes.push(...read.nodes);
-      footnotes.push(...read.footnotes);
+      for (const n of read.nodes) this.#settledNodes.push(n);
+      for (const f of read.footnotes) this.#settledFootnotes.push(f);
     }
+    this.#settledCount = settled.length;
+
+    const nodes = this.#settledNodes.slice();
+    const footnotes =
+      this.#settledFootnotes.length === 0 ? [] : this.#settledFootnotes.slice();
     const reading: Reading = { definitions, footnotes };
-    this.#pending.forEach((pending, index) =>
-      nodes.push(
-        ...(index === this.#pending.length - 1
+    const pendingCount = this.#pending.length;
+    for (let index = 0; index < pendingCount; index += 1) {
+      const pending = this.#pending[index]!;
+      const parsed =
+        index === pendingCount - 1
           ? openBlock(pending, reading)
-          : root(pending.node as unknown as Syntax, reading, blockSource(pending)))
-      )
-    );
+          : root(pending.node as unknown as Syntax, reading, blockSource(pending));
+      for (const n of parsed) nodes.push(n);
+    }
     return withFootnotes(nodes, footnotes);
   }
 }
@@ -516,15 +591,31 @@ function phrasing(
 
 /** A block's text without the spaces that begin or end its lines, as CommonMark reads them. */
 function lines(nodes: MarkdownNode[]): MarkdownNode[] {
-  nodes.forEach((node, index) => {
-    if (node.type !== "text") return;
-    let content = String(node.content).replace(/[ \t]*\n[ \t]*/g, "\n");
-    if (index === 0) content = content.replace(/^[ \t]+/, "");
-    if (index === nodes.length - 1) content = content.replace(/[ \t]+$/, "");
+  let hasEmptyText = false;
+  const lastIndex = nodes.length - 1;
+  for (let index = 0; index <= lastIndex; index++) {
+    const node = nodes[index]!;
+    if (node.type !== "text") continue;
+    let content = String(node.content);
+    if (content.includes("\n")) {
+      content = content.replace(/[ \t]*\n[ \t]*/g, "\n");
+    }
+    if (index === 0 && (content[0] === " " || content[0] === "\t")) {
+      content = content.replace(/^[ \t]+/, "");
+    }
+    if (
+      index === lastIndex &&
+      (content[content.length - 1] === " " || content[content.length - 1] === "\t")
+    ) {
+      content = content.replace(/[ \t]+$/, "");
+    }
     node.content = content;
     node.raw = content;
-  });
-  return nodes.filter((node) => node.type !== "text" || node.content !== "");
+    if (content === "") hasEmptyText = true;
+  }
+  return hasEmptyText
+    ? nodes.filter((node) => node.type !== "text" || node.content !== "")
+    : nodes;
 }
 
 function inline(node: Syntax, reading: Reading): MarkdownNode[] {
@@ -718,5 +809,16 @@ function sourceOf(node: MarkdownNode): string {
 }
 
 function textOf(nodes: readonly MarkdownNode[]): string {
-  return nodes.map((node) => (typeof node.raw === "string" ? node.raw : "")).join("");
+  const len = nodes.length;
+  if (len === 0) return "";
+  if (len === 1) {
+    const raw = nodes[0]!.raw;
+    return typeof raw === "string" ? raw : "";
+  }
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    const raw = nodes[i]!.raw;
+    if (typeof raw === "string") out += raw;
+  }
+  return out;
 }

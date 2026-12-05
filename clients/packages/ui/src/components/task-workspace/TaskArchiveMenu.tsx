@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button, MenuTrigger } from "react-aria-components";
 import { useCommaMessages } from "@comma/i18n/react";
+import { suspendHoverCards } from "../hover-card/HoverCard";
 import { ArchiveIcon, ArrowUpRightIcon, MoreHorizontalIcon } from "../icons";
 import { Menu, MenuItem, MenuPopover } from "../menu";
 import { cx } from "../utils";
@@ -55,14 +56,16 @@ export function TaskArchiveMenu({
   children: TaskArchiveMenuChildren;
   inline?: boolean;
   openExternalAction?: TaskOpenExternalAction | undefined;
-  overlay?: "corner" | "task-card" | "task-list-item";
+  overlay?: "corner" | "task-card" | "task-list-item" | "context-menu";
 }) {
   const action = taskAction?.disabledReason ? undefined : taskAction;
   const hasMenu = Boolean(action || openExternalAction);
   const Wrapper = inline ? "span" : "div";
+  const wrapperRef = useRef<HTMLDivElement & HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const placeTrigger = typeof children === "function";
+  const contextMenuOnly = overlay === "context-menu" && !placeTrigger;
   const renderContent = (trigger: ReactNode) =>
     typeof children === "function" ? children(trigger) : children;
 
@@ -70,35 +73,43 @@ export function TaskArchiveMenu({
     if (!hasMenu) setOpen(false);
   }, [hasMenu]);
 
-  const trigger = hasMenu ? (
-    <ArchiveMenuTrigger
-      canArchive={Boolean(action)}
-      className={
-        placeTrigger
-          ? taskMoreButtonClusterClassName
-          : taskMoreButtonOverlayRevealClassName
-      }
-      iconClassName={
-        placeTrigger ? taskMoreIconClusterClassName : taskMoreIconOverlayClassName
-      }
-      onArchive={() => {
-        if (!action) return;
-        setPending(true);
-        void action
-          .run()
-          .catch(() => undefined)
-          .finally(() => setPending(false));
-      }}
-      openExternalAction={openExternalAction}
-      open={open}
-      pending={pending}
-      setOpen={setOpen}
-    />
-  ) : null;
+  useEffect(() => {
+    if (open) return suspendHoverCards();
+  }, [open]);
+
+  const handleArchive = () => {
+    if (!action) return;
+    setPending(true);
+    void action
+      .run()
+      .catch(() => undefined)
+      .finally(() => setPending(false));
+  };
+
+  const trigger =
+    hasMenu && !contextMenuOnly ? (
+      <ArchiveMenuTrigger
+        canArchive={Boolean(action)}
+        className={
+          placeTrigger
+            ? taskMoreButtonClusterClassName
+            : taskMoreButtonOverlayRevealClassName
+        }
+        iconClassName={
+          placeTrigger ? taskMoreIconClusterClassName : taskMoreIconOverlayClassName
+        }
+        onArchive={handleArchive}
+        openExternalAction={openExternalAction}
+        open={open}
+        pending={pending}
+        setOpen={setOpen}
+      />
+    ) : null;
   const content = renderContent(placeTrigger ? trigger : null);
 
   return (
     <Wrapper
+      ref={wrapperRef}
       data-slot={inline ? "task-archive-menu" : undefined}
       data-task-card-action={
         overlay === "task-card" && hasMenu && !placeTrigger ? "" : undefined
@@ -115,7 +126,17 @@ export function TaskArchiveMenu({
       }}
     >
       {content}
-      {placeTrigger || !hasMenu ? null : (
+      {contextMenuOnly && hasMenu && open ? (
+        <ArchiveContextMenuPopover
+          canArchive={Boolean(action)}
+          onArchive={handleArchive}
+          openExternalAction={openExternalAction}
+          pending={pending}
+          setOpen={setOpen}
+          triggerRef={wrapperRef}
+        />
+      ) : null}
+      {placeTrigger || contextMenuOnly || !hasMenu ? null : (
         <span
           className={
             overlay === "task-card"
@@ -206,5 +227,67 @@ function ArchiveMenuTrigger({
         </MenuPopover>
       ) : null}
     </MenuTrigger>
+  );
+}
+
+function ArchiveContextMenuPopover({
+  canArchive,
+  onArchive,
+  openExternalAction,
+  pending,
+  setOpen,
+  triggerRef,
+}: {
+  canArchive: boolean;
+  onArchive: () => void;
+  openExternalAction?: TaskOpenExternalAction | undefined;
+  pending: boolean;
+  setOpen: (open: boolean) => void;
+  triggerRef: RefObject<Element | null>;
+}) {
+  const messages = useCommaMessages();
+  const openExternalLabel =
+    openExternalAction?.label ?? messages.tasks_open_in_browser();
+  const triggerLabel = canArchive ? messages.tasks_archive() : openExternalLabel;
+
+  return (
+    <MenuPopover
+      isOpen
+      onOpenChange={setOpen}
+      placement="bottom end"
+      triggerRef={triggerRef}
+    >
+      <Menu
+        aria-label={triggerLabel}
+        onAction={(key) => {
+          setOpen(false);
+          if (key === "open-external") {
+            openExternalAction?.run();
+          } else if (key === "archive") {
+            onArchive();
+          }
+        }}
+      >
+        {openExternalAction ? (
+          <MenuItem
+            id="open-external"
+            icon={<ArrowUpRightIcon />}
+            textValue={openExternalLabel}
+          >
+            {openExternalLabel}
+          </MenuItem>
+        ) : null}
+        {canArchive ? (
+          <MenuItem
+            id="archive"
+            icon={<ArchiveIcon />}
+            isDisabled={pending}
+            textValue={messages.tasks_archive()}
+          >
+            {messages.tasks_archive()}
+          </MenuItem>
+        ) : null}
+      </Menu>
+    </MenuPopover>
   );
 }

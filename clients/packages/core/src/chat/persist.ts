@@ -40,6 +40,8 @@ import {
   type ConversationChannelState,
   type PendingSend,
 } from "./model/conversationChannel.ts";
+import { createQuestionStates } from "./model/questionStates.ts";
+import { transcriptMessages } from "./model/taskActivity.ts";
 
 const MAX_KEPT = 64;
 const MAX_MESSAGES = 500;
@@ -86,7 +88,10 @@ function hasQuestionCard(kept: Kept | undefined): boolean {
  * A conversation as kept: its document, with its messages kept one by one (in the order of their seq; one without a
  * seq after those, by when it was made), or inside the document as an earlier core kept them.
  */
-function keptOf(account: Account, target: ChatTarget): Kept | undefined {
+function keptOf(
+  account: Account,
+  target: { groupId: string; conversationId: string }
+): Kept | undefined {
   const kept = account.doc<Kept>(docName(target))?.value;
   if (!kept) return undefined;
   const messages = account.items<ChatMessage>(messagesName(target));
@@ -100,6 +105,28 @@ function keptOf(account: Account, target: ChatTarget): Kept | undefined {
         (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0)
     ),
   };
+}
+
+/**
+ * A kept conversation's display snapshot for local-only prewarming (`chat.peekKept`):
+ * canonical metadata and the newest visible transcript messages persisted on this
+ * device, without hitting the network. Unupgraded caches and empty transcripts are
+ * skipped so callers never seed an empty thread from local storage.
+ */
+export function readKeptPreparedConversation(
+  account: Account,
+  target: { groupId: string; conversationId: string },
+  limit: number
+): { conversation: CommaConversation; messages: ChatMessage[] } | undefined {
+  const kept = keptOf(account, target);
+  if (!kept?.conversation || isUnupgradedCache(kept)) return undefined;
+  if (!kept.serverMessages.every((m) => chatMessageSchema.safeParse(m).success))
+    return undefined;
+  const messages = transcriptMessages(
+    createQuestionStates().inTranscript(kept.serverMessages)
+  ).slice(-limit);
+  if (messages.length === 0) return undefined;
+  return { conversation: withoutMessages(kept.conversation), messages };
 }
 
 /** Keeps a conversation: its messages one by one (those that did not change are not written again), the rest whole. */

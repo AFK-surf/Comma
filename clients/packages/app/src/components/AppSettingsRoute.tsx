@@ -112,6 +112,10 @@ import { AvatarCropDialog } from "./profile/AvatarCropDialog";
 import { avatarTypes, isAcceptedAvatarFile } from "./profile/avatarImage";
 import { useOptionalCommandPalette } from "./search/CommandPaletteContext";
 import { useCommaSettingsOverlay } from "./settingsOverlay";
+import {
+  SettingsPageTrailProvider,
+  useSettingsCategoryTrail,
+} from "./settingsPageTrail";
 import { useOnboardingReplaySection } from "./onboarding/useOnboardingReplaySection";
 import { useAboutSettingsCategory } from "./useAboutSettingsCategory";
 import { needsDesktopApp, requestDesktopApp } from "./DesktopAppPrompt";
@@ -249,11 +253,26 @@ function useLinkedSettingsParam(
   return value;
 }
 
-export function AppSettingsRoute({
-  additionalSystemCategories = [],
-}: {
+type AppSettingsRouteProps = {
   additionalSystemCategories?: readonly SettingsCategoryDefinition[];
-}) {
+};
+
+// Back and forward step through the categories and second-level pages this
+// Settings has shown (settingsPageTrail.tsx). The trail sits above the page,
+// whose category hooks own the second-level pages.
+export function AppSettingsRoute(props: AppSettingsRouteProps) {
+  const linkedCategoryId = useLinkedSettingsParam("category");
+  const { category: requestedCategoryId } = useCommaSettingsOverlay();
+  return (
+    <SettingsPageTrailProvider
+      initialCategory={linkedCategoryId ?? requestedCategoryId ?? "general"}
+    >
+      <AppSettingsPage {...props} />
+    </SettingsPageTrailProvider>
+  );
+}
+
+function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRouteProps) {
   // `/#/settings?category=<id>` opens Settings on that category (the Routines
   // menu links straight to Routines). Local state still owns the
   // selection afterwards, so clicking another category does not fight the URL.
@@ -265,12 +284,11 @@ export function AppSettingsRoute({
   // `&profile=<id>` with the models category opens that Profile, as a funding
   // stop's fix does for the key that ran out.
   const linkedProfileId = useLinkedSettingsParam("profile");
-  const [selectedCategoryId, setActiveCategoryId] = useState(
-    () => openedCategoryId ?? "general"
-  );
+  const [selectedCategoryId, setActiveCategoryId, replaceCategory] =
+    useSettingsCategoryTrail(openedCategoryId ?? "general");
   useEffect(() => {
     if (openedCategoryId) setActiveCategoryId(openedCategoryId);
-  }, [openedCategoryId]);
+  }, [openedCategoryId, setActiveCategoryId]);
   const m = useCommaMessages();
   const clientSettings = useCommaClientSettings();
   const activeWorkspace = useActiveWorkspace();
@@ -332,6 +350,10 @@ export function AppSettingsRoute({
           : selectedCategoryId === "compute-node"
             ? "devices"
             : selectedCategoryId));
+  // Compute Node's old link shows Devices, whose pages the trail keys by Devices.
+  useEffect(() => {
+    if (selectedCategoryId === "compute-node") replaceCategory("devices");
+  }, [replaceCategory, selectedCategoryId]);
   const teamSettingsGroup = useTeamWorkspaceSettingsGroup({
     activeCategoryId,
     openCategory: setActiveCategoryId,

@@ -21,7 +21,6 @@ import {
   ExclamationTriangleIcon,
   CloudIcon,
   CodeIcon,
-  GithubBrandIcon,
   LoadingCircleIcon,
   MacbookIcon,
   PaperclipIcon,
@@ -34,6 +33,7 @@ import {
   MenuTrigger,
   SubmenuTrigger,
   menuSectionHeaderClasses,
+  menuSelectionRowHeight,
 } from "@comma/ui/components/menu";
 import { motionDuration, spacing } from "@comma/ui/tokens";
 import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
@@ -49,14 +49,17 @@ import {
   useMemo,
   useRef,
   useState,
+  type Key,
   type ReactNode,
 } from "react";
 import {
   Button as AriaButton,
   Header,
+  ListLayout,
   MenuSection,
   Tooltip as AriaTooltip,
   TooltipTriggerStateContext,
+  Virtualizer,
 } from "react-aria-components";
 import type { AiInputAttachment } from "@comma/ui/components/ai-input";
 import { AiInputAttachmentRow } from "@comma/ui/components/ai-input/attachments/AiInputAttachmentRow";
@@ -79,6 +82,7 @@ import {
   updateNewTaskChoice,
   type NewTaskChoice,
 } from "./newTaskChoice";
+import { CodingRepoPicker, codingRepoKey as repoKey } from "./CodingRepoPicker";
 import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
 import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
@@ -131,14 +135,42 @@ const isCloudWorkspaceDefault = (
 const sandboxRunKey = (run: SandboxTaskRun) =>
   `${run.runtime}\t${run.accountId ?? ""}\t${run.model ?? ""}`;
 
-const repoKey = (repo: CodingRepo) => `${repo.owner}/${repo.name}`;
-
 /** Whose models each runtime runs, for their mark. */
 const VENDORS: Record<string, string> = STATION_RUNTIME_VENDORS;
 
 /** Prefix for a Monoid (`stillfail`) workspace in the machine picker, distinct from Comma station ids. */
 const STILLFAIL_PREFIX = "stillfail:";
-const stillfailMachineKey = (deviceId: string) => `${STILLFAIL_PREFIX}${deviceId}`;
+/** A station of a Monoid workspace follows its workspace's key after a tab: `stillfail:<device>\t<station>`. */
+const STILLFAIL_STATION_SEPARATOR = "\t";
+const stillfailMachineKey = (deviceId: string, stationId?: string) =>
+  stationId
+    ? `${STILLFAIL_PREFIX}${deviceId}${STILLFAIL_STATION_SEPARATOR}${stationId}`
+    : `${STILLFAIL_PREFIX}${deviceId}`;
+/** The Monoid workspace (its device) and the station a machine key names; undefined for any other machine. */
+function stillfailMachineOf(
+  key: string | undefined
+): { deviceId: string; stationId: string | undefined } | undefined {
+  if (!key?.startsWith(STILLFAIL_PREFIX)) return undefined;
+  const rest = key.slice(STILLFAIL_PREFIX.length);
+  const at = rest.indexOf(STILLFAIL_STATION_SEPARATOR);
+  return at < 0
+    ? { deviceId: rest, stationId: undefined }
+    : { deviceId: rest.slice(0, at), stationId: rest.slice(at + 1) || undefined };
+}
+type StillfailStationChoice = { id: string; name: string };
+/**
+ * The stations of a Monoid workspace a Task can be sent to, the one Comma reaches it through first: only for a
+ * workspace online with more than one station. Null where it is chosen as a whole (one station, none said, or not
+ * reached now).
+ */
+function stillfailStationChoices(
+  station: PluginStation
+): readonly StillfailStationChoice[] | null {
+  const all = station.stations;
+  if (!station.connected || !station.connectedAt || !all || all.length < 2) return null;
+  const home = all.find((s) => s.name === station.station);
+  return home ? [home, ...all.filter((s) => s !== home)] : all;
+}
 const STILLFAIL_DEFAULT_MODEL = "workspace_default";
 type StillfailRun = { provider: string | null; model: string | null };
 const stillfailRunKey = (run: StillfailRun) =>
@@ -146,17 +178,20 @@ const stillfailRunKey = (run: StillfailRun) =>
     ? STILLFAIL_DEFAULT_MODEL
     : `${run.provider}\t${run.model ?? ""}`;
 
+/**
+ * What a Monoid workspace can run a Task with: each runtime and model its station reports, the first chosen. Only a
+ * station that reports none offers Monoid's own default, which leaves the choice to the workspace.
+ */
 function stillfailRunsOf(station: PluginStation | undefined): StillfailRun[] {
-  const runs: StillfailRun[] = [{ provider: null, model: null }];
-  if (!station?.taskModels) return runs;
-  for (const [provider, models] of Object.entries(station.taskModels)) {
+  const runs: StillfailRun[] = [];
+  for (const [provider, models] of Object.entries(station?.taskModels ?? {})) {
     if (models.length === 0) {
       runs.push({ provider, model: null });
     } else {
       for (const model of models) runs.push({ provider, model });
     }
   }
-  return runs;
+  return runs.length > 0 ? runs : [{ provider: null, model: null }];
 }
 
 const STILLFAIL_RUNTIME_LABELS: Record<string, string> = STATION_RUNTIME_NAMES;
@@ -168,6 +203,152 @@ function stillfailRuntimeLabel(
   if (provider === "codex") return messages.coding_runtime_codex();
   if (provider === "claude") return messages.coding_runtime_claude();
   return STILLFAIL_RUNTIME_LABELS[provider] ?? provider;
+}
+
+const STILLFAIL_MODEL_BRANDS: ReadonlyArray<{
+  match: RegExp;
+  label: string;
+  vendor: string;
+}> = [
+  {
+    match: /^(?:anthropic\/)?claude(?:$|[-._0-9])/i,
+    label: "Claude",
+    vendor: "anthropic",
+  },
+  {
+    match: /^(?:google\/)?(?:gemini|gemma)(?:$|[-._0-9])/i,
+    label: "Gemini",
+    vendor: "google",
+  },
+  {
+    match: /^(?:openai\/)?(?:gpt|o[134](?:$|[-._])|codex|chatgpt)/i,
+    label: "OpenAI",
+    vendor: "openai",
+  },
+  {
+    match: /^(?:deepseek\/)?deepseek(?:$|[-._0-9])/i,
+    label: "DeepSeek",
+    vendor: "deepseek",
+  },
+  { match: /^(?:x-?ai\/)?grok(?:$|[-._0-9])/i, label: "Grok", vendor: "xai" },
+  { match: /^(?:qwen\/)?qwen(?:$|[-._0-9])/i, label: "Qwen", vendor: "qwen" },
+  {
+    match: /^(?:moonshot(?:ai)?\/)?(?:kimi|moonshot)(?:$|[-._0-9])/i,
+    label: "Kimi",
+    vendor: "kimi",
+  },
+  { match: /^(?:(?:z-?ai|zhipu)\/)?glm(?:$|[-._0-9])/i, label: "GLM", vendor: "glm" },
+  {
+    match: /^(?:minimax\/)?minimax(?:$|[-._0-9])/i,
+    label: "MiniMax",
+    vendor: "minimax",
+  },
+  {
+    match:
+      /^(?:mistralai\/)?(?:mistral|mixtral|codestral|devstral|pixtral)(?:$|[-._0-9])/i,
+    label: "Mistral",
+    vendor: "mistral",
+  },
+  {
+    match: /^(?:meta(?:-llama)?\/)?llama(?:$|[-._0-9])/i,
+    label: "Llama",
+    vendor: "meta",
+  },
+];
+
+function stillfailModelBrand(
+  model: string,
+  provider: string
+): { label: string | null; vendor: string } {
+  for (const brand of STILLFAIL_MODEL_BRANDS) {
+    if (brand.match.test(model)) {
+      return { label: brand.label, vendor: brand.vendor };
+    }
+  }
+  return { label: null, vendor: VENDORS[provider] ?? provider };
+}
+
+/**
+ * Organizes a Monoid workspace's reported runtime models into a compact two-level
+ * menu: `Workspace default` at the top, each runtime under a `Runtime` section
+ * (flat leaf when the runtime has no explicit model list, submenu otherwise), and
+ * brand sections inside any runtime submenu that spans multiple model brands.
+ */
+function buildStillfailModelItems(
+  station: PluginStation | undefined,
+  modelNames: ReadonlyMap<string, string>,
+  messages: ReturnType<typeof useCommaMessages>
+): PropertyChipItem[] {
+  // Only a station that reports no model leaves the choice to the workspace (`stillfailRunsOf`).
+  if (stillfailRunsOf(station)[0]?.provider === null)
+    return [
+      {
+        id: STILLFAIL_DEFAULT_MODEL,
+        label: messages.station_task_monoid_default_model(),
+        leading: <StillfailProviderLogo className="size-4" />,
+      },
+    ];
+  const items: PropertyChipItem[] = [];
+
+  const runtimeGroup = messages.session_timeline_runtime();
+  const otherGroup = messages.settings_providers_group_other();
+
+  for (const [provider, models] of Object.entries(station?.taskModels ?? {})) {
+    const runtimeLabel = stillfailRuntimeLabel(provider, messages);
+    const runtimeIcon = <ModelVendorIcon vendor={VENDORS[provider] ?? provider} />;
+    if (models.length === 0) {
+      items.push({
+        id: stillfailRunKey({ provider, model: null }),
+        label: runtimeLabel,
+        leading: runtimeIcon,
+        subtitle: messages.station_task_default_model(),
+        group: runtimeGroup,
+      });
+      continue;
+    }
+
+    const classified = models.map((model) => ({
+      model,
+      brand: stillfailModelBrand(model, provider),
+    }));
+    const distinctGroups = new Set(
+      classified.map((entry) => entry.brand.label ?? otherGroup)
+    );
+    const showBrandGroups = distinctGroups.size > 1;
+    const brandOrder: string[] = [];
+    if (showBrandGroups) {
+      for (const entry of classified) {
+        const g = entry.brand.label;
+        if (g !== null && !brandOrder.includes(g)) brandOrder.push(g);
+      }
+      if (classified.some((entry) => entry.brand.label === null)) {
+        brandOrder.push(otherGroup);
+      }
+    }
+
+    const ordered = showBrandGroups
+      ? brandOrder.flatMap((groupLabel) =>
+          classified.filter((entry) => (entry.brand.label ?? otherGroup) === groupLabel)
+        )
+      : classified;
+
+    items.push({
+      id: `stillfail-runtime:${provider}`,
+      label: runtimeLabel,
+      leading: runtimeIcon,
+      group: runtimeGroup,
+      keepSelectedLabel: true,
+      children: ordered.map(({ model, brand }) => ({
+        id: stillfailRunKey({ provider, model }),
+        // A model the catalog knows goes by its name there.
+        label: modelNames.get(model) ?? model,
+        leading: <ModelVendorIcon vendor={brand.vendor} />,
+        ...(showBrandGroups ? { group: brand.label ?? otherGroup } : {}),
+      })),
+    });
+  }
+
+  return items;
 }
 
 const runKey = (run: Run) => `${run.profile.id}\t${run.model ?? ""}`;
@@ -189,6 +370,19 @@ function runsOf(profiles: readonly StationProfile[]): Run[] {
  */
 const chipHeight = "max-h-[calc(var(--spacing-3xl)+var(--spacing-xs))]";
 
+const propertyMenuMaxWidthClass =
+  "w-max min-w-44 max-w-[min(var(--container-xs),calc(100vw-(var(--spacing-lg)*2)))]";
+const virtualizedPropertyMenuWidthWithNotesClass =
+  "w-[min(var(--container-xs),calc(100vw-(var(--spacing-lg)*2)))]";
+const virtualizedPropertyMenuWidthClass =
+  "w-[min(var(--container-xxs),calc(100vw-(var(--spacing-lg)*2)))]";
+const virtualizedPropertyMenuLayoutOptions = {
+  estimatedHeadingHeight: 28,
+  loaderHeight: menuSelectionRowHeight,
+  rowHeight: menuSelectionRowHeight,
+};
+const VIRTUALIZE_PROPERTY_MENU_THRESHOLD = 30;
+
 function propertyChipClass(raised: boolean) {
   // Its menu opens under it: the chip shows it holds the open menu.
   return raised
@@ -197,10 +391,17 @@ function propertyChipClass(raised: boolean) {
 }
 
 type PropertyChipItem = DropdownItem & {
-  /** Submenu choices for a collapsed model family; single-version families stay flat. */
-  children?: DropdownItem[];
+  /** Submenu choices for a collapsed model family, a runtime or a Monoid workspace's stations; single choices stay flat. */
+  children?: PropertyChipItem[];
+  /** What the chip shows once this choice is made, in place of its row's label and mark. */
+  chipLabel?: string;
+  chipLeading?: ReactNode;
+  /** Grey words after the chip's label, such as the station of a Monoid workspace. */
+  chipNote?: string;
   /** One sentence on what the choice is for, shown beside its row while the pointer is over it. */
   description?: string;
+  /** Show the chosen child's full label in the parent row instead of stripping shared words. */
+  keepSelectedLabel?: boolean;
 };
 
 /**
@@ -282,6 +483,22 @@ function groupModelFamilyItems(
   });
 }
 
+function renderPropertySubmenuChild(child: DropdownItem) {
+  return (
+    <MenuItem
+      icon={child.leading}
+      id={child.id}
+      isDisabled={child.disabled ?? false}
+      key={child.id}
+      note={child.subtitle}
+      selectionIndicator="check"
+      textValue={child.label}
+    >
+      <span className="text-primary">{child.label}</span>
+    </MenuItem>
+  );
+}
+
 /**
  * One property of the new Task as a chip, as Linear's New issue sets its own: the chip shows the choice, marks itself
  * while its menu is open, and opens that single-selection menu under it, so the menu never covers the window's title
@@ -312,6 +529,14 @@ function PropertyChip({
   const shown =
     items.find((item) => !item.children && item.id === value) ??
     items.flatMap((item) => item.children ?? []).find((child) => child.id === value);
+  const chipText = (
+    <>
+      {shown?.chipLabel ?? shown?.label ?? label}
+      {shown?.chipNote ? (
+        <span className="ms-sm text-quaternary">{shown.chipNote}</span>
+      ) : null}
+    </>
+  );
   const hasSubmenus = items.some((item) => (item.children?.length ?? 0) > 0);
   const leafSelected =
     value !== undefined && items.some((item) => !item.children && item.id === value);
@@ -342,6 +567,14 @@ function PropertyChip({
   const renderItem = (item: PropertyChipItem) => {
     if (item.children && item.children.length > 0) {
       const selectedChild = item.children.find((child) => child.id === value);
+      const submenuGroups = item.children.some((child) => child.group !== undefined)
+        ? Array.from(new Set(item.children.map((child) => child.group)))
+        : null;
+      const handleSubmenuSelection = (keys: "all" | Set<Key>) => {
+        if (keys === "all") return;
+        const [key] = Array.from(keys);
+        if (key !== undefined) onChange(String(key));
+      };
       return (
         <SubmenuTrigger delay={motionDuration.submenuOpenDelay} key={item.id}>
           <MenuItem
@@ -354,11 +587,13 @@ function PropertyChip({
             shortcut={
               <span className="flex items-center gap-xs">
                 {selectedChild ? (
-                  <span className="text-xs text-quaternary">
-                    {shortSubmenuChoiceLabel(item.label, selectedChild.label)}
+                  <span className="max-w-36 truncate text-xs text-quaternary">
+                    {item.keepSelectedLabel
+                      ? selectedChild.label
+                      : shortSubmenuChoiceLabel(item.label, selectedChild.label)}
                   </span>
                 ) : null}
-                <ChevronRightSmallIcon className="size-4" />
+                <ChevronRightSmallIcon className="size-4 shrink-0" />
               </span>
             }
             textValue={item.label}
@@ -370,32 +605,53 @@ function PropertyChip({
             offset={spacing.xs}
             placement="right top"
           >
-            <Menu
-              aria-label={item.label}
-              className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))]"
-              disallowEmptySelection
-              onSelectionChange={(keys) => {
-                if (keys === "all") return;
-                const [key] = Array.from(keys);
-                if (key !== undefined) onChange(String(key));
-              }}
-              selectedKeys={selectedChild ? [selectedChild.id] : []}
-              selectionMode="single"
-            >
-              {item.children.map((child) => (
-                <MenuItem
-                  icon={child.leading}
-                  id={child.id}
-                  isDisabled={child.disabled ?? false}
-                  key={child.id}
-                  note={child.subtitle}
-                  selectionIndicator="check"
-                  textValue={child.label}
+            {(() => {
+              const virtualizeSubmenu =
+                item.children.length > VIRTUALIZE_PROPERTY_MENU_THRESHOLD;
+              const submenuWidthClass = virtualizeSubmenu
+                ? item.children.some((child) => !!child.subtitle)
+                  ? virtualizedPropertyMenuWidthWithNotesClass
+                  : virtualizedPropertyMenuWidthClass
+                : propertyMenuMaxWidthClass;
+              const submenu = (
+                <Menu
+                  aria-label={item.label}
+                  className={submenuWidthClass}
+                  disallowEmptySelection
+                  onSelectionChange={handleSubmenuSelection}
+                  selectedKeys={selectedChild ? [selectedChild.id] : []}
+                  selectionMode="single"
                 >
-                  <span className="text-primary">{child.label}</span>
-                </MenuItem>
-              ))}
-            </Menu>
+                  {submenuGroups
+                    ? submenuGroups.map((group) => {
+                        const rows = item
+                          .children!.filter((child) => child.group === group)
+                          .map(renderPropertySubmenuChild);
+                        return group === undefined ? (
+                          rows
+                        ) : (
+                          <MenuSection id={`group:${group}`} key={group}>
+                            <Header className={menuSectionHeaderClasses}>
+                              {group}
+                            </Header>
+                            {rows}
+                          </MenuSection>
+                        );
+                      })
+                    : item.children.map(renderPropertySubmenuChild)}
+                </Menu>
+              );
+              return virtualizeSubmenu ? (
+                <Virtualizer
+                  layout={ListLayout}
+                  layoutOptions={virtualizedPropertyMenuLayoutOptions}
+                >
+                  {submenu}
+                </Virtualizer>
+              ) : (
+                submenu
+              );
+            })()}
           </MenuPopover>
         </SubmenuTrigger>
       );
@@ -433,50 +689,78 @@ function PropertyChip({
             loading && !shown ? (
               <LoadingCircleIcon className="animate-spin" />
             ) : (
-              shown?.leading
+              (shown?.chipLeading ?? shown?.leading)
             )
           }
           isDisabled={disabled}
           size="xs"
         >
-          {truncate ? (
-            <span className="block truncate">{shown?.label ?? label}</span>
-          ) : (
-            (shown?.label ?? label)
-          )}
+          {truncate ? <span className="block truncate">{chipText}</span> : chipText}
         </Button>
         <MenuPopover closeSubmenusOnPointerLeave={hasSubmenus} placement="bottom start">
-          <Menu
-            aria-label={label}
-            className="w-max min-w-44 max-w-[calc(100vw-(var(--spacing-lg)*2))]"
-            disallowEmptySelection
-            onSelectionChange={(keys) => {
-              if (keys === "all") return;
-              const [key] = Array.from(keys);
-              if (key === undefined) return;
-              const next = String(key);
-              if (items.some((item) => !item.children && item.id === next))
-                onChange(next);
-            }}
-            selectedKeys={leafSelected ? [value] : []}
-            selectionMode="single"
-          >
-            {groups
-              ? groups.map((group) => {
-                  const rows = items
-                    .filter((item) => item.group === group)
-                    .map(renderItem);
-                  return group === undefined ? (
-                    rows
-                  ) : (
-                    <MenuSection id={`group:${group}`} key={group}>
-                      <Header className={menuSectionHeaderClasses}>{group}</Header>
-                      {rows}
-                    </MenuSection>
-                  );
-                })
-              : items.map(renderItem)}
-          </Menu>
+          {!hasSubmenus &&
+          !groups &&
+          items.length > VIRTUALIZE_PROPERTY_MENU_THRESHOLD ? (
+            <Virtualizer
+              layout={ListLayout}
+              layoutOptions={virtualizedPropertyMenuLayoutOptions}
+            >
+              <Menu
+                aria-label={label}
+                className={
+                  items.some((item) => !!item.subtitle)
+                    ? virtualizedPropertyMenuWidthWithNotesClass
+                    : virtualizedPropertyMenuWidthClass
+                }
+                disallowEmptySelection
+                items={items}
+                onSelectionChange={(keys) => {
+                  if (keys === "all") return;
+                  const [key] = Array.from(keys);
+                  if (key === undefined) return;
+                  const next = String(key);
+                  if (items.some((item) => !item.children && item.id === next))
+                    onChange(next);
+                }}
+                selectedKeys={leafSelected ? [value] : []}
+                selectionMode="single"
+              >
+                {renderItem}
+              </Menu>
+            </Virtualizer>
+          ) : (
+            <Menu
+              aria-label={label}
+              className={propertyMenuMaxWidthClass}
+              disallowEmptySelection
+              onSelectionChange={(keys) => {
+                if (keys === "all") return;
+                const [key] = Array.from(keys);
+                if (key === undefined) return;
+                const next = String(key);
+                if (items.some((item) => !item.children && item.id === next))
+                  onChange(next);
+              }}
+              selectedKeys={leafSelected ? [value] : []}
+              selectionMode="single"
+            >
+              {groups
+                ? groups.map((group) => {
+                    const rows = items
+                      .filter((item) => item.group === group)
+                      .map(renderItem);
+                    return group === undefined ? (
+                      rows
+                    ) : (
+                      <MenuSection id={`group:${group}`} key={group}>
+                        <Header className={menuSectionHeaderClasses}>{group}</Header>
+                        {rows}
+                      </MenuSection>
+                    );
+                  })
+                : items.map(renderItem)}
+            </Menu>
+          )}
           {hinted?.description ? (
             <TooltipTriggerStateContext.Provider value={hintState}>
               <AriaTooltip
@@ -749,17 +1033,22 @@ export function NewStationTaskDialog({
       (stillfailTopic.value.stations !== null ||
         stillfailTopic.value.error !== null)) ||
     !!stillfailTopic.error;
-  const inStillfail =
-    !asking &&
-    !together &&
-    !request &&
-    chosen !== undefined &&
-    chosen.startsWith(STILLFAIL_PREFIX);
-  const stillfailDeviceId = inStillfail
-    ? chosen.slice(STILLFAIL_PREFIX.length)
-    : undefined;
+  const chosenStillfailMachine =
+    !asking && !together && !request ? stillfailMachineOf(chosen) : undefined;
+  const inStillfail = chosenStillfailMachine !== undefined;
+  const stillfailDeviceId = chosenStillfailMachine?.deviceId;
   const chosenStillfail = inStillfail
     ? stillfailStations.find((s) => s.id === stillfailDeviceId)
+    : undefined;
+  // The station of the workspace the Task goes to, where it has several: the one chosen, else the one Comma reaches
+  // it through (also once the chosen one is gone).
+  const stillfailStationOptions = chosenStillfail
+    ? stillfailStationChoices(chosenStillfail)
+    : null;
+  const chosenStillfailStation = stillfailStationOptions
+    ? (stillfailStationOptions.find(
+        (s) => s.id === chosenStillfailMachine?.stationId
+      ) ?? stillfailStationOptions[0])
     : undefined;
   const stillfailRuns = useMemo(
     () => stillfailRunsOf(chosenStillfail),
@@ -770,8 +1059,13 @@ export function NewStationTaskDialog({
     stillfailRuns.find((r) => stillfailRunKey(r) === stillfailRun) ?? stillfailRuns[0];
   // A coding session's repository (one page of the account's, recently pushed first), base branch and runtime.
   const [repos, setRepos] = useState<CodingRepo[] | null>(null);
+  const [reposPage, setReposPage] = useState(1);
+  const [moreRepos, setMoreRepos] = useState(false);
+  const [loadingMoreRepos, setLoadingMoreRepos] = useState(false);
+  const [loadMoreReposFailed, setLoadMoreReposFailed] = useState(false);
   const [reposFailed, setReposFailed] = useState<string>();
   const [repo, setRepo] = useState<string>();
+  const [pickedRepo, setPickedRepo] = useState<CodingRepo>();
   const [branches, setBranches] = useState<string[] | null>(null);
   const [base, setBase] = useState<string>();
   const sandboxRuns = shownModels?.sandboxTaskRuns ?? defaultSandboxRuns;
@@ -783,12 +1077,21 @@ export function NewStationTaskDialog({
   const sandboxProfileCount = new Set(
     sandboxRuns.flatMap((r) => (r.accountId ? [r.accountId] : []))
   ).size;
-  const chosenRepo = repos?.find((r) => repoKey(r) === repo) ?? repos?.[0];
+  const chosenRepo =
+    (pickedRepo && repoKey(pickedRepo) === repo ? pickedRepo : undefined) ??
+    repos?.find((r) => repoKey(r) === repo) ??
+    repos?.[0];
   useEffect(() => {
     if (!inSandbox || repos !== null) return undefined;
     let live = true;
     call("coding.repos", { workspaceId: workspace }).then(
-      (answer) => live && setRepos(answer),
+      (answer) => {
+        if (!live) return;
+        const list = Array.isArray(answer) ? answer : null;
+        setRepos(list);
+        setReposPage(1);
+        setMoreRepos(list !== null && list.length === 100);
+      },
       (failure: unknown) => {
         if (!live) return;
         const code = (failure as { code?: string }).code;
@@ -803,6 +1106,39 @@ export function NewStationTaskDialog({
       live = false;
     };
   }, [call, inSandbox, messages, repos, workspace]);
+  const loadMoreRepos = useCallback(() => {
+    if (!moreRepos || loadingMoreRepos) return;
+    const nextPage = reposPage + 1;
+    setLoadingMoreRepos(true);
+    setLoadMoreReposFailed(false);
+    call("coding.repos", { workspaceId: workspace, page: nextPage }).then(
+      (answer) => {
+        setLoadingMoreRepos(false);
+        if (!Array.isArray(answer)) {
+          setMoreRepos(false);
+          return;
+        }
+        setRepos((prev) => {
+          const baseList = prev ?? [];
+          const seen = new Set(baseList.map((r) => repoKey(r).toLowerCase()));
+          const merged = [...baseList];
+          for (const item of answer) {
+            const itemKey = repoKey(item).toLowerCase();
+            if (seen.has(itemKey)) continue;
+            seen.add(itemKey);
+            merged.push(item);
+          }
+          return merged;
+        });
+        setReposPage(nextPage);
+        setMoreRepos(answer.length === 100);
+      },
+      () => {
+        setLoadingMoreRepos(false);
+        setLoadMoreReposFailed(true);
+      }
+    );
+  }, [call, loadingMoreRepos, moreRepos, reposPage, workspace]);
   useEffect(() => {
     setBranches(null);
     if (!inSandbox || !chosenRepo) {
@@ -837,7 +1173,9 @@ export function NewStationTaskDialog({
       setRepo(saved.repo);
       setBase(saved.repo ? saved.base : undefined);
     } else if (machine.startsWith(STILLFAIL_PREFIX)) {
-      setStillfailRun(saved.stillfailRuns?.[machine.slice(STILLFAIL_PREFIX.length)]);
+      // The model is the workspace's choice, whichever of its stations runs the Task.
+      const deviceId = stillfailMachineOf(machine)?.deviceId;
+      setStillfailRun(deviceId ? saved.stillfailRuns?.[deviceId] : undefined);
     } else {
       setRun(saved.stationRuns?.[machine]);
     }
@@ -855,17 +1193,28 @@ export function NewStationTaskDialog({
       resolved = SALIX;
     } else if (preferred.startsWith(STILLFAIL_PREFIX)) {
       if (!stillfailKnown) return;
-      const deviceId = preferred.slice(STILLFAIL_PREFIX.length);
+      const { deviceId, stationId } = stillfailMachineOf(preferred)!;
       const stillfailStation = stillfailStations.find((s) => s.id === deviceId);
+      // A station no longer among the workspace's leaves the workspace chosen, on the station Comma reaches it through.
       resolved =
         stillfailStation && stillfailStation.connected && stillfailStation.connectedAt
-          ? preferred
+          ? stationId &&
+            stillfailStationChoices(stillfailStation)?.some((s) => s.id === stationId)
+            ? preferred
+            : stillfailMachineKey(deviceId)
           : firstReached;
     } else {
       resolved = reached.some((s) => s.id === preferred) ? preferred : firstReached;
     }
     setChosen(resolved);
-    if (saved && resolved === preferred) restoreSelections(resolved, saved);
+    if (
+      saved &&
+      (resolved === preferred ||
+        (resolved.startsWith(STILLFAIL_PREFIX) &&
+          stillfailMachineOf(resolved)?.deviceId ===
+            stillfailMachineOf(preferred)?.deviceId))
+    )
+      restoreSelections(resolved, saved);
   }, [
     asking,
     chosen,
@@ -929,13 +1278,15 @@ export function NewStationTaskDialog({
   );
 
   const selectRepo = useCallback(
-    (next: string) => {
-      setRepo(next);
+    (next: CodingRepo) => {
+      const nextKey = repoKey(next);
+      setPickedRepo(next);
+      setRepo(nextKey);
       setBase(undefined);
       if (!request)
         updateNewTaskChoice(workspace, {
           ...(chosen ? { machine: chosen } : {}),
-          repo: next,
+          repo: nextKey,
           base: null,
         });
     },
@@ -960,11 +1311,12 @@ export function NewStationTaskDialog({
       setStillfailRun(next);
       if (!request && stillfailDeviceId)
         updateNewTaskChoice(workspace, {
-          machine: stillfailMachineKey(stillfailDeviceId),
+          // The workspace and the station it runs on stay chosen as they are.
+          machine: chosen ?? stillfailMachineKey(stillfailDeviceId),
           stillfailRuns: { [stillfailDeviceId]: next },
         });
     },
-    [request, stillfailDeviceId, workspace]
+    [chosen, request, stillfailDeviceId, workspace]
   );
 
   const selectRun = useCallback(
@@ -1017,9 +1369,39 @@ export function NewStationTaskDialog({
       };
     }),
     ...(!asking && !together && !request
-      ? stillfailStations.map((s) => {
+      ? stillfailStations.map((s): PropertyChipItem => {
           const waiting = !s.connectedAt;
           const offline = !waiting && !s.connected;
+          const label = s.workspace || s.name || "Monoid";
+          const choices = stillfailStationChoices(s);
+          if (choices) {
+            const chosenHere = chosenStillfailMachine?.deviceId === s.id;
+            return {
+              id: stillfailMachineKey(s.id),
+              label,
+              leading: <StillfailProviderLogo className="size-4" />,
+              group: messages.devices_section(),
+              // Chosen, the row names its station beside it; otherwise how many it has.
+              ...(chosenHere
+                ? {}
+                : {
+                    subtitle: messages.plugins_station_count({
+                      count: String(choices.length),
+                    }),
+                  }),
+              keepSelectedLabel: true,
+              children: choices.map((station) => ({
+                id: stillfailMachineKey(s.id, station.id),
+                label: station.name,
+                chipLabel: label,
+                chipNote: station.name,
+                chipLeading: <StillfailProviderLogo className="size-4" />,
+                ...(station.name === s.station
+                  ? { subtitle: messages.station_task_monoid_default_station() }
+                  : {}),
+              })),
+            };
+          }
           return {
             id: stillfailMachineKey(s.id),
             label: s.workspace || s.name || "Monoid",
@@ -1037,11 +1419,6 @@ export function NewStationTaskDialog({
         })
       : []),
   ];
-  const repoItems: DropdownItem[] = (repos ?? []).map((r) => ({
-    id: repoKey(r),
-    label: repoKey(r),
-    leading: <GithubBrandIcon className="size-4" />,
-  }));
   const branchNames = [
     ...new Set(
       [chosenRepo?.defaultBranch, ...(branches ?? [])].filter((b): b is string => !!b)
@@ -1055,6 +1432,10 @@ export function NewStationTaskDialog({
     label: messages.coding_from_branch({ branch: b }),
     leading: <BranchIcon className="size-4" />,
   }));
+  const modelNames = new Map<string, string>([
+    ...cloudModels.flatMap((m) => (m.id !== null ? [[m.id, m.name] as const] : [])),
+    ...(shownModels?.models ?? []).map((m) => [m.id, m.name] as const),
+  ]);
   const runItems: PropertyChipItem[] = inSandbox
     ? groupModelFamilyItems(
         sandboxRuns.map((r) => {
@@ -1111,25 +1492,7 @@ export function NewStationTaskDialog({
           })
         )
       : inStillfail
-        ? stillfailRuns.map((r) =>
-            r.provider === null
-              ? {
-                  id: STILLFAIL_DEFAULT_MODEL,
-                  label: messages.station_task_workspace_default(),
-                  leading: <StillfailProviderLogo className="size-4" />,
-                }
-              : {
-                  id: stillfailRunKey(r),
-                  label: r.model ?? stillfailRuntimeLabel(r.provider, messages),
-                  leading: (
-                    <ModelVendorIcon vendor={VENDORS[r.provider] ?? r.provider} />
-                  ),
-                  subtitle:
-                    r.model !== null
-                      ? stillfailRuntimeLabel(r.provider, messages)
-                      : messages.station_task_default_model(),
-                }
-          )
+        ? buildStillfailModelItems(chosenStillfail, modelNames, messages)
         : runs.map((r) => ({
             id: runKey(r),
             label: r.model ?? messages.station_task_default_model(),
@@ -1411,6 +1774,7 @@ export function NewStationTaskDialog({
           key,
           stillfail: {
             deviceId: chosenStillfail.id,
+            ...(chosenStillfailStation ? { station: chosenStillfailStation.id } : {}),
             ...(chosenStillfailRun?.provider
               ? {
                   provider: chosenStillfailRun.provider,
@@ -1497,7 +1861,11 @@ export function NewStationTaskDialog({
       loading={!known || chosen === undefined}
       onChange={selectMachine}
       truncate
-      value={chosen}
+      value={
+        chosenStillfail && chosenStillfailStation
+          ? stillfailMachineKey(chosenStillfail.id, chosenStillfailStation.id)
+          : chosen
+      }
     />
   );
   // Where the person may send requests, the title is a chip as the place's is: it switches what the window makes.
@@ -1677,18 +2045,18 @@ export function NewStationTaskDialog({
               {/* A coding session picks its repository. */}
               {inSandbox ? (
                 <>
-                  <PropertyChip
-                    disabled={pending || repoItems.length === 0}
-                    items={repoItems}
-                    label={
-                      repos?.length === 0
-                        ? messages.coding_repo_none()
-                        : messages.coding_repo()
-                    }
+                  <CodingRepoPicker
+                    disabled={pending}
+                    hasMoreRepos={moreRepos}
+                    loadMoreReposFailed={loadMoreReposFailed}
                     loading={repos === null && !reposFailed}
+                    loadingMoreRepos={loadingMoreRepos}
                     onChange={selectRepo}
-                    raised
-                    value={chosenRepo ? repoKey(chosenRepo) : undefined}
+                    onLoadMoreRepos={loadMoreRepos}
+                    repos={repos}
+                    triggerClassName={propertyChipClass(true)}
+                    value={chosenRepo}
+                    workspace={workspace}
                   />
                   <PropertyChip
                     disabled={pending || branchItems.length === 0}

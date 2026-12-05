@@ -1273,6 +1273,25 @@ defmodule CommaWeb.SalixClient do
     end)
   end
 
+  @impl true
+  def lookup_collaborative_task(workspace, client_request_id)
+      when is_binary(client_request_id) do
+    observe_salix(:salix_boundary, fn ->
+      with {:ok, workspace} <- resolve_workspace_scope(workspace),
+           tenant_id = workspace["salix_tenant_id"],
+           collab_group_id = collaboration_group_id(tenant_id, client_request_id),
+           {:ok, %{"disposition" => "created", "conversation_id" => conversation_id}} <-
+             SalixIM.ConversationServer.lookup_task_create_request(
+               collab_group_id,
+               client_request_id
+             ) do
+        {:ok, %{"group_id" => collab_group_id, "conversation_id" => conversation_id}}
+      else
+        _ -> :not_found
+      end
+    end)
+  end
+
   defp collaboration_terms(workspace) do
     payer = %{
       "surface" => "comma",
@@ -2451,6 +2470,50 @@ defmodule CommaWeb.SalixClient do
   end
 
   @impl true
+  def task_models(workspace, conversation_ids)
+      when is_map(workspace) and is_list(conversation_ids) do
+    group_id = workspace["default_group_id"]
+    tenant_id = workspace["salix_tenant_id"]
+
+    observe_salix(:salix_boundary, fn ->
+      case conversation_ids do
+        [] ->
+          {:ok, %{}}
+
+        ids ->
+          with {:ok, conversations} <- SalixIM.ConversationPGStore.read_many(group_id, ids),
+               {:ok, stations_by_task} <- SalixStore.StationTaskSessions.of_tasks(group_id, ids) do
+            sandboxes = SalixStore.CodingSandboxes.get_by_conversations(tenant_id, ids)
+
+            {models, _caches} =
+              Enum.reduce(conversations, {%{}, empty_task_model_caches()}, fn
+                {id, %{"kind" => "agent_task"} = conversation}, {acc, caches} ->
+                  stations = Map.get(stations_by_task, id, [])
+
+                  {model, caches} =
+                    resolve_summary_task_model(
+                      workspace,
+                      conversation,
+                      stations,
+                      Map.get(sandboxes, id),
+                      caches
+                    )
+
+                  if is_map(model),
+                    do: {Map.put(acc, id, model), caches},
+                    else: {acc, caches}
+
+                _other, state ->
+                  state
+              end)
+
+            {:ok, models}
+          end
+      end
+    end)
+  end
+
+  @impl true
   def task_activity_participants(workspace, conversation_id) do
     observe_salix(:salix_boundary, fn ->
       with {:ok, %{"kind" => "agent_task"}} <-
@@ -2644,6 +2707,196 @@ defmodule CommaWeb.SalixClient do
     end)
   end
 
+  defp resolve_summary_task_model(workspace, conversation, stations, workload, caches) do
+    tenant_id = workspace["salix_tenant_id"]
+
+    case {conversation, stations} do
+      {%{"runs_on" => %{"kind" => "sandbox"}}, stations} ->
+        sandbox = if workload, do: workload.spec, else: %{}
+
+        start =
+          case pick_primary_station_row(stations, nil) do
+            %{start: start} when is_map(start) -> start
+            _ -> if is_map(sandbox["start"]), do: sandbox["start"], else: %{}
+          end
+
+        coding_summary_task_model(tenant_id, sandbox, start, caches)
+
+      {_conversation, []} ->
+        salix_summary_task_model(workspace, conversation, caches)
+
+      {_conversation, [_ | _]} ->
+        case pick_primary_station_row(stations, nil) do
+          nil -> {nil, caches}
+          primary_station -> station_summary_task_model(workspace, primary_station, caches)
+        end
+    end
+  end
+
+  defp empty_task_model_caches,
+    do: %{agents: %{}, devices: %{}, models: %{}, sandbox_codex: %{}}
+
+  defp resolve_coding_task_model(tenant_id, sandbox, start, caches) do
+    runtime = start["runtime"] || sandbox["runtime"]
+
+    cond do
+      is_binary(start["model"]) and start["model"] != "" ->
+        cached_public_task_model(
+          %{"kind" => "runtime", "provider" => runtime, "model" => start["model"]},
+          tenant_id,
+          caches
+        )
+
+      runtime in [nil, "", "codex"] ->
+        {platform?, caches} =
+          cached_sandbox_codex_platform?(tenant_id, sandbox["account_id"], caches)
+
+        model =
+          if platform?,
+            do: %{"kind" => "platform"},
+            else: %{"kind" => "runtime", "provider" => "codex", "name" => nil, "vendor" => "openai"}
+
+        {model, caches}
+
+      is_binary(runtime) and runtime != "" ->
+        {%{
+           "kind" => "runtime",
+           "provider" => runtime,
+           "name" => nil,
+           "vendor" => runtime_vendor(runtime)
+         }, caches}
+
+      true ->
+        {nil, caches}
+    end
+  end
+
+  defp cached_sandbox_codex_platform?(tenant_id, account_id, caches) do
+    key = {tenant_id, account_id}
+
+    case Map.fetch(caches.sandbox_codex, key) do
+      {:ok, value} ->
+        {value, caches}
+
+      :error ->
+        value = SalixWeb.StationProfiles.sandbox_codex_platform?(tenant_id, account_id)
+        {value, %{caches | sandbox_codex: Map.put(caches.sandbox_codex, key, value)}}
+    end
+  end
+
+  defp coding_summary_task_model(tenant_id, sandbox, start, caches),
+    do: resolve_coding_task_model(tenant_id, sandbox, start, caches)
+
+  defp salix_summary_task_model(workspace, conversation, caches) do
+    tenant_id = workspace["salix_tenant_id"]
+
+    case SalixIM.TaskCardProjection.task_session_model(conversation) do
+      %{} = choice ->
+        cached_public_task_model(choice, tenant_id, caches)
+
+      nil ->
+        case conversation["task_worker_agent_id"] do
+          agent_id when is_binary(agent_id) ->
+            case Map.fetch(caches.agents, agent_id) do
+              {:ok, cached} ->
+                {cached, caches}
+
+              :error ->
+                {model, caches} =
+                  case agent_model_choice(workspace, agent_id) do
+                    {:ok, choice} -> cached_public_task_model(choice, tenant_id, caches)
+                    {:error, _reason} -> {nil, caches}
+                  end
+
+                {model, %{caches | agents: Map.put(caches.agents, agent_id, model)}}
+            end
+
+          _ ->
+            {nil, caches}
+        end
+    end
+  end
+
+  defp station_summary_task_model(workspace, %{device_id: device_id} = station, caches) do
+    group_id = workspace["default_group_id"]
+    tenant_id = workspace["salix_tenant_id"]
+    start = if is_map(station.start), do: station.start, else: %{}
+    runtime = start["runtime"]
+
+    cond do
+      is_binary(start["model"]) and start["model"] != "" ->
+        cached_public_task_model(
+          %{"kind" => "runtime", "provider" => runtime, "model" => start["model"]},
+          tenant_id,
+          caches
+        )
+
+      runtime in [nil, "", "codex"] ->
+        {group_station?, caches} = cached_group_station?(tenant_id, group_id, device_id, caches)
+
+        cond do
+          group_station? ->
+            {%{"kind" => "platform"}, caches}
+
+          is_binary(runtime) and runtime != "" ->
+            {%{
+               "kind" => "runtime",
+               "provider" => runtime,
+               "name" => nil,
+               "vendor" => runtime_vendor(runtime)
+             }, caches}
+
+          true ->
+            {nil, caches}
+        end
+
+      is_binary(runtime) and runtime != "" ->
+        {%{
+           "kind" => "runtime",
+           "provider" => runtime,
+           "name" => nil,
+           "vendor" => runtime_vendor(runtime)
+         }, caches}
+
+      true ->
+        {nil, caches}
+    end
+  end
+
+  defp cached_group_station?(tenant_id, group_id, device_id, caches) do
+    key = {group_id, device_id}
+
+    case Map.fetch(caches.devices, key) do
+      {:ok, value} ->
+        {value, caches}
+
+      :error ->
+        cloud_vm? = device_id == SalixStore.RuntimeIds.cloud_vm_device_id(group_id)
+
+        group_station? =
+          case SalixStore.ComputeStation.device_owner(tenant_id, group_id, device_id) do
+            {_kind, %{"owner" => owner}} when owner in ["group_default", "group_station"] -> true
+            :unmanaged -> cloud_vm?
+            _ -> false
+          end
+
+        {group_station?, %{caches | devices: Map.put(caches.devices, key, group_station?)}}
+    end
+  end
+
+  defp cached_public_task_model(choice, tenant_id, caches) do
+    key = {choice, tenant_id}
+
+    case Map.fetch(caches.models, key) do
+      {:ok, value} ->
+        {value, caches}
+
+      :error ->
+        value = public_task_model(choice, tenant_id)
+        {value, %{caches | models: Map.put(caches.models, key, value)}}
+    end
+  end
+
   defp salix_task_model(workspace, conversation) do
     case task_model_choice(workspace, conversation) do
       {:ok, choice} -> public_task_model(choice, workspace["salix_tenant_id"])
@@ -2684,6 +2937,22 @@ defmodule CommaWeb.SalixClient do
   # (`SalixWeb.StationTasks`); other Stations use their runtime's default.
   defp station_task_run(workspace, %{device_id: device_id} = station) do
     group_id = workspace["default_group_id"]
+    cloud_vm? = device_id == SalixStore.RuntimeIds.cloud_vm_device_id(group_id)
+
+    place =
+      if cloud_vm?,
+        do: TaskPlace.cloud_vm(),
+        else: %{
+          "kind" => "station",
+          "device_id" => device_id,
+          "name" => station_name(workspace, device_id)
+        }
+
+    %{"place" => place, "model" => station_task_model(workspace, station)}
+  end
+
+  defp station_task_model(workspace, %{device_id: device_id} = station) do
+    group_id = workspace["default_group_id"]
     tenant_id = workspace["salix_tenant_id"]
     start = if is_map(station.start), do: station.start, else: %{}
     cloud_vm? = device_id == SalixStore.RuntimeIds.cloud_vm_device_id(group_id)
@@ -2697,39 +2966,27 @@ defmodule CommaWeb.SalixClient do
 
     runtime = start["runtime"]
 
-    place =
-      if cloud_vm?,
-        do: TaskPlace.cloud_vm(),
-        else: %{
-          "kind" => "station",
-          "device_id" => device_id,
-          "name" => station_name(workspace, device_id)
+    cond do
+      is_binary(start["model"]) and start["model"] != "" ->
+        public_task_model(
+          %{"kind" => "runtime", "provider" => runtime, "model" => start["model"]},
+          tenant_id
+        )
+
+      group_station? and runtime in [nil, "", "codex"] ->
+        %{"kind" => "platform"}
+
+      is_binary(runtime) and runtime != "" ->
+        %{
+          "kind" => "runtime",
+          "provider" => runtime,
+          "name" => nil,
+          "vendor" => runtime_vendor(runtime)
         }
 
-    model =
-      cond do
-        is_binary(start["model"]) and start["model"] != "" ->
-          public_task_model(
-            %{"kind" => "runtime", "provider" => runtime, "model" => start["model"]},
-            tenant_id
-          )
-
-        group_station? and runtime in [nil, "", "codex"] ->
-          %{"kind" => "platform"}
-
-        is_binary(runtime) and runtime != "" ->
-          %{
-            "kind" => "runtime",
-            "provider" => runtime,
-            "name" => nil,
-            "vendor" => runtime_vendor(runtime)
-          }
-
-        true ->
-          nil
-      end
-
-    %{"place" => place, "model" => model}
+      true ->
+        nil
+    end
   end
 
   defp station_task_run_without_primary(workspace, %{device_id: device_id}) do
@@ -2778,23 +3035,7 @@ defmodule CommaWeb.SalixClient do
     repo = conversation["repo"] || sandbox["repo"] || %{}
     device_id = sandbox["device_id"] || get_in(conversation, ["runs_on", "device_id"])
 
-    model =
-      cond do
-        is_binary(start["model"]) and start["model"] != "" ->
-          public_task_model(
-            %{"kind" => "runtime", "provider" => start["runtime"], "model" => start["model"]},
-            tenant_id
-          )
-
-        start["runtime"] == "claude" ->
-          %{"kind" => "runtime", "provider" => "claude", "name" => nil, "vendor" => "anthropic"}
-
-        SalixWeb.StationProfiles.sandbox_codex_platform?(tenant_id, sandbox["account_id"]) ->
-          %{"kind" => "platform"}
-
-        true ->
-          %{"kind" => "runtime", "provider" => "codex", "name" => nil, "vendor" => "openai"}
-      end
+    model = coding_task_model(tenant_id, sandbox, start)
 
     %{
       "place" =>
@@ -2821,6 +3062,13 @@ defmodule CommaWeb.SalixClient do
       "model" => model,
       "facts" => coding_facts(sandbox["facts"])
     }
+  end
+
+  defp coding_task_model(tenant_id, sandbox, start) do
+    {model, _caches} =
+      resolve_coding_task_model(tenant_id, sandbox, start, empty_task_model_caches())
+
+    model
   end
 
   # What the sandbox's station last said of itself, while it is connected, in

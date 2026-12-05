@@ -8,9 +8,10 @@ defmodule CommaWeb.RecommendationSources do
   # native binding.
   @native_only_apps ~w(github linear notion slack)
 
-  def discover(workspace), do: discover(workspace, nil, "generic", [])
+  def discover(workspace), do: discover(workspace, workspace["owner_user_id"], "member", [])
 
-  def discover(workspace, user_id, mode), do: discover(workspace, user_id, mode, [])
+  def discover(workspace, user_id, mode \\ "member"),
+    do: discover(workspace, user_id, mode, [])
 
   def discover(
         %{"salix_tenant_id" => tenant_id, "default_group_id" => group_id} = workspace,
@@ -19,9 +20,9 @@ defmodule CommaWeb.RecommendationSources do
         existing_sources
       )
       when mode in ~w(generic member) and is_list(existing_sources) do
-    with :ok <- member_scope(workspace, user_id, mode),
-         native = discover_oauth(tenant_id, group_id, mode),
-         {:ok, composio} <- discover_composio(workspace, user_id, mode, existing_sources) do
+    with :ok <- member_scope(workspace, user_id),
+         native = discover_oauth(tenant_id, group_id),
+         {:ok, composio} <- discover_composio(workspace, user_id, existing_sources) do
       {:ok,
        (native ++ composio)
        |> Enum.uniq_by(& &1["connectionId"])
@@ -30,23 +31,15 @@ defmodule CommaWeb.RecommendationSources do
     end
   end
 
-  defp member_scope(_, _, "generic"), do: :ok
+  defp member_scope(%{"owner_user_id" => user_id}, user_id) when is_binary(user_id), do: :ok
+  defp member_scope(_, _), do: {:error, :forbidden}
 
-  defp member_scope(%{"owner_user_id" => user_id}, user_id, "member")
-       when is_binary(user_id),
-       do: :ok
-
-  defp member_scope(_, _, "member"), do: {:error, :forbidden}
-
-  # Feishu and Lark are read only for the member who signed in: no generic
-  # collection reads them.
-  defp discover_oauth(_tenant_id, group_id, mode) do
+  defp discover_oauth(_tenant_id, group_id) do
     group_id
     |> Salix.Control.OAuthBindings.list()
     |> Enum.filter(fn binding ->
       (CommaWeb.RecommendationPreviewCatalog.managed?(binding["provider"]) or
-         (mode == "member" and
-            CommaWeb.RecommendationPreviewCatalog.member_only?(binding["provider"]))) and
+         CommaWeb.RecommendationPreviewCatalog.member_only?(binding["provider"])) and
         binding["alias"] ==
           CommaWeb.RecommendationPreviewCatalog.binding_alias(binding["provider"]) and
         binding["status"] == "active" and
@@ -69,7 +62,6 @@ defmodule CommaWeb.RecommendationSources do
   defp discover_composio(
          %{"salix_tenant_id" => tenant_id, "default_group_id" => group_id} = workspace,
          user_id,
-         mode,
          existing_sources
        ) do
     case Salix.Composio.list_all_group_connected_accounts(tenant_id, group_id) do
@@ -80,28 +72,19 @@ defmodule CommaWeb.RecommendationSources do
           |> Enum.flat_map(&usable_composio_account/1)
 
         bindings =
-          if mode == "member",
-            do:
-              workspace
-              |> CommaWeb.MemberSourceAdoption.adopt(user_id, usable)
-              |> Map.drop(@native_only_apps),
-            else: %{}
+          workspace
+          |> CommaWeb.MemberSourceAdoption.adopt(user_id, usable)
+          |> Map.drop(@native_only_apps)
 
         {:ok,
          usable
-         # Outlook is a personal mailbox/calendar source: no generic collection
-         # may bypass owner confirmation of the exact connected account.
-         |> Enum.reject(&(mode == "generic" and &1.toolkit == "outlook"))
-         |> selected_accounts(bindings, mode)
+         |> selected_accounts(bindings)
          |> Enum.map(&composio_source/1)}
 
-      {:error, :not_configured} when mode == "member" ->
+      {:error, :not_configured} ->
         if existing_composio_choice?(workspace["id"], user_id, existing_sources),
           do: {:error, {:composio_source_discovery_failed, :not_configured}},
           else: {:ok, []}
-
-      {:error, :not_configured} ->
-        {:ok, []}
 
       {:error, reason} ->
         {:error, {:composio_source_discovery_failed, reason}}
@@ -126,12 +109,9 @@ defmodule CommaWeb.RecommendationSources do
     |> Map.drop(@native_only_apps)
   end
 
-  defp selected_accounts(accounts, _bindings, "generic"),
-    do: newest_account_per_toolkit(accounts)
-
   # Every account the member consented to is its own source; a toolkit
   # without consent keeps its newest account.
-  defp selected_accounts(accounts, bindings, "member") do
+  defp selected_accounts(accounts, bindings) do
     candidates = Map.new(newest_account_per_toolkit(accounts), &{&1.toolkit, [&1]})
 
     bindings

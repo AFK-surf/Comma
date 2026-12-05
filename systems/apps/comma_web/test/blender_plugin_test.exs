@@ -44,6 +44,9 @@ defmodule CommaWeb.BlenderPluginTest do
     agent_id = install!(user, w, waits_before_done: 2)
     ctx = Map.merge(as(user["id"]), %{agent_id: agent_id, group_id: w["default_group_id"]})
 
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
     # The Agent's own tool, as a round dispatches it.
     assert {content, [event]} =
              SalixAgent.Tools.MCP.call_dynamic_operation(
@@ -290,7 +293,7 @@ defmodule CommaWeb.BlenderPluginTest do
 
   defp reply(%{"id" => id, "method" => "tools/call"}, %{running: running} = state)
        when running > 0 do
-    if state.hold_ms > 0, do: SystemsClock.sleep(state.hold_ms)
+    if state.hold_ms > 0, do: SystemsClock.advance(state.hold_ms)
     job = %{"job_id" => "job-1", "state" => "running"}
 
     {rpc(id, %{

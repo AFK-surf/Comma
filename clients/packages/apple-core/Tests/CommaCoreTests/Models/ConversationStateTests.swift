@@ -91,4 +91,27 @@ struct ConversationStateTests {
         try state.reconcile(conversation: Conversation(id: "c1", groupID: "g1", title: "Home", status: "open", kind: "user_chat", messages: [mail, reply]))
         #expect(state.messages.map(\.id) == ["reply"])
     }
+
+    @Test func taskManualStatusAndCancelledRuntimeNoticesStayOutOfChat() throws {
+        var state = ConversationState(target: target)
+        let manualDone = Message(
+            id: "manual-done",
+            kind: "message",
+            actorType: "system",
+            content: [ContentBlock(type: "text", fields: ["text": .string("A user accepted this Task from review and marked it Done.")])],
+            roleLabel: "runtime",
+            metadata: ["message_type": .string("task_manual_status")]
+        )
+        let cancelled = Message(
+            id: "cancelled",
+            kind: "message",
+            actorType: "system",
+            content: [ContentBlock(type: "text", fields: ["text": .string("The Router cancelled this Task. Stop work now.")])],
+            roleLabel: "runtime",
+            metadata: ["message_type": .string("task_cancelled")]
+        )
+        let reply = Message(id: "reply", kind: "message", actorType: "agent", content: [ContentBlock(type: "text", fields: ["text": .string("Done")])])
+        try state.reconcile(conversation: Conversation(id: "c1", groupID: "g1", title: "Task", status: "completed", kind: "agent_task", messages: [reply, manualDone, cancelled]))
+        #expect(state.messages.map(\.id) == ["reply"])
+    }
 }

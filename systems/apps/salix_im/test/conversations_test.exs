@@ -3815,6 +3815,81 @@ defmodule SalixIM.ConversationsTest do
              "insufficient_credits"
   end
 
+  test "TaskWorkerWatch nudges instead of failing when subscription_authentication_required recovered during grace",
+       %{
+         group_id: group_id,
+         router_id: router_id,
+         worker_id: worker_id
+       } do
+    defmodule RecoveredSubSessionActivity do
+      @behaviour SalixIM.Ports.SessionActivity
+
+      @impl true
+      def get(agent_id, session_id), do: TaskSessionActivity.get(agent_id, session_id)
+
+      @impl true
+      def subscribe(agent_id, session_id), do: TaskSessionActivity.subscribe(agent_id, session_id)
+
+      @impl true
+      def unsubscribe(agent_id, session_id),
+        do: TaskSessionActivity.unsubscribe(agent_id, session_id)
+
+      @impl true
+      def subscription_auth_recovered?(
+            _agent_id,
+            %{"issue" => "subscription_authentication_required"}
+          ),
+          do: true
+
+      def subscription_auth_recovered?(_agent_id, _activity), do: false
+    end
+
+    {conversation_id, session_id, watch} =
+      start_watched_plain_task(group_id, router_id, worker_id, "task-worker-watch-sub-recovered")
+
+    SystemsRuntime.put_env(:salix_im, :session_activity_mod, RecoveredSubSessionActivity)
+
+    failed_at = SystemsClock.system_time(:millisecond)
+    version = Integer.to_string(failed_at)
+
+    TaskSessionActivity.set(
+      worker_id,
+      session_id,
+      "error",
+      failed_at,
+      "subscription_authentication_required",
+      nil,
+      "error: the model subscription needs reauthorization in Settings > Model & API"
+    )
+
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :error, "subscription_authentication_required", _timer, token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+    )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, nudge, _opts})
+    assert nudge.content =~ "Continue the work"
+    settle_refute_receive({:captured_agent_delivery, ^router_id, _, _}, 100)
+
+    assert {:ok, messages} =
+             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 20)
+
+    assert Enum.any?(
+             messages,
+             &(get_in(&1, ["metadata", "message_type"]) == "task_worker_nudge")
+           )
+
+    refute Enum.any?(
+             messages,
+             &(get_in(&1, ["metadata", "message_type"]) == "task_worker_stopped")
+           )
+  end
+
   test "TaskWorkerWatch keeps a running Loop Task active on billing blocks and notes ended Loops on status_pending",
        %{
          group_id: group_id,

@@ -104,6 +104,8 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
   let product = target.starts_with("/v1/comma/") && !target.starts_with("/v1/comma/auth/")
   if product && auth != "Bearer " + BEARER {
     respond(w, fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}")
+  } else if target == "/v1/comma/auth/email/login" && (auth != "" || header_of(head, "cookie") != "") {
+    respond(w, fd, "400 Bad Request", "{\"error\":\"unexpected_credentials\"}")
   } else if target == "/v1/comma/auth/email/login" {
     respond(w, fd, "200 OK", "{\"challenge_id\":\"ch_e2e\",\"expires_in\":600}")
   } else if target == "/v1/comma/auth/email/verify" {
@@ -261,7 +263,7 @@ pub fn main(world : World) -> Int {
     // A direct exchange first: the transport alone against the mock.
     match comma_net::parse_origin(api) {
       Ok(o) =>
-      match comma_net::encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json")], None, Some("{}")) {
+      match comma_net::encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json"), ("Authorization", "Bearer fixture"), ("Cookie", "session=fixture")], None, Some("{}")) {
         Ok(b) => {
           let got : Array[String] = []
           let r = comma_net::exchange(world, o, b.to_string(), comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
@@ -272,6 +274,7 @@ pub fn main(world : World) -> Int {
             }
             true
           })
+          check(world, r.is_ok() && got.contains("head 200") && got.contains("end"), "the server received the full sign-in request without caller credentials", failures)
           let rs = match r {
             Ok(_) => "ok"
             Err(e) => "err " + e
@@ -281,9 +284,9 @@ pub fn main(world : World) -> Int {
             io_println("   " + g)
           }
         }
-        Err(e) => io_println("encode failed " + e)
+        Err(e) => failures.push("could not encode the sign-in request: " + e)
       }
-      Err(e) => io_println("origin failed " + e)
+      Err(e) => failures.push("could not parse the loopback origin: " + e)
     }
     driver.run(world, fn(u : String) -> Unit { last_url = u }, fn(core : comma_core::Core) -> Bool {
       if clock_now_ms(world) - started > 20000L {

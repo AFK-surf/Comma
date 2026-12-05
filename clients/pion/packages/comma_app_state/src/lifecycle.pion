@@ -1,0 +1,1099 @@
+// The app's lifecycles and flows that need no IO, each a deterministic state machine the host feeds with events
+// (`clients/packages/app/src`):
+// - Settings' page trail (`settingsPageTrail.tsx`, Cue #6546): back and forward through categories and second-level pages;
+// - the web's links: an IM guest claim (`imClaimLink.ts`), an app link (`miniAppLink.ts`), a Task together's app
+//   (`collaborations/$g/$t/apps/$app`), and the hash routes they move to;
+// - the file preview tabs (`ChatSidebarContext` `openFilePreview`: one per file, at most 32) and a document's own window;
+// - the Lost Workspace notice (`LostWorkspaceDialog.tsx`) and the app's reset (`core.ts` `app.reset`);
+// - Onboarding's progress (`onboarding/onboardingSetup.ts`) and the assistant's name (`router-identity`);
+// - Quick Chat;
+// - voice: dictation and the Router call, and the meeting recorder (the host gives the capture's events; this decides);
+// - the composer's attachments from a paste or a drop (`chatView.attach`: bounded count and size, each sent once).
+
+// --- Settings' page trail ------------------------------------------------------------------------------------------------
+
+///|
+/// One page open Settings showed: a category, or a second-level page inside it (its owner, its page, the state it was
+/// left in).
+#derive(Eq, Debug)
+pub struct TrailEntry {
+  pub category : String
+  pub owner : String
+  pub page : String
+  pub state : String
+}
+
+///|
+/// The pages open Settings has shown and where it is among them.
+#derive(Eq, Debug)
+pub struct SettingsTrail {
+  pub entries : Array[TrailEntry]
+  pub at : Int
+  // The steps back and forward taken, which the owners of the pages answer.
+  pub steps : Int
+}
+
+fn same_entry(a : TrailEntry, b : TrailEntry) -> Bool {
+  a.category == b.category && a.owner == b.owner && a.page == b.page
+}
+
+fn category_entry(category : String) -> TrailEntry {
+  TrailEntry::{ category, owner: "", page: "", state: "" }
+}
+
+///|
+/// Settings opened at `category`.
+pub fn SettingsTrail::new(category : String) -> SettingsTrail {
+  SettingsTrail::{ entries: [category_entry(category)], at: 0, steps: 0 }
+}
+
+///|
+/// The page Settings shows.
+pub fn SettingsTrail::shown(self : SettingsTrail) -> TrailEntry {
+  self.entries[self.at]
+}
+
+pub fn SettingsTrail::can_back(self : SettingsTrail) -> Bool {
+  self.at > 0
+}
+
+pub fn SettingsTrail::can_forward(self : SettingsTrail) -> Bool {
+  self.at < self.entries.length() - 1
+}
+
+fn SettingsTrail::push(self : SettingsTrail, e : TrailEntry) -> SettingsTrail {
+  let entries : Array[TrailEntry] = []
+  for i in 0..<(self.at + 1) {
+    entries.push(self.entries[i])
+  }
+  entries.push(e)
+  SettingsTrail::{ ..self, entries, at: self.at + 1 }
+}
+
+///|
+/// A category opened: a step ahead (the pages ahead dropped, as a browser's history), or in place (`replace`). The
+/// category showing opened again is no step.
+pub fn SettingsTrail::open_category(self : SettingsTrail, category : String, replace : Bool) -> SettingsTrail {
+  if self.shown().category == category {
+    return self
+  }
+  if !replace {
+    return self.push(category_entry(category))
+  }
+  let entries = self.entries.copy()
+  entries[self.at] = category_entry(category)
+  SettingsTrail::{ ..self, entries }
+}
+
+///|
+/// A category's page state reported by its owner: `page` "" is the category itself. Edits on the page showing are kept
+/// for a step back to it; the page's own Back to the page before it is a step back (the page left stays ahead).
+pub fn SettingsTrail::report(self : SettingsTrail, owner : String, category : String, page : String, state : String) -> SettingsTrail {
+  let shown = self.shown()
+  // (a category's state settling while another shows is no navigation)
+  if shown.category != category {
+    return self
+  }
+  if page == "" && shown.owner != owner {
+    return self
+  }
+  let entry = if page == "" { category_entry(category) } else { TrailEntry::{ category, owner, page, state } }
+  if same_entry(shown, entry) {
+    if shown.page != "" {
+      let entries = self.entries.copy()
+      entries[self.at] = TrailEntry::{ ..shown, state }
+      return SettingsTrail::{ ..self, entries }
+    }
+    return self
+  }
+  if self.at > 0 && same_entry(self.entries[self.at - 1], entry) {
+    let entries = self.entries.copy()
+    if entries[self.at - 1].page != "" {
+      entries[self.at - 1] = TrailEntry::{ ..entries[self.at - 1], state }
+    }
+    return SettingsTrail::{ ..self, entries, at: self.at - 1 }
+  }
+  self.push(entry)
+}
+
+///|
+/// The window's back (-1) or forward (+1) while Settings shows; None at either end (the route's history goes on).
+pub fn SettingsTrail::step(self : SettingsTrail, by : Int) -> Option[SettingsTrail] {
+  let at = self.at + by
+  if at < 0 || at >= self.entries.length() {
+    None
+  } else {
+    Some(SettingsTrail::{ ..self, at, steps: self.steps + 1 })
+  }
+}
+
+// --- The web's links ------------------------------------------------------------------------------------------------------
+
+fn token_units(s : String) -> Bool {
+  if s.length() < 8 || s.length() > 256 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn first_of(s : String, a : Int, b : Int) -> Int {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == a || c == b {
+      return i
+    }
+  }
+  s.length()
+}
+
+// `^/<prefix>(TOKEN)/?$`
+fn path_token(pathname : String, prefix : String) -> Option[String] {
+  if !pathname.starts_with(prefix) {
+    return None
+  }
+  let rest = pathname.slice(prefix.length(), pathname.length())
+  let t = if rest.ends_with("/") { rest.slice(0, rest.length() - 1) } else { rest }
+  if token_units(t) { Some(t) } else { None }
+}
+
+// `^#/<prefix>(TOKEN)(?:[/?].*)?$`
+fn hash_token(hash : String, prefix : String) -> Option[String] {
+  let p = "#/" + prefix
+  if !hash.starts_with(p) {
+    return None
+  }
+  let rest = hash.slice(p.length(), hash.length())
+  let t = rest.slice(0, first_of(rest, 0x2F, 0x3F))
+  if token_units(t) { Some(t) } else { None }
+}
+
+///|
+/// The IM guest claim token a page was opened with: `/im-claim/<token>` or `#/im-claim/<token>` (8..256 of
+/// `[A-Za-z0-9_-]`).
+pub fn im_claim_token(pathname : String, hash : String) -> Option[String] {
+  match path_token(pathname, "/im-claim/") {
+    Some(t) => Some(t)
+    None => hash_token(hash, "im-claim/")
+  }
+}
+
+///|
+/// An app link's token: `/a/<token>` or `#/apps/link/<token>`.
+pub fn app_link_token(pathname : String, hash : String) -> Option[String] {
+  match path_token(pathname, "/a/") {
+    Some(t) => Some(t)
+    None => hash_token(hash, "apps/link/")
+  }
+}
+
+///|
+/// The hash route a page opened at a link's path moves to before routing (sign-in and reloads keep it), or None.
+pub fn adopt_link_location(pathname : String) -> Option[String] {
+  match path_token(pathname, "/im-claim/") {
+    Some(t) => return Some("/#/im-claim/" + t)
+    None => ()
+  }
+  match path_token(pathname, "/a/") {
+    Some(t) => Some("/#/apps/link/" + t)
+    None => None
+  }
+}
+
+///|
+/// A route of the web's hash beyond the shell's places.
+#derive(Eq, Debug)
+pub enum WebRoute {
+  // An IM guest claim: a signed-out person may preview it.
+  ImClaim(String)
+  // An app link (a Mini App shared by link).
+  AppLink(String)
+  // A Task together's app: group, task, app.
+  CollaborationApp(String, String, String)
+  // A document in a window of its own (`documents/window?w=&g=&c=&n=`): workspace, group, conversation, file name.
+  DocumentWindow(String, String, String, String)
+}
+
+fn id_segment(s : String) -> Bool {
+  if s == "" || s.length() > 256 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x20 {
+      return false
+    }
+  }
+  s != "." && s != ".."
+}
+
+
+// The path's segments, each decoded (`decodeURIComponent`); a decoded segment is checked again where it is used.
+fn split_path(p : String) -> Array[String] {
+  let out : Array[String] = []
+  for seg in p.split("/") {
+    let s = seg.to_string()
+    if s != "" {
+      out.push(percent_decode(s, false))
+    }
+  }
+  out
+}
+
+fn hex_digit(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+// A query value or path segment decoded as `URLSearchParams` and `decodeURIComponent` read it: each `%XX` its byte
+// (a `%` not followed by two hex digits kept as it is), `+` a space when `plus`, the bytes read as UTF-8.
+fn percent_decode(s : String, plus : Bool) -> String {
+  let src = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let c = src[i].to_int()
+    if c == 0x25 && i + 2 < src.length() && hex_digit(src[i + 1].to_int()) >= 0 && hex_digit(src[i + 2].to_int()) >= 0 {
+      out.push((hex_digit(src[i + 1].to_int()) * 16 + hex_digit(src[i + 2].to_int())).to_byte())
+      i = i + 3
+    } else if c == 0x2B && plus {
+      out.push(0x20.to_byte())
+      i = i + 1
+    } else {
+      out.push(src[i])
+      i = i + 1
+    }
+  }
+  let b = Bytes::new(out.length())
+  for j in 0..<out.length() {
+    b[j] = out[j]
+  }
+  b.to_string()
+}
+
+fn query_param(q : String, key : String) -> String {
+  for part in q.split("&") {
+    let s = part.to_string()
+    let eq = first_of(s, 0x3D, 0x3D)
+    if eq < s.length() && percent_decode(s.slice(0, eq), true) == key {
+      return percent_decode(s.slice(eq + 1, s.length()), true)
+    }
+  }
+  ""
+}
+
+///|
+/// The route a hash path names (`/im-claim/<token>`, `/apps/link/<token>`, `/collaborations/<g>/<t>/apps/<app>`,
+/// `/documents/window?w=&g=&c=&n=`), or None for any other.
+pub fn parse_web_route(path : String) -> Option[WebRoute] {
+  let q_at = first_of(path, 0x3F, 0x3F)
+  let query = if q_at < path.length() { path.slice(q_at + 1, path.length()) } else { "" }
+  let segs = split_path(path.slice(0, q_at))
+  if segs.length() == 2 && segs[0] == "im-claim" && token_units(segs[1]) {
+    return Some(WebRoute::ImClaim(segs[1]))
+  }
+  if segs.length() == 3 && segs[0] == "apps" && segs[1] == "link" && token_units(segs[2]) {
+    return Some(WebRoute::AppLink(segs[2]))
+  }
+  if segs.length() == 5 && segs[0] == "collaborations" && segs[3] == "apps" && id_segment(segs[1]) && id_segment(segs[2]) && id_segment(segs[4]) {
+    return Some(WebRoute::CollaborationApp(segs[1], segs[2], segs[4]))
+  }
+  if segs.length() == 2 && segs[0] == "documents" && segs[1] == "window" {
+    let w = query_param(query, "w")
+    let g = query_param(query, "g")
+    let c = query_param(query, "c")
+    let n = query_param(query, "n")
+    // (the ids are ids: no separator or dot segment once decoded; the name is a file name, no separator)
+    if id_segment(w) && id_segment(g) && id_segment(c) && n != "" && n.length() <= 1024 && !n.contains("/") && !n.contains("\\") && n != "." && n != ".." {
+      return Some(WebRoute::DocumentWindow(w, g, c, n))
+    }
+  }
+  None
+}
+
+///|
+/// Whether a signed-out person may stay on the route (a claim link previews before sign-in; an app link is kept through
+/// it).
+pub fn WebRoute::open_signed_out(self : WebRoute) -> Bool {
+  match self {
+    WebRoute::ImClaim(_) | WebRoute::AppLink(_) => true
+    _ => false
+  }
+}
+
+///|
+/// The version a document's window shows: the newest, or the one the reader chose while no newer one arrived (`among`:
+/// how many versions there were when they chose).
+pub fn document_window_version(versions : Int, chosen : Option[(Int, Int)]) -> Int {
+  match chosen {
+    Some((v, among)) => if among == versions { v } else { versions - 1 }
+    None => versions - 1
+  }
+}
+
+// --- File preview tabs ------------------------------------------------------------------------------------------------
+
+///|
+/// At most this many files stay open as tabs: one more drops the oldest.
+pub let PREVIEW_TABS_MAX : Int = 32
+
+#derive(Eq, Debug)
+pub struct PreviewTabs {
+  // Each tab by its file's key, oldest first.
+  pub tabs : Array[String]
+  pub active : Option[String]
+}
+
+pub fn PreviewTabs::new() -> PreviewTabs {
+  PreviewTabs::{ tabs: [], active: None }
+}
+
+///|
+/// A file opened: its tab (one per file) becomes the active one; past 32 the oldest goes.
+pub fn PreviewTabs::open(self : PreviewTabs, key : String) -> PreviewTabs {
+  let tabs = self.tabs.copy()
+  if !tabs.contains(key) {
+    tabs.push(key)
+  }
+  let kept : Array[String] = []
+  let drop = if tabs.length() > PREVIEW_TABS_MAX { tabs.length() - PREVIEW_TABS_MAX } else { 0 }
+  for i, t in tabs {
+    if i >= drop {
+      kept.push(t)
+    }
+  }
+  PreviewTabs::{ tabs: kept, active: Some(key) }
+}
+
+///|
+/// A tab closed: the active one goes to the tab before it (or after it, the first closed); none left, nothing shows.
+pub fn PreviewTabs::close(self : PreviewTabs, key : String) -> PreviewTabs {
+  let mut at = -1
+  let kept : Array[String] = []
+  for i, t in self.tabs {
+    if t == key {
+      at = i
+    } else {
+      kept.push(t)
+    }
+  }
+  if at < 0 {
+    return self
+  }
+  let active = if self.active != Some(key) {
+    self.active
+  } else if kept.length() == 0 {
+    None
+  } else if at > 0 {
+    Some(kept[at - 1])
+  } else {
+    Some(kept[0])
+  }
+  PreviewTabs::{ tabs: kept, active }
+}
+
+// --- The Lost Workspace notice -------------------------------------------------------------------------------------------
+
+///|
+/// A workspace the account has, as the notice needs it.
+#derive(Eq, Debug)
+pub struct WorkspaceChoice {
+  pub id : String
+  pub name : String
+  pub org_name : String
+  // The person's own (a standard workspace): the one offered first (`preferredRecoveryWorkspace`).
+  pub own : Bool
+}
+
+///|
+/// The team workspace the app worked in left the account: shown until the person chooses another (or closes it when no
+/// other is left).
+#derive(Eq, Debug)
+pub enum LostWorkspace {
+  Clear
+  // the workspace lost, the one offered instead (None: none left), a switch under way
+  Lost(WorkspaceChoice, Option[WorkspaceChoice], Bool)
+  // closed with nothing to switch to
+  Dismissed(String)
+}
+
+///|
+/// The workspace offered instead: the person's own, else the first the account still has.
+pub fn lost_workspace_replacement(workspaces : Array[WorkspaceChoice]) -> Option[WorkspaceChoice] {
+  for w in workspaces {
+    if w.own {
+      return Some(w)
+    }
+  }
+  if workspaces.length() > 0 { Some(workspaces[0]) } else { None }
+}
+
+///|
+/// The account's workspaces read again with the one worked in (`current`): gone from the list, it is lost.
+pub fn lost_workspace_after_read(state : LostWorkspace, current : Option[WorkspaceChoice], workspaces : Array[WorkspaceChoice]) -> LostWorkspace {
+  let cur = match current {
+    Some(c) => c
+    None => return state
+  }
+  for w in workspaces {
+    if w.id == cur.id {
+      return LostWorkspace::Clear
+    }
+  }
+  match state {
+    LostWorkspace::Dismissed(id) => if id == cur.id { return state }
+    LostWorkspace::Lost(w, _, busy) => if w.id == cur.id { return LostWorkspace::Lost(w, lost_workspace_replacement(workspaces), busy) }
+    LostWorkspace::Clear => ()
+  }
+  LostWorkspace::Lost(cur, lost_workspace_replacement(workspaces), false)
+}
+
+///|
+/// The person pressed the notice's action: the workspace to select (the switch under way), or the notice closed.
+pub fn lost_workspace_act(state : LostWorkspace) -> (LostWorkspace, Option[String]) {
+  match state {
+    LostWorkspace::Lost(w, Some(r), false) => (LostWorkspace::Lost(w, Some(r), true), Some(r.id))
+    LostWorkspace::Lost(w, None, _) => (LostWorkspace::Dismissed(w.id), None)
+    _ => (state, None)
+  }
+}
+
+///|
+/// The switch's outcome: done, the notice goes; failed, it stays to try again.
+pub fn lost_workspace_switched(state : LostWorkspace, ok : Bool) -> LostWorkspace {
+  match state {
+    LostWorkspace::Lost(w, r, true) => if ok { LostWorkspace::Clear } else { LostWorkspace::Lost(w, r, false) }
+    _ => state
+  }
+}
+
+///|
+/// The action's label: the person's own workspace, or another by its organization's name.
+pub fn lost_workspace_action(state : LostWorkspace) -> Option[(String, String)] {
+  match state {
+    LostWorkspace::Lost(_, Some(r), _) =>
+      if r.own {
+        Some(("workspace_lost_switch_personal", ""))
+      } else {
+        Some(("workspace_switch_to", if r.org_name != "" { r.org_name } else { r.name }))
+      }
+    LostWorkspace::Lost(_, None, _) => Some(("workspace_lost_close", ""))
+    _ => None
+  }
+}
+
+// --- The app's reset -------------------------------------------------------------------------------------------------------
+
+///|
+/// Clearing this device's data and starting again (`app.reset`): asked, confirmed, the core stopped and the session
+/// released, the host's data cleared, then the app restarted; a host without a reset answers `unavailable`.
+#derive(Eq, Debug)
+pub enum AppReset {
+  Idle
+  Confirming
+  Stopping
+  Clearing
+  Restarting
+  ResetFailed(String)
+}
+
+#derive(Eq, Debug)
+pub enum ResetEvent {
+  Ask
+  Cancel
+  Confirm
+  // The core stopped and the session was released.
+  Stopped
+  // The host's data is gone.
+  Cleared
+  // (the host's reason: unavailable, a host error)
+  Failed(String)
+}
+
+///|
+/// The reset's next state, and whether the host must act now (`stop`, `clear`, `restart`; "" none).
+pub fn app_reset_step(s : AppReset, e : ResetEvent, can_reset : Bool) -> (AppReset, String) {
+  match (s, e) {
+    (AppReset::Idle, ResetEvent::Ask) | (AppReset::ResetFailed(_), ResetEvent::Ask) => (AppReset::Confirming, "")
+    (AppReset::Confirming, ResetEvent::Cancel) | (AppReset::ResetFailed(_), ResetEvent::Cancel) => (AppReset::Idle, "")
+    (AppReset::Confirming, ResetEvent::Confirm) => if can_reset { (AppReset::Stopping, "stop") } else { (AppReset::ResetFailed("unavailable"), "") }
+    (AppReset::Stopping, ResetEvent::Stopped) => (AppReset::Clearing, "clear")
+    (AppReset::Clearing, ResetEvent::Cleared) => (AppReset::Restarting, "restart")
+    (AppReset::Stopping, ResetEvent::Failed(why)) | (AppReset::Clearing, ResetEvent::Failed(why)) | (AppReset::Restarting, ResetEvent::Failed(why)) =>
+      (AppReset::ResetFailed(why), "")
+    _ => (s, "")
+  }
+}
+
+// --- Onboarding and the assistant's name -------------------------------------------------------------------------------------
+
+///|
+/// What the assistant goes by: the name the person gave the Router, or "Comma" while it has none of its own
+/// (`routerDisplayName`: the generated `Default workspace ` prefix dropped, and the role `Router` is no name).
+pub fn router_display_name(name : String, fallback : String) -> String {
+  let mut n = name.trim()
+  let prefix = "default workspace"
+  if n.length() > prefix.length() && eq_ci(n.slice(0, prefix.length()), prefix) && is_white(n.code_unit_at(prefix.length())) {
+    n = n.slice(prefix.length(), n.length()).trim()
+  }
+  if n == "" || eq_ci(n, "router") { fallback } else { n }
+}
+
+pub let ASSISTANT_BRAND_NAME : String = "Comma"
+
+pub fn onboarding_assistant_name(name : String) -> String {
+  router_display_name(name, ASSISTANT_BRAND_NAME)
+}
+
+fn is_white(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xA0 || c == 0x3000
+}
+
+// ASCII case-insensitive equality.
+fn eq_ci(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    let lx = if x >= 0x41 && x <= 0x5A { x + 32 } else { x }
+    let ly = if y >= 0x41 && y <= 0x5A { y + 32 } else { y }
+    if lx != ly {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The setup's items in order: the apps to connect, the assistant's name, and (where macOS reports the grants it
+/// offers) the Mac's permissions.
+pub fn onboarding_items(permissions : Bool) -> Array[String] {
+  if permissions { ["apps", "name", "permissions"] } else { ["apps", "name"] }
+}
+
+///|
+/// What an item came to (`OnboardingItemResult`).
+#derive(Eq, Debug)
+pub enum OnboardingResult {
+  // the apps connected (none: a skip), whether the catalog offered any
+  Apps(Array[String], Bool)
+  // the name the assistant goes by, whether the person gave it now
+  Named(String, Bool)
+  // allowed, total, both Computer Use grants, the grants missing
+  Permissions(Int, Int, Bool, Array[String])
+}
+
+pub fn OnboardingResult::item(self : OnboardingResult) -> String {
+  match self {
+    OnboardingResult::Apps(_, _) => "apps"
+    OnboardingResult::Named(_, _) => "name"
+    OnboardingResult::Permissions(_, _, _, _) => "permissions"
+  }
+}
+
+///|
+/// Whether the person did the item rather than skipping it.
+pub fn OnboardingResult::done(self : OnboardingResult) -> Bool {
+  match self {
+    OnboardingResult::Apps(c, _) => c.length() > 0
+    OnboardingResult::Named(_, named) => named
+    OnboardingResult::Permissions(allowed, _, _, _) => allowed > 0
+  }
+}
+
+///|
+/// The onboarding's phase: the intro, the conversation (one exchange per item), the Open Comma shortcut (the macOS app
+/// with that shortcut set), the welcome page, and its exit.
+#derive(Eq, Debug)
+pub enum OnboardingPhase {
+  Intro
+  Conversation
+  Shortcut
+  Welcome
+  Exit
+}
+
+#derive(Eq, Debug)
+pub struct Onboarding {
+  pub items : Array[String]
+  pub phase : OnboardingPhase
+  // The item whose card is up.
+  pub card : Option[String]
+  pub results : Array[OnboardingResult]
+  pub shortcut : Bool
+  // The assistant's name as the thread shows it.
+  pub speaker : String
+}
+
+pub fn Onboarding::new(permissions : Bool, shortcut : Bool, stored_name : String) -> Onboarding {
+  Onboarding::{
+    items: onboarding_items(permissions),
+    phase: OnboardingPhase::Intro,
+    card: None,
+    results: [],
+    shortcut,
+    speaker: onboarding_assistant_name(stored_name),
+  }
+}
+
+fn Onboarding::next_item(self : Onboarding) -> Option[String] {
+  for it in self.items {
+    let mut answered = false
+    for r in self.results {
+      if r.item() == it {
+        answered = true
+      }
+    }
+    if !answered {
+      return Some(it)
+    }
+  }
+  None
+}
+
+///|
+/// The person pressed Start (or the intro ended): the first item's card comes up.
+pub fn Onboarding::begin(self : Onboarding) -> Onboarding {
+  if self.phase != OnboardingPhase::Intro {
+    return self
+  }
+  Onboarding::{ ..self, phase: OnboardingPhase::Conversation, card: self.next_item() }
+}
+
+///|
+/// The item whose card is up came to `result`: the next item's card, then the shortcut or the welcome page. A name
+/// given renames the speaker at once.
+pub fn Onboarding::answer(self : Onboarding, result : OnboardingResult) -> Onboarding {
+  if self.phase != OnboardingPhase::Conversation || self.card != Some(result.item()) {
+    return self
+  }
+  let results = self.results.copy()
+  results.push(result)
+  let speaker = match result {
+    OnboardingResult::Named(n, _) => onboarding_assistant_name(n)
+    _ => self.speaker
+  }
+  let next = Onboarding::{ ..self, results, speaker, card: None }
+  match next.next_item() {
+    Some(it) => Onboarding::{ ..next, card: Some(it) }
+    None => Onboarding::{ ..next, phase: if self.shortcut { OnboardingPhase::Shortcut } else { OnboardingPhase::Welcome } }
+  }
+}
+
+///|
+/// The Open Comma shortcut pressed: the welcome page.
+pub fn Onboarding::shortcut_pressed(self : Onboarding) -> Onboarding {
+  if self.phase == OnboardingPhase::Shortcut { Onboarding::{ ..self, phase: OnboardingPhase::Welcome } } else { self }
+}
+
+pub fn Onboarding::finish(self : Onboarding) -> Onboarding {
+  if self.phase == OnboardingPhase::Welcome { Onboarding::{ ..self, phase: OnboardingPhase::Exit } } else { self }
+}
+
+///|
+/// What the answered items left off, in the order they were offered: the apps when none was connected (and some were
+/// offered), then the grants still missing.
+pub fn Onboarding::missing(self : Onboarding) -> Array[String] {
+  let out : Array[String] = []
+  for r in self.results {
+    match r {
+      OnboardingResult::Apps(c, offered) => if c.length() == 0 && offered { out.push("apps") }
+      _ => ()
+    }
+  }
+  for r in self.results {
+    match r {
+      OnboardingResult::Permissions(_, _, _, m) => {
+        for x in m {
+          out.push(x)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// How far along: the items answered of all.
+pub fn Onboarding::progress(self : Onboarding) -> (Int, Int) {
+  (self.results.length(), self.items.length())
+}
+
+// --- Quick Chat -------------------------------------------------------------------------------------------------------------
+
+///|
+/// Quick Chat (the floating window): a draft sent to the Router chat; a send under way holds the draft until it is
+/// taken; a failed one keeps it to send again.
+#derive(Eq, Debug)
+pub enum QuickChatPhase {
+  Closed
+  Open
+  Sending
+  Sent
+  SendFailed(String)
+}
+
+#derive(Eq, Debug)
+pub struct QuickChat {
+  pub phase : QuickChatPhase
+  pub draft : String
+}
+
+pub fn QuickChat::new() -> QuickChat {
+  QuickChat::{ phase: QuickChatPhase::Closed, draft: "" }
+}
+
+pub fn QuickChat::open(self : QuickChat) -> QuickChat {
+  match self.phase {
+    QuickChatPhase::Closed | QuickChatPhase::Sent => QuickChat::{ phase: QuickChatPhase::Open, draft: self.draft }
+    _ => self
+  }
+}
+
+pub fn QuickChat::close(self : QuickChat) -> QuickChat {
+  match self.phase {
+    QuickChatPhase::Sending => self
+    _ => QuickChat::{ ..self, phase: QuickChatPhase::Closed }
+  }
+}
+
+pub fn QuickChat::edit(self : QuickChat, text : String) -> QuickChat {
+  match self.phase {
+    QuickChatPhase::Sending => self
+    _ => QuickChat::{ ..self, draft: text }
+  }
+}
+
+///|
+/// Send: the words to send (None: nothing to send, or a send under way).
+pub fn QuickChat::send(self : QuickChat) -> (QuickChat, Option[String]) {
+  let t = self.draft.trim()
+  match self.phase {
+    QuickChatPhase::Open | QuickChatPhase::SendFailed(_) => if t == "" { (self, None) } else { (QuickChat::{ ..self, phase: QuickChatPhase::Sending }, Some(t)) }
+    _ => (self, None)
+  }
+}
+
+pub fn QuickChat::sent(self : QuickChat, failed : Option[String]) -> QuickChat {
+  if self.phase != QuickChatPhase::Sending {
+    return self
+  }
+  match failed {
+    None => QuickChat::{ phase: QuickChatPhase::Sent, draft: "" }
+    Some(why) => QuickChat::{ ..self, phase: QuickChatPhase::SendFailed(why) }
+  }
+}
+
+// --- Voice: dictation and the Router call --------------------------------------------------------------------------------------
+
+///|
+/// Dictation into the composer: a ticket asked, the microphone listening (what was heard so far), the last words
+/// finishing, then the text given to the composer once; a failure says why.
+#derive(Eq, Debug)
+pub enum Dictation {
+  DictationIdle
+  Requesting
+  // final text so far, the words still changing
+  Listening(String, String)
+  Finishing(String)
+  DictationFailed(String)
+}
+
+#derive(Eq, Debug)
+pub enum DictationEvent {
+  Start
+  // the ticket came: the capture starts
+  Ticket
+  // words heard: final (true) or still changing
+  Heard(String, Bool)
+  Stop
+  // the capture ended: its last words
+  Ended(String)
+  Error(String)
+  Dismiss
+}
+
+fn join_words(a : String, b : String) -> String {
+  if a == "" { b } else if b == "" { a } else { a + " " + b }
+}
+
+///|
+/// The next state, and the text to put in the composer when the dictation ends (once).
+pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[String]) {
+  match (s, e) {
+    (Dictation::DictationIdle, DictationEvent::Start) | (Dictation::DictationFailed(_), DictationEvent::Start) => (Dictation::Requesting, None)
+    (Dictation::Requesting, DictationEvent::Ticket) => (Dictation::Listening("", ""), None)
+    (Dictation::Listening(done, _), DictationEvent::Heard(w, true)) => (Dictation::Listening(join_words(done, w), ""), None)
+    (Dictation::Listening(done, _), DictationEvent::Heard(w, false)) => (Dictation::Listening(done, w), None)
+    (Dictation::Listening(done, partial), DictationEvent::Stop) => (Dictation::Finishing(join_words(done, partial)), None)
+    (Dictation::Requesting, DictationEvent::Stop) => (Dictation::DictationIdle, None)
+    (Dictation::Finishing(done), DictationEvent::Heard(w, true)) => (Dictation::Finishing(join_words(done, w)), None)
+    (Dictation::Finishing(done), DictationEvent::Ended(last)) | (Dictation::Listening(done, _), DictationEvent::Ended(last)) => {
+      let text = join_words(done, last)
+      (Dictation::DictationIdle, if text == "" { None } else { Some(text) })
+    }
+    (Dictation::Requesting, DictationEvent::Error(why)) | (Dictation::Listening(_, _), DictationEvent::Error(why)) | (Dictation::Finishing(_), DictationEvent::Error(why)) =>
+      (Dictation::DictationFailed(why), None)
+    (Dictation::DictationFailed(_), DictationEvent::Dismiss) => (Dictation::DictationIdle, None)
+    _ => (s, None)
+  }
+}
+
+///|
+/// A call with the Router: connecting, in the call (muted or not, how long), ending, ended (why); a team workspace's
+/// call needs its permission and a personal one the person's own (`DesktopCall`).
+#derive(Eq, Debug)
+pub enum VoiceCall {
+  NoCall
+  Connecting(Int64)
+  // started at, muted
+  InCall(Int64, Bool)
+  Ending
+  // why: hung_up | failed:<code> | dropped
+  CallEnded(String)
+}
+
+#derive(Eq, Debug)
+pub enum CallEvent {
+  // at
+  Dial(Int64)
+  Connected(Int64)
+  Mute(Bool)
+  HangUp
+  // the call's end: its reason
+  Closed(String)
+  DismissEnd
+}
+
+pub fn voice_call_step(s : VoiceCall, e : CallEvent) -> VoiceCall {
+  match (s, e) {
+    (VoiceCall::NoCall, CallEvent::Dial(at)) | (VoiceCall::CallEnded(_), CallEvent::Dial(at)) => VoiceCall::Connecting(at)
+    (VoiceCall::Connecting(_), CallEvent::Connected(at)) => VoiceCall::InCall(at, false)
+    (VoiceCall::InCall(at, _), CallEvent::Mute(m)) => VoiceCall::InCall(at, m)
+    (VoiceCall::Connecting(_), CallEvent::HangUp) | (VoiceCall::InCall(_, _), CallEvent::HangUp) => VoiceCall::Ending
+    (VoiceCall::Ending, CallEvent::Closed(_)) => VoiceCall::CallEnded("hung_up")
+    (VoiceCall::Connecting(_), CallEvent::Closed(why)) => VoiceCall::CallEnded("failed:" + why)
+    (VoiceCall::InCall(_, _), CallEvent::Closed(_)) => VoiceCall::CallEnded("dropped")
+    (VoiceCall::CallEnded(_), CallEvent::DismissEnd) => VoiceCall::NoCall
+    _ => s
+  }
+}
+
+///|
+/// How long the call has lasted at `now` (ms).
+pub fn voice_call_elapsed(s : VoiceCall, now : Int64) -> Int64 {
+  match s {
+    VoiceCall::InCall(at, _) => if now > at { now - at } else { 0L }
+    _ => 0L
+  }
+}
+
+// --- The meeting recorder ------------------------------------------------------------------------------------------------------
+
+///|
+/// A meeting detected or started by hand, recorded, its audio uploaded to a Task; a microphone that drops is warned of
+/// while the recording goes on; a failed upload keeps the recording to send again or discard.
+#derive(Eq, Debug)
+pub enum MeetingRecorder {
+  NotRecording
+  // the meeting app detected, offered to record
+  Detected(String)
+  // started at, the microphone dropped
+  Recording(Int64, Bool)
+  Uploading(Int64)
+  // the Task it went to
+  Saved(String)
+  // why, the length kept (ms)
+  UploadFailed(String, Int64)
+}
+
+#derive(Eq, Debug)
+pub enum MeetingEvent {
+  // a meeting app (its name) came up, or went
+  MeetingFound(String)
+  MeetingGone
+  // start recording at (by hand, or the detected one accepted)
+  Record(Int64)
+  MicDropped
+  MicBack
+  // stop at
+  StopRecording(Int64)
+  Uploaded(String)
+  UploadError(String)
+  Retry
+  Discard
+  Acknowledge
+}
+
+pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
+  match (s, e) {
+    (MeetingRecorder::NotRecording, MeetingEvent::MeetingFound(app)) => MeetingRecorder::Detected(app)
+    (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) => MeetingRecorder::NotRecording
+    (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::Recording(at, _), MeetingEvent::MicDropped) => MeetingRecorder::Recording(at, true)
+    (MeetingRecorder::Recording(at, _), MeetingEvent::MicBack) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::Recording(at, _), MeetingEvent::StopRecording(end)) => MeetingRecorder::Uploading(if end > at { end - at } else { 0L })
+    (MeetingRecorder::Recording(at, _), MeetingEvent::MeetingGone) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::Uploading(_), MeetingEvent::Uploaded(task)) => MeetingRecorder::Saved(task)
+    (MeetingRecorder::Uploading(len), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, len)
+    (MeetingRecorder::UploadFailed(_, len), MeetingEvent::Retry) => MeetingRecorder::Uploading(len)
+    (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Discard) | (MeetingRecorder::Saved(_), MeetingEvent::Acknowledge) => MeetingRecorder::NotRecording
+    _ => s
+  }
+}
+
+// --- The composer's attachments from a paste or a drop -------------------------------------------------------------------------
+
+///|
+/// At most this many attachments in a message, each at most 10 MB (`chatAttachmentUploadMaxBytes`).
+pub let ATTACHMENTS_MAX : Int = 10
+pub let ATTACHMENT_MAX_BYTES : Int64 = 10000000L
+
+#derive(Eq, Debug)
+pub enum AttachmentStatus {
+  // waiting for its turn to upload
+  Queued
+  Uploading
+  // the path it uploaded to
+  Uploaded(String)
+  AttachFailed(String)
+}
+
+#derive(Eq, Debug)
+pub struct DraftAttachment {
+  // The host's key for its bytes (one per paste or dropped file).
+  pub key : String
+  pub name : String
+  pub size : Int64
+  // pasted (an image from the clipboard) or dropped (a file)
+  pub pasted : Bool
+  pub status : AttachmentStatus
+}
+
+#derive(Eq, Debug)
+pub struct Attachments {
+  pub items : Array[DraftAttachment]
+  // What was refused last: too_many | too_large | empty.
+  pub refused : Option[String]
+}
+
+pub fn Attachments::new() -> Attachments {
+  Attachments::{ items: [], refused: None }
+}
+
+///|
+/// Pasted bytes or dropped files (key, name, size each) added: each one at most 10 MB and not empty, all of them at most
+/// 10; what would pass the bound is refused and said. Answers the keys to upload now.
+pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool) -> (Attachments, Array[String]) {
+  let items = self.items.copy()
+  let start : Array[String] = []
+  let mut refused : Option[String] = None
+  for f in files {
+    let mut known = false
+    for it in items {
+      if it.key == f.0 {
+        known = true
+      }
+    }
+    if known {
+      continue
+    }
+    if f.2 <= 0L {
+      refused = Some("empty")
+      continue
+    }
+    if f.2 > ATTACHMENT_MAX_BYTES {
+      refused = Some("too_large")
+      continue
+    }
+    if items.length() >= ATTACHMENTS_MAX {
+      refused = Some("too_many")
+      continue
+    }
+    items.push(DraftAttachment::{ key: f.0, name: f.1, size: f.2, pasted, status: AttachmentStatus::Uploading })
+    start.push(f.0)
+  }
+  (Attachments::{ items, refused }, start)
+}
+
+fn Attachments::set(self : Attachments, key : String, status : AttachmentStatus) -> Attachments {
+  let items : Array[DraftAttachment] = []
+  for it in self.items {
+    items.push(if it.key == key { DraftAttachment::{ ..it, status } } else { it })
+  }
+  Attachments::{ ..self, items }
+}
+
+///|
+/// An upload's outcome (the path, or why it failed).
+pub fn Attachments::uploaded(self : Attachments, key : String, r : Result[String, String]) -> Attachments {
+  match r {
+    Ok(p) => self.set(key, AttachmentStatus::Uploaded(p))
+    Err(e) => self.set(key, AttachmentStatus::AttachFailed(e))
+  }
+}
+
+///|
+/// A failed one sent again: whether it goes now.
+pub fn Attachments::retry(self : Attachments, key : String) -> (Attachments, Bool) {
+  for it in self.items {
+    if it.key == key {
+      match it.status {
+        AttachmentStatus::AttachFailed(_) => return (self.set(key, AttachmentStatus::Uploading), true)
+        _ => return (self, false)
+      }
+    }
+  }
+  (self, false)
+}
+
+pub fn Attachments::remove(self : Attachments, key : String) -> Attachments {
+  let items : Array[DraftAttachment] = []
+  for it in self.items {
+    if it.key != key {
+      items.push(it)
+    }
+  }
+  Attachments::{ items, refused: None }
+}
+
+///|
+/// Whether the message may be sent: every attachment uploaded (none under way or failed).
+pub fn Attachments::ready(self : Attachments) -> Bool {
+  for it in self.items {
+    match it.status {
+      AttachmentStatus::Uploaded(_) => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+///|
+/// The uploaded paths the message carries, in order.
+pub fn Attachments::paths(self : Attachments) -> Array[String] {
+  let out : Array[String] = []
+  for it in self.items {
+    match it.status {
+      AttachmentStatus::Uploaded(p) => out.push(p)
+      _ => ()
+    }
+  }
+  out
+}

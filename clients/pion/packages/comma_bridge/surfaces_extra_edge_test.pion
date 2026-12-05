@@ -1,0 +1,165 @@
+// Bridge edge cases: NewTask refusal mapping, dynamic UI card bounds,
+// billing price formatting, late settings responses across tab switches, and channel disconnects.
+// Ported from dynamic-ui-runtime.chromium.test.ts, UsageBillingSettings.test.tsx,
+// TelegramSettingsLateResponses.test.tsx, PluginsRoute.test.tsx, and TasksRoute.test.tsx.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+test "new task refusal mapping: billing reasons, machine_offline, rate limit, custom detail, and retry key" {
+  // Custom detail honored for refused and machine_offline.
+  debug_assert(start_refusal_words("refused", "Workspace suspended") == "Workspace suspended", "custom refused detail")
+  debug_assert(start_refusal_words("machine_offline", "Host sleeping") == "Host sleeping", "custom offline detail")
+  debug_assert(start_refusal_words("machine_offline", "") == comma_app::msg("station_task_machine_offline"), "default offline msg")
+  // Billing error codes and details.
+  debug_assert(start_refusal_words("budget_exhausted", "") == comma_app::msg("station_task_create_insufficient_credits"), "budget exhausted")
+  debug_assert(start_refusal_words("http_402", "insufficient_credits") == comma_app::msg("station_task_create_insufficient_credits"), "insufficient credits")
+  debug_assert(start_refusal_words("http_402", "account_inactive") == comma_app::msg("station_task_create_account_inactive"), "account inactive")
+  debug_assert(start_refusal_words("http_402", "missing_account") == comma_app::msg("station_task_create_account_missing"), "missing account")
+  debug_assert(start_refusal_words("billing_unavailable", "sandbox_restricted") == comma_app::msg("sandbox_task_create_restricted"), "sandbox restricted")
+  debug_assert(start_refusal_words("billing_unavailable", "other") == comma_app::msg("station_task_create_billing_unavailable"), "billing fallback")
+  // Rate limit and unknown fallback.
+  debug_assert(start_refusal_words("rate_limited", "") == comma_app::msg("station_task_create_rate_limited"), "rate limited")
+  debug_assert(start_refusal_words("http_429", "") == comma_app::msg("station_task_create_rate_limited"), "http 429")
+  debug_assert(start_refusal_words("internal", "") == comma_app::msg("station_task_create_failed"), "generic fallback")
+
+  // NewTaskDraft preserves idempotency key across refusal and retry.
+  let m = comma_app_state::AppModel::new()
+  let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskType("Draft release notes"))
+  let k1 = match m.new_task.get() {
+    Some(d) => d.key
+    None => ""
+  }
+  debug_assert(k1 != "", "draft opened with key")
+  debug_assert(m.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [comma_app_state::Effect::StartTask(k1, "Draft release notes")], "first submit")
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskFailed(k1, "Try again"))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.stage == comma_app_state::NewTaskStage::NewTaskRefused("Try again"), "refused")
+    None => debug_assert(false, "expected draft")
+  }
+  debug_assert(m.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [comma_app_state::Effect::StartTask(k1, "Draft release notes")], "retry reuses same key")
+}
+
+fn parse_j(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+test "dynamic UI cards: options capped at 8 items and 3 tags; stages require 2..6 and reject malformed" {
+  // Options: 10 items -> capped at 8; 5 tags -> capped at 3; blank primary skipped.
+  let mut items_json = "["
+  for i in 0..<10 {
+    if i > 0 {
+      items_json = items_json + ","
+    }
+    items_json = items_json + "{\"id\":\"o" + i.to_string() + "\",\"primary\":\"Opt " + i.to_string() + "\",\"tags\":[\"t1\",\"t2\",\"t3\",\"t4\",\"t5\"]}"
+  }
+  items_json = items_json + ",{\"primary\":\"\"}]"
+  let opt_v = parse_j("{\"kind\":\"options\",\"data\":{\"title\":\"Choices\",\"items\":" + items_json + "}}")
+  match ui_card("c-opt", "Fallback", opt_v) {
+    Some(comma_app_state::Card::Options(id, title, items)) => {
+      debug_assert(id == "c-opt" && title == "Choices", "id and title")
+      debug_assert(items.length() == 8, "capped at 8 items")
+      debug_assert(items[0].tags == ["t1", "t2", "t3"], "capped at 3 tags")
+    }
+    _ => debug_assert(false, "expected Options card")
+  }
+  // Empty options returns None.
+  let empty_opt = parse_j("{\"kind\":\"options\",\"data\":{\"items\":[]}}")
+  debug_assert(ui_card("c-empty", "T", empty_opt) == None, "empty options rejected")
+
+  // Schedule: 1 stage rejected (< 2); 8 stages capped at 6.
+  let one_stage = parse_j("{\"kind\":\"schedule\",\"data\":{\"stages\":[{\"label\":\"Only\",\"state\":\"done\"}]}}")
+  debug_assert(ui_card("c-s1", "T", one_stage) == None, "1 stage rejected")
+  let mut stages_json = "["
+  for i in 0..<8 {
+    if i > 0 {
+      stages_json = stages_json + ","
+    }
+    let st = if i == 0 { "done" } else if i == 1 { "current" } else { "upcoming" }
+    stages_json = stages_json + "{\"label\":\"S" + i.to_string() + "\",\"state\":\"" + st + "\"}"
+  }
+  stages_json = stages_json + "]"
+  let sched_v = parse_j("{\"kind\":\"schedule\",\"data\":{\"summary\":\"All set\",\"stages\":" + stages_json + "}}")
+  match ui_card("c-sched", "Plan", sched_v) {
+    Some(comma_app_state::Card::Stages(_, title, stages, summary)) => {
+      debug_assert(title == "Plan" && summary == "All set" && stages.length() == 6, "fallback title and 6 stage cap")
+      debug_assert(stages[0].state == comma_app_state::StageState::StageDone && stages[1].state == comma_app_state::StageState::StageCurrent && stages[2].state == comma_app_state::StageState::StageUpcoming, "stage states mapped")
+    }
+    _ => debug_assert(false, "expected Stages card")
+  }
+  // Unknown kind returns None.
+  let unk = parse_j("{\"kind\":\"raw_html\",\"data\":{\"html\":\"<script>\"}}")
+  debug_assert(ui_card("c-unk", "X", unk) == None, "unknown kind rejected")
+}
+
+test "extra & settings: billing price formatting, late responses across tab switches, and WeChat disconnect" {
+  // Billing price_of formatting with zero-padded cents and uppercase currency.
+  let p1 = comma_protocol::BillingPlan::{
+    plan_key: "pro",
+    name: "Pro",
+    mode: "subscription",
+    currency: "usd",
+    amount_minor: 2005L,
+    grant_credits: 1000L,
+    billing_period: Some("month"),
+  }
+  debug_assert(price_of(p1) == "USD 20.05", "zero-padded cents and uppercase currency")
+  let p2 = comma_protocol::BillingPlan::{ ..p1, amount_minor: 9900L, currency: "cny" }
+  debug_assert(price_of(p2) == "CNY 99.00", "exact whole amount")
+
+  // Late response across tab switches (TelegramSettingsLateResponses pattern):
+  // open Labels, switch away to Privacy before Labels answers, then answer Labels -> state stays consistent.
+  let host = comma_core::FakeHost::new(test_info())
+  let signals = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = signals.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  settle()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  // Answer Labels late after switching to Privacy, then answer Privacy's current session + sessions list.
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/task-labels", 200, "{\"approval_policy\":\"auto\",\"labels\":[{\"id\":\"lb1\",\"name\":\"Urgent\",\"color\":\"#EF4444\",\"description\":\"\",\"created_at\":1719900000}],\"proposals\":[],\"colors\":[\"#EF4444\"],\"updated_at\":1719900001}"), "late labels answer")
+  debug_assert(host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "current session answer")
+  debug_assert(host.respond("GET", "/v1/comma/auth/sessions?", 200, "{\"data\":[{\"id\":\"s_1\",\"device_label\":\"Linux\",\"client_kind\":\"electron\",\"client_platform\":\"linux\",\"authenticated_at\":1719900000,\"last_seen_at\":1719999990}],\"has_more\":false,\"next_cursor\":null}"), "sessions answer")
+  settle()
+  debug_assert(b.model.settings.get() == Some(comma_app_state::SettingsTab::Privacy), "stays on Privacy")
+  debug_assert(b.model.settings_feed.get().labels.unwrap_or([]).length() == 1, "late labels preserved")
+  debug_assert(b.model.settings_feed.get().sessions.unwrap_or([]).length() == 1, "sessions loaded")
+
+  // WeChat disconnect routes to DisconnectWeChat command.
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::SetPlugin("wechat", false))
+  debug_assert(r.cmds.contains("DisconnectWeChat"), "wechat disconnect command sent")
+}

@@ -1587,6 +1587,7 @@
     "call": "chatView.send",
     "params": {
      "text": "Create tasks",
+     "clientRequestId": "8229d618-b78e-41d7-8291-218c62e4e0de",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1664,7 +1665,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "543e069f-4695-4f02-9f87-e7f230be2ae8"
+      "set": "8229d618-b78e-41d7-8291-218c62e4e0de"
      },
      {
       "path": [
@@ -1689,11 +1690,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "543e069f-4695-4f02-9f87-e7f230be2ae8",
+       "clientRequestId": "8229d618-b78e-41d7-8291-218c62e4e0de",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:543e069f-4695-4f02-9f87-e7f230be2ae8",
+       "messageId": "pending:8229d618-b78e-41d7-8291-218c62e4e0de",
        "display": {
         "body": "Create tasks",
         "quotes": [],
@@ -1722,7 +1723,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "543e069f-4695-4f02-9f87-e7f230be2ae8",
+       "clientRequestId": "8229d618-b78e-41d7-8291-218c62e4e0de",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "Create tasks"
@@ -1813,7 +1814,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"Create tasks\"}]",
-        "clientRequestId": "543e069f-4695-4f02-9f87-e7f230be2ae8",
+        "clientRequestId": "8229d618-b78e-41d7-8291-218c62e4e0de",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1980,7 +1981,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"Create tasks\"}]",
-        "clientRequestId": "543e069f-4695-4f02-9f87-e7f230be2ae8",
+        "clientRequestId": "8229d618-b78e-41d7-8291-218c62e4e0de",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -2806,7 +2807,7 @@
      "revision": 17,
      "draftEpoch": 0,
      "lease": {
-      "leaseId": "133d2b93-2547-4403-9864-10cd63c6334a",
+      "leaseId": "543e069f-4695-4f02-9f87-e7f230be2ae8",
       "subscriberId": "web:03811a74-f436-4e12-9399-6efd4013e3bc:grp-smoke/cnv_public_task_smoke"
      },
      "state": {
@@ -3476,7 +3477,7 @@
      "revision": 28,
      "draftEpoch": 0,
      "lease": {
-      "leaseId": "2fb28fe4-7641-4779-8dc2-a98301062703",
+      "leaseId": "133d2b93-2547-4403-9864-10cd63c6334a",
       "subscriberId": "web:03811a74-f436-4e12-9399-6efd4013e3bc:grp-smoke/cnv_second_task"
      },
      "state": {
@@ -4138,7 +4139,7 @@
      "revision": 33,
      "draftEpoch": 0,
      "lease": {
-      "leaseId": "561e754b-18f9-4812-bbe0-31b4dad93c96",
+      "leaseId": "2fb28fe4-7641-4779-8dc2-a98301062703",
       "subscriberId": "web:03811a74-f436-4e12-9399-6efd4013e3bc:grp-smoke/cnv_public_task_smoke"
      },
      "state": {

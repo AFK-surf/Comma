@@ -15,7 +15,7 @@ defmodule CommaCore.Application do
     children =
       repo_children ++
         Comma.Analytics.children() ++
-        auth_redis_children() ++
+        auth_challenge_store_children() ++
         oauth_idp_rate_limit_children() ++
         task_share_rate_limit_children() ++
         mini_app_rate_limit_children() ++
@@ -62,14 +62,13 @@ defmodule CommaCore.Application do
     end
   end
 
-  defp auth_redis_children do
+  defp auth_challenge_store_children do
     config = SystemsRuntime.get_env(:comma_core, :auth, [])
 
-    if Keyword.get(config, :challenge_store, Comma.AuthChallengeStore.Redis) ==
-         Comma.AuthChallengeStore.Redis do
-      [Comma.AuthChallengeStore.Redis]
-    else
-      []
+    case Keyword.get(config, :challenge_store, Comma.AuthChallengeStore.Redis) do
+      Comma.AuthChallengeStore.Redis -> [Comma.AuthChallengeStore.Redis]
+      Comma.AuthChallengeStore.Memory -> [Comma.AuthChallengeStore.Memory]
+      _ -> []
     end
   end
 

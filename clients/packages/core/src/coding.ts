@@ -103,11 +103,22 @@ const repoSchema = lazySchema(() =>
   })
 );
 
+const keepaliveQuotaSchema = lazySchema(() =>
+  z.object({
+    limit: z.number().int().min(0),
+    occupied: z.number().int().min(0),
+  })
+);
+
 const keepaliveFields = () => ({
   active: z.boolean(),
   until: z.string().nullable(),
   task_count: z.number().int().min(0),
   task_ids: z.array(z.string()),
+  eligible: z.boolean().optional(),
+  quota: keepaliveQuotaSchema.nullable().optional(),
+  member_cap_credits: z.number().int().min(0).nullable().optional(),
+  member_remaining_credits: z.number().int().min(0).nullable().optional(),
 });
 
 const keepaliveSchema = lazySchema(() => z.object(keepaliveFields()));
@@ -116,11 +127,57 @@ const releasedKeepaliveSchema = lazySchema(() =>
   z.object({ ...keepaliveFields(), released: z.number().int().min(0) })
 );
 
+const taskKeepaliveSchema = lazySchema(() =>
+  z.object({
+    keepalive_until: z.string().nullable(),
+    quota: keepaliveQuotaSchema.nullable().optional(),
+  })
+);
+
+const taskKeepaliveStatusSchema = lazySchema(() =>
+  z.object({
+    active: z.boolean(),
+    keepalive_until: z.string().nullable(),
+    sandbox_kind: z.enum(["member_coding_sandbox", "coding_sandbox"]).nullable(),
+    eligible: z.boolean(),
+    quota: keepaliveQuotaSchema.nullable().optional(),
+    member_cap_credits: z.number().int().min(0).nullable().optional(),
+    member_remaining_credits: z.number().int().min(0).nullable().optional(),
+  })
+);
+
 const toKeepalive = (k: z.infer<typeof keepaliveSchema>): CodingKeepalive => ({
   active: k.active,
   until: k.until,
   taskCount: k.task_count,
   taskIds: k.task_ids,
+  ...(k.eligible !== undefined ? { eligible: k.eligible } : {}),
+  ...(k.quota !== undefined ? { quota: k.quota } : {}),
+  ...(k.member_cap_credits !== undefined
+    ? { memberCapCredits: k.member_cap_credits }
+    : {}),
+  ...(k.member_remaining_credits !== undefined
+    ? { memberRemainingCredits: k.member_remaining_credits }
+    : {}),
+});
+
+const toTaskKeepalive = (k: z.infer<typeof taskKeepaliveSchema>) => ({
+  keepaliveUntil: k.keepalive_until,
+  ...(k.quota !== undefined ? { quota: k.quota } : {}),
+});
+
+const toTaskKeepaliveStatus = (k: z.infer<typeof taskKeepaliveStatusSchema>) => ({
+  active: k.active,
+  keepaliveUntil: k.keepalive_until,
+  sandboxKind: k.sandbox_kind,
+  eligible: k.eligible,
+  ...(k.quota !== undefined ? { quota: k.quota } : {}),
+  ...(k.member_cap_credits !== undefined
+    ? { memberCapCredits: k.member_cap_credits }
+    : {}),
+  ...(k.member_remaining_credits !== undefined
+    ? { memberRemainingCredits: k.member_remaining_credits }
+    : {}),
 });
 
 const pullRequestAnswer = lazySchema(() =>
@@ -222,7 +279,7 @@ export const SANDBOX_SCREEN_EVERY_MS = 60_000;
 
 export function registerCoding(ctx: Ctx): void {
   const request = <S extends z.ZodType>(
-    method: "GET" | "POST" | "PATCH",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     schema: S,
     body?: unknown
@@ -281,6 +338,7 @@ export function registerCoding(ctx: Ctx): void {
                   login: z.string(),
                   kind: z.enum(["user", "organization"]),
                   avatar_url: z.string().nullish(),
+                  avatar_ref: z.string().nullish(),
                 })
               )
               .max(101),
@@ -292,6 +350,7 @@ export function registerCoding(ctx: Ctx): void {
               login: owner.login,
               kind: owner.kind,
               avatarUrl: owner.avatar_url ?? null,
+              avatarRef: owner.avatar_ref ?? null,
             })),
             hasMore: r.has_more,
           }))
@@ -650,6 +709,41 @@ export function registerCoding(ctx: Ctx): void {
           releasedKeepaliveSchema,
           {}
         ).pipe(Effect.map((k) => ({ ...toKeepalive(k), released: k.released }))),
+    },
+    "coding.taskKeepalive": {
+      run: (p) =>
+        request(
+          "GET",
+          `${base(text(p, "workspaceId"))}${route`/tasks/${text(p, "taskId")}`}/keepalive`,
+          taskKeepaliveStatusSchema
+        ).pipe(Effect.map(toTaskKeepaliveStatus)),
+    },
+    "coding.setTaskKeepalive": {
+      doing: true,
+      run: (p) => {
+        const days = (p as { days?: unknown } | null)?.days;
+        if (
+          days !== undefined &&
+          (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30)
+        ) {
+          throw CoreError.invalid("days must be an integer between 1 and 30");
+        }
+        return request(
+          "PUT",
+          `${base(text(p, "workspaceId"))}${route`/tasks/${text(p, "taskId")}`}/keepalive`,
+          taskKeepaliveSchema,
+          days === undefined ? {} : { days }
+        ).pipe(Effect.map(toTaskKeepalive));
+      },
+    },
+    "coding.deleteTaskKeepalive": {
+      doing: true,
+      run: (p) =>
+        request(
+          "DELETE",
+          `${base(text(p, "workspaceId"))}${route`/tasks/${text(p, "taskId")}`}/keepalive`,
+          taskKeepaliveSchema
+        ).pipe(Effect.map(toTaskKeepalive)),
     },
   });
 }

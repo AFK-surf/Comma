@@ -1,0 +1,122 @@
+// This build as it was packed: its version, its version code (the build number the host updates by: the bundle's
+// CFBundleVersion on macOS, the VERSION file's last number on Linux, MBUI_BUILD on Windows), the channel it was packed
+// for and the base URL of its release feeds. scripts/package.sh and scripts/package-win.ps1 write it as `build.json`
+// beside the fonts (`Comma.app/Contents/Resources`, `resources` beside the program). A program run where it was built
+// has none: a dev build, on the staging API, with no feed.
+//
+// A packed build's release feed (Invar's `updater` format, made by scripts/gen-update-feed.mjs) is
+// `<feed_base>/comma/pion/<channel>/<platform>/release.json`: one per channel and platform, apart from the Electron
+// app's `comma/electron/<channel>` feeds. The feed follows the channel the build was packed for, never `--env`: a
+// staging build pointed at the production API still updates from the staging feed.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "updater"
+
+pub struct BuildInfo {
+  pub version : String
+  pub version_code : Int
+  pub channel : comma_protocol::CommaChannel
+  pub feed_base : String
+}
+
+///|
+/// A program with no `build.json`: run where it was built.
+pub fn dev_build() -> BuildInfo {
+  BuildInfo::{ version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "" }
+}
+
+///|
+/// `build.json` as the packaging scripts write it: `{"version","versionCode","channel","feedBase"}`.
+pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return Err("build.json is not JSON")
+  }
+  let version = match v.get_str("version") {
+    Some(s) if s != "" => s
+    _ => return Err("build.json has no version")
+  }
+  let version_code = match v.get_i64("versionCode") {
+    Some(n) if n > 0L && n <= 2147483647L => n.to_int()
+    _ => return Err("build.json has no positive versionCode")
+  }
+  let channel = match v.get_str("channel") {
+    Some("staging") => comma_protocol::CommaChannel::Staging
+    Some("prod") => comma_protocol::CommaChannel::Prod
+    _ => return Err("build.json's channel is neither staging nor prod")
+  }
+  let feed_base = match v.get_str("feedBase") {
+    Some(s) => s
+    None => ""
+  }
+  Ok(BuildInfo::{ version, version_code, channel, feed_base })
+}
+
+///|
+/// The feed's platform folder, named as the release files are (`-arm64-mac.zip`, `-x64-linux.tar.gz`, `-x64-win.exe`).
+pub fn platform_slug(os : DesktopOs) -> String {
+  match os {
+    DesktopOs::MacOS => "mac-arm64"
+    DesktopOs::Linux => "linux-x64"
+    DesktopOs::Windows => "win-x64"
+  }
+}
+
+///|
+/// The release feed a packed build asks by default; "" for a dev build or one packed without a feed base.
+pub fn default_feed(info : BuildInfo, os : DesktopOs) -> String {
+  let mut base = info.feed_base
+  while base.length() > 0 && base.code_unit_at(base.length() - 1) == 0x2F {
+    base = base.slice(0, base.length() - 1)
+  }
+  if base == "" || info.version_code <= 0 {
+    return ""
+  }
+  base + "/comma/pion/" + info.channel.name() + "/" + platform_slug(os) + "/release.json"
+}
+
+///|
+/// The feed Settings › Check for Updates asks: `--update-feed`, else COMMA_UPDATE_FEED, else the build's own.
+pub fn resolve_feed(flag : String, env : String, info : BuildInfo, os : DesktopOs) -> String {
+  if flag != "" {
+    flag
+  } else if env != "" {
+    env
+  } else {
+    default_feed(info, os)
+  }
+}
+
+///|
+/// The model says this build's version (Settings › General › About).
+pub fn show_build(model : comma_app_state::AppModel, info : BuildInfo) -> Unit {
+  model.version = info.version
+}
+
+///|
+/// What the host is told of a delta from this build (`hostapi::update_fetch`'s `delta`): the delta's URL, digest and
+/// size, and what applying it makes: the feed's `raw` artifact where it names one (Linux: the release's tar before it
+/// was gzipped), else the release file itself.
+pub fn delta_json(base : String, a : updater::SelectedArtifact, feed : updater::ReleaseFeed) -> String {
+  let (makes_sha, makes_size) = match feed.raw {
+    Some(r) => (r.sha256, r.size)
+    None => (feed.sha256, feed.size)
+  }
+  "{\"url\":" + quoted(base + a.file) + ",\"sha256\":" + quoted(a.sha256) + ",\"size\":" + a.size.to_string() + ",\"makes_sha256\":" + quoted(makes_sha) + ",\"makes_size\":" + makes_size.to_string() + "}"
+}
+
+///|
+/// A release feed read as an installed build `from` would read it (`--check-feed`): what the feed offers and what this
+/// build would download, as JSON; or why the feed would be refused.
+pub fn check_feed(text : String, from : Int) -> Result[String, String] {
+  let feed = updater::parse_release_feed(text)?
+  let picked = match updater::check_for_update(text, from)? {
+    None => "null"
+    Some(a) => "{\"file\":" + quoted(a.file) + ",\"sha256\":" + quoted(a.sha256) + ",\"size\":" + a.size.to_string() + ",\"delta\":" + (if a.is_delta { "true" } else { "false" }) + "}"
+  }
+  Ok(
+    "{\"version\":" + quoted(feed.version) + ",\"versionCode\":" + feed.version_code.to_string() + ",\"file\":" + quoted(feed.file) + ",\"size\":" + feed.size.to_string() + ",\"deltas\":" + feed.deltas.length().to_string() + ",\"from\":" + from.to_string() + ",\"download\":" + picked + "}",
+  )
+}

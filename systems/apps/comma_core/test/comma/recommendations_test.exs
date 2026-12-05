@@ -478,7 +478,7 @@ defmodule Comma.RecommendationsTest do
         }
       ])
 
-    collected = %{"variant" => "generic", "sources" => %{"collected" => 1, "failed" => 0}}
+    collected = %{"variant" => "member", "sources" => %{"collected" => 1, "failed" => 0}}
 
     assert {:ok, {:published, _envelope}} =
              Recommendations.publish(run["id"], snapshot, collected)
@@ -589,7 +589,7 @@ defmodule Comma.RecommendationsTest do
       |> RecommendationProfile.create_changeset(%{
         workspace_id: workspace.id,
         user_id: user["id"],
-        relevance_mode: "generic",
+        relevance_mode: "member",
         timezone: "Asia/Singapore"
       })
       |> Repo.insert!()

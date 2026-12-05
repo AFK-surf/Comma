@@ -1,13 +1,31 @@
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 import { consumeWebKitImeConfirmation, isImeKeyEvent } from "../../../utils";
 import {
+  isSelectionAtToken,
+  placeCaretAfterToken,
+  placeCaretBefore,
+} from "../dom/caret";
+import {
   deleteAdjacentToken,
   insertTextAtSelection,
   removeTokenAndCollapseWhitespace,
 } from "../dom/editing";
-import { findTokenElement } from "../tokens/tokenElement";
+import { closestTokenElement, findTokenElement } from "../tokens/tokenElement";
 import type { EditorEventContext } from "./editorEventContext";
 import { handleMenuKeyDown } from "./menuKeyDown";
+
+function isModifierOnlyKey(key: string) {
+  return (
+    key === "Shift" ||
+    key === "Control" ||
+    key === "Alt" ||
+    key === "Meta" ||
+    key === "CapsLock" ||
+    key === "Fn" ||
+    key === "NumLock" ||
+    key === "ScrollLock"
+  );
+}
 
 /**
  * The editor's keys, in precedence order: the edit menu shortcut, keys held
@@ -51,9 +69,20 @@ export function createKeyDownHandler(
       return;
     }
 
+    const editor = event.currentTarget;
     const isComposing = composingRef.current || isImeKeyEvent(event.nativeEvent);
 
     if (isComposing) {
+      if (
+        !immutable &&
+        activeTokenId &&
+        editor.ownerDocument.activeElement !== editor
+      ) {
+        const tokenElement = findTokenElement(editor, activeTokenId);
+        setActiveTokenId(null);
+        editor.focus({ preventScroll: true });
+        if (tokenElement) placeCaretAfterToken(tokenElement);
+      }
       if (event.key === "Enter") {
         event.preventDefault();
         suppressedKeyUpRef.current = event.key;
@@ -88,33 +117,56 @@ export function createKeyDownHandler(
       return;
     }
 
-    if (activeTokenId) {
-      if (event.key === "Delete" || event.key === "Backspace") {
-        const tokenElement = findTokenElement(event.currentTarget, activeTokenId);
-        if (tokenElement) {
-          event.preventDefault();
-          suppressedKeyUpRef.current = event.key;
-          removeTokenAndCollapseWhitespace(tokenElement);
-          setActiveTokenId(null);
-          hideTokenTooltip(false);
-          commitEditor();
-          event.currentTarget.focus();
-          return;
-        }
-      }
-
-      if (event.key === "Escape") {
+    if (activeTokenId && !isModifierOnlyKey(event.key)) {
+      const tokenElement = findTokenElement(editor, activeTokenId);
+      const onTokenButton =
+        closestTokenElement(event.target) === tokenElement ||
+        editor.ownerDocument.activeElement === tokenElement;
+      if (
+        !tokenElement ||
+        (!onTokenButton && !isSelectionAtToken(editor, tokenElement))
+      ) {
+        setActiveTokenId(null);
+      } else if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        suppressedKeyUpRef.current = event.key;
+        removeTokenAndCollapseWhitespace(tokenElement);
+        setActiveTokenId(null);
+        hideTokenTooltip(false);
+        commitEditor();
+        editor.focus({ preventScroll: true });
+        return;
+      } else if (event.key === "Escape") {
         event.preventDefault();
         suppressedKeyUpRef.current = event.key;
         setActiveTokenId(null);
-        event.currentTarget.focus();
+        hideTokenTooltip(false);
+        placeCaretAfterToken(tokenElement);
+        editor.focus({ preventScroll: true });
         return;
-      }
-
-      if (event.key === "Enter" || event.key === " ") {
+      } else if (
+        (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+        !event.shiftKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.ctrlKey
+      ) {
         event.preventDefault();
         suppressedKeyUpRef.current = event.key;
+        setActiveTokenId(null);
+        editor.focus({ preventScroll: true });
+        if (event.key === "ArrowLeft") placeCaretBefore(tokenElement);
+        else placeCaretAfterToken(tokenElement);
+        context.menu.refreshMenu();
         return;
+      } else if (event.key === "Tab") {
+        setActiveTokenId(null);
+      } else {
+        setActiveTokenId(null);
+        if (editor.ownerDocument.activeElement !== editor) {
+          editor.focus({ preventScroll: true });
+          placeCaretAfterToken(tokenElement);
+        }
       }
     }
 
@@ -132,6 +184,7 @@ export function createKeyDownHandler(
     ) {
       event.preventDefault();
       suppressedKeyUpRef.current = event.key;
+      hideTokenTooltip(false);
       commitEditor();
       return;
     }

@@ -69,7 +69,9 @@ fn person_rail(parent : view::View, m : comma_app_state::AppModel) -> Unit {
     let _ = content_header(rail, fn(h : view::View) {
       let _ = h.lies_along(view::Live::Is(view::Lies::Between))
       let _ = header_title(h, fn() { msg("people_title") })
-      let _ = toolbar_icon_button(h, "PlusIcon", fn() { msg("people_add") }, fn() { m.act(comma_app_state::AppAction::OpenNewTask) })
+      h.show(fn() { !m.settings_feed.get().team }, fn(a : view::View) -> Unit {
+        let _ = toolbar_icon_button(a, "PlusIcon", fn() { msg("people_add") }, fn() { m.act(comma_app_state::AppAction::OpenNewTask) })
+      })
     })
     let _ = rail.box(fn(l : view::View) -> Unit {
       let _ = l.fill()
@@ -157,12 +159,15 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
         })
         let _ = top.box(fn(acts : view::View) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-          // (Task together: a new Task; Request their Comma: a request through the grant they gave, when they gave one)
-          let _ = comma_ui::button_node(acts, fn() { msg("people_task_together") }, fn() { m.act(comma_app_state::AppAction::OpenNewTask) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          // (Task together: a Collaborative Task with this person in the current workspace; Request their Comma: a request through the grant they gave, when they gave one)
+          let _ = comma_ui::button_node(acts, fn() { msg("people_task_together") }, fn() {
+            let ws = signals::untracked(fn() { m.ui.workspace_id.get() })
+            m.act(comma_app_state::AppAction::OpenCollaborationTask(ws, id, name))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { p.blocked })
           let grant = p.receives
-          let _ = comma_ui::button_node(acts, fn() { msg("people_send_request") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RequestTo(grant, name)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { grant == "" || m.settings_busy("request:" + grant) })
+          let _ = comma_ui::button_node(acts, fn() { msg("people_send_request") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RequestTo(grant, name)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { p.blocked || grant == "" || m.settings_busy("request:" + grant) })
           let open = signals::signal(false)
-          let more = comma_ui::icon_button_node(acts, ic("MoreHorizontalIcon"), fn() { msg("people_actions", args=[("name", name)]) }, fn() { open.set(!signals::untracked(fn() { open.get() })) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let more = comma_ui::icon_button_node(acts, ic("MoreHorizontalIcon"), fn() { msg("people_actions", args=[("name", name)]) }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
           comma_ui::menu_node(f.layer, more, open, fn() { person_menu_items(m, p) }, label=msg("people_actions", args=[("name", name)]), width=comma_ui::tw(56.0))
         })
       })
@@ -195,9 +200,8 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
         })
       })
       detail_section(col, msg("people_detail_tasks"), fn(sec : view::View) {
-        let _ = sec.box(fn(l : view::View) -> Unit {
+        sec.switch_by(fn() { comma_app_state::tasks_of_person(m.tasks.get(), id) }, fn(l : view::View, ts : Array[comma_app_state::TaskItem]) -> Unit {
           let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
-          let ts = comma_app_state::tasks_of_person(m.tasks.get(), id)
           if ts.length() == 0 {
             let _ = l.box(fn(e : view::View) -> Unit {
               let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))

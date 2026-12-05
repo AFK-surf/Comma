@@ -466,6 +466,61 @@ export const AdminOrganizationPoolVoid = Schema.Struct({
   preserved_active: Schema.Array(AdminPoolGrantAllocation),
 });
 
+/**
+ * The sandboxes of an Organization's quota tenant (`CommaWeb.AdminOrganizationCommands`): always-on seats, the
+ * sandboxes holding one (ids, kind, Group, state and times only, never Task content), and the live sandbox limit.
+ */
+export const AdminOrganizationSandboxes = Schema.Struct({
+  org_id: Schema.String,
+  salix_tenant_id: Schema.String,
+  legacy_unlimited: nullish(Schema.Boolean),
+  always_on_limit: WholeNonNegative,
+  always_on_revision: WholeNonNegative,
+  always_on_max: WholePositive,
+  occupied: WholeNonNegative,
+  max_sandboxes: nullish(WholePositive),
+  max_sandboxes_override: nullish(WholePositive),
+  max_sandboxes_default: nullish(WholePositive),
+  max_sandboxes_ceiling: WholePositive,
+  /** An estimate in credits for one seat held a whole month; always-on time has no price yet. */
+  estimated_monthly_credits_per_seat: WholeNonNegative,
+  workloads: Schema.Array(
+    Schema.Struct({
+      workload_id: Schema.String,
+      kind: Schema.String,
+      group_id: nullish(Schema.String),
+      state: nullish(Schema.String),
+      keepalive_until: nullish(Schema.String),
+      started_at: nullish(Schema.String),
+      task_count: WholeNonNegative,
+    })
+  ),
+});
+
+export const AdminOrganizationAlwaysOnLimit = Schema.Struct({
+  command_id: Schema.String,
+  org_id: Schema.String,
+  always_on_limit: WholeNonNegative,
+  always_on_revision: WholeNonNegative,
+  previous_limit: nullish(WholeNonNegative),
+});
+
+export const AdminOrganizationMaxSandboxes = Schema.Struct({
+  command_id: Schema.String,
+  org_id: Schema.String,
+  max_sandboxes: nullish(WholePositive),
+  max_sandboxes_override: nullish(WholePositive),
+  max_sandboxes_default: nullish(WholePositive),
+  previous_override: nullish(WholePositive),
+});
+
+export const AdminOrganizationSandboxRelease = Schema.Struct({
+  command_id: Schema.String,
+  org_id: Schema.String,
+  workload_id: Schema.String,
+  released: WholeNonNegative,
+});
+
 export const AdminLookup = Schema.Struct({
   organizations: Schema.optional(
     Schema.Array(AdminOrganizationRef).check(Schema.isMaxLength(20))

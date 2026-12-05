@@ -40,23 +40,24 @@ import {
   pluginStationsSchema,
   pluginToolGroupsSchema,
 } from "./comma/schemas.ts";
-import type {
-  OnboardingPluginList,
-  OnboardingPluginRow,
-  Plugin,
-  PluginActivity,
-  McpServersValue,
-  PluginCategory,
-  PluginFailureReason,
-  PluginInstallOrigin,
-  PluginInstallAnswer,
-  PluginCredentialSetup,
-  PluginNotice,
-  PluginRow,
-  PluginSourcesValue,
-  PluginStationsValue,
-  PluginToolGroupsValue,
-  PluginsValue,
+import {
+  TOPIC_SPECS,
+  type OnboardingPluginList,
+  type OnboardingPluginRow,
+  type Plugin,
+  type PluginActivity,
+  type McpServersValue,
+  type PluginCategory,
+  type PluginFailureReason,
+  type PluginInstallOrigin,
+  type PluginInstallAnswer,
+  type PluginCredentialSetup,
+  type PluginNotice,
+  type PluginRow,
+  type PluginSourcesValue,
+  type PluginStationsValue,
+  type PluginToolGroupsValue,
+  type PluginsValue,
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import {
@@ -1959,7 +1960,10 @@ export class Plugins {
     change: Partial<PluginStationsValue>
   ): void {
     const was = this.#stationsValue(workspace, plugin);
-    this.#stations.set(targetKey(workspace, plugin), share(was, { ...was, ...change }));
+    this.#stations.set(
+      targetKey(workspace, plugin),
+      share(was, { ...was, ...change }, TOPIC_SPECS.pluginStations ?? null)
+    );
     this.#ctx.kernel.store.invalidate({ topic: "pluginStations", workspace, plugin });
   }
 
@@ -2021,6 +2025,9 @@ export class Plugins {
           ? (s.workspace.station ?? null)
           : (said?.slice(1).join(" · ") ?? null),
         stationCount: s.workspace?.station_count ?? null,
+        ...(s.workspace?.stations !== undefined
+          ? { stations: s.workspace.stations }
+          : {}),
         ...(s.task_models !== undefined ? { taskModels: s.task_models } : {}),
       };
     });

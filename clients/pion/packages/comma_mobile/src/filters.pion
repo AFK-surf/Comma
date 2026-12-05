@@ -1,0 +1,372 @@
+// The Inbox's filters on the phone (iOS Inbox/InboxView.swift `filters`, over Tasks/Filter/TaskFilterSheet.swift and
+// its parts): a sheet the system presents at the large detent (its top under the status bar, the screen's whole width,
+// its top corners `sheet_radius`, the page dimmed as under New task), on cardPrimary with the grabber; in it, 16 in:
+// the search capsule (FilterSearchField: 42 high on GroupedSurface.ink, the filter glyph 8 before the words), then
+// "Unread only" alone in a group (16 under the search), the applied filters as rounded sentence rows under their
+// caption ("Status is Needs review", its × removing it), and every field in one group under "All filters" (the field's
+// glyph 8 before its name). A field opens its options as a second sheet stacked on this one (TaskFilterOptionsPage):
+// its search, its caption, then the options: each its checkbox, status glyph and name. Changes apply to the list
+// behind as they are made. The model holds one status and Unread only (`AppModel::inbox_filter`,
+// `inbox_unread_only`), so Status is the one field and its options choose one status.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (FilterSearchField `height`)
+let search_height : Double = 42.0
+
+// (FilterCaption: 22 over the caption, 10 under it)
+let caption_over : Double = 22.0
+
+let caption_under : Double = 10.0
+
+// (FilterCheckbox `size`; its corners a quarter of it; the check 24 in it)
+let checkbox : Double = 20.0
+
+// (FilterOptionRow: the glyph 18, 12 after the checkbox; the name 10 after the glyph; `surfaceRowFrame(vertical: 6)`)
+let option_glyph : Double = 18.0
+
+// (AppliedFilterRow: a chip's glyph 16; its words `.subheadline` medium, 9 in and 3 over and under, 5 apart)
+let chip_glyph_side : Double = 16.0
+
+// (the filter sheets' content inset from the screen's sides, measured on the iOS 27 Simulator: 19, three more than
+// GroupedSurface.margin, the large detent's layout margins)
+let filter_margin : Double = 19.0
+
+///|
+/// Whether the Inbox's filter sheet is open (its Filters button), and whether its Status options are stacked on it.
+pub struct InboxFilters {
+  open : signals::Signal[Bool]
+  status_open : signals::Signal[Bool]
+  query : signals::Signal[String]
+  option_query : signals::Signal[String]
+}
+
+///|
+/// The filter sheets shut.
+pub fn InboxFilters::new() -> InboxFilters {
+  { open: signals::signal(false), status_open: signals::signal(false), query: signals::signal(""), option_query: signals::signal("") }
+}
+
+///|
+/// Opens or shuts the filter sheet (the Filters button).
+pub fn InboxFilters::toggle(self : InboxFilters) -> Unit {
+  let now = !signals::untracked(fn() { self.open.get() })
+  comma_ui::cause(fn() {
+    if now {
+      self.open.set(true)
+    } else {
+      self.close_now()
+    }
+  })
+}
+
+fn InboxFilters::close_status_now(self : InboxFilters) -> Unit {
+  if signals::untracked(fn() { self.status_open.get() }) {
+    self.status_open.set(false)
+  }
+  if signals::untracked(fn() { self.option_query.get() }) != "" {
+    self.option_query.set("")
+  }
+}
+
+fn InboxFilters::close_now(self : InboxFilters) -> Unit {
+  self.close_status_now()
+  if signals::untracked(fn() { self.open.get() }) {
+    self.open.set(false)
+  }
+  if signals::untracked(fn() { self.query.get() }) != "" {
+    self.query.set("")
+  }
+}
+
+fn InboxFilters::close(self : InboxFilters) -> Unit {
+  comma_ui::cause(fn() { self.close_now() })
+}
+
+///|
+/// The Inbox's filter sheet in `parent` for `m` while `f` has it open, its Status options stacked on it while asked.
+pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f : InboxFilters) -> Unit {
+  large_sheet(parent, m, fn() { f.open.get() }, comma_app::en_zh("Filters", "筛选"), fn() { f.close() }, fn(sh : view::View) {
+    let _ = search_field(sh, comma_app::en_zh("Search all filters", "搜索全部筛选条件"), f.query)
+    let _ = sh.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((filter_margin, 0.0, filter_margin, comma_tokens::space_2xl)))
+      body.switch_by(fn() { f.query.get().trim(" ").to_string() }, fn(b : view::View, q : String) -> Unit {
+        if q == "" {
+          // (the leading rows: Unread only alone in a group, 16 under the search)
+          let _ = b.box(fn(g : view::View) -> Unit {
+            let _ = g.margin(view::Live::Is((0.0, grouped_margin, 0.0, 0.0)))
+            group(g, fn(rows : view::View) {
+              let _ = option_row(rows, comma_app::en_zh("Unread only", "仅看未读"), fn() { m.inbox_unread_only.get() }, fn() {
+                m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!signals::untracked(fn() { m.inbox_unread_only.get() })))
+              }, glyph=fn(gl : view::View) { let _ = comma_ui::icon_node(gl, comma_icons::outlined_email_2_unread, option_glyph, ink_secondary) })
+            })
+          })
+          // (the applied filters: the status chosen, read as a sentence)
+          b.show(fn() { m.inbox_filter.get() != None }, fn(a : view::View) -> Unit {
+            caption(a, comma_app::en_zh("Applied filters", "已应用的筛选"))
+            applied_row(a, m, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) })
+          })
+          caption(b, comma_app::en_zh("All filters", "全部筛选"))
+          group(b, fn(rows : view::View) { field_row(rows, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) }) })
+        } else {
+          // (a search: the fields whose names hold it, then each field's options that do, ready to check)
+          let needle = fold_case(q)
+          if fold_case(status_title()).contains(needle) {
+            caption(b, comma_app::en_zh("All filters", "全部筛选"))
+            group(b, fn(rows : view::View) { field_row(rows, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) }) })
+          }
+          let hits = matching_states(needle)
+          if hits.length() > 0 {
+            caption(b, status_title())
+            group(b, fn(rows : view::View) { status_options(rows, m, hits) })
+          }
+          if hits.length() == 0 && !fold_case(status_title()).contains(needle) {
+            let _ = b.box(fn(e : view::View) -> Unit {
+              let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_5xl, 0.0, 0.0)))
+              let _ = comma_app::words_node(e, fn() { comma_app::en_zh("No filters found", "没有找到筛选条件") }, type_body, ink_tertiary)
+            })
+          }
+        }
+      })
+    })
+  })
+  // (Status's options, a second sheet stacked on the filters)
+  large_sheet(parent, m, fn() { f.open.get() && f.status_open.get() }, status_title(), fn() { comma_ui::cause(fn() { f.close_status_now() }) }, fn(sh : view::View) {
+    let _ = search_field(sh, comma_app::en_zh("Filter…", "筛选…"), f.option_query)
+    let _ = sh.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((filter_margin, 0.0, filter_margin, comma_tokens::space_2xl)))
+      caption(body, status_title())
+      body.switch_by(fn() { fold_case(f.option_query.get().trim(" ").to_string()) }, fn(b : view::View, q : String) -> Unit {
+        let shown = matching_states(q)
+        if shown.length() == 0 {
+          let _ = comma_app::words_node(b, fn() { comma_app::en_zh("No filters found", "没有找到筛选条件") }, type_body, ink_tertiary)
+        } else {
+          group(b, fn(rows : view::View) { status_options(rows, m, shown) })
+        }
+      })
+    })
+  }, dim=false)
+}
+
+fn status_title() -> String {
+  comma_app::en_zh("Status", "状态")
+}
+
+fn matching_states(needle : String) -> Array[comma_app_state::TaskState] {
+  let out : Array[comma_app_state::TaskState] = []
+  for s in comma_app_state::task_states() {
+    if needle == "" || fold_case(bucket_label(s)).contains(needle) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+// (a sheet the system presents at the large detent: from under the status bar to the screen's foot, the screen's whole
+// width, its top corners `sheet_radius`, on cardPrimary, the grabber 6 under its top; a press above it shuts it.
+// `dim` false: one stacked on another, which the first one's dimming already covers)
+fn large_sheet(parent : view::View, m : comma_app_state::AppModel, open : () -> Bool, label : String, close : () -> Unit, body : (view::View) -> Unit, dim~ : Bool = true, shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
+  sheet_node(parent, open, signals::signal(false), fn() { m.window.get().1 }, dim=fn() { if dim { sheet_scrim() } else { 0L } }, shown~, fn(s : view::View) {
+    let _ = s.over(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+    let _ = comma_app::plain_button(s, fn() { comma_app::en_zh("Close", "关闭") }, close, fn(b : view::View) {
+      let _ = b.fill()
+    })
+    let _ = s.box(fn(sh : view::View) -> Unit {
+      let _ = sh
+      .height(view::Live::By(fn() { Some(m.window.get().1 - safe_top()) }))
+      .shrink(view::Live::Is(0.0))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(card))
+      .corners(view::Live::Is(Some((sheet_radius, sheet_radius, 0.0, 0.0))))
+      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label~))))
+      sheet_grabber(sh)
+      let _ = sh.box(fn(sc : view::View) -> Unit {
+        let _ = sc.fill()
+        let _ = scroller(sc, body, foot=fn() { safe_bottom() })
+      })
+    })
+  })
+}
+
+// (FilterSearchField: a capsule 42 high on GroupedSurface.ink, 14 in: the filter glyph (textSecondary) 8 before the
+// words (`.body`, its prompt textPlaceholder); 16 from the sheet's top and sides)
+fn search_field(parent : view::View, prompt : String, query : signals::Signal[String]) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .min_height(view::Live::Is(Some(search_height)))
+    .shrink(view::Live::Is(0.0))
+    .margin(view::Live::Is((filter_margin, grouped_margin, filter_margin, 0.0)))
+    .padding(view::Live::Is((grouped_inset, 0.0, grouped_inset, 0.0)))
+    .radius(view::Live::Is(search_height / 2.0))
+    .ground(view::Live::By(surface_ink))
+    let _ = comma_ui::icon_node(c, comma_icons::outlined_filter_2, central_icon, ink_secondary)
+    let field = ui::Field::new()
+    let t = ui::field(
+      c,
+      field,
+      placeholder=prompt,
+      label=prompt,
+      min_lines=1,
+      max_lines=1,
+      edited=fn(s : String) { query.set(s) },
+      size_by=fn() { type_body.size },
+      line=type_body.line,
+      colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
+    )
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    c.reacts(fn() { query.get() }, fn(q : String) {
+      if q == "" && field.text() != "" {
+        field.set("")
+      }
+    })
+  })
+}
+
+// (FilterCaption over SurfaceCaption: `.subheadline` semibold textQuaternary, 4 in, 22 over and 10 under)
+fn caption(parent : view::View, title : String) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c.padding(view::Live::Is((comma_tokens::space_xs, caption_over, comma_tokens::space_xs, caption_under))).says(view::Live::Is(Some(view::said(view::Role::Heading, label=title))))
+    let _ = comma_app::words_node(c, fn() { title }, type_subheadline, ink_quaternary, weight=weight_semibold)
+  })
+}
+
+// (SurfaceGroup: the rows on one surface 24 rounded, 2 / displayScale apart so the sheet shows through as hairlines)
+fn group(parent : view::View, rows : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.clips(view::Live::Is(true)).radius(view::Live::Is(grouped_radius)).gap(view::Live::By(fn() { 2.0 / g.pixel_scale() }))
+    rows(g)
+  })
+}
+
+// (a grouped row's face (surfaceRowFrame over SurfaceRowButtonStyle): 14 in, at least 50 high, bgTertiary deepened
+// by GroupedSurface.ink while held)
+fn row_face(r : view::View, vertical : Double) -> Unit {
+  let held = comma_ui::eased_by(r, fn() { r.press_shown() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .min_height(view::Live::Is(Some(grouped_row)))
+  .padding(view::Live::Is((grouped_inset, vertical, grouped_inset, vertical)))
+  .ground(view::Live::By(fn() { comma_ui::mix(surface_ink(), held.shown(r), surface()) }))
+}
+
+// (TaskFilterSheet FieldRow: the field's glyph 20 (textSecondary) 8 before its name (`.body`); it opens the options)
+fn field_row(g : view::View, open : () -> Unit) -> Unit {
+  let _ = comma_app::plain_button(g, status_title, open, fn(r : view::View) {
+    row_face(r, 0.0)
+    let _ = r.gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = comma_ui::icon_node(r, comma_icons::outlined_circle_dashed, central_icon, ink_secondary)
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = comma_app::words_node(t, status_title, type_body, ink_primary, max_lines=1)
+    })
+  })
+}
+
+// (FilterOptionRow: the checkbox, the glyph 12 after it, the name 10 after the glyph; `surfaceRowFrame(vertical: 6)`)
+fn option_row(g : view::View, name : String, on : () -> Bool, toggle : () -> Unit, glyph~ : (view::View) -> Unit) -> view::View {
+  comma_app::plain_button(g, fn() { name }, toggle, fn(r : view::View) {
+    row_face(r, 6.0)
+    let _ = r.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=name, selected=on())) }))
+    filter_checkbox(r, on)
+    let _ = r.box(fn(gl : view::View) -> Unit {
+      let _ = gl.width(view::Live::Is(Some(option_glyph))).height(view::Live::Is(Some(option_glyph))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0)))
+      glyph(gl)
+    })
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((10.0, 0.0, 0.0, 0.0)))
+      let _ = comma_app::words_node(t, fn() { name }, type_body, ink_primary, wrap=true, max_lines=2)
+    })
+  })
+}
+
+// (FilterCheckbox: a rounded square, a hairline of GroupedSurface.ink at 12% while off; filled with it at 8% under a
+// 14% hairline, the check (textSecondary) in it, while on)
+fn filter_checkbox(parent : view::View, on : () -> Bool) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .width(view::Live::Is(Some(checkbox)))
+    .height(view::Live::Is(Some(checkbox)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(checkbox / 4.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { if on() { comma_ui::alpha(ink_primary(), 0.08) } else { 0L } }))
+    .edge(view::Live::By(fn() { (1.0, comma_ui::alpha(ink_primary(), if on() { 0.14 } else { 0.12 })) }))
+    c.show(on, fn(k : view::View) -> Unit {
+      let _ = comma_ui::icon_node(k, comma_icons::outlined_checkmark_1_small, 24.0, ink_secondary)
+    })
+  })
+}
+
+// (the status options: one chosen at a time; choosing the chosen one again stops Status narrowing)
+fn status_options(rows : view::View, m : comma_app_state::AppModel, states : Array[comma_app_state::TaskState]) -> Unit {
+  for s in states {
+    let st = s
+    let _ = option_row(rows, bucket_label(st), fn() { m.inbox_filter.get() == Some(st) }, fn() {
+      let now = signals::untracked(fn() { m.inbox_filter.get() })
+      m.act(comma_app_state::AppAction::SetInboxFilter(if now == Some(st) { None } else { Some(st) }))
+    }, glyph=fn(gl : view::View) { let _ = comma_app::status_glyph_node(gl, st, option_glyph) })
+  }
+}
+
+// (AppliedFilterRow: "Status is <the status>" on its own rounded row, 14 in and 8 over and under, 44 clear at its end
+// for the × (18, textSecondary) that stops Status narrowing; a press opens the options)
+fn applied_row(parent : view::View, m : comma_app_state::AppModel, open : () -> Unit) -> Unit {
+  let _ = parent.box(fn(holder : view::View) -> Unit {
+    let _ = holder.clips(view::Live::Is(true)).radius(view::Live::Is(grouped_radius))
+    let _ = comma_app::plain_button(holder, fn() { comma_app::en_zh("Status filter", "状态筛选") }, open, fn(r : view::View) {
+      let held = comma_ui::eased_by(r, fn() { r.press_shown() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      let _ = r
+      .row(view::Live::Is(true))
+      .wrap_on(line_gap=comma_tokens::space_sm)
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      .min_height(view::Live::Is(Some(grouped_row)))
+      .padding(view::Live::Is((grouped_inset, comma_tokens::space_sm, touch, comma_tokens::space_sm)))
+      .ground(view::Live::By(fn() { comma_ui::mix(surface_ink(), held.shown(r), surface()) }))
+      let _ = comma_app::words_node(r, status_title, type_body, ink_primary, max_lines=1)
+      chip(r, fn(c : view::View) { let _ = comma_app::words_node(c, fn() { comma_app::en_zh("is", "为") }, type_subheadline, ink_quaternary, weight=weight_medium, max_lines=1) })
+      r.switch_by(fn() { m.inbox_filter.get() }, fn(w : view::View, s : Option[comma_app_state::TaskState]) -> Unit {
+        match s {
+          Some(st) =>
+            chip(w, fn(c : view::View) {
+              let _ = comma_app::status_glyph_node(c, st, chip_glyph_side)
+              let _ = comma_app::words_node(c, fn() { bucket_label(st) }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+            })
+          None => ()
+        }
+      })
+    })
+    let _ = holder.box(fn(x : view::View) -> Unit {
+      let _ = x.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(touch))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_app::plain_button(x, fn() { comma_app::en_zh("Remove Status filter", "移除状态筛选") }, fn() { m.act(comma_app_state::AppAction::SetInboxFilter(None)) }, fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        comma_ui::press_scale(b, 0.88)
+        let _ = comma_ui::icon_node(b, comma_icons::outlined_cross_medium, option_glyph, ink_secondary)
+      })
+    })
+  })
+}
+
+// (AppliedFilterRow `chip`: a capsule one step deeper than the row (GroupedSurface.ink), 9 in and 3 over and under, its
+// parts 5 apart)
+fn chip(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((9.0, 3.0, 9.0, 3.0)))
+    .radius(view::Live::Is((type_subheadline.line + 6.0) / 2.0))
+    .ground(view::Live::By(surface_ink))
+    body(c)
+  })
+}

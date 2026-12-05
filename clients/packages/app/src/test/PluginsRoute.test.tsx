@@ -1461,6 +1461,37 @@ describe("PluginsRoute", () => {
     expect(screen.queryByText("Couldn’t read which tools are on.")).toBeNull();
   });
 
+  describe("installed plugins list", () => {
+    it("opens the installed plugins list page from View all and returns via plugin detail", async () => {
+      const user = setupUser();
+      render(<PluginsRoute />);
+      await flush();
+
+      expect(screen.getByRole("heading", { name: "Installed" })).toBeVisible();
+      await user.click(
+        screen.getByRole("button", { name: "View all installed plugins" })
+      );
+
+      expect(
+        screen.getByRole("heading", { level: 1, name: "Installed" })
+      ).toBeVisible();
+      await user.click(
+        screen.getByRole("button", { name: "View Notion plugin details" })
+      );
+
+      expect(screen.getByRole("heading", { level: 1, name: "Notion" })).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Back to plugins" }));
+
+      // Returning from detail lands back on the installed plugins list.
+      expect(
+        screen.getByRole("heading", { level: 1, name: "Installed" })
+      ).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Back to plugins" }));
+
+      expect(screen.getByRole("tab", { name: "Plugins" })).toBeVisible();
+    });
+  });
+
   describe("MCP servers", () => {
     const server = {
       id: "b1",
@@ -1470,12 +1501,19 @@ describe("PluginsRoute", () => {
       tools: 0,
     };
 
+    const openMcpsTab = async () => {
+      const user = setupUser();
+      await user.click(screen.getByRole("tab", { name: "MCPs" }));
+      await flush();
+    };
+
     it("adds a server by its address and opens its sign-in", async () => {
       answers["mcpServer.add"] = () => ({
         authorizationUrl: "https://auth.example/go",
       });
       render(<PluginsRoute />);
       await flush();
+      await openMcpsTab();
 
       await press(screen.getByRole("button", { name: "Add MCP server" }));
       await flush();
@@ -1502,6 +1540,7 @@ describe("PluginsRoute", () => {
       };
       render(<PluginsRoute />);
       await flush();
+      await openMcpsTab();
 
       await press(screen.getByRole("button", { name: "Add MCP server" }));
       await flush();
@@ -1532,6 +1571,7 @@ describe("PluginsRoute", () => {
       });
       render(<PluginsRoute />);
       await flush();
+      await openMcpsTab();
 
       expect(screen.getByText("Needs sign-in")).toBeInTheDocument();
       expect(screen.getByText("Connected with 12 tools")).toBeInTheDocument();
@@ -1550,23 +1590,39 @@ describe("PluginsRoute", () => {
       ]);
     });
 
-    it("is found by a search for MCP", async () => {
+    it("filters MCP servers from the MCPs tab search field", async () => {
+      say({
+        mcpServers: {
+          servers: [
+            { ...server, id: "b1", name: "Mobbin", status: "connected", tools: 8 },
+            {
+              ...server,
+              id: "b2",
+              name: "DiDi MCP Server",
+              status: "connected",
+              tools: 13,
+            },
+          ],
+          error: null,
+        },
+      });
       render(<PluginsRoute />);
       await flush();
-
-      fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
-        target: { value: "mcp" },
-      });
-      await flush();
-      expect(
-        screen.getByRole("button", { name: "Add MCP server" })
-      ).toBeInTheDocument();
-
-      fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
-        target: { value: "notion" },
-      });
-      await flush();
       expect(screen.queryByRole("button", { name: "Add MCP server" })).toBeNull();
+      await openMcpsTab();
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Search MCP servers" }), {
+        target: { value: "mobbin" },
+      });
+      await flush();
+      expect(screen.getByText("Mobbin")).toBeInTheDocument();
+      expect(screen.queryByText("DiDi MCP Server")).toBeNull();
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Search MCP servers" }), {
+        target: { value: "nonexistent" },
+      });
+      await flush();
+      expect(screen.getByText("No MCP servers found")).toBeInTheDocument();
     });
   });
 

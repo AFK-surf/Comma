@@ -6,6 +6,7 @@
  */
 
 import type {
+  BftAlwaysOnSandboxes,
   BftDepartment,
   BftQqMenuItem,
   BftSearchTarget,
@@ -5698,6 +5699,48 @@ interface MockTaskState {
 }
 
 const mockTasks = new Map<string, MockTaskState>();
+const mockAlwaysOn = new Map<string, BftAlwaysOnSandboxes["workloads"]>();
+const mockAlwaysOnLimit = 4;
+
+function alwaysOnWorkloads(slug: string) {
+  const workloads = (mockAlwaysOn.get(slug) ?? []).filter(
+    ({ keepalive_until }) => keepalive_until && Date.parse(keepalive_until) > Date.now()
+  );
+  mockAlwaysOn.set(slug, workloads);
+  return workloads;
+}
+
+function alwaysOnReply(slug: string, method: string, workload: string | undefined) {
+  const org = context(slug);
+  if (!org) return notFound();
+  if (!org.capabilities.settings)
+    return failure(
+      403,
+      "org_admin_required",
+      "Only organization admins can manage these seats."
+    );
+  const workloads = alwaysOnWorkloads(slug);
+  if (method === "GET" && workload === undefined)
+    return reply(200, {
+      ok: true,
+      data: { limit: mockAlwaysOnLimit, occupied: workloads.length, workloads },
+    });
+  if (method === "POST" && workload !== undefined) {
+    const row = workloads.find((entry) => entry.workload_id === workload);
+    if (row && !row.can_release)
+      return failure(
+        403,
+        "keepalive_forbidden",
+        "Only Agent Swarm managers can change this lease."
+      );
+    if (row) {
+      const remaining = workloads.filter((entry) => entry !== row);
+      mockAlwaysOn.set(slug, remaining);
+      return reply(200, { ok: true, data: { released: 1 } });
+    }
+  }
+  return notFound("workload_not_found", "Always-on sandbox not found.");
+}
 
 const textBlock = (html: string): Record<string, unknown> => ({ type: "text", html });
 
@@ -5868,6 +5911,69 @@ function taskDetailReply(
     messages,
     has_more: hasMore,
   });
+  if (sub === "keepalive") {
+    if (!state.header.schedulable) return notFound("task_not_found", "Task not found.");
+    const workload = `workload_${taskId}`;
+    const hasSandbox = Number(taskId.split("_").at(-1)) === 3;
+    const canManage = project.role === "admin";
+    const rows = alwaysOnWorkloads(slug);
+    const lease = rows.find((row) => row.workload_id === workload);
+    if (method === "GET")
+      return ok({
+        has_sandbox: hasSandbox,
+        eligible: hasSandbox,
+        can_manage: canManage,
+        keepalive_until: lease?.keepalive_until ?? null,
+        quota: { limit: mockAlwaysOnLimit, occupied: rows.length },
+      });
+    if (!canManage)
+      return failure(
+        403,
+        "keepalive_forbidden",
+        "Only Agent Swarm managers can change this lease."
+      );
+    if (!hasSandbox)
+      return failure(
+        409,
+        "no_sandbox",
+        "This task needs a running sandbox to use always-on."
+      );
+    const remaining = rows.filter((row) => row.workload_id !== workload);
+    if (method === "DELETE") {
+      mockAlwaysOn.set(slug, remaining);
+      return ok({ keepalive_until: null });
+    }
+    if (method === "PUT") {
+      const days = body.days ?? 7;
+      if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30)
+        return failure(
+          422,
+          "invalid_days",
+          "Choose a whole number of days from 1 to 30."
+        );
+      if (remaining.length >= mockAlwaysOnLimit)
+        return failure(
+          409,
+          "keepalive_limit_reached",
+          "There are no always-on sandbox seats available."
+        );
+      const until = new Date(Date.now() + days * 86_400_000).toISOString();
+      mockAlwaysOn.set(slug, [
+        ...remaining,
+        {
+          source_kind: "agent_swarm",
+          can_release: canManage,
+          label: project.name,
+          workload_id: workload,
+          state: "ready",
+          started_at: lease?.started_at ?? new Date().toISOString(),
+          keepalive_until: until,
+          task_count: 1,
+        },
+      ]);
+      return ok({ keepalive_until: until });
+    }
+  }
   switch (`${method} ${sub}`) {
     case "GET ":
       return ok({
@@ -6847,6 +6953,18 @@ export const mockFetch: typeof fetch = async (input, init) => {
     if (headers.get("x-csrf-token") !== mockCsrfToken) {
       return new Response("Invalid CSRF token", { status: 403 });
     }
+  }
+  const alwaysOn =
+    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/sandboxes\/always-on(?:\/([^/]+)\/release)?$/.exec(
+      url.pathname
+    );
+  if (alwaysOn) {
+    const [, slug = "", workload] = alwaysOn;
+    return alwaysOnReply(
+      decodeURIComponent(slug),
+      method,
+      workload && decodeURIComponent(workload)
+    );
   }
   const billing = /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/billing(\/.*)$/.exec(
     url.pathname

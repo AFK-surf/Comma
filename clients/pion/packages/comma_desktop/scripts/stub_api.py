@@ -18,10 +18,21 @@ import tarfile
 
 import json
 import os
+import socketserver
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    """Avoid `HTTPServer.server_bind`'s blocking `socket.getfqdn('127.0.0.1')` on macOS runners."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 BEARER = "bearer-smoke-5d1c"
 STATE = {"sent": 0, "closed_at_ms": 0, "requests": [], "logout": False,
@@ -152,6 +163,10 @@ class Handler(BaseHTTPRequestHandler):
             STATE["requests"].append(f"{method} {t} auth={'bearer' if auth else '-'}")
         if os.environ.get("STUB_VERBOSE"):
             print(f"{method} {t} {body[:200]}", file=sys.stderr, flush=True)
+        if t in ("/__stub/feed.json", "/__stub/bad-feed.json"):
+            return self.json(200, {"version": "2.4.0", "versionCode": 240,
+                                   "file": "releases/comma-fixture.zip", "size": 1024,
+                                   "sha256": "a" * 64 if t == "/__stub/feed.json" else "invalid"})
         if t == "/__stub/hold":
             return self.json(200, {"closed_at_ms": STATE["closed_at_ms"], "logout": STATE["logout"],
                                    "requests": len(STATE["requests"]), "home_message": STATE["home_message"],
@@ -317,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv = _LoopbackServer(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     print(f"PORT {srv.server_address[1]}", flush=True)
     srv.serve_forever()

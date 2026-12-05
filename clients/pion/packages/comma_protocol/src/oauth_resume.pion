@@ -1,0 +1,142 @@
+// The client's half of the OAuth IdP logged-out round trip, 1:1 with `clients/packages/app/src/components/oauth-resume.ts`
+// (docs/identity-security.md, "方案A"): the API's authorize endpoint keeps a logged-out authorization request on the
+// server and sends the browser to `{web_origin}/login?oauth_handle={uuid}`. The handle is taken out of the URL (the
+// URL given back without it, so it stays out of history and referrers) and, once a session exists, the app goes to
+// `{api_base}/oauth2/authorize?resume={handle}` so the server resumes the consent flow.
+//
+// The handle is untrusted input from a URL: anything that is not a UUID is dropped (and still scrubbed from the URL),
+// and where the app goes is always the configured API origin: the URL never names a destination.
+
+pub let OAUTH_HANDLE_PARAM : String = "oauth_handle"
+
+fn hex_digit(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46)
+}
+
+// `/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i`.
+pub fn is_oauth_handle(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 0x2D {
+        return false
+      }
+    } else if !hex_digit(c) {
+      return false
+    }
+  }
+  true
+}
+
+fn hex_value(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else {
+    -1
+  }
+}
+
+// `application/x-www-form-urlencoded` decoding of one key or value (`+` is a space, `%XX` a byte; a malformed escape
+// stays as it is). Only ASCII results are told apart: a handle is ASCII, anything else fails `is_oauth_handle`.
+fn form_decode(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x2B {
+      sb.write_string(" ")
+      i = i + 1
+    } else if c == 0x25 && i + 2 < s.length() && hex_value(s.code_unit_at(i + 1)) >= 0 && hex_value(s.code_unit_at(i + 2)) >= 0 {
+      let b = hex_value(s.code_unit_at(i + 1)) * 16 + hex_value(s.code_unit_at(i + 2))
+      if b < 0x80 {
+        sb.write_byte(b.to_byte())
+      } else {
+        // (not ASCII: kept escaped, so it can never read as a hex digit or a dash)
+        sb.write_string(s.slice(i, i + 3))
+      }
+      i = i + 3
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+// What capturing a URL found: the valid handle (lower case), if any, and the URL without any `oauth_handle`.
+#derive(Eq, Debug)
+pub struct OauthCapture {
+  pub handle : Option[String]
+  pub url : String
+}
+
+// `captureOauthResumeHandle`: None when `url` is not an absolute URL or carries no `oauth_handle`; else the handle
+// (None when malformed: dropped) and the URL without every `oauth_handle` parameter (its other parameters and fragment
+// kept as they were).
+pub fn capture_oauth_handle(url : String) -> Option[OauthCapture] {
+  let scheme_end = url.index_of("://")
+  if scheme_end <= 0 {
+    return None
+  }
+  let hash = url.index_of("#")
+  let (before_hash, fragment) = if hash >= 0 { (url.slice(0, hash), url.slice(hash, url.length())) } else { (url, "") }
+  let q = before_hash.index_of("?")
+  if q < 0 {
+    return None
+  }
+  let base = before_hash.slice(0, q)
+  let query = before_hash.slice(q + 1, before_hash.length())
+  let kept : Array[String] = []
+  let mut found = false
+  let mut first : Option[String] = None
+  for part in query.split("&") {
+    let p = part.to_string()
+    let eq = p.index_of("=")
+    let (k, v) = if eq >= 0 { (p.slice(0, eq), p.slice(eq + 1, p.length())) } else { (p, "") }
+    if form_decode(k) == OAUTH_HANDLE_PARAM {
+      // (`searchParams.get` reads the first; `delete` takes them all)
+      if !found {
+        first = Some(form_decode(v))
+      }
+      found = true
+    } else if p != "" {
+      kept.push(p)
+    }
+  }
+  if !found {
+    return None
+  }
+  let handle = match first {
+    Some(h) => if is_oauth_handle(h) { Some(ascii_lower(h)) } else { None }
+    None => None
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(base)
+  if kept.length() > 0 {
+    sb.write_string("?")
+    for i, p in kept {
+      if i > 0 {
+        sb.write_string("&")
+      }
+      sb.write_string(p)
+    }
+  }
+  sb.write_string(fragment)
+  Some(OauthCapture::{ handle, url: sb.to_string() })
+}
+
+// `oauthResumeUrl`: the resume page on the configured API origin (`api_base`, its trailing slashes dropped).
+pub fn oauth_resume_url(api_base : String, handle : String) -> String {
+  let mut end = api_base.length()
+  while end > 0 && api_base.code_unit_at(end - 1) == 0x2F {
+    end = end - 1
+  }
+  api_base.slice(0, end) + "/oauth2/authorize?resume=" + enc(handle)
+}

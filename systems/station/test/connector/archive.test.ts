@@ -187,10 +187,17 @@ test("TestArchiveKeepsGitMetadataAndUserFilesWhileSkippingGeneratedCaches", asyn
 
 test("TestArchiveExportsMoreThanOneHundredThousandEntries", { skip: process.platform === "win32" && "a Cloud VM's archive (Linux), read back by GNU tar" }, async () => {
   const root = tempDir();
-  for (let i = 0; i <= 100_000; i++) mkdirSync(join(root, `entry-${String(i).padStart(6, "0")}`), { mode: 0o700 });
-  const archive = await archiveOf(root);
-  assert.equal(tarGzNames(archive).filter((name) => name.startsWith("entry-")).length, 100_001);
   const restored = tempDir();
-  await run(restoreTarGz(archive, restored));
-  assert.ok(existsSync(join(restored, "entry-100000")), "the last archive entry is missing after restore");
+  try {
+    for (let i = 0; i <= 100_000; i++) mkdirSync(join(root, `entry-${String(i).padStart(6, "0")}`), { mode: 0o700 });
+    const archive = await archiveOf(root);
+    assert.equal(tarGzNames(archive).filter((name) => name.startsWith("entry-")).length, 100_001);
+    await run(restoreTarGz(archive, restored));
+    assert.ok(existsSync(join(restored, "entry-100000")), "the last archive entry is missing after restore");
+  } finally {
+    // Remove the 200,002 temporary directories inside the test so tempDir's
+    // `after()` cleanup does not exceed the watchdog's 30 s post-test grace.
+    rmSync(root, { recursive: true, force: true });
+    rmSync(restored, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,178 @@
+// Ported tests covering workspace_extra, api, models, plugins, drive, home and inbox wire contracts
+// (billing, account-sessions, account-deletion, email-change, labels, archive, task-shares, briefing, voice, task-requests, models).
+
+import "json"
+
+fn wj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "billing: summary decodes integer current_period_end, safe credits bounds and unknown workspace_kind" {
+  // Integer Unix timestamp in source_metadata.current_period_end (real Stripe shape, billing.test.ts:192).
+  let ok_json = wj(
+    "{\"billing_account_id\":\"ba_1\",\"current_credits\":\"9007199254740991\",\"non_llm_credits\":250,\"workspace_kind\":\"team\",\"org_name\":\"Acme\",\"managed_by_org\":true,\"active_subscription\":{\"package_code\":\"pro\",\"status\":\"active\",\"plan\":{\"plan_key\":\"pro_m\",\"name\":\"Pro\",\"mode\":\"subscription\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":50000,\"billing_period\":\"month\"},\"source_metadata\":{\"cancel_at_period_end\":true,\"current_period_end\":1819756800}}}",
+  )
+  match decode_billing_summary(ok_json, "$") {
+    Ok(s) => {
+      debug_assert(s.current_credits == 9007199254740991L && s.non_llm_credits == 250L, "max safe credits string")
+      debug_assert(s.workspace_kind == Some("team") && s.org_name == Some("Acme") && s.managed_by_org, "org fields")
+      match s.subscription {
+        Some(sub) => {
+          debug_assert(sub.package_code == "pro" && sub.status == "active" && sub.cancel_at_period_end, "sub fields")
+          debug_assert(sub.current_period_end == Some(1819756800.0), "integer current_period_end decoded")
+          debug_assert(sub.plan.is_some(), "nested plan")
+        }
+        None => debug_assert(false, "subscription expected")
+      }
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  // Unknown workspace_kind falls back to None (.catch(undefined)).
+  match decode_billing_summary(wj("{\"billing_account_id\":\"ba_1\",\"current_credits\":0,\"workspace_kind\":\"enterprise\"}"), "$") {
+    Ok(s) => debug_assert(s.workspace_kind.is_none() && s.non_llm_credits == 0L, "unknown kind -> None")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  // Credits bounds: overflow string (> MAX_SAFE_INTEGER), negative, non-digits, fractional float all rejected.
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":\"9007199254740992\"}"), "$").is_err(), "max_safe+1 rejected")
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":\"99999999999999999999999\"}"), "$").is_err(), "huge overflow rejected")
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":-1}"), "$").is_err(), "negative rejected")
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":12.5}"), "$").is_err(), "fractional rejected")
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":\"12a\"}"), "$").is_err(), "non-digit rejected")
+  debug_assert(decode_billing_summary(wj("{\"billing_account_id\":\"ba\",\"current_credits\":\"\"}"), "$").is_err(), "empty string rejected")
+
+  // Billing plans, session URL, and return URL trailing slash normalization.
+  match decode_billing_plans(wj("{\"data\":[{\"plan_key\":\"topup\",\"name\":\"Top-up\",\"mode\":\"payment\",\"currency\":\"usd\",\"amount_minor\":500,\"grant_credits\":1000,\"billing_period\":null}]}"), "$") {
+    Ok(ps) => debug_assert(ps.length() == 1 && ps[0].mode == "payment" && ps[0].billing_period.is_none(), "plans")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_billing_session(wj("{\"url\":\"https://checkout.example.com/s\"}"), "$") {
+    Ok(u) => debug_assert(u == "https://checkout.example.com/s", "session url")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(
+    billing_return_url("http://127.0.0.1:4200///", "dev", "success") ==
+      "http://127.0.0.1:4200/v1/comma/billing/stripe/checkout/return?environment=dev&status=success",
+    "return url",
+  )
+}
+
+test "account sessions, deletion, email change and profile wire contracts" {
+  let rows = [
+    SessionRow::{ id: "revoked", device_label: None, client_kind: None, client_platform: None, authenticated_at: Some(100.0), last_seen_at: Some(900.0), expires_at: Some(2000.0), revoked: true },
+    SessionRow::{ id: "expired", device_label: None, client_kind: None, client_platform: None, authenticated_at: Some(100.0), last_seen_at: Some(900.0), expires_at: Some(1000.0), revoked: false },
+    SessionRow::{ id: "older", device_label: Some("Laptop"), client_kind: Some("electron"), client_platform: Some("macos"), authenticated_at: Some(200.0), last_seen_at: None, expires_at: Some(2000.0), revoked: false },
+    SessionRow::{ id: "newer", device_label: Some("Phone"), client_kind: Some("ios"), client_platform: Some("ios"), authenticated_at: Some(150.0), last_seen_at: Some(800.0), expires_at: None, revoked: false },
+    SessionRow::{ id: "newer", device_label: Some("Dup"), client_kind: None, client_platform: None, authenticated_at: Some(1.0), last_seen_at: None, expires_at: None, revoked: false },
+    SessionRow::{ id: "curr", device_label: Some("Web"), client_kind: Some("web"), client_platform: Some("linux"), authenticated_at: Some(50.0), last_seen_at: Some(60.0), expires_at: Some(2000.0), revoked: false },
+  ]
+  let open = open_sessions(rows, "curr", 1000.0)
+  debug_assert(open.length() == 3, "filters revoked, expired <= now, and duplicates")
+  debug_assert(open[0].id == "curr" && open[0].current, "current always first")
+  debug_assert(open[1].id == "newer" && open[2].id == "older", "sorted by last_seen_at ?? authenticated_at desc")
+
+  debug_assert(encode(revoke_others_body()) == "{\"keep_current\":true}", "keep_current true")
+  debug_assert(six_digits("012345") && !six_digits("12345") && !six_digits("1234567") && !six_digits("12345a"), "six_digits")
+  match decode_email_changed(wj("{\"user\":{\"email\":\"new@example.com\"}}"), "$") {
+    Ok(em) => debug_assert(em == "new@example.com", "email changed")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(encode(profile_patch_body(Some("Lin"), None)) == "{\"name\":\"Lin\"}", "profile patch name only")
+  debug_assert(encode(profile_patch_body(None, Some("zh"))) == "{\"locale\":\"zh\"}", "profile patch locale only")
+}
+
+test "labels, archive, task shares, briefing, voice, task-requests and models contracts" {
+  // Labels catalog with pending proposals and empty id refusal.
+  let cat_json = wj("{\"approval_policy\":\"auto\",\"labels\":[{\"id\":\"l1\",\"name\":\"Urgent\",\"color\":\"#f00\"}],\"colors\":[\"#f00\"],\"proposals\":[{\"status\":\"pending\"},{\"status\":\"approved\"},{\"status\":\"pending\"}]}")
+  match decode_label_catalog(cat_json, "$") {
+    Ok(c) => debug_assert(c.auto && c.labels.length() == 1 && c.pending == 2 && c.colors == ["#f00"], "label catalog")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_label_catalog(wj("{\"labels\":[{\"id\":\"\",\"name\":\"X\",\"color\":\"#000\"}]}"), "$").is_err(), "empty label id refused")
+
+  // Archive & shares.
+  debug_assert(encode(unarchive_body(1234.0)) == "{\"expected_updated_at\":1234}", "int expected_updated_at")
+  match decode_shared_task(wj("{\"conversation\":{\"id\":\"c1\",\"title\":\"Plan\"},\"shared_at\":500,\"artifact_count\":3}"), "$") {
+    Ok(st) => debug_assert(st.id == "c1" && st.title == "Plan" && st.artifact_count == 3L, "shared task")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  // Briefing settings (recommendation-contract).
+  let bs_json = wj("{\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":30,\"timezone\":\"UTC\"},\"sources\":[{\"connectionId\":\"c1\",\"appName\":\"gmail\",\"label\":\"Mail\",\"enabled\":true}]}}")
+  match decode_briefing_settings(bs_json, "$") {
+    Ok(b) => debug_assert(b.member_mode && b.auto_sources && b.schedule_on && b.hour == 8 && b.minute == 30 && b.sources.length() == 1, "briefing")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  // Voice line & keys (both bare array and {data:[]} shapes).
+  match decode_voice_line(wj("{\"lines\":[\"+15550100\"],\"numbers\":[{\"e164\":\"+15550199\",\"status\":\"locked\",\"pin_set\":true}]}"), "$") {
+    Ok(vl) => debug_assert(vl.lines == ["+15550100"] && !vl.numbers[0].verified && vl.numbers[0].pin_set, "voice line")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let key_row = "{\"key_id\":\"k1\",\"name\":\"Desk\",\"prefix\":\"vk_\",\"status\":\"active\",\"created_at\":10,\"last_used_at\":null}"
+  debug_assert(decode_voice_keys(wj("[" + key_row + "]"), "$").is_ok(), "bare array voice keys")
+  debug_assert(decode_voice_keys(wj("{\"data\":[" + key_row + "]}"), "$").is_ok(), "enveloped voice keys")
+
+  // People / task-requests contacts_of deduplication and merging.
+  let grants = [
+    RequestGrant::{ id: "g_inactive", active: false, auto: true, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: None }) },
+    RequestGrant::{ id: "g_active", active: true, auto: true, grantee: Some(RequestPerson::{ id: "u1", name: Some("Alice"), email: Some("alice@example.com") }) },
+  ]
+  let targets = [
+    RequestTarget::{ grant_id: "t1", workspace_name: Some("W1"), owner: Some(RequestPerson::{ id: "u1", name: None, email: None }) },
+    RequestTarget::{ grant_id: "t2", workspace_name: Some("W2"), owner: Some(RequestPerson::{ id: "u1", name: Some("Later"), email: None }) },
+  ]
+  let blocked = [RequestPerson::{ id: "u1", name: None, email: None }, RequestPerson::{ id: "u2", name: Some("Bob"), email: None }]
+  let cs = contacts_of(grants, targets, blocked)
+  debug_assert(cs.length() == 2, "two unique contacts")
+  debug_assert(cs[0].id == "u1" && cs[0].name == "Later" && cs[0].email == "alice@example.com", "fills missing name/email")
+  debug_assert(cs[0].receives == Some("t1") && cs[0].sends == Some(("g_active", true)) && cs[0].blocked, "merged receives/sends/blocked")
+  debug_assert(cs[1].id == "u2" && cs[1].blocked && cs[1].sends.is_none() && cs[1].receives.is_none(), "blocked-only contact")
+
+  // Agent models with omitted task_place fallback and catalog/runtime selections.
+  let am_json = wj("{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"reply_style\":\"concise\",\"selection\":{\"kind\":\"runtime\",\"model\":\"rt-1\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"m-1\",\"profile_id\":\"p-1\"}}}")
+  match decode_agent_models(am_json, "$") {
+    Ok(m) => {
+      debug_assert(m.router_agent == "ag_r" && m.reply_style == "concise" && m.place == "salix", "router & default place")
+      debug_assert(m.router == ModelChoice::Runtime("rt-1") && m.task == ModelChoice::Catalog("m-1", Some("p-1")), "choices")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(encode(model_choice_json(ModelChoice::Builtin)) == "{\"kind\":\"builtin\"}", "builtin json")
+  match decode_instructions(wj("{\"content\":\"Be brief\",\"hash\":\"h1\"}"), "$") {
+    Ok((txt, h)) => debug_assert(txt == "Be brief" && h == Some("h1"), "instructions")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "api and models: path_shape, message parts, metadata.seq fallback and routes" {
+  debug_assert(path_shape("/v1/comma/groups/g123/conversations/conv_abc/events?after_seq=5") == "/v1/comma/groups/:id/conversations/:id/events", "path_shape")
+  debug_assert(path_shape("/v1/comma/me/account-deletion/code") == "/v1/comma/me/account-deletion/code", "hyphenated words kept")
+  debug_assert(messages_path("g 1", "c/2", 24, Some(10L), Some(2L)) == "/v1/comma/groups/g%201/conversations/c%2F2/messages?limit=24&before=10&after=2", "messages_path")
+  debug_assert(conversation_events_path("g", "c", Some(7L)) == "/v1/comma/groups/g/conversations/c/events?message_limit=24&after_seq=7", "events_path")
+
+  // Message decoding with all ContentPart variants + metadata.seq fallback.
+  let msg_json = wj(
+    "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag1\",\"metadata\":{\"seq\":42},\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"read\",\"input\":{\"p\":1}},{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"done\"},{\"type\":\"image\",\"url\":\"x\"},{\"type\":\"custom_block\",\"v\":1}]}",
+  )
+  match decode_message(msg_json, "$") {
+    Ok(m) => {
+      debug_assert(m.seq == Some(42L) && !m.is_user() && m.text() == "ok" && m.content.length() == 6, "all content parts & metadata.seq")
+      debug_assert(match m.content[0] { ContentPart::Thinking(t) => t == "hmm"; _ => false }, "thinking")
+      debug_assert(match m.content[2] { ContentPart::ToolUse(id, n, _) => id == "tu1" && n == "read"; _ => false }, "tool_use")
+      debug_assert(match m.content[3] { ContentPart::ToolResult(id, _) => id == "tu1"; _ => false }, "tool_result")
+      debug_assert(match m.content[4] { ContentPart::Attachment(k, _) => k == "image"; _ => false }, "attachment")
+      debug_assert(match m.content[5] { ContentPart::Other(k, _) => k == "custom_block"; _ => false }, "other")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Empty optional id fields rejected.
+  debug_assert(decode_message(wj("{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"\",\"content\":[]}"), "$").is_err(), "empty user_id rejected")
+}

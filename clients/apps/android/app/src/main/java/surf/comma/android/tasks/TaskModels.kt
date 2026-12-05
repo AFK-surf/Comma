@@ -49,6 +49,56 @@ data class TaskHost(
     val online: Boolean? = null,
 )
 
+/** Compact model identity for a Task row: platform built-in, catalog model, or station runtime. */
+data class TaskModelSummary(
+    val kind: String,
+    val name: String? = null,
+    val provider: String? = null,
+    val vendor: String? = null,
+) {
+    /** Vendor key understood by [surf.comma.android.shell.ModelLogos]. */
+    val resolvedVendor: String?
+        get() {
+            if (kind == "platform") return "comma"
+            vendor?.trim()?.lowercase()?.takeIf(String::isNotEmpty)?.let { return it }
+            when (provider?.trim()?.lowercase()) {
+                "claude" -> return "anthropic"
+                "codex" -> return "openai"
+                "gemini" -> return "google"
+            }
+            val raw = name?.trim()?.lowercase() ?: return null
+            val bare = raw.substringAfterLast('/')
+            return when {
+                bare.startsWith("claude") -> "anthropic"
+                bare.startsWith("gpt") || bare.startsWith("o1") || bare.startsWith("o3") ||
+                    bare.startsWith("o4") || bare.startsWith("codex") -> "openai"
+                bare.startsWith("gemini") -> "google"
+                bare.startsWith("deepseek") -> "deepseek"
+                bare.startsWith("grok") -> "xai"
+                bare.startsWith("qwen") -> "qwen"
+                bare.startsWith("kimi") -> "kimi"
+                bare.startsWith("glm") -> "glm"
+                bare.startsWith("minimax") -> "minimax"
+                bare.startsWith("mistral") -> "mistral"
+                bare.startsWith("llama") || bare.startsWith("meta") -> "meta"
+                else -> null
+            }
+        }
+
+    /** Short model name for display beside the vendor logo. */
+    fun displayName(builtinLabel: String): String? = when (kind) {
+        "platform" -> builtinLabel
+        "catalog" -> name?.takeIf(String::isNotBlank)
+        "runtime" -> name?.takeIf(String::isNotBlank) ?: when (provider?.trim()?.lowercase()) {
+            "claude" -> "Claude"
+            "codex" -> "Codex"
+            "gemini" -> "Gemini"
+            else -> provider?.takeIf(String::isNotBlank)
+        }
+        else -> null
+    }
+}
+
 /** One task as the list surfaces show it, as the client core says it. */
 data class TaskSummary(
     val id: String,
@@ -91,6 +141,12 @@ data class TaskSummary(
     val togetherCount: Int = 0,
     /** The Group this Task lives in (may differ from the workspace home Group for an isolated Collaborative Task). */
     val groupId: String? = null,
+    /** The model running this Task, when known. */
+    val model: TaskModelSummary? = null,
+    /** Display name of the sender who submitted this `task_request` Task, when known. */
+    val requestedByName: String? = null,
+    /** Where that sender's avatar is read (a `files.read` source, as JSON), when known. */
+    val requestedByAvatar: String? = null,
 ) {
     val isArchived: Boolean get() = bucket == TaskStatusBucket.ARCHIVED || archivedAt > 0
 

@@ -216,4 +216,33 @@ class ServerTaskRepositoryTest {
         assertEquals("g-collab-iso", params.getString("group"))
         assertEquals("collab-1", params.getString("conversation"))
     }
+
+    @Test fun `parses task_request requester name and avatar from both list items and task summaries`() = runBlocking {
+        val avatar = JSONObject().put("workspace", "ws-1").put("request", "req-9").put("revision", "rev-2")
+        val listItem = item("req-list")
+            .put("origin", "task_request")
+            .put("requestedBy", JSONObject().put("name", "Alex Kim").put("avatar", avatar))
+        core.topics.getValue("tasks").value = list(listItem)
+        core.summaries.value = mapOf(
+            "req-summary" to summary("req-summary")
+                .put("origin", "task_request")
+                .put("requested_by", "Sam Rivera")
+                .put("requested_by_avatar", avatar),
+        )
+        start()
+        assertTrue(repository.setConversationTaskIds("chat-req", listOf("req-summary")))
+        val state = await { it.summaries.containsKey("req-list") && it.summaries.containsKey("req-summary") }
+
+        val fromList = state.summaries.getValue("req-list")
+        assertEquals("Alex Kim", fromList.requestedByName)
+        val listAvatar = JSONObject(fromList.requestedByAvatar!!)
+        assertEquals("sender-avatar", listAvatar.getString("source"))
+        assertEquals("req-9", listAvatar.getString("request"))
+
+        val fromSummary = state.summaries.getValue("req-summary")
+        assertEquals("Sam Rivera", fromSummary.requestedByName)
+        val summaryAvatar = JSONObject(fromSummary.requestedByAvatar!!)
+        assertEquals("sender-avatar", summaryAvatar.getString("source"))
+        assertEquals("rev-2", summaryAvatar.getString("revision"))
+    }
 }

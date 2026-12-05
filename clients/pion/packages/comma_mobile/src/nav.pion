@@ -3,6 +3,7 @@
 // changed only through the methods here, so a test drives what a tap does.
 
 import "comma_app_state"
+import "comma_ui"
 import "signals"
 
 ///|
@@ -71,6 +72,7 @@ pub struct MobileNav {
   menu_tab : signals::Signal[Tab]
   menu_open : signals::Signal[Bool]
   router_open : signals::Signal[Bool]
+  drafts : Map[String, signals::Signal[String]]
   // The Task open in its sheet (TaskDockHost), by id.
   task : signals::Signal[Option[String]]
   settings_path : signals::Signal[Array[SettingsPage]]
@@ -78,6 +80,19 @@ pub struct MobileNav {
   bucket : signals::Signal[comma_app_state::TaskState]
   // Advances when the selected tab is tapped again: it returns to its root (AppNavigation.reselect).
   reselect : signals::Signal[Int]
+  // The Inbox's filter sheets (InboxView `filtersOpen`).
+  filters : InboxFilters
+  archive_shown : signals::Signal[Bool]
+  archive_open : signals::Signal[Bool]
+  // Whether the bar's overflow menu is still drawn on screen (open or playing its closing morph).
+  menu_shown : signals::Signal[Bool]
+  // Whether the open Task's sheet has finished rising over the page.
+  task_up : signals::Signal[Bool]
+  // Whether a Task sheet, Mini App sheet, or New task sheet is still drawn on screen (open or playing its exit).
+  task_shown : signals::Signal[Bool]
+  app_shown : signals::Signal[Bool]
+  new_shown : signals::Signal[Bool]
+  new_task_requested : signals::Signal[Bool]
 }
 
 ///|
@@ -88,17 +103,34 @@ pub fn MobileNav::new(tab~ : Tab = Tab::Home) -> MobileNav {
     menu_tab: signals::signal(if tab.in_menu() { tab } else { Tab::Settings }),
     menu_open: signals::signal(false),
     router_open: signals::signal(false),
+    drafts: Map::new(),
     task: signals::signal(None),
     settings_path: signals::signal([]),
     bucket: signals::signal(comma_app_state::TaskState::InProgress),
     reselect: signals::signal(0),
+    filters: InboxFilters::new(),
+    archive_shown: signals::signal(false),
+    archive_open: signals::signal(false),
+    menu_shown: signals::signal(false),
+    task_up: signals::signal(false),
+    task_shown: signals::signal(false),
+    app_shown: signals::signal(false),
+    new_shown: signals::signal(false),
+    new_task_requested: signals::signal(false),
   }
 }
 
 ///|
-/// A tab chosen in the bar or its menu: the menu shuts; the selected tab again returns to its root.
+/// A tab chosen in the bar or its menu: the menu shuts; the selected tab again returns to its root. Each of these is a
+/// person's act: told as a transition's cause (comma_ui `cause`), so what it opens or closes makes its way.
 pub fn MobileNav::select(self : MobileNav, next : Tab) -> Unit {
+  comma_ui::cause(fn() { self.select_now(next) })
+}
+
+fn MobileNav::select_now(self : MobileNav, next : Tab) -> Unit {
   self.menu_open.set(false)
+  self.filters.close_now()
+  self.archive_open.set(false)
   if signals::untracked(fn() { self.tab.get() }) == next {
     self.reselect.set(signals::untracked(fn() { self.reselect.get() }) + 1)
     if next == Tab::Settings {
@@ -115,33 +147,61 @@ pub fn MobileNav::select(self : MobileNav, next : Tab) -> Unit {
 ///|
 /// The last slot pressed: its menu opens, or shuts.
 pub fn MobileNav::toggle_menu(self : MobileNav) -> Unit {
-  self.menu_open.set(!signals::untracked(fn() { self.menu_open.get() }))
+  comma_ui::cause(fn() { self.menu_open.set(!signals::untracked(fn() { self.menu_open.get() })) })
+}
+
+///|
+/// Opens the Inbox's filter sheet (InboxView `filtersOpen`).
+pub fn MobileNav::open_filters(self : MobileNav) -> Unit {
+  comma_ui::cause(fn() {
+    self.menu_open.set(false)
+    self.filters.open.set(true)
+  })
 }
 
 ///|
 /// The router's circle: the chat with Comma opens over the tabs (AppNavigation.openRouter).
 pub fn MobileNav::open_router(self : MobileNav) -> Unit {
-  self.menu_open.set(false)
-  self.router_open.set(true)
+  comma_ui::cause(fn() {
+    self.menu_open.set(false)
+    self.filters.close_now()
+    self.archive_open.set(false)
+    self.router_open.set(true)
+  })
 }
 
 ///|
 /// The chat's close (the chevron down).
 pub fn MobileNav::close_router(self : MobileNav) -> Unit {
-  self.router_open.set(false)
+  comma_ui::cause(fn() { self.router_open.set(false) })
 }
 
 ///|
 /// A Task opened from a row: its sheet rises over the tabs and the router chat.
 pub fn MobileNav::open_task(self : MobileNav, id : String) -> Unit {
-  self.menu_open.set(false)
-  self.task.set(Some(id))
+  comma_ui::cause(fn() {
+    self.menu_open.set(false)
+    self.filters.close_now()
+    self.archive_open.set(false)
+    self.task.set(Some(id))
+  })
+}
+
+fn MobileNav::conversation_draft(self : MobileNav, key : String) -> signals::Signal[String] {
+  match self.drafts.get(key) {
+    Some(saved) => saved
+    None => {
+      let saved = signals::signal("")
+      self.drafts.set(key, saved)
+      saved
+    }
+  }
 }
 
 ///|
 /// The Task sheet's close.
 pub fn MobileNav::close_task(self : MobileNav) -> Unit {
-  self.task.set(None)
+  comma_ui::cause(fn() { self.task.set(None) })
 }
 
 ///|
@@ -153,7 +213,7 @@ pub fn MobileNav::push(self : MobileNav, p : SettingsPage) -> Unit {
     next.push(q)
   }
   next.push(p)
-  self.settings_path.set(next)
+  comma_ui::cause(fn() { self.settings_path.set(next) })
 }
 
 ///|
@@ -167,14 +227,14 @@ pub fn MobileNav::pop(self : MobileNav) -> Bool {
   for i in 0..<(now.length() - 1) {
     next.push(now[i])
   }
-  self.settings_path.set(next)
+  comma_ui::cause(fn() { self.settings_path.set(next) })
   true
 }
 
 ///|
 /// The status chosen on Home's switcher.
 pub fn MobileNav::choose_bucket(self : MobileNav, s : comma_app_state::TaskState) -> Unit {
-  self.bucket.set(s)
+  comma_ui::cause(fn() { self.bucket.set(s) })
 }
 
 ///|
@@ -220,7 +280,17 @@ pub fn MobileNav::route_wanted(self : MobileNav) -> Option[comma_app_state::Rout
 pub fn MobileNav::reset(self : MobileNav) -> Unit {
   let set = fn(s : signals::Signal[Bool], v : Bool) { if signals::untracked(fn() { s.get() }) != v { s.set(v) } }
   set(self.menu_open, false)
+  set(self.menu_shown, false)
+  set(self.task_up, false)
+  set(self.task_shown, false)
+  set(self.app_shown, false)
+  set(self.new_shown, false)
+  set(self.new_task_requested, false)
   set(self.router_open, false)
+  set(self.archive_open, false)
+  set(self.archive_shown, false)
+  self.drafts.clear()
+  self.filters.close_now()
   if signals::untracked(fn() { self.task.get() }).is_some() {
     self.task.set(None)
   }

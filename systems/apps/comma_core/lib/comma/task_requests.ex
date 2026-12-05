@@ -63,6 +63,7 @@ defmodule Comma.TaskRequests do
   def list_grants(user, session, workspace_id) do
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id) do
       now = now()
+      grant_limit = if workspace["kind"] == "team", do: @colleague_limit, else: @grant_limit
 
       grants =
         from(grant in TaskRequestGrant,
@@ -71,7 +72,7 @@ defmodule Comma.TaskRequests do
               (grant.status == "active" or
                  (grant.status == "invited" and grant.invite_expires_at > ^now)),
           order_by: [desc: grant.inserted_at, desc: grant.id],
-          limit: @grant_limit
+          limit: ^grant_limit
         )
         |> Repo.all()
 
@@ -155,9 +156,15 @@ defmodule Comma.TaskRequests do
   defp revoke!(%TaskRequestGrant{} = grant) do
     Repo.transaction(fn -> revoke_in_transaction!(grant) end)
     |> tap(fn
-      # Whoever had requests waiting sees them declined.
-      {:ok, senders} -> senders |> Enum.uniq() |> Enum.each(&sent_changed/1)
-      _error -> :ok
+      # The grantee and whoever had requests waiting hear of the change in the grant's domain.
+      {:ok, senders} ->
+        [grant.grantee_user_id | senders]
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq()
+        |> Enum.each(&sent_changed(&1, grant.org_id))
+
+      _error ->
+        :ok
     end)
   end
 
@@ -725,7 +732,7 @@ defmodule Comma.TaskRequests do
       end)
       |> case do
         {:ok, senders} ->
-          senders |> Enum.uniq() |> Enum.each(&sent_changed(&1, org_id))
+          [colleague.id | senders] |> Enum.uniq() |> Enum.each(&sent_changed(&1, org_id))
           incoming_changed(workspace.id)
           audit_block(workspace, colleague, "blocked")
           {:ok, %{"blocked" => true, "user_id" => colleague.id}}
@@ -737,25 +744,44 @@ defmodule Comma.TaskRequests do
   end
 
   @doc "The owner unblocks a colleague: they reach the Workspace again as any colleague does."
-  def unblock_colleague(user, session, workspace_id, colleague_user_id) do
-    with {:ok, workspace, colleague} <-
-           colleague_of(user, session, workspace_id, colleague_user_id) do
+  def unblock_colleague(user, session, workspace_id, colleague_user_id)
+      when is_binary(colleague_user_id) and colleague_user_id != "" do
+    with {:ok, %{"kind" => "team"} = view} <- authorize_owner(user, session, workspace_id),
+         %Workspace{org_id: org_id} = workspace when is_binary(org_id) <-
+           Repo.get(Workspace, view["id"]),
+         false <- colleague_user_id == user["id"] do
       now = now()
 
-      from(g in TaskRequestGrant,
-        where:
-          g.org_id == ^workspace.org_id and g.workspace_id == ^workspace.id and
-            g.grantee_user_id == ^colleague.id and g.status == "blocked"
-      )
-      |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
-      |> case do
-        {0, _} -> :ok
-        {_count, _} -> audit_block(workspace, colleague, "unblocked")
-      end
+      case from(g in TaskRequestGrant,
+             where:
+               g.org_id == ^org_id and g.workspace_id == ^workspace.id and
+                 g.grantee_user_id == ^colleague_user_id and g.status == "blocked"
+           )
+           |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now]) do
+        {count, _} when count > 0 ->
+          sent_changed(colleague_user_id, org_id)
+          incoming_changed(workspace.id)
+          audit_block(workspace, %{id: colleague_user_id}, "unblocked")
+          {:ok, %{"blocked" => false, "user_id" => colleague_user_id}}
 
-      {:ok, %{"blocked" => false, "user_id" => colleague.id}}
+        {0, _} ->
+          case colleague_of(user, session, workspace_id, colleague_user_id) do
+            {:ok, _ws, _colleague} ->
+              {:ok, %{"blocked" => false, "user_id" => colleague_user_id}}
+
+            {:error, _reason} = error ->
+              error
+          end
+      end
+    else
+      {:ok, _not_team} -> {:error, :forbidden}
+      {:error, _reason} = error -> error
+      _ -> {:error, :not_found}
     end
   end
+
+  def unblock_colleague(_user, _session, _workspace_id, _colleague_user_id),
+    do: {:error, {:bad_request, "user_id is required"}}
 
   @doc "The colleagues the owner of a Team Workspace blocked, as people (at most `@colleague_limit`)."
   def list_blocked(user, session, workspace_id) do
@@ -861,6 +887,8 @@ defmodule Comma.TaskRequests do
          {:ok, domain} <- resolve_domain(user, session, opts) do
       now = now()
 
+      target_limit = if match?({:org, _}, domain), do: @colleague_limit, else: @grant_limit
+
       query =
         from(grant in TaskRequestGrant,
           join: workspace in Workspace,
@@ -869,15 +897,14 @@ defmodule Comma.TaskRequests do
             grant.grantee_user_id == ^user["id"] and grant.status == "active" and
               workspace.status == "active",
           order_by: [desc: grant.accepted_at, desc: grant.id],
-          limit: @grant_limit,
+          limit: ^target_limit,
           select: {grant, workspace}
         )
         |> scope_grants_domain(domain)
 
       rows = Repo.all(query)
 
-      colleagues =
-        colleague_workspaces(user, domain, Enum.map(rows, fn {_grant, ws} -> ws.id end))
+      colleagues = colleague_workspaces(user, domain)
 
       owners =
         users(
@@ -899,9 +926,9 @@ defmodule Comma.TaskRequests do
   # grant (`ensure_org_colleague_grant/2`). Only the active Team Workspaces of
   # active members, at most `@colleague_limit`, by the org index; none whose
   # owner blocked the person, and none already reached through a grant.
-  defp colleague_workspaces(_user, :personal, _granted), do: []
+  defp colleague_workspaces(_user, :personal), do: []
 
-  defp colleague_workspaces(user, {:org, org_id}, granted) do
+  defp colleague_workspaces(user, {:org, org_id}) do
     user_id = user["id"]
 
     Repo.all(
@@ -916,12 +943,12 @@ defmodule Comma.TaskRequests do
         where:
           w.kind == "team" and w.org_id == ^org_id and w.status == "active" and
             not is_nil(w.bft_user_id) and w.owner_user_id != ^user_id and
-            u.status == "active" and w.id not in ^granted and
+            u.status == "active" and
             not exists(
-              from(b in TaskRequestGrant,
+              from(g in TaskRequestGrant,
                 where:
-                  b.org_id == ^org_id and b.workspace_id == parent_as(:w).id and
-                    b.grantee_user_id == ^user_id and b.status == "blocked"
+                  g.org_id == ^org_id and g.workspace_id == parent_as(:w).id and
+                    g.grantee_user_id == ^user_id and g.status in ["active", "blocked"]
               )
             ),
         order_by: [asc: u.name, asc: u.email, asc: w.id],
@@ -1120,17 +1147,20 @@ defmodule Comma.TaskRequests do
            resolve_send_domain(user, session, attrs["sender_workspace_id"], sender_group_id, opts) do
       expected_org_id = domain_org_id(domain)
 
+      colleague? = is_binary(grant_id) and String.starts_with?(grant_id, @colleague_target)
+
       with nil <- find_replay_request(user["id"], client_request_id, expected_org_id),
-           {:ok, grant_id} <- colleague_grant(user, grant_id, expected_org_id) do
+           {:ok, resolved_grant_id} <- colleague_grant(user, grant_id, expected_org_id) do
         create_request(
           user,
-          grant_id,
+          resolved_grant_id,
           client_request_id,
           title || title_of(content),
           content,
           sender_group_id,
           opts[:source],
-          expected_org_id
+          expected_org_id,
+          colleague?
         )
       else
         %TaskRequest{} = sent -> {:ok, sent_view(sent, sent_workspaces([sent]), now(), %{})}
@@ -1185,7 +1215,8 @@ defmodule Comma.TaskRequests do
          content,
          sender_group_id,
          source,
-         expected_org_id
+         expected_org_id,
+         colleague?
        ) do
     now = now()
 
@@ -1220,8 +1251,22 @@ defmodule Comma.TaskRequests do
 
         {grant, workspace, request}
       else
-        {:error, reason} -> Repo.rollback(reason)
-        _ -> Repo.rollback(:not_found)
+        {:error, reason} ->
+          Repo.rollback(reason)
+
+        nil when colleague? and is_binary(expected_org_id) ->
+          case Repo.get(TaskRequestGrant, to_string(grant_id)) do
+            %TaskRequestGrant{org_id: ^expected_org_id, workspace_id: ws_id} ->
+              if blocked?(expected_org_id, ws_id, user["id"]),
+                do: Repo.rollback(:task_request_blocked),
+                else: Repo.rollback(:not_found)
+
+            _ ->
+              Repo.rollback(:not_found)
+          end
+
+        _ ->
+          Repo.rollback(:not_found)
       end
     end)
     |> case do
@@ -1292,11 +1337,12 @@ defmodule Comma.TaskRequests do
         |> Repo.all()
 
       workspaces = sent_workspaces(requests)
+      owners = users(workspaces |> Map.values() |> Enum.map(& &1.owner_user_id))
       now = now()
 
       {:ok,
        Enum.map(requests, fn request ->
-         sent_view(request, workspaces, now, task_state(request))
+         sent_view(request, workspaces, now, task_state(request), owners)
        end)}
     end
   end
@@ -1481,6 +1527,12 @@ defmodule Comma.TaskRequests do
 
   def subscribe_incoming(_workspace), do: {:error, :not_found}
 
+  @doc false
+  def broadcast_incoming_changed(workspace_id) when is_binary(workspace_id),
+    do: incoming_changed(workspace_id)
+
+  def broadcast_incoming_changed(_workspace_id), do: :ok
+
   # The owner's clients read their requests again (their task stream says so).
   defp incoming_changed(workspace_id),
     do:
@@ -1508,8 +1560,16 @@ defmodule Comma.TaskRequests do
 
   def subscribe_sent(_user, _workspace), do: {:error, :not_found}
 
+  @doc false
+  def broadcast_sent_changed(user_id, org_id \\ nil)
+
+  def broadcast_sent_changed(user_id, org_id) when is_binary(user_id),
+    do: sent_changed(user_id, org_id)
+
+  def broadcast_sent_changed(_user_id, _org_id), do: :ok
+
   # The sender's clients read their sent requests again (scoped to the request's domain).
-  defp sent_changed(user_id, org_id \\ nil) do
+  defp sent_changed(user_id, org_id) do
     domain = sent_domain_for_org(org_id)
 
     message =
@@ -2404,9 +2464,15 @@ defmodule Comma.TaskRequests do
     end
   end
 
-  defp sent_view(request, workspaces, now, task_state) do
+  defp sent_view(request, workspaces, now, task_state, owners \\ nil) do
     workspace = workspaces[request.workspace_id]
-    owner = if workspace, do: users([workspace.owner_user_id])[workspace.owner_user_id]
+
+    owner =
+      cond do
+        is_nil(workspace) -> nil
+        is_map(owners) -> owners[workspace.owner_user_id]
+        true -> users([workspace.owner_user_id])[workspace.owner_user_id]
+      end
 
     %{
       "id" => request.id,
@@ -2673,10 +2739,16 @@ defmodule Comma.TaskRequests do
   defp get_incoming(_workspace_id, _request_id), do: nil
 
   defp below_grant_limit(workspace_id) do
+    now = now()
+
     count =
       Repo.one(
         from(g in TaskRequestGrant,
-          where: g.workspace_id == ^workspace_id and g.status in ["invited", "active"],
+          where:
+            g.workspace_id == ^workspace_id and
+              (g.status == "active" or
+                 (g.status == "invited" and
+                    (is_nil(g.invite_expires_at) or g.invite_expires_at > ^now))),
           select: count(g.id)
         )
       )

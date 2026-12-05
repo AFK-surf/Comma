@@ -517,26 +517,13 @@ defmodule CommaWeb.CmftV3BridgeTest do
       )
 
     # 4a. Real RouterConversationInput -> ConversationActor -> AgentReplyTask -> SessionDelivery -> ChannelBridge
-    {ref1, pid1, frame1} =
-      SystemsRuntime.Proc.receive do
-        {:comma_station_channel_inbound, r, p, f} -> {r, p, f}
-      end
+    {sock_state, frame1} = accept_inbound_frame!(sock_state)
 
     brain_tk = "cmft:router:" <> project.id
     assert frame1["thread_key"] == brain_tk
     assert frame1["channel"] == "slack"
     assert frame1["outbound_mode"] == "mcp_only"
     assert frame1["metadata"]["reply_target"]["thread_ts"] == "1700000001.000100"
-
-    {:push, {:text, _}, sock_state} =
-      StationSocket.handle_info({:comma_station_channel_inbound, ref1, pid1, frame1}, sock_state)
-
-    {:ok, sock_state} =
-      StationSocket.handle_in(
-        {Jason.encode!(%{"type" => "channel_inbound_ack", "id" => frame1["id"], "ok" => true}),
-         opcode: :text},
-        sock_state
-      )
 
     # Legacy v1 channel_outbound replies to the thread the brain was just given
     out1 =
@@ -578,23 +565,10 @@ defmodule CommaWeb.CmftV3BridgeTest do
     assert msg2["seq"] > msg1["seq"] + 1
 
     # 4b. The second thread reaches the same continuous Router brain, with its own reply target
-    {ref2, pid2, frame2} =
-      SystemsRuntime.Proc.receive do
-        {:comma_station_channel_inbound, r, p, f} -> {r, p, f}
-      end
+    {sock_state, frame2} = accept_inbound_frame!(sock_state)
 
     assert frame2["thread_key"] == brain_tk
     assert frame2["metadata"]["reply_target"]["thread_ts"] == "1700000002.000200"
-
-    {:push, {:text, _}, sock_state} =
-      StationSocket.handle_info({:comma_station_channel_inbound, ref2, pid2, frame2}, sock_state)
-
-    {:ok, sock_state} =
-      StationSocket.handle_in(
-        {Jason.encode!(%{"type" => "channel_inbound_ack", "id" => frame2["id"], "ok" => true}),
-         opcode: :text},
-        sock_state
-      )
 
     out2 =
       Jason.encode!(%{

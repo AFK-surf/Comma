@@ -24,6 +24,8 @@ func departmentChoice(body map[string]any) output.Error {
 }
 
 func swarmCommands() []consoleCommand {
+	const keepalive = "/orgs/{org}/projects/{swarm}/tasks/{task}/keepalive"
+	task := pathParam("task", "task", "Task conversation id")
 	return []consoleCommand{
 		{Name: "list", Method: http.MethodGet, Path: "/orgs/{org}/projects", Summary: "Agent Swarms with departments and the viewer's rights.", Params: withOrg(queryParam("query", "query", "name filter"), cursorParam())},
 		{Name: "create", Method: http.MethodPost, Path: "/orgs/{org}/projects", Summary: "Create an Agent Swarm.", Params: withOrg(
@@ -54,7 +56,21 @@ func swarmCommands() []consoleCommand {
 		{Name: "skills", Method: http.MethodGet, Path: "/orgs/{org}/projects/{swarm}/skills", Summary: "The Swarm's skills.", Params: withSwarm()},
 		{Name: "plugins", Method: http.MethodGet, Path: "/orgs/{org}/projects/{swarm}/plugins", Summary: "The Swarm's plugins.", Params: withSwarm()},
 		{Name: "connections", Method: http.MethodGet, Path: "/orgs/{org}/projects/{swarm}/connections", Summary: "The Swarm's messaging channels and accounts.", Params: withSwarm()},
+		{Name: "tasks keepalive status", Method: http.MethodGet, Path: keepalive, Summary: "Read a Task's always-on status and organization seat usage.", Params: withSwarm(task)},
+		{Name: "tasks keepalive set", Method: http.MethodPut, Path: keepalive, Summary: "Turn on or renew a Task's always-on lease (Swarm managers).", Fixed: map[string]any{"days": int64(7)}, Validate: validateKeepaliveDays, Params: withSwarm(
+			task,
+			consoleParam{Flag: "days", Field: "days", In: inBody, Kind: kindNumber, Help: "lease duration in days, 1 to 30 (default 7)"},
+		)},
+		{Name: "tasks keepalive release", Method: http.MethodDelete, Path: keepalive, Summary: "Release a Task's always-on lease (Swarm managers).", Params: withSwarm(task)},
 		{Name: "tasks", Method: http.MethodGet, Path: "/orgs/{org}/projects/{swarm}/tasks", Summary: "One page of the Swarm's tasks.", Params: withSwarm(cursorParam())},
 		{Name: "access", Method: http.MethodGet, Path: "/orgs/{org}/projects/{swarm}/access", Summary: "Who can use the Swarm.", Params: withSwarm()},
 	}
+}
+
+func validateKeepaliveDays(body map[string]any) output.Error {
+	days, ok := body["days"].(int64)
+	if !ok || days < 1 || days > 30 {
+		return output.Usage("invalid_days", "Pass --days as a whole number from 1 to 30.", nil)
+	}
+	return output.Error{}
 }

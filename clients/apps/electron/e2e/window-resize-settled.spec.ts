@@ -452,11 +452,11 @@ test(
 
       // Narrow enough that the route hits its 425px floor. The app sidebar is a
       // fixed 68px rail that never yields, so the rendered width is clamped to
-      // what the window leaves past the shell's trailing inset and the rail:
-      // 900 - 8 - 68 - 425 = 399 (a 1100px window would still fit the stored
+      // what the window leaves past the shell's 4px trailing gutter and the rail:
+      // 900 - 4 - 68 - 425 = 403 (a 1100px window would still fit the stored
       // 440px beside the rail and clamp nothing).
       await resizeMainWindow(app, 900, 900);
-      await expect.poll(sidebarWidth).toBe(399);
+      await expect.poll(sidebarWidth).toBe(403);
 
       await resizeMainWindow(app, 1_900, 900);
       await expect.poll(sidebarWidth).toBe(440);

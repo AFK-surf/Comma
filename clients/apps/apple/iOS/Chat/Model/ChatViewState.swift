@@ -116,9 +116,12 @@ struct ChatItem: Sendable, Equatable {
     var participantID: String? = nil
     /// Compact excerpt of an off-window reply target supplied by the server.
     var replyPreview: ChatReplyPreview? = nil
+    /// Optional server message type (e.g. `quick_chat`).
+    var messageType: String? = nil
 
     static func == (left: ChatItem, right: ChatItem) -> Bool {
         left.id == right.id && left.participantID == right.participantID && left.replyPreview == right.replyPreview &&
+            left.messageType == right.messageType &&
             left.text == right.text && left.parts == right.parts && left.attachments == right.attachments &&
             left.platformSource == right.platformSource &&
             left.attachedTexts == right.attachedTexts &&
@@ -590,7 +593,8 @@ final class ChatViewReader: @unchecked Sendable {
                         text: text, command: display?.string("command"), quotes: display?.strings("quotes") ?? [], attachedTexts: attachedTexts, files: files,
                         parts: parts, attachments: attachments, refs: refs, brief: json.bool("brief"),
                         markdown: markdown.map { CoreJSON(value: $0) }, platformSource: json.string("platformSource"),
-                        participantID: json.string("participantId"), replyPreview: replyPreview)
+                        participantID: json.string("participantId"), replyPreview: replyPreview,
+                        messageType: json.string("messageType"))
     }
 
     private func files(_ display: NSDictionary?) -> [ChatFile] {

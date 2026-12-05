@@ -1880,6 +1880,230 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert normalized =~ "one-off declined charges or payment-method reminders"
   end
 
+  test "signal decisions cannot bypass started-calendar, routine-calendar-reminder, or named Slack bystander vetoes" do
+    now_in_progress = ~U[2026-12-01 08:19:52Z]
+
+    started_event = %{
+      "id" => "cal-started-sig",
+      "toolkit" => "googlecalendar",
+      "relationship" => "your_upcoming_events",
+      "title" => "Standup",
+      "facts" => %{
+        "start" => %{"dateTime" => "2026-12-01T08:00:00Z"},
+        "end" => %{"dateTime" => "2026-12-01T08:30:00Z"}
+      }
+    }
+
+    signal_answer = fn id, link ->
+      %{
+        "id" => id,
+        "decision" => "signal",
+        "role" => "reference",
+        "link" => link,
+        "cost" => "",
+        "reversible" => true,
+        "message" => "FYI update."
+      }
+    end
+
+    assert {:ok, {:settle, "briefing", settled_cal}} =
+             ProactiveCheck.decide(
+               signal_answer.("cal-started-sig", "account"),
+               started_event,
+               now_in_progress
+             )
+
+    assert settled_cal["veto"] == "started_calendar"
+
+    reminder_mail = %{
+      "id" => "gmail-cal-sig",
+      "toolkit" => "gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Notification: Morning sync @ Tue Dec 1, 2026 08:30",
+      "facts" => %{"sender" => "calendar-notification@google.com"}
+    }
+
+    assert {:ok, {:settle, "briefing", settled_mail}} =
+             ProactiveCheck.decide(
+               signal_answer.("gmail-cal-sig", "account"),
+               reminder_mail,
+               now_in_progress
+             )
+
+    assert settled_mail["veto"] == "routine_calendar_reminder_mail"
+
+    identity = %{
+      "name" => "Alex Chen",
+      "email" => "alex@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "alex"}]
+    }
+
+    other_user_slack = %{
+      "id" => "slack-bystander-sig",
+      "toolkit" => "slack",
+      "relationship" => "posted_where_your_work_is",
+      "recipient" => "UOWNER",
+      "title" => "Hey <@UOTHER> please review this",
+      "excerpt" => "Hey <@UOTHER> please review this",
+      "facts" => %{"channelName" => "eng"}
+    }
+
+    # Claiming link="named" on a bystander Slack message is vetoed even for signal.
+    assert {:ok, {:settle, "briefing", settled_slack}} =
+             ProactiveCheck.decide(
+               signal_answer.("slack-bystander-sig", "named"),
+               other_user_slack,
+               now_in_progress,
+               [],
+               member_identity: identity
+             )
+
+    assert settled_slack["veto"] == "other_users"
+
+    # Portrait-grounded signal remains allowed on watched-channel bystander posts.
+    assert {:ok, {:handoff, _, _}} =
+             ProactiveCheck.decide(
+               signal_answer.("slack-bystander-sig", "portrait"),
+               other_user_slack,
+               now_in_progress,
+               [],
+               member_identity: identity
+             )
+  end
+
+  test "retry and failure attention transitions preserve failure backoff, isolation, and recheck counters" do
+    after_defer = %{"outcome" => "deferred", "rechecks" => 3, "next_at" => 10_000, "at" => 1_000}
+
+    # A timeout/failure preserves prior rechecks count.
+    after_fail = ProactiveCheck.next_failure_attention(after_defer, :model_timed_out, true, 2_000)
+    assert after_fail["failures"] == 1
+    assert after_fail["rechecks"] == 3
+
+    # A second failure marks isolated and keeps rechecks.
+    after_fail2 =
+      ProactiveCheck.next_failure_attention(after_fail, :model_timed_out, true, 3_000)
+
+    assert after_fail2["failures"] == 2
+    assert after_fail2["isolated"] == true
+    assert after_fail2["rechecks"] == 3
+
+    # An :unclear / invalid-decision retry MUST NOT wipe failures, isolated, or rechecks.
+    after_retry = ProactiveCheck.next_retry_attention(after_fail2, 4_000)
+    assert after_retry["outcome"] == "retry"
+    assert after_retry["attempts"] == 1
+    assert after_retry["failures"] == 2
+    assert after_retry["isolated"] == true
+    assert after_retry["rechecks"] == 3
+  end
+
+  test "batch never starves fresh arrivals when an overdue retry is ready" do
+    now = 10_000_000_000
+    two_hours_ago = now - 2 * 60 * 60 * 1000
+
+    make_view = fn id, attention ->
+      %{
+        "id" => id,
+        "record" => %MemberSourceItem{id: id, attention: attention}
+      }
+    end
+
+    fresh = for i <- 1..4, do: make_view.("fresh-#{i}", nil)
+
+    overdue_retry =
+      make_view.("retry-overdue", %{
+        "outcome" => "retry",
+        "failures" => 1,
+        "at" => two_hours_ago
+      })
+
+    selected = ProactiveCheck.batch(fresh ++ [overdue_retry], now)
+    selected_ids = Enum.map(selected, & &1["id"])
+
+    # Every fresh urgent arrival is included AND the overdue retry makes bounded progress.
+    for i <- 1..4, do: assert("fresh-#{i}" in selected_ids)
+    assert "retry-overdue" in selected_ids
+
+    # Under a flood of 24 fresh items, overdue retries still reserve bounded progress while fresh head items stay first.
+    flood = for i <- 1..24, do: make_view.("flood-#{i}", nil)
+    flood_batch = ProactiveCheck.batch(flood ++ [overdue_retry], now)
+    assert length(flood_batch) == 24
+    assert hd(flood_batch)["id"] == "flood-1"
+    assert Enum.any?(flood_batch, &(&1["id"] == "retry-overdue"))
+  end
+
+  test "decide strips model-echoed current or arrival timestamps from due so reversible items cannot smuggle into reserve" do
+    now = ~U[2026-12-05 06:54:44.326941Z]
+    arrived = ~U[2026-12-05 06:53:44Z]
+
+    matter = %{
+      "id" => "login-alert-1",
+      "toolkit" => "gmail",
+      "relationship" => "awaiting_your_reply",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/login-alert-1",
+      "arrivedAt" => DateTime.to_iso8601(arrived),
+      "facts" => %{"messageTimestamp" => "2026-12-05T06:53:44Z"}
+    }
+
+    base_answer = %{
+      "id" => "login-alert-1",
+      "repeats" => false,
+      "code" => false,
+      "role" => "act",
+      "link" => "account",
+      "cost" => "Review new sign-in alert on your account.",
+      "reversible" => true,
+      "decision" => "interrupt",
+      "reason" => "Account alert.",
+      "message" => "New sign-in alert arrived — was this you?"
+    }
+
+    for echoed_due <- [
+          DateTime.to_iso8601(now),
+          "2026-12-05T06:54:44Z",
+          "2026-12-05T06:53:44Z"
+        ] do
+      assert {:ok, {:handoff, item, _}} =
+               ProactiveCheck.decide(Map.put(base_answer, "due", echoed_due), matter, now, [])
+
+      assert is_nil(get_in(item, ["assessment", "due"]))
+      refute ProactiveCheck.reserve_eligible?(item, now)
+    end
+
+    # Genuine future deadline on a reversible item is preserved and stays reserve-eligible within 6h.
+    real_due = "2026-12-05T09:00:00Z"
+
+    assert {:ok, {:handoff, deadline_item, _}} =
+             ProactiveCheck.decide(Map.put(base_answer, "due", real_due), matter, now, [])
+
+    assert get_in(deadline_item, ["assessment", "due"]) == real_due
+    assert ProactiveCheck.reserve_eligible?(deadline_item, now)
+
+    # Irreversible ongoing harm still qualifies for reserve even after synthetic now is stripped.
+    assert {:ok, {:handoff, irrev_item, _}} =
+             ProactiveCheck.decide(
+               base_answer
+               |> Map.put("reversible", false)
+               |> Map.put("due", DateTime.to_iso8601(now)),
+               matter,
+               now,
+               []
+             )
+
+    assert is_nil(get_in(irrev_item, ["assessment", "due"]))
+    assert ProactiveCheck.reserve_eligible?(irrev_item, now)
+
+    # Verification codes keep their parsed expiry untouched.
+    assert {:ok, {:handoff, code_item, _}} =
+             ProactiveCheck.decide(
+               base_answer |> Map.put("code", true) |> Map.put("due", "2026-12-05T06:54:44Z"),
+               matter,
+               now,
+               []
+             )
+
+    assert get_in(code_item, ["assessment", "due"]) == "2026-12-05T06:54:44Z"
+  end
+
   defp candidate(toolkit, facts) do
     item = %MemberSourceItem{
       id: "mail",

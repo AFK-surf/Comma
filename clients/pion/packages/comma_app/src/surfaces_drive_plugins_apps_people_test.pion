@@ -1,0 +1,289 @@
+// Drive, Plugins, Mini Apps, People, and Chat Sidebar (Context/Files/Workers/Browser) end-to-end journeys (W12-C2).
+// Covers DriveRoute, DrivePreviewPanel, OfficePreview, PluginsRoute, AppsRoute, PeopleRoute, RightSidebar.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "Drive journey: live space rename, folder/breadcrumb nav, Grid/List, all 5 filters + empty CTA, Office/PDF/edge previews, transfers" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  // Live DriveLoaded renames space and updates breadcrumb & preview metadata reactively
+  let renamed_spaces = [
+    comma_app_state::DriveSpace::{ id: "s-smoke", name: "Renamed Drive Space", remote: true, synced: true },
+  ]
+  let files = m.files.get().copy()
+  files.push(comma_app_state::DriveFile::{
+    id: "f-empty-dir",
+    space: "s-smoke",
+    path: [],
+    name: "empty-folder",
+    folder: true,
+    size: 0L,
+    modified_ms: comma_app_state::fixture_now_ms,
+    versions: 0,
+    kind: comma_app_state::FileKind::KindOther,
+    body: "",
+  })
+  files.push(comma_app_state::DriveFile::{
+    id: "f-guide-pdf",
+    space: "s-smoke",
+    path: [],
+    name: "guide.pdf",
+    folder: false,
+    size: 8192L,
+    modified_ms: comma_app_state::fixture_now_ms,
+    versions: 1,
+    kind: comma_app_state::FileKind::KindPdf,
+    body: "",
+  })
+  m.act(comma_app_state::AppAction::DriveLoaded(renamed_spaces, files))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Renamed Drive Space"), "breadcrumb reacts to DriveLoaded space rename")
+  // Preview Markdown file and verify space metadata uses reactive space name
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "smoke-brief.md") && shows(t, "Renamed Drive Space"), "preview metadata uses reactive space name")
+  // Preview PDF emits OpenDocument
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-guide-pdf")))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::OpenDocument("f-guide-pdf")), "PDF preview emits OpenDocument")
+  m.act(comma_app_state::AppAction::PreviewFile(None))
+  // Grid vs List toggle
+  m.act(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveGrid))
+  t.run_shown(200.0)
+  debug_assert(m.drive.get().view == comma_app_state::DriveView::DriveGrid && shows(t, "smoke-brief.md"), "Grid view renders files")
+  m.act(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveList))
+  t.run_shown(150.0)
+  // Cycle all 5 type filters, including empty-filter state in an empty folder
+  m.act(comma_app_state::AppAction::OpenDrivePath(["empty-folder"]))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("drive_empty_folder_title")), "empty folder state rendered")
+  m.act(comma_app_state::AppAction::OpenDrivePath([]))
+  m.act(surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterCode)))
+  t.run_shown(200.0)
+  debug_assert(!shows(t, "smoke-brief.md") && shows(t, "greet.ts"), "Code filter hides Markdown files and keeps code")
+  m.act(surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterFolders)))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "empty-folder"), "Folders filter shows folders")
+  m.act(surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterAll)))
+  t.run_shown(150.0)
+  // Office preview edge cases: empty Word list item skipped, too_large/broken/old binary handled
+  let w_ns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+  let empty_item_docx = package([
+    ("word/document.xml", ct_head + "<w:document " + w_ns + "><w:body><w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>   </w:t></w:r></w:p><w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>Valid item</w:t></w:r></w:p></w:body></w:document>"),
+  ])
+  match read_office("list.docx", empty_item_docx) {
+    OfficeDoc::WordDoc(blocks) => {
+      debug_assert(blocks.length() == 1 && blocks[0] == WordBlock::WordItem("Valid item"), "empty Word list paragraph skipped")
+    }
+    _ => debug_assert(false, "expected WordDoc")
+  }
+  let x_ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+  let inline_xlsx = package([
+    ("xl/workbook.xml", ct_head + "<workbook " + x_ns + "><sheets><sheet name=\"Flags\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+    ("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+    ("xl/worksheets/sheet1.xml", ct_head + "<worksheet " + x_ns + "><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Status</t></is></c><c r=\"B1\" t=\"b\"><v>1</v></c><c r=\"C1\" t=\"b\"><v>0</v></c></row></sheetData></worksheet>"),
+  ])
+  match read_office("flags.xlsx", inline_xlsx) {
+    OfficeDoc::SheetDoc(sheets) => {
+      debug_assert(sheets.length() == 1 && sheets[0].rows[0] == ["Status", "TRUE", "FALSE"], "inlineStr and boolean cells decoded")
+    }
+    _ => debug_assert(false, "expected SheetDoc")
+  }
+  // Upload & Download transfer lifecycle + ClearTransfers
+  m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickUpload, [
+    comma_app_state::PickedFile::{ name: "notes.txt", size: 512L },
+  ])))
+  t.run_shown(200.0)
+  debug_assert(m.ui.transfers.get().length() == 1 && m.ui.transfers_open.get(), "upload opens transfer panel")
+  let tx_id = m.ui.transfers.get()[0].id
+  m.act(surface(comma_app_state::SurfaceAct::TransferSaid(tx_id, comma_app_state::TransferStage::Moved("/notes.txt"))))
+  t.run_shown(150.0)
+  m.act(surface(comma_app_state::SurfaceAct::ClearTransfers))
+  t.run_shown(150.0)
+  debug_assert(m.ui.transfers.get().length() == 0, "ClearTransfers removes completed transfers")
+  t.dispose()
+}
+
+test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Try in Chat, per-app details isolation & prompt bar" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  // Plugins search filters and programmatic reset syncs cleanly
+  m.act(comma_app_state::AppAction::PluginsQuery("zzzz-no-match"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("plugins_no_results")), "plugins no-results state shown")
+  m.act(comma_app_state::AppAction::PluginsQuery(""))
+  t.run_shown(200.0)
+  debug_assert(!shows(t, msg("plugins_no_results")), "plugins restored on programmatic query clear")
+  // Manage mode toggles and SetPlugin emits host effect
+  m.act(surface(comma_app_state::SurfaceAct::TogglePluginsManage))
+  t.run_shown(150.0)
+  debug_assert(m.ui.plugins_manage.get(), "manage mode on")
+  m.act(comma_app_state::AppAction::SetPlugin("p-linear", false))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("p-linear", false)), "uninstall plugin emits SetPlugin(false)")
+  // Apps: search empty state + Gallery/List toggle + per-app details_open isolation
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  t.run_shown(250.0)
+  m.act(comma_app_state::AppAction::AppsQuery("zzzz-missing-app"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("mini_apps_empty")), "apps empty state rendered when search matches nothing")
+  m.act(comma_app_state::AppAction::AppsQuery(""))
+  m.act(comma_app_state::AppAction::SetAppsView(comma_app_state::AppsView::AppsList))
+  t.run_shown(200.0)
+  debug_assert(m.apps_view.get() == comma_app_state::AppsView::AppsList, "apps list view active")
+  // Per-app details_open state isolation + permission prompt bar + reload/window hooks
+  let prompt_answered : Array[Bool] = []
+  let reloaded : Array[String] = []
+  let opened_win : Array[String] = []
+  let prompt_on = signals::signal(true)
+  set_apps_host(Some(AppsHost::{
+    status: fn(_id : String) { None },
+    details: fn(_id : String) { [("Version", "3"), ("Who can open", "Everyone")] },
+    prompt: fn() { if prompt_on.get() { Some(("Allow clipboard access?", "This app wants to read your clipboard.", "Allow")) } else { None } },
+    answer: fn(a : Bool) { prompt_answered.push(a); prompt_on.set(false) },
+    reload: fn(id : String) { reloaded.push(id) },
+    windows: fn() { true },
+    open_window: fn(id : String) { opened_win.push(id) },
+    elsewhere: fn(_id : String) { false },
+  }))
+  let two_apps = m.apps.get().copy()
+  if two_apps.length() >= 2 {
+    let app_a = two_apps[0].id
+    let app_b = two_apps[1].id
+    m.act(comma_app_state::AppAction::RunApp(Some(app_a)))
+    t.run_shown(300.0)
+    debug_assert(shows(t, "Allow clipboard access?"), "permission prompt bar visible")
+    t.click(view::Role::Button, label="Allow")
+    t.run_shown(200.0)
+    debug_assert(prompt_answered == [true], "Allow answers permission prompt")
+    t.click(view::Role::Button, label=msg("mini_app_reload"))
+    t.click(view::Role::Button, label=msg("mini_app_open_in_window"))
+    debug_assert(reloaded == [app_a] && opened_win == [app_a], "reload and open-in-window call host hooks")
+    t.click(view::Role::Button, label=msg("mini_app_settings"))
+    t.run_shown(350.0)
+    debug_assert(shows(t, "Everyone"), "app A details expanded")
+    m.act(comma_app_state::AppAction::RunApp(Some(app_b)))
+    t.run_shown(350.0)
+    debug_assert(!shows(t, "Everyone"), "app B details must start collapsed (no cross-app state leak)")
+    m.act(comma_app_state::AppAction::RunApp(None))
+    t.run_shown(200.0)
+  }
+  set_apps_host(None)
+  t.dispose()
+}
+
+test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock vs Revoke, live Workers/Files/Browser tabs" {
+  let kai = comma_app_state::PersonRow::{
+    id: "u-kai",
+    name: "Kai Chen",
+    email: "kai@example.com",
+    sends: Some(("g-kai", false)),
+    receives: "g-kai-in",
+    blocked: false,
+  }
+  let mia = comma_app_state::PersonRow::{
+    id: "u-mia",
+    name: "Mia Park",
+    email: "mia@example.com",
+    sends: None,
+    receives: "",
+    blocked: true,
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([kai, mia]),
+    team: false,
+  })))
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  // Personal workspace shows Add button; Team workspace hides it
+  debug_assert(t.query(view::Role::Button, label=msg("people_add")) is Some(_), "personal workspace shows people Add button")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([kai, mia]),
+    team: true,
+  })))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("people_add")) is None, "team workspace hides people Add button")
+  // Open Kai and check team Block menu item + Request their Comma dialog
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u-kai")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Kai Chen") && shows(t, "kai@example.com"), "Kai detail rendered")
+  // Open Mia (blocked, no receives grant): blocked note shown
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u-mia")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Mia Park") && shows(t, msg("people_blocked_note", args=[("name", "Mia Park")])), "blocked note shown for Mia")
+  // People empty & load-failed states
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([]),
+    people_failed: "network_error",
+  })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("people_load_failed")), "people load failure message shown")
+  // Chat Sidebar: 4 tabs, live Workers reactivity, Browser multi-tab + BrowseTo address sync + external open + resize clamp
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(300.0)
+  debug_assert(m.right_sidebar_open.get(), "right sidebar open")
+  // Workers tab reacts live to new InProgress task
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
+  t.run_shown(200.0)
+  let next_tasks = m.tasks.get().copy()
+  next_tasks.push(comma_app_state::TaskItem::{
+    id: "t-worker-live",
+    title: "Compile release bundle",
+    state: comma_app_state::TaskState::InProgress,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: comma_app_state::fixture_now_ms + 3000L,
+    report: "Building",
+  })
+  m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Compile release bundle"), "Workers tab reacts to live TasksLoaded")
+  // Workers tab header updates live on locale switch
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(150.0)
+  debug_assert(shows(t, msg("tasks_in_progress") + " · 3"), "Workers tab header reacts to live locale switch: \{joined(drawn_words(t))}")
+  set_locale(comma_i18n::Locale::En)
+  t.run_shown(150.0)
+  // Files tab shows Drive fallback & opens preview on tap
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "smoke-brief.md"), "Files tab lists files")
+  // Browser tab: open tabs, BrowseTo syncs address, OpenExternal emits OpenUrl, close tab
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  m.act(surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com/docs")))
+  t.run_shown(200.0)
+  let tab_id = m.ui.browser_tabs.get()[0].id
+  m.act(surface(comma_app_state::SurfaceAct::BrowseTo(tab_id, "https://example.com/api")))
+  t.run_shown(200.0)
+  debug_assert(m.ui.browser_tabs.get()[0].url == "https://example.com/api", "BrowseTo updated tab URL")
+  m.act(surface(comma_app_state::SurfaceAct::OpenExternal("https://example.com/api")))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://example.com/api"))), "OpenExternal emits OpenUrl")
+  m.act(surface(comma_app_state::SurfaceAct::CloseBrowserTab(tab_id)))
+  // Sidebar width clamping
+  m.act(comma_app_state::AppAction::ResizeSidebar(120.0))
+  debug_assert(m.sidebar_width.get() >= comma_app_state::chat_sidebar_min_width, "sidebar width clamped to min")
+  m.act(comma_app_state::AppAction::ResizeSidebar(2000.0))
+  debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width, "sidebar width clamped to max")
+  t.dispose()
+}

@@ -1,0 +1,188 @@
+// Cards immutability, Inbox day grouping & deletion, Drive allowlist & transfers,
+// attachments & empty-send prevention, browser tabs, Home review snooze, and palette workload bounds.
+// Ported from InboxView.test.tsx, InboxRoute.test.tsx, TasksRoute.test.tsx, HomeTasksRail.test.tsx,
+// DriveFilePreview.test.tsx, FilePreviewTabs.test.tsx, inlineMedia.test.ts, fileDownloads.test.tsx.
+
+test "cards: CardSkip and CardType post-answer immutability regressions and request validation" {
+  let m = AppModel::new(chat=fixture_card_chat())
+  let q_card = Card::Question("q-hotel", "Pick hotel", [
+    Choice::{ id: "h1", label: "Hotel A", detail: "", recommended: true },
+    Choice::{ id: "h2", label: "Hotel B", detail: "", recommended: false },
+  ])
+  // Submit q-hotel -> Picked("h1"). Subsequent CardSkip MUST be a no-op (regression).
+  let _ = m.dispatch(AppAction::CardPick("q-hotel", "h1"))
+  debug_assert(m.dispatch(AppAction::CardSubmit(q_card)) == [Effect::AnswerCard("q-hotel", "h1")], "submitted")
+  debug_assert(m.dispatch(AppAction::CardSkip("q-hotel")).length() == 0, "skip after submit emits nothing")
+  debug_assert(m.card_state(q_card).answer == CardAnswer::Picked("h1"), "answer remains Picked")
+
+  // Skip an open card once; second CardSkip emits nothing.
+  debug_assert(m.dispatch(AppAction::CardSkip("q-2")) == [Effect::AnswerCard("q-2", "")], "first skip emits AnswerCard")
+  debug_assert(m.dispatch(AppAction::CardSkip("q-2")).length() == 0, "second skip emits nothing")
+
+  // Request card: required field check; after Sent, CardType cannot mutate values (regression).
+  let req_card = Card::Request("req-1", "API Key", "", [
+    RequestField::{ name: "token", label: "Token", secret: true, optional: false },
+  ])
+  debug_assert(m.dispatch(AppAction::CardSubmit(req_card)).length() == 0, "blocked when required field blank")
+  let _ = m.dispatch(AppAction::CardType("req-1", "token", "   "))
+  debug_assert(m.dispatch(AppAction::CardSubmit(req_card)).length() == 0, "blocked when whitespace only")
+  let _ = m.dispatch(AppAction::CardType("req-1", "token", "tok_test"))
+  debug_assert(m.dispatch(AppAction::CardSubmit(req_card)) == [Effect::FillRequest("req-1", [("token", "tok_test")])], "submitted with value")
+  debug_assert(m.card_state(req_card).answer == CardAnswer::Sent && m.card_state(req_card).values.length() == 0, "secret values cleared after send")
+  let _ = m.dispatch(AppAction::CardType("req-1", "token", "late-edit"))
+  debug_assert(m.card_state(req_card).values.length() == 0, "CardType ignored after Sent")
+  debug_assert(m.dispatch(AppAction::CardSkip("req-1")).length() == 0, "CardSkip ignored after Sent")
+}
+
+test "inbox: day grouping, compact relative time boundaries, DeleteInbox closing active row" {
+  let now = fixture_now_ms
+  let t_today = TaskItem::{ id: "a", title: "Today", state: TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: now - 30000L, report: "" }
+  let t_yday = TaskItem::{ id: "b", title: "Yesterday", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: now - day_ms, report: "" }
+  let t_old = TaskItem::{ id: "c", title: "Older", state: TaskState::Done, assignee: "", priority: 0, updated_ms: now - 5L * day_ms, report: "" }
+  let groups = inbox_groups([t_today, t_yday, t_old], now)
+  debug_assert(groups.length() == 3 && groups[0].0 == InboxDay::Today && groups[1].0 == InboxDay::Yesterday, "Today and Yesterday grouped")
+  match groups[2].0 {
+    InboxDay::On(s) => debug_assert(s != "", "older group has short date label")
+    _ => debug_assert(false, "expected InboxDay::On")
+  }
+
+  // Compact relative time boundaries.
+  debug_assert(compact_relative(now - 20000L, now) == ("inbox_time_now", 0), "< 1m")
+  debug_assert(compact_relative(now - 120000L, now) == ("inbox_time_minutes", 2), "2m")
+  debug_assert(compact_relative(now - 7200000L, now) == ("inbox_time_hours", 2), "2h")
+  debug_assert(compact_relative(now - 3L * day_ms, now) == ("inbox_time_days", 3), "3d")
+
+  // DeleteInbox removes from feed + unread and closes InboxOpen if the deleted row was open.
+  let m = AppModel::new(route=Route::InboxOpen("a"), tasks=[t_today, t_yday], unread=["a", "b"])
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [t_today, t_yday], unread: ["a", "b"], has_more: false, loading_more: false }))
+  let _ = m.dispatch(AppAction::DeleteInbox(["a"]))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "deleting open row returns to Inbox list")
+  debug_assert(!m.unread("a") && m.unread("b"), "deleted row removed from unread")
+  debug_assert(m.inbox_tasks().length() == 1 && m.inbox_tasks()[0].id == "b", "remaining row kept")
+  // Deleting a non-open row leaves currently open row untouched.
+  let _ = m.dispatch(AppAction::Navigate(Route::InboxOpen("b")))
+  let _ = m.dispatch(AppAction::DeleteInbox(["c"]))
+  debug_assert(m.route.get() == Route::InboxOpen("b"), "unrelated delete keeps open row")
+}
+
+test "drive: file kind allowlist, size_label, DriveFilter, folder download ignored, ClearTransfers" {
+  // Security & extension allowlist (inlineMedia.test.ts): SVG/HTML/EXE are NOT treated as inline images.
+  debug_assert(kind_of_name("PHOTO.PNG") == FileKind::KindImage, "case-insensitive PNG")
+  debug_assert(kind_of_name("diagram.svg") == FileKind::KindOther, "svg not inline image")
+  debug_assert(kind_of_name("page.html") == FileKind::KindOther, "html is Other")
+  debug_assert(kind_of_name("notes.MARKDOWN") == FileKind::KindMarkdown, "markdown")
+  debug_assert(kind_of_name("spec.PDF") == FileKind::KindPdf, "pdf")
+  debug_assert(kind_of_name("deck.pptx") == FileKind::KindOffice, "office")
+  debug_assert(kind_of_name("main.pion") == FileKind::KindCode, "code")
+
+  // size_label formatting.
+  debug_assert(size_label(512L) == "512 B", "bytes")
+  debug_assert(size_label(2048L) == "2.0 KB", "KB")
+  debug_assert(size_label(1572864L) == "1.5 MB", "MB")
+
+  // DriveFilter::keeps across all 5 filters.
+  let files = fixture_files()
+  let only_folders = drive_listing_filtered(files, "s-smoke", [], DriveFilter::FilterFolders)
+  debug_assert(only_folders.length() > 0, "folders kept")
+  for f in only_folders {
+    debug_assert(f.folder, "FilterFolders keeps only folders")
+  }
+  let only_docs = drive_listing_filtered(files, "s-smoke", [], DriveFilter::FilterDocuments)
+  for f in only_docs {
+    debug_assert(!f.folder, "FilterDocuments excludes folders")
+  }
+
+  // DownloadFile on a folder is ignored; on a real file creates Moving transfer; ClearTransfers keeps Moving.
+  let m = AppModel::new(files=files)
+  let folder_id = only_folders[0].id
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DownloadFile(folder_id))).length() == 0, "folder download ignored")
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::DownloadFile("f-plan")))
+  debug_assert(fx.length() == 1 && m.ui.transfers.get().length() == 1, "file download started")
+  let tid1 = m.ui.transfers.get()[0].id
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DownloadFile("f-notes")))
+  let tid2 = m.ui.transfers.get()[1].id
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TransferSaid(tid1, TransferStage::Moved("/tmp/plan.pdf"))))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::ClearTransfers))
+  let left = m.ui.transfers.get()
+  debug_assert(left.length() == 1 && left[0].id == tid2 && left[0].stage == TransferStage::Moving, "ClearTransfers preserves Moving")
+
+  // PreviewFile emits OpenDocument only for PDF and Office files.
+  debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-plan"))) == [Effect::OpenDocument("f-plan")], "PDF emits OpenDocument")
+  debug_assert(m.dispatch(AppAction::PreviewFile(Some("f-notes"))).length() == 0, "Markdown needs no OpenDocument")
+}
+
+test "attachments & send: thread isolation, blocks Attaching, refuses empty send on AttachRefused-only" {
+  let m = AppModel::new(route=Route::Home)
+  // Pick attachment on Home thread.
+  let up_fx = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "report.pdf", size: 400L }])))
+  debug_assert(up_fx.length() == 1 && m.attachments_for("home").length() == 1, "attaching on home")
+  let aid = m.attachments_for("home")[0].id
+
+  // Switching to another thread isolates attachments.
+  let _ = m.dispatch(AppAction::Navigate(Route::Chat("t-q4")))
+  debug_assert(m.attachments_for("t-q4").length() == 0, "t-q4 has no attachments")
+  debug_assert(m.dispatch(AppAction::Send("hello task")) == [Effect::SendMessage("t-q4", "hello task")], "t-q4 sends cleanly")
+  debug_assert(m.attachments_for("home").length() == 1, "home attachment preserved")
+
+  // Back to Home: Send blocked while Attaching.
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.dispatch(AppAction::Send("see file")).length() == 0 && m.ui.notice.get().is_some(), "blocked while uploading")
+
+  // Regression: if the only attachment was refused and text is blank, Send must NOT emit an empty SendMessage!
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::AttachmentSaid(aid, AttachStage::AttachRefused("too large"))))
+  debug_assert(m.dispatch(AppAction::Send("   ")).length() == 0, "empty send with only refused attachment must not send")
+  debug_assert(m.attachments_for("home").length() == 1, "refused attachment stays visible so user sees error")
+
+  // Attach a valid file and send with blank text -> uses default attachment lead-in.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "ok.txt", size: 10L }])))
+  let aid2 = m.attachments_for("home")[1].id
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::AttachmentSaid(aid2, AttachStage::Attached("/ws/ok.txt"))))
+  let sent = m.dispatch(AppAction::Send(""))
+  debug_assert(sent == [Effect::SendMessage("home", "I've attached some files:\n\nAttached files in your workspace:\n- ok.txt (workspace file: /ws/ok.txt)")], "attachment-only send composed")
+  debug_assert(m.attachments_for("home").length() == 0, "home attachments cleared after send")
+}
+
+test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 200-task palette cap" {
+  // browser_address URL vs search encoding & javascript: safety.
+  debug_assert(browser_address("https://example.com/a") == "https://example.com/a", "keeps https")
+  debug_assert(browser_address("example.com/docs") == "https://example.com/docs", "prepends https")
+  debug_assert(browser_address("hello world") == "https://duckduckgo.com/?q=hello+world", "encodes search")
+  debug_assert(browser_address("javascript:alert(1)").starts_with("https://"), "never emits raw javascript: scheme")
+
+  // Browser tab lifecycle: open, select, close fallback.
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("example.com")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("docs.example.com")))
+  let tabs = m.ui.browser_tabs.get()
+  debug_assert(tabs.length() == 2 && m.ui.browser_at.get() == tabs[1].id, "second tab active")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::CloseBrowserTab(tabs[1].id)))
+  debug_assert(m.ui.browser_tabs.get().length() == 1 && m.ui.browser_at.get() == tabs[0].id, "focus falls back to remaining tab")
+
+  // Home review_tasks: mark done, undo, snooze until clock passes.
+  debug_assert(m.review_tasks().length() == 1 && m.review_tasks()[0].id == "t-smoke", "one review task")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::MarkReviewDone("t-smoke")))
+  debug_assert(m.review_tasks().length() == 0, "hidden when marked done")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::UndoReviewDone("t-smoke")))
+  debug_assert(m.review_tasks().length() == 1, "restored on undo")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::SnoozeReview("t-smoke", fixture_now_ms + 60000L)))
+  debug_assert(m.review_tasks().length() == 0, "hidden while snoozed")
+  let _ = m.dispatch(AppAction::Clock(fixture_now_ms + 60000L))
+  debug_assert(m.review_tasks().length() == 1, "reappears at exact snooze expiry")
+
+  // TryPluginInChat sets draft, closes detail, navigates Home; TakeDraft consumes once.
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = m.dispatch(AppAction::OpenPlugin(Some("linear")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TryPluginInChat("List open Linear issues")))
+  debug_assert(m.route.get() == Route::Home && m.plugin_open.get().is_none() && m.ui.draft.get().1 == "List open Linear issues", "draft handed off")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TakeDraft))
+  debug_assert(m.ui.draft.get().1 == "", "draft consumed")
+
+  // Workload bound: 200 tasks in palette stay capped at 20 rows, newest first.
+  let many : Array[TaskItem] = []
+  for i in 0..<200 {
+    many.push(TaskItem::{ id: "t-" + i.to_string(), title: "Release item " + i.to_string(), state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: i.to_int64(), report: "" })
+  }
+  let groups = palette_groups("", many, [], fn(s : Shortcut) { s.title_key() })
+  debug_assert(groups.length() == 2 && groups[0].entries.length() == 20, "capped at 20 tasks")
+  debug_assert(groups[0].entries[0] == PaletteEntry::PaletteTask("t-199"), "newest task first")
+}

@@ -1,0 +1,336 @@
+// Collapse, StatusIndicator, Indicator, ScrollArea, TaskListItem, LeftRail, WindowBar, Presence motion,
+// color/curve/spring primitives and OKLCH Theme Engine tests ported from packages/ui.
+
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn drawn_word_alpha(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w {
+      return d.alpha
+    }
+  }
+  -1.0
+}
+
+fn drawn_word_x(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w {
+      return d.x
+    }
+  }
+  -1.0
+}
+
+test "collapse: initially open skips enter animation; closing and reopening animate smoothly" {
+  let open = signals::signal(true)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(400.0)))
+      let _ = collapse_node(w, fn() { "Advanced" }, open, fn(b : view::View) {
+        let _ = text_node(b, fn() { "Hidden details" })
+      })
+    })
+  })
+  // Immediately after first frame (no wait): initially-open content must already be fully opaque (no enter animation)
+  let initial_a = drawn_word_alpha(t, "Hidden details")
+  debug_assert(initial_a >= 0.999, "initially open collapse skips enter animation: alpha=\{initial_a}")
+  // Click disclosure trigger to close
+  t.click(view::Role::Button, label="Advanced")
+  t.run_shown(500.0)
+  debug_assert(!open.get() && drawn_word_alpha(t, "Hidden details") < 0.0, "closed collapse unmounts body")
+  // Click disclosure trigger again to reopen: now it MUST animate from hidden (< 1.0) to settled (1.0)
+  t.click(view::Role::Button, label="Advanced")
+  t.run_shown(20.0)
+  let mid_a = drawn_word_alpha(t, "Hidden details")
+  t.run_shown(500.0)
+  let rest_a = drawn_word_alpha(t, "Hidden details")
+  debug_assert(mid_a >= 0.0 && mid_a < 0.99 && rest_a >= 0.999, "reopening animates in: mid=\{mid_a}, rest=\{rest_a}")
+  t.dispose()
+}
+
+test "collapse: initially closed mounts hidden and opens on click" {
+  let open = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = collapse_node(p, fn() { "Section" }, open, fn(b : view::View) {
+      let _ = text_node(b, fn() { "Body copy" })
+    })
+  })
+  debug_assert(t.find("Body copy") is None, "initially closed hides body")
+  t.click(view::Role::Button, label="Section")
+  t.run_shown(500.0)
+  debug_assert(open.get() && drawn_word_alpha(t, "Body copy") >= 0.999, "opening reveals body")
+  t.dispose()
+}
+
+test "status_indicator: all 5 task statuses, locales, pointer & keyboard radio switching, reactive dark theme" {
+  let all = task_statuses()
+  debug_assert(all.length() == 5, "5 task status buckets")
+  for s in all {
+    debug_assert(s.glyph().svg.length() > 0, "status glyph non-empty")
+    debug_assert(s.label(comma_i18n::Locale::En) != "", "en status label non-empty")
+    debug_assert(s.label(comma_i18n::Locale::ZhCn) != "", "zh-CN status label non-empty")
+  }
+  let chosen = signals::signal(TaskStatus::InProgress)
+  let t = case(fn(p : view::View) {
+    let _ = status_node(p, chosen, loc=comma_i18n::Locale::En, label="Task status")
+  })
+  debug_assert(t.query(view::Role::RadioGroup, label="Task status") is Some(_), "exposes RadioGroup")
+  debug_assert(t.find(TaskStatus::InProgress.label(comma_i18n::Locale::En)) is Some(_), "chosen status shows label pill")
+  debug_assert(t.find(TaskStatus::Done.label(comma_i18n::Locale::En)) is None, "unchosen status collapses to dot")
+  // Click Done radio item
+  t.click(view::Role::Radio, label=TaskStatus::Done.label(comma_i18n::Locale::En))
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == TaskStatus::Done, "clicking Done selects Done")
+  debug_assert(t.find(TaskStatus::Done.label(comma_i18n::Locale::En)) is Some(_), "Done label now visible")
+  // Keyboard focus via Tab, then ArrowRight -> Cancelled, ArrowLeft -> Done
+  t.tab()
+  t.run_shown(200.0)
+  t.key(ui::key_code_right)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == TaskStatus::Cancelled, "ArrowRight moves to Cancelled")
+  t.key(ui::key_code_left)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == TaskStatus::Done, "ArrowLeft moves back to Done")
+  // Flip dark mode dynamically (verifies reactive colors & focus ring without untracked freeze)
+  set_dark(Some(true))
+  t.run_shown(200.0)
+  debug_assert(is_dark(), "switched to dark mode cleanly")
+  set_dark(Some(false))
+  t.dispose()
+}
+
+test "indicator_node: all 5 signals and 3 dot sizes" {
+  let t = case(fn(p : view::View) {
+    let _ = indicator_node(p, Signal::Idle, label="Idle", size=0)
+    let _ = indicator_node(p, Signal::Info, label="Info", size=1)
+    let _ = indicator_node(p, Signal::Good, label="Good", size=2)
+    let _ = indicator_node(p, Signal::Caution, label="Caution", size=1)
+    let _ = indicator_node(p, Signal::Bad, label="Bad", size=1)
+  })
+  debug_assert((rect_of(t, view::Role::Image, "Idle").2 - 6.0).abs() < 0.01, "size 0 is 6px")
+  debug_assert((rect_of(t, view::Role::Image, "Info").2 - 8.0).abs() < 0.01, "size 1 is 8px")
+  debug_assert((rect_of(t, view::Role::Image, "Good").2 - 10.0).abs() < 0.01, "size 2 is 10px")
+  debug_assert(t.query(view::Role::Image, label="Caution") is Some(_), "caution indicator exposed")
+  debug_assert(t.query(view::Role::Image, label="Bad") is Some(_), "bad indicator exposed")
+  t.dispose()
+}
+
+test "scroll_area: exposes ScrollArea role and wheel scrolls tall content" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(frame : view::View) {
+      let _ = frame.width(view::Live::Is(Some(300.0))).height(view::Live::Is(Some(140.0)))
+      let _ = scroll_area_node(frame, fn(body : view::View) {
+        let mut i = 0
+        while i < 20 {
+          let label = "Row \{i}"
+          let _ = body.box(fn(r : view::View) {
+            let _ = r.height(view::Live::Is(Some(28.0)))
+            let _ = text_node(r, fn() { label })
+          })
+          i += 1
+        }
+      }, label="Activity feed")
+    })
+  })
+  let sa = t.get(view::Role::ScrollArea, label="Activity feed")
+  let y_before = match t.find("Row 0") {
+    Some((_, y)) => y
+    None => -1.0
+  }
+  debug_assert(y_before > 0.0, "Row 0 initially visible")
+  t.wheel(sa.rect.0 + sa.rect.2 / 2.0, sa.rect.1 + sa.rect.3 / 2.0, 120.0)
+  t.run_shown(300.0)
+  let y_after = match t.find("Row 0") {
+    Some((_, y)) => y
+    None => -999.0
+  }
+  debug_assert(y_after < y_before - 10.0, "wheel scrolls content upward: before=\{y_before}, after=\{y_after}")
+  t.dispose()
+}
+
+test "task_list_item: renders title, date, unread dot, badges, selected ground and triggers press" {
+  let selected = signals::signal(false)
+  let opened = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(420.0)))
+      let _ = task_list_item_node(
+        w,
+        fn() { "Quarterly metrics" },
+        TaskStatus::NeedsReview,
+        fn() { "2h ago" },
+        fn() { opened.v = opened.v + 1; selected.set(true) },
+        selected=fn() { selected.get() },
+        unread=true,
+        badges=fn(b : view::View) { let _ = badge_node(b, fn() { "P1" }, tone=Tone::Warning, size=BadgeSize::BadgeXs) },
+      )
+    })
+  })
+  debug_assert(t.find("Quarterly metrics") is Some(_), "title renders")
+  debug_assert(t.find("2h ago") is Some(_), "date renders")
+  debug_assert(t.find("P1") is Some(_), "badge slot renders")
+  let mut saw_unread = false
+  for d in t.drawn() {
+    if d.ground == colors().utility_brand_400 && (d.w - 8.0).abs() < 0.5 {
+      saw_unread = true
+    }
+  }
+  debug_assert(saw_unread, "unread dot draws in utility_brand_400")
+  t.click(view::Role::Button, label="Quarterly metrics")
+  t.run_shown(300.0)
+  debug_assert(opened.v == 1 && selected.get(), "clicking task item invokes press and updates selected")
+  t.dispose()
+}
+
+test "left_rail and window_bar: navigation selection, footer item, back/forward disabled and search press" {
+  let chosen = signals::signal(0)
+  let back_hits = ui::ref_new(0)
+  let fwd_hits = ui::ref_new(0)
+  let search_hits = ui::ref_new(0)
+  let can_fwd = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(shell : view::View) {
+      let _ = shell.width(view::Live::Is(Some(760.0))).height(view::Live::Is(Some(420.0)))
+      let _ = window_bar_node(
+        shell,
+        fn() { "Search workspace" },
+        fn() { back_hits.v = back_hits.v + 1 },
+        fn() { fwd_hits.v = fwd_hits.v + 1 },
+        traffic_lights=true,
+        can_back=fn() { true },
+        can_forward=fn() { can_fwd.get() },
+        search=fn() { search_hits.v = search_hits.v + 1 },
+      )
+      let _ = left_rail_node(
+        shell,
+        [
+          rail_item("Home", comma_icons::outlined_home_roof, filled=comma_icons::filled_home_roof),
+          rail_item("Inbox", comma_icons::outlined_box_2, badge=true),
+        ],
+        chosen,
+        footer=rail_item("Settings", comma_icons::outlined_settings_gear_2),
+        label="Primary nav",
+      )
+    })
+  })
+  debug_assert(t.query(view::Role::Navigation, label="Primary nav") is Some(_), "left rail exposes Navigation role")
+  t.click(view::Role::Button, label="Inbox")
+  t.run_shown(200.0)
+  debug_assert(chosen.get() == 1, "clicking Inbox selects index 1")
+  t.click(view::Role::Button, label="Settings")
+  t.run_shown(200.0)
+  debug_assert(chosen.get() == -1, "clicking footer selects -1")
+  t.click(view::Role::Button, label="Back")
+  t.click(view::Role::Button, label="Search workspace")
+  t.run_shown(200.0)
+  debug_assert(back_hits.v == 1 && search_hits.v == 1, "Back and Search buttons trigger callbacks")
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Button, "Forward")
+  t.tap(fx + fw / 2.0, fy + fh / 2.0)
+  t.run_shown(200.0)
+  debug_assert(fwd_hits.v == 0 && t.get(view::Role::Button, label="Forward").disabled, "disabled Forward ignores press")
+  can_fwd.set(true)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Forward")
+  t.run_shown(200.0)
+  debug_assert(fwd_hits.v == 1, "enabled Forward fires callback")
+  t.dispose()
+}
+
+test "presence: side_panel slides in from trailing edge and back out; page_enter fades in" {
+  let open = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) {
+      let _ = row.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(300.0))).row(view::Live::Is(true)).clips(view::Live::Is(true))
+      let _ = row.box(fn(main : view::View) {
+        let _ = main.grow(view::Live::Is(1.0))
+        page_enter(main)
+        let _ = text_node(main, fn() { "Main pane" })
+      })
+      side_panel_node(row, fn() { open.get() }, fn() { 200.0 }, fn(s : view::View) {
+        let _ = text_node(s, fn() { "Inspector" })
+      })
+    })
+  })
+  t.run_shown(40.0)
+  let p_mid = drawn_word_alpha(t, "Main pane")
+  t.run_shown(400.0)
+  let p_rest = drawn_word_alpha(t, "Main pane")
+  debug_assert(p_mid < p_rest && p_rest >= 0.999, "page_enter fades main pane in: \{p_mid} -> \{p_rest}")
+  debug_assert(drawn_word_x(t, "Inspector") < 0.0, "side panel initially absent")
+  cause(fn() { open.set(true) })
+  t.run_shown(40.0)
+  let x_mid = drawn_word_x(t, "Inspector")
+  t.run_shown(400.0)
+  let x_rest = drawn_word_x(t, "Inspector")
+  debug_assert(x_rest > 0.0 && x_mid > x_rest + 1.0, "side panel slides in from right: mid=\{x_mid}, rest=\{x_rest}")
+  cause(fn() { open.set(false) })
+  t.run_shown(40.0)
+  let x_out = drawn_word_x(t, "Inspector")
+  debug_assert(x_out > x_rest + 1.0, "side panel slides out to right: out=\{x_out}")
+  t.run_shown(400.0)
+  debug_assert(drawn_word_x(t, "Inspector") < 0.0, "side panel unmounts after exit")
+  t.dispose()
+}
+
+test "motion & color math: ground_share, words_share, seen_at, alpha, mix, curves and spring settling" {
+  debug_assert(ground_share(0.0) == 0.0 && ground_share(0.34) == 1.0 && ground_share(1.0) == 1.0, "ground_share bounds")
+  debug_assert(words_share(0.0) == 0.0 && words_share(0.34) == 0.0 && (words_share(1.0) - 1.0).abs() < 1.0e-12, "words_share starts after ground")
+  debug_assert(seen_at(0.5) == 0.0 && seen_at(0.75) == 0.5 && seen_at(1.0) == 1.0, "seen_at scale-to-opacity law")
+  debug_assert(alpha(0xFF0000FFL, 0.5) == 0xFF000080L, "alpha scales opacity channel")
+  debug_assert(mix(0xFFFFFFFFL, 1.0, 0x000000FFL) == 0xFFFFFFFFL, "mix share=1 returns a")
+  debug_assert(mix(0xFFFFFFFFL, 0.0, 0x000000FFL) == 0x000000FFL, "mix share=0 returns b")
+  debug_assert(mix(0xFFFFFF00L, 0.5, 0x00000000L) == 0L, "mix two transparent colors stays transparent")
+  // Premultiplied mix from transparent to solid white stays pure white at half opacity (no dark halo)
+  let half_white = mix(0xFFFFFFFFL, 0.5, 0x00000000L)
+  debug_assert((half_white >> 8) == 0xFFFFFFL && (half_white & 0xFFL) == 0x80L, "premultiplied mix has no dark fringe: \{half_white}")
+  let ease = curve(comma_tokens::ease_surface_smooth_out)
+  debug_assert(ease(0.0) == 0.0 && ease(1.0) == 1.0 && ease(0.5) > 0.5, "surface_smooth_out eases out")
+
+  // Eased::spring settles monotonically on fake clock
+  let target = signals::signal(0.0)
+  let sampled = ui::ref_new(0.0)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(n : view::View) {
+      let sp = Eased::new(0.0)
+      n.reacts(fn() { target.get() }, fn(v : Double) { sp.spring(n, v, 300.0, 0.9) })
+      let _ = n.alpha(view::Live::By(fn() {
+        let cur = sp.shown(n)
+        sampled.v = cur
+        cur
+      }))
+      let _ = text_node(n, fn() { "Spring" })
+    })
+  })
+  target.set(1.0)
+  t.run_shown(50.0)
+  let mid = sampled.v
+  t.run_shown(1200.0)
+  let end = sampled.v
+  debug_assert(mid > 0.0 && mid < 1.0 && (end - 1.0).abs() < 0.01, "spring animates and settles at 1.0: mid=\{mid}, end=\{end}")
+  t.dispose()
+}
+
+test "theme engine: set_dark, dark_override, custom OKLCH theme seed and reset" {
+  set_theme(None)
+  set_dark(Some(false))
+  debug_assert(dark_override() == Some(false) && !is_dark(), "dark_override Some(false)")
+  let default_bg = colors().bg_primary
+  let custom = comma_tokens::theme_from(comma_tokens::palette_brand_500)
+  set_theme(Some(custom))
+  let tinted_light = colors().bg_secondary
+  set_dark(Some(true))
+  debug_assert(dark_override() == Some(true) && is_dark(), "dark_override Some(true)")
+  let tinted_dark = colors().bg_primary
+  debug_assert(tinted_dark != default_bg, "dark theme differs from light theme")
+  debug_assert(ui_theme().dark && ui_theme().bg == tinted_dark, "ui_theme reflects custom dark seed")
+  debug_assert(tinted_light != 0L, "custom light seed computes valid palette")
+  // Always restore defaults
+  set_theme(None)
+  set_dark(None)
+  debug_assert(dark_override() == None, "dark_override reset to None")
+}

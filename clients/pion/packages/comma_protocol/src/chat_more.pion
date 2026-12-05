@@ -1,0 +1,892 @@
+// The chat's remaining wire contracts, 1:1 with `clients/packages/core/src`:
+// - a chat file's bytes (`files.ts`): its source's route (`fileRequest`), whole and bounded at 10 MB
+//   (`chatAttachmentDownloadMaxBytes`) or a span by `Range` (`readRange`, `CONTENT_RANGE`), and a media link
+//   (`files.link`: `…/attachments/:i/media`, `…/uploads/:name/media`);
+// - the Messages of a Task that match (`search.ts` `search.taskMessages`: `GET …/conversations/:c/search?q=`);
+// - the workspace's skills (`skills.ts`, `skillSchema` comma/schemas.ts:1707) and the composer's `/` menu over them
+//   (`packages/app/src/components/chat/composer/mentions.ts`);
+// - the Tasks a message can mention (`mention-tasks.ts`);
+// - a Task together: its people (`collaborations.ts` add :297, remove :261, resend :346, answer :399, the roster
+//   `rosterSchema`), and sending one Message into one (`collaboration-forwards.ts`: targets :156, forward :196).
+
+import "json"
+
+// --- Chat files --------------------------------------------------------------------------------------------------------
+
+// `chatAttachmentDownloadMaxBytes` (chat-contract): a whole read; `FILE_READ_TIMEOUT_MS` (files.ts:47).
+pub let FILE_READ_MAX : Int = 10000000
+pub let FILE_READ_TIMEOUT_MS : Int64 = 600000L
+
+// A chat file by where it is (`fileSourceSchema`, files.ts:52), the sources a client without a station reads.
+pub enum FileSource {
+  // group, conversation, message, attachment index
+  Attachment(String, String, String, Int)
+  // group, the Task together whose folder holds it ("" none), path (`/uploads/…` or `/task/…`)
+  GroupFile(String, String, String)
+  // the person's own avatar by its revision
+  Avatar(String)
+  // group, task, user, revision
+  CollaborationAvatar(String, String, String, String)
+  // workspace, colleague, revision
+  ColleagueAvatar(String, String, String)
+  // workspace, revision
+  TeamIcon(String, String)
+  OrgIcon(String, String)
+  // the link preview's ref
+  LinkPreviewAvatar(String)
+}
+
+fn id_ok(s : String) -> Bool {
+  s != "" && s.length() <= 160
+}
+
+fn is_word_unit(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+}
+
+// `[A-Za-z0-9._-]+`
+fn name_units(s : String) -> Bool {
+  if s == "" {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !(is_word_unit(c) || c == 0x2E) {
+      return false
+    }
+  }
+  true
+}
+
+// `/^\/uploads\/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]+$/` (chat/model/protocol.ts:334).
+pub fn is_group_upload_path(p : String) -> Bool {
+  if !p.starts_with("/uploads/") || p.length() < 9 + 24 {
+    return false
+  }
+  for i in 9..<(9 + 22) {
+    if !is_word_unit(p.code_unit_at(i)) {
+      return false
+    }
+  }
+  p.code_unit_at(31) == 0x2D && name_units(p.slice(32, p.length()))
+}
+
+// `TASK_FOLDER_PATH` (protocol.ts:342): `/task/` then segments of `[A-Za-z0-9_-][A-Za-z0-9._-]*`, no `..`.
+pub fn is_task_file_path(p : String) -> Bool {
+  if !p.starts_with("/task/") {
+    return false
+  }
+  let segs = p.slice(1, p.length()).split("/")
+  let mut n = 0
+  for seg in segs {
+    let s = seg.to_string()
+    n = n + 1
+    if s == "" || s == ".." || !name_units(s) || s.code_unit_at(0) == 0x2E {
+      return false
+    }
+  }
+  n >= 2
+}
+
+// `taskFileTask`: the Task an upload of a Task together names (`/task/<task>/uploads/<id>-<name>`).
+pub fn task_file_task(p : String) -> Option[String] {
+  if !is_task_file_path(p) {
+    return None
+  }
+  let segs : Array[String] = []
+  for s in p.slice(1, p.length()).split("/") {
+    segs.push(s.to_string())
+  }
+  if segs.length() != 4 || segs[2] != "uploads" {
+    return None
+  }
+  let last = segs[3]
+  let mut dash = -1
+  for i in 0..<last.length() {
+    if last.code_unit_at(i) == 0x2D && dash < 0 && i > 0 {
+      dash = i
+    }
+  }
+  if dash < 0 || dash + 1 >= last.length() {
+    return None
+  }
+  for i in 0..<dash {
+    if !is_word_unit(last.code_unit_at(i)) {
+      return None
+    }
+  }
+  Some(segs[1])
+}
+
+fn image_ext(p : String) -> Bool {
+  let l = ascii_lower(p)
+  l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".webp")
+}
+
+// `isGroupImagePreviewPath` (protocol.ts:354).
+pub fn is_group_image_preview_path(p : String) -> Bool {
+  if is_task_file_path(p) {
+    return image_ext(p)
+  }
+  is_group_upload_path(p) && image_ext(p)
+}
+
+fn group_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group)
+}
+
+// `collaborationTaskPath`: a Task together's route, for its folder and for a member's reads.
+pub fn collaboration_task_path(group : String, task : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task)
+}
+
+// `fileRequest` (files.ts:520): the route a source is read from, or None when the source is not one a client reads.
+// `member`: the account reads the conversation as a member of a Task together (`conversationBasePath`).
+pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
+  match src {
+    FileSource::Attachment(g, c, m, i) => {
+      if !id_ok(g) || !id_ok(c) || !id_ok(m) || i < 0 {
+        return None
+      }
+      let base = if member { collaboration_task_path(g, c) } else { conversation_path(g, c) }
+      Some(base + "/messages/" + enc(m) + "/attachments/" + i.to_string())
+    }
+    FileSource::GroupFile(g, task, p) => {
+      if !id_ok(g) || p.length() > 1024 || !(is_group_upload_path(p) || is_task_file_path(p)) {
+        return None
+      }
+      let t = if task != "" { Some(task) } else { task_file_task(p) }
+      match t {
+        Some(t) =>
+          if is_task_file_path(p) {
+            return Some(collaboration_task_path(g, t) + "/files?path=" + enc(p))
+          }
+        None => ()
+      }
+      if is_group_image_preview_path(p) {
+        Some(group_path(g) + "/files?path=" + enc(p))
+      } else if is_group_upload_path(p) {
+        Some(group_path(g) + "/uploads/" + enc(p.slice(9, p.length())))
+      } else {
+        None
+      }
+    }
+    FileSource::Avatar(r) => if id_ok(r) { Some("/v1/comma/me/avatar/" + enc(r)) } else { None }
+    FileSource::CollaborationAvatar(g, t, u, r) =>
+      if id_ok(g) && id_ok(t) && id_ok(u) && id_ok(r) {
+        Some(collaboration_task_path(g, t) + "/members/" + enc(u) + "/avatar/" + enc(r))
+      } else {
+        None
+      }
+    FileSource::ColleagueAvatar(w, c, r) =>
+      if id_ok(w) && id_ok(c) && id_ok(r) {
+        Some("/v1/comma/workspaces/" + enc(w) + "/team-colleagues/" + enc(c) + "/avatar/" + enc(r))
+      } else {
+        None
+      }
+    FileSource::TeamIcon(w, r) =>
+      if id_ok(w) && id_ok(r) { Some("/v1/comma/workspaces/" + enc(w) + "/team-admin/icon?v=" + enc(r)) } else { None }
+    FileSource::OrgIcon(w, r) =>
+      if id_ok(w) && id_ok(r) { Some("/v1/comma/workspaces/" + enc(w) + "/org-icon?v=" + enc(r)) } else { None }
+    FileSource::LinkPreviewAvatar(r) =>
+      if r != "" && r.length() <= 4096 { Some("/v1/comma/link-preview-avatars/" + enc(r)) } else { None }
+  }
+}
+
+// One key per source, for the bytes kept of it (the media cache).
+pub fn file_source_key(src : FileSource) -> String {
+  match src {
+    FileSource::Attachment(g, c, m, i) => "attachment\u{0}" + g + "\u{0}" + c + "\u{0}" + m + "\u{0}" + i.to_string()
+    FileSource::GroupFile(g, t, p) => "group-file\u{0}" + g + "\u{0}" + t + "\u{0}" + p
+    FileSource::Avatar(r) => "avatar\u{0}" + r
+    FileSource::CollaborationAvatar(g, t, u, r) => "collaboration-avatar\u{0}" + g + "\u{0}" + t + "\u{0}" + u + "\u{0}" + r
+    FileSource::ColleagueAvatar(w, c, r) => "colleague-avatar\u{0}" + w + "\u{0}" + c + "\u{0}" + r
+    FileSource::TeamIcon(w, r) => "team-icon\u{0}" + w + "\u{0}" + r
+    FileSource::OrgIcon(w, r) => "org-icon\u{0}" + w + "\u{0}" + r
+    FileSource::LinkPreviewAvatar(r) => "link-preview-avatar\u{0}" + r
+  }
+}
+
+// The `Range` a span asks for: `bytes=<offset>-<offset + length - 1>`.
+pub fn range_header(offset : Int64, length : Int64) -> String {
+  "bytes=" + offset.to_string() + "-" + (offset + length - 1L).to_string()
+}
+
+fn digits_of(s : String) -> Option[Int64] {
+  if s == "" || s.length() > 15 {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    n = n * 10L + (c - 0x30).to_int64()
+  }
+  Some(n)
+}
+
+// The whole size a `Content-Range` names (`/^bytes (?:\d+-\d+|\*)\/(\d+)$/`).
+pub fn content_range_total(h : String) -> Option[Int64] {
+  if !h.starts_with("bytes ") {
+    return None
+  }
+  let rest = h.slice(6, h.length())
+  let mut slash = -1
+  for i in 0..<rest.length() {
+    if rest.code_unit_at(i) == 0x2F {
+      slash = i
+    }
+  }
+  if slash < 0 {
+    return None
+  }
+  let span = rest.slice(0, slash)
+  if span != "*" {
+    let mut dash = -1
+    for i in 0..<span.length() {
+      if span.code_unit_at(i) == 0x2D && dash < 0 {
+        dash = i
+      }
+    }
+    if dash < 0 || digits_of(span.slice(0, dash)).is_none() || digits_of(span.slice(dash + 1, span.length())).is_none() {
+      return None
+    }
+  }
+  digits_of(rest.slice(slash + 1, rest.length()))
+}
+
+// A span of a file (`FileRange`): its bytes, its type, and the file's whole size.
+pub struct FileSpan {
+  pub bytes : Bytes
+  pub media_type : String
+  pub size : Int64
+}
+
+// `readRange`'s answer: a server that serves ranges (an attachment) answers just the span with its whole size (206); one
+// that does not answers the whole file, bounded at 10 MB, and the span is cut from it; 416 is a span past the end.
+pub fn span_of(status : Int, headers : Array[(String, String)], body : Bytes, offset : Int64, length : Int64) -> Result[FileSpan, String] {
+  if status == 416 {
+    return Ok(FileSpan::{ bytes: Bytes::new(0), media_type: "", size: offset })
+  }
+  let media_type = header_value(headers, "content-type").unwrap_or("")
+  if status == 206 {
+    match header_value(headers, "content-range") {
+      Some(cr) =>
+        match content_range_total(cr) {
+          Some(total) => return Ok(FileSpan::{ bytes: body, media_type, size: total })
+          None => ()
+        }
+      None => ()
+    }
+  }
+  if body.length() > FILE_READ_MAX {
+    return Err("too_large")
+  }
+  let size = body.length().to_int64()
+  let from = if offset < 0L { 0L } else if offset > size { size } else { offset }
+  let end = from + (if length < 0L { 0L } else { length })
+  let to = if end > size { size } else { end }
+  Ok(FileSpan::{ bytes: body.slice(from.to_int(), to.to_int()), media_type, size })
+}
+
+// `readFile`: the whole file, asked as its span up to one byte past the bound, so a larger one fails without the rest.
+pub fn whole_of(status : Int, headers : Array[(String, String)], body : Bytes) -> Result[FileSpan, String] {
+  let s = span_of(status, headers, body, 0L, (FILE_READ_MAX + 1).to_int64())?
+  if s.size > FILE_READ_MAX.to_int64() {
+    Err("too_large")
+  } else {
+    Ok(s)
+  }
+}
+
+// `files.link`: the media URL of a message's attachment or of an upload, signed for a while.
+pub fn media_link_path(src : FileSource, member : Bool) -> Option[String] {
+  match src {
+    FileSource::Attachment(_, _, _, _) =>
+      match file_source_path(src, member) {
+        Some(p) => Some(p + "/media")
+        None => None
+      }
+    FileSource::GroupFile(g, _, p) =>
+      if is_group_upload_path(p) && id_ok(g) {
+        Some(group_path(g) + "/uploads/" + enc(p.slice(9, p.length())) + "/media")
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+pub struct MediaLink {
+  pub url : String
+  // Unix seconds.
+  pub expires_at : Int64
+}
+
+pub fn decode_media_link(v : json::Json, path : String) -> Result[MediaLink, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(MediaLink::{ url: req_str_bounded(v, "url", path, 1, 1000000)?, expires_at: req_int(v, "expires_at", path)? })
+}
+
+// --- Search in a Task -------------------------------------------------------------------------------------------------
+
+// `MIN_CODEPOINTS`, `MAX_CODEPOINTS` (search.ts:22).
+pub let SEARCH_MAX_CODEPOINTS : Int = 128
+
+fn codepoints(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    // (a low surrogate is the second half of one code point)
+    if !(c >= 0xDC00 && c <= 0xDFFF) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// A query the search takes: 1 to 128 code points.
+pub fn search_query_ok(q : String) -> Bool {
+  let n = codepoints(q)
+  n >= 1 && n <= SEARCH_MAX_CODEPOINTS
+}
+
+pub fn conversation_search_path(group : String, conversation : String, query : String) -> String {
+  conversation_path(group, conversation) + "/search?q=" + enc(query)
+}
+
+// The matching Messages' ids, in the server's order.
+pub fn decode_search_hits(v : json::Json, path : String) -> Result[Array[String], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[String] = []
+  for i, r in req_array(v, "data", path)? {
+    out.push(req_str_bounded(r, "message_id", path + ".data[" + i.to_string() + "]", 1, 1000000)?)
+  }
+  Ok(out)
+}
+
+// --- Skills and the `/` menu --------------------------------------------------------------------------------------------
+
+pub fn skills_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/skills"
+}
+
+// `FRESH_MS` (skills.ts:16): a catalog older than five minutes is read again when shown.
+pub let SKILLS_FRESH_MS : Int64 = 300000L
+
+pub struct Skill {
+  pub skill_id : String
+  pub name : String
+  pub description : Option[String]
+  pub location : String
+  pub source : Option[String]
+}
+
+pub fn decode_skill(v : json::Json, path : String) -> Result[Skill, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(Skill::{
+    skill_id: req_str(v, "skill_id", path)?,
+    name: req_str(v, "name", path)?,
+    description: opt_str(v, "description", path)?,
+    location: req_str(v, "location", path)?,
+    source: opt_str(v, "source", path)?,
+  })
+}
+
+// The `/` typed before the caret, and what follows it (`detectMentionTrigger`: `(^|\s)\/([^\s/]*)$`).
+#derive(Eq, Debug)
+pub struct MentionTrigger {
+  pub query : String
+  pub start : Int
+}
+
+fn is_space(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0xA0 || c == 0x3000 ||
+  c == 0x2028 || c == 0x2029 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F
+}
+
+pub fn detect_mention_trigger(text : String, caret : Int) -> Option[MentionTrigger] {
+  let end = if caret < 0 { 0 } else if caret > text.length() { text.length() } else { caret }
+  let mut i = end - 1
+  while i >= 0 {
+    let c = text.code_unit_at(i)
+    if c == 0x2F {
+      if i == 0 || is_space(text.code_unit_at(i - 1)) {
+        return Some(MentionTrigger::{ query: text.slice(i + 1, end), start: i })
+      }
+      return None
+    }
+    if is_space(c) {
+      return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+// `maxMenuItems`, `maxMentions` (mentions.ts).
+pub let MENTION_MENU_MAX : Int = 8
+pub let MENTIONS_MAX : Int = 10
+
+fn skill_rank(s : Skill, q : String) -> Int {
+  if q == "" {
+    return 0
+  }
+  let id = ascii_lower(s.skill_id)
+  let name = ascii_lower(s.name)
+  let d = ascii_lower(s.description.unwrap_or(""))
+  if id.starts_with(q) || name.starts_with(q) {
+    0
+  } else if id.contains(q) || name.contains(q) {
+    1
+  } else if d.contains(q) {
+    2
+  } else {
+    -1
+  }
+}
+
+// `filterSkills`: the skills matching `query` (prefix, then contained, then in the description), in catalog order
+// within a rank, at most 8, none already mentioned (`excluded` locations).
+pub fn filter_skills(query : String, skills : Array[Skill], excluded : Array[String]) -> Array[Skill] {
+  let q = ascii_lower(query.trim())
+  let out : Array[Skill] = []
+  for rank in 0..<3 {
+    for s in skills {
+      if out.length() >= MENTION_MENU_MAX {
+        return out
+      }
+      if skill_rank(s, q) == rank && !excluded.contains(s.location) {
+        out.push(s)
+      }
+    }
+  }
+  out
+}
+
+// `insertMention`: the text with `/<skill_id> ` in place of the trigger, and the caret after it.
+pub fn insert_mention(text : String, trigger : MentionTrigger, caret : Int, skill : Skill) -> (String, Int) {
+  let inserted = "/" + skill.skill_id + " "
+  let end = if caret > text.length() { text.length() } else { caret }
+  (text.slice(0, trigger.start) + inserted + text.slice(end, text.length()), trigger.start + inserted.length())
+}
+
+fn skill_id_unit(c : Int, first : Bool) -> Bool {
+  let lower = c | 0x20
+  let alnum = (lower >= 0x61 && lower <= 0x7A) || (c >= 0x30 && c <= 0x39)
+  if first { alnum } else { alnum || c == 0x5F || c == 0x2D }
+}
+
+// `skillMentionMatches`: each `/<skill_id>` in the text (`(^|\s)\/([a-z0-9][a-z0-9_-]*)`, any case): start, end, id.
+pub fn skill_mention_matches(text : String) -> Array[(Int, Int, String)] {
+  let out : Array[(Int, Int, String)] = []
+  let mut i = 0
+  while i < text.length() {
+    if text.code_unit_at(i) == 0x2F && (i == 0 || is_space(text.code_unit_at(i - 1))) && i + 1 < text.length() && skill_id_unit(text.code_unit_at(i + 1), true) {
+      let mut j = i + 2
+      while j < text.length() && skill_id_unit(text.code_unit_at(j), false) {
+        j = j + 1
+      }
+      out.push((i, j, text.slice(i + 1, j)))
+      i = j
+    } else {
+      i = i + 1
+    }
+  }
+  out
+}
+
+// `deriveMentionedSkills`: the locations of the skills a text mentions, each once, at most 10.
+pub fn derive_mentioned_skills(text : String, skills : Array[Skill]) -> Array[String] {
+  let out : Array[String] = []
+  for m in skill_mention_matches(text) {
+    let id = ascii_lower(m.2)
+    for s in skills {
+      if ascii_lower(s.skill_id) == id {
+        if !out.contains(s.location) {
+          out.push(s.location)
+        }
+        break
+      }
+    }
+    if out.length() >= MENTIONS_MAX {
+      break
+    }
+  }
+  out
+}
+
+// --- Tasks a message mentions ----------------------------------------------------------------------------------------
+
+// `MENTION_TASKS_KEEP_MS`, `MAX_KEPT` (mention-tasks.ts:14).
+pub let MENTION_TASKS_KEEP_MS : Int64 = 60000L
+pub let MENTION_TASKS_MAX_KEPT : Int = 128
+
+pub fn mention_tasks_path(group : String) -> String {
+  group_path(group) + "/conversations"
+}
+
+pub struct MentionTask {
+  pub id : String
+  pub status : String
+  pub title : String
+  pub loop_state : Option[String]
+  pub updated_at : Double
+}
+
+// The Tasks a message can name: Agent Tasks not archived, with a title, not shared with people (a Task together is
+// its people's), newest first.
+pub fn mention_tasks_of(v : json::Json, path : String) -> Result[Array[MentionTask], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[MentionTask] = []
+  for i, r in req_array(v, "data", path)? {
+    let t = decode_task(r, path + ".data[" + i.to_string() + "]")?
+    let together = match r.get("together") {
+      Some(json::Json::Array(xs)) => xs.length()
+      _ => 0
+    }
+    if t.kind == "agent_task" && t.status != "archived" && together == 0 && t.title.trim() != "" {
+      out.push(MentionTask::{ id: t.id, status: t.status, title: t.title, loop_state: t.loop_state, updated_at: t.updated_at.unwrap_or(0.0) })
+    }
+  }
+  // (newest first; equal times keep the server's order)
+  let sorted : Array[MentionTask] = []
+  for t in out {
+    sorted.push(t)
+    let mut j = sorted.length() - 1
+    while j > 0 && sorted[j - 1].updated_at < t.updated_at {
+      sorted[j] = sorted[j - 1]
+      j = j - 1
+    }
+    sorted[j] = t
+  }
+  Ok(sorted)
+}
+
+// --- Tasks together ---------------------------------------------------------------------------------------------------
+
+// `COLLABORATION_MAX_ADDED_PEOPLE` (contract.ts:1800); the forward's bounds (`Comma.CollaborationForwards`).
+pub let COLLABORATION_MAX_ADDED_PEOPLE : Int = 20
+pub let FORWARD_ATTACHMENTS_MAX : Int = 20
+pub let FORWARD_KEY_MAX_BYTES : Int = 128
+pub let FORWARD_PEOPLE_MAX : Int = 8
+pub let FORWARD_HOSTED_PAGE : Int = 50
+
+pub fn collaboration_members_path(workspace : String, task : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/collaborations/" + enc(task) + "/members"
+}
+
+pub fn collaboration_member_path(workspace : String, task : String, member : String) -> String {
+  collaboration_members_path(workspace, task) + "/" + enc(member)
+}
+
+// `collaborations.answer`: accept | decline | leave.
+pub fn collaboration_answer_path(id : String, answer : String) -> Option[String] {
+  if answer == "accept" || answer == "decline" || answer == "leave" {
+    Some("/v1/comma/collaborations/" + enc(id) + "/" + answer)
+  } else {
+    None
+  }
+}
+
+pub fn collaborations_of_path(workspace : String) -> String {
+  "/v1/comma/collaborations?workspace_id=" + enc(workspace)
+}
+
+pub fn collaboration_forwards_path(group : String, task : String) -> String {
+  collaboration_task_path(group, task) + "/forwards"
+}
+
+pub fn add_people_body(people : Array[String]) -> Result[json::Json, String] {
+  if people.length() == 0 || people.length() > COLLABORATION_MAX_ADDED_PEOPLE {
+    return Err("people is 1 to 20 user ids")
+  }
+  let rows : Array[json::Json] = []
+  for p in people {
+    if p == "" {
+      return Err("people is 1 to 20 user ids")
+    }
+    rows.push(jstr(p))
+  }
+  Ok(jobj([("people", json::Json::Array(rows))]))
+}
+
+pub struct CollabPerson {
+  pub id : String
+  pub name : Option[String]
+  pub email : Option[String]
+  pub avatar_id : Option[String]
+}
+
+pub struct CollabMember {
+  // The seat's id: what the host's resend names.
+  pub id : Option[String]
+  pub person : Option[CollabPerson]
+  pub invited_email : Option[String]
+  pub guest_name : Option[String]
+  // invited | active | declined | left | removed
+  pub status : String
+}
+
+pub struct Roster {
+  pub members : Array[CollabMember]
+  pub open : Bool
+  pub limit : Int64
+  pub count : Int64
+}
+
+fn decode_collab_person(v : json::Json, path : String) -> Result[CollabPerson, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(CollabPerson::{
+    id: req_str(v, "id", path)?,
+    name: nullish_str(v, "name", path)?,
+    email: nullish_str(v, "email", path)?,
+    avatar_id: nullish_str(v, "avatar_id", path)?,
+  })
+}
+
+fn person_or_null(v : json::Json, key : String, path : String) -> Result[Option[CollabPerson], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(p) => Ok(Some(decode_collab_person(p, path + "." + key)?))
+  }
+}
+
+fn decode_member(v : json::Json, path : String) -> Result[CollabMember, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(CollabMember::{
+    id: opt_str(v, "id", path)?,
+    person: person_or_null(v, "person", path)?,
+    invited_email: opt_str(v, "invited_email", path)?,
+    guest_name: nullish_str(v, "guest_name", path)?,
+    status: req_enum(v, "status", path, ["invited", "active", "declined", "left", "removed"])?,
+  })
+}
+
+fn decode_members(v : json::Json, key : String, path : String) -> Result[Array[CollabMember], DecodeError] {
+  let out : Array[CollabMember] = []
+  for i, r in req_array(v, key, path)? {
+    out.push(decode_member(r, path + "." + key + "[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+pub fn decode_roster(v : json::Json, path : String) -> Result[Roster, DecodeError] {
+  let _ = obj_of(v, path)?
+  let members = decode_members(v, "data", path)?
+  match v.get("membership") {
+    Some(m) => {
+      let p = path + ".membership"
+      let _ = obj_of(m, p)?
+      Ok(Roster::{ members, open: req_bool(m, "open", p)?, limit: req_int(m, "limit", p)?, count: req_int(m, "count", p)? })
+    }
+    None => Ok(Roster::{ members, open: false, limit: 0L, count: members.length().to_int64() })
+  }
+}
+
+// A person's face in a target: a Task together's avatar source when they have one.
+pub struct ForwardPerson {
+  pub id : String
+  pub name : Option[String]
+  pub avatar : Option[FileSource]
+}
+
+// `CollaborationForwardTarget`.
+pub struct ForwardTarget {
+  pub group_id : String
+  pub task_id : String
+  pub workspace_id : String
+  pub title : String
+  pub member_count : Int64
+  pub people : Array[ForwardPerson]
+  pub hosted : Bool
+  // Unix ms.
+  pub active_at : Int64
+}
+
+// Seconds or milliseconds since the epoch, as milliseconds (`epochMs`).
+pub fn epoch_ms(at : Option[Double]) -> Int64 {
+  match at {
+    None => 0L
+    Some(a) => if a > 0.0 && a < 10000000000.0 { (a * 1000.0).to_int64() } else { a.to_int64() }
+  }
+}
+
+// The active memberships of Team Workspace `team` (`GET /collaborations?workspace_id=`) as targets.
+pub fn membership_targets(v : json::Json, path : String, team : String) -> Result[Array[ForwardTarget], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[ForwardTarget] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let status = req_enum(r, "status", p, ["invited", "active"])?
+    let task = match r.get("task") {
+      Some(t) => t
+      None => return Err(DecodeError::new(p + ".task", "expected object"))
+    }
+    let tp = p + ".task"
+    let task_id = req_str(task, "id", tp)?
+    let group_id = req_str(task, "group_id", tp)?
+    let host = person_or_null(r, "host", p)?
+    let members = decode_members(r, "members", p)?
+    if status != "active" {
+      continue
+    }
+    let people : Array[ForwardPerson] = []
+    let mut all : Array[CollabPerson] = []
+    match host {
+      Some(h) => all.push(h)
+      None => ()
+    }
+    for m in members {
+      if m.status == "active" {
+        match m.person {
+          Some(x) => all.push(x)
+          None => ()
+        }
+      }
+    }
+    for x in all {
+      if people.length() >= FORWARD_PEOPLE_MAX {
+        break
+      }
+      people.push(ForwardPerson::{
+        id: x.id,
+        name: x.name,
+        avatar: match x.avatar_id {
+          Some(a) => Some(FileSource::CollaborationAvatar(group_id, task_id, x.id, a))
+          None => None
+        },
+      })
+    }
+    all = []
+    let count = match opt_int(r, "member_count", p)? {
+      Some(n) => n
+      None => members.length().to_int64()
+    }
+    out.push(ForwardTarget::{
+      group_id,
+      task_id,
+      workspace_id: team,
+      title: req_str(r, "title", p)?,
+      member_count: count + 1L,
+      people,
+      hosted: false,
+      active_at: epoch_ms(nullish_num(r, "invited_at", p)?),
+    })
+  }
+  Ok(out)
+}
+
+// The Tasks together `team` hosts, still open (`GET /groups/:g/conversations?limit=50`), as targets.
+pub fn hosted_targets(v : json::Json, path : String, team : String) -> Result[Array[ForwardTarget], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[ForwardTarget] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let together = opt_str_array(r, "together", p)?.unwrap_or([])
+    let status = req_str(r, "status", p)?
+    if together.length() == 0 || status == "cancelled" || status == "archived" || status == "deleted" {
+      continue
+    }
+    let people : Array[ForwardPerson] = []
+    for id in together {
+      if people.length() >= FORWARD_PEOPLE_MAX {
+        break
+      }
+      people.push(ForwardPerson::{ id, name: None, avatar: None })
+    }
+    let count = match opt_int(r, "together_count", p)? {
+      Some(n) => n
+      None => together.length().to_int64() + 1L
+    }
+    let updated = match opt_num(r, "updated_at", p)? {
+      Some(u) => Some(u)
+      None => opt_num(r, "created_at", p)?
+    }
+    out.push(ForwardTarget::{
+      group_id: req_str(r, "group_id", p)?,
+      task_id: req_str(r, "id", p)?,
+      workspace_id: team,
+      title: req_str(r, "title", p)?,
+      member_count: count,
+      people,
+      hosted: true,
+      active_at: epoch_ms(updated),
+    })
+  }
+  Ok(out)
+}
+
+// The targets of every list read: each Task once, whichever list named it first after sorting by time, newest first.
+pub fn merge_targets(lists : Array[Array[ForwardTarget]]) -> Array[ForwardTarget] {
+  let all : Array[ForwardTarget] = []
+  for l in lists {
+    for t in l {
+      all.push(t)
+      let mut j = all.length() - 1
+      while j > 0 && all[j - 1].active_at < t.active_at {
+        all[j] = all[j - 1]
+        j = j - 1
+      }
+      all[j] = t
+    }
+  }
+  let out : Array[ForwardTarget] = []
+  let seen : Array[String] = []
+  for t in all {
+    let k = t.group_id + "/" + t.task_id
+    if !seen.contains(k) {
+      seen.push(k)
+      out.push(t)
+    }
+  }
+  out
+}
+
+// `collaborations.forward`'s body: the source Message, its key (at most 128 bytes), and which of its files go (None:
+// every one; an empty list: none).
+pub fn forward_body(
+  source_group : String,
+  source_conversation : String,
+  source_message : String,
+  key : String,
+  attachments : Option[Array[Int]],
+) -> Result[json::Json, String] {
+  if key == "" || key.to_bytes().length() > FORWARD_KEY_MAX_BYTES {
+    return Err("key is at most 128 bytes")
+  }
+  if source_group == "" || source_conversation == "" || source_message == "" {
+    return Err("the source is required")
+  }
+  let pairs : Array[(String, json::Json)] = [
+    ("source_group_id", jstr(source_group)),
+    ("source_conversation_id", jstr(source_conversation)),
+    ("source_message_id", jstr(source_message)),
+    ("client_request_id", jstr(key)),
+  ]
+  match attachments {
+    None => ()
+    Some(xs) => {
+      if xs.length() > FORWARD_ATTACHMENTS_MAX {
+        return Err("attachments is at most 20 indexes")
+      }
+      if xs.length() == 0 {
+        pairs.push(("include_attachments", json::Json::Bool(false)))
+      } else {
+        let rows : Array[json::Json] = []
+        for x in xs {
+          if x < 0 {
+            return Err("attachments is at most 20 indexes")
+          }
+          rows.push(jint(x.to_int64()))
+        }
+        pairs.push(("attachment_ids", json::Json::Array(rows)))
+      }
+    }
+  }
+  Ok(jobj(pairs))
+}

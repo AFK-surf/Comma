@@ -161,6 +161,7 @@ internal fun android.content.Context.requestStatus(value: String?, taskStatus: S
  */
 internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_requests, KEY) {
     private val model = scope?.let(::TaskRequestsModel)
+    private val isTeamWorkspace = (ctx.auth as? surf.comma.android.auth.AuthState.Connected)?.selection?.workspace?.kind == "team"
     private val incoming = SettingsSection(activity, activity.getString(R.string.ds_requests_incoming))
     private val senders = SettingsSection(activity, null)
     private val targets = SettingsSection(activity, null)
@@ -173,13 +174,21 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
 
     init {
         layout.section(incoming, top = 0)
-        layout.section(caption(R.string.ds_requests_senders, R.string.ds_requests_create_invite) {
-            launch { model?.invitePerson()?.let { activity.copySensitive(it); ctx.toast(activity.getString(R.string.ds_requests_invite_copied), false) } }
-        })
+        if (isTeamWorkspace) {
+            layout.section(caption(R.string.ds_requests_senders))
+        } else {
+            layout.section(caption(R.string.ds_requests_senders, R.string.ds_requests_create_invite) {
+                launch { model?.invitePerson()?.let { activity.copySensitive(it); ctx.toast(activity.getString(R.string.ds_requests_invite_copied), false) } }
+            })
+        }
         layout.section(senders, top = 8)
-        layout.section(caption(R.string.ds_requests_targets, R.string.ds_requests_enter_invite) {
-            model?.let { ctx.open(AcceptInvitationPage(ctx, it)) }
-        })
+        if (isTeamWorkspace) {
+            layout.section(caption(R.string.ds_requests_targets))
+        } else {
+            layout.section(caption(R.string.ds_requests_targets, R.string.ds_requests_enter_invite) {
+                model?.let { ctx.open(AcceptInvitationPage(ctx, it)) }
+            })
+        }
         layout.section(targets, top = 8)
         layout.section(sent)
         layout.section(links)
@@ -188,8 +197,8 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
         start { model?.refresh() }
     }
 
-    /** A section header with its action at the trailing edge. */
-    private fun caption(title: Int, action: Int, onClick: () -> Unit) = LinearLayout(activity).apply {
+    /** A section header with an optional action at the trailing edge. */
+    private fun caption(title: Int, action: Int? = null, onClick: (() -> Unit)? = null) = LinearLayout(activity).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(activity.text(Level.SMALL, R.color.token_text_quaternary, DesignFonts.semibold).apply {
@@ -197,7 +206,9 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
             isAccessibilityHeading = true
             setPadding(activity.dp(4), 0, activity.dp(4), 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        addView(activity.inlineButton(activity.getString(action)) { onClick() })
+        if (action != null && onClick != null) {
+            addView(activity.inlineButton(activity.getString(action)) { onClick() })
+        }
     }
 
     override fun render() {
@@ -243,7 +254,7 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
             val action = request.string("id")?.let { id ->
                 if (request.string("status") == "pending") {
                     activity.inlineButton(activity.getString(R.string.ds_requests_withdraw), destructive = true) {
-                        model.scope.launch("taskRequests.withdraw", json("request" to id), workspaceParameter = false)
+                        model.scope.launch("taskRequests.withdraw", json("request" to id))
                     }
                 } else {
                     activity.inlineButton(activity.getString(R.string.ds_requests_delete), destructive = true) {
@@ -253,7 +264,7 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
                             activity.getString(R.string.ds_requests_delete_description),
                             activity.getString(R.string.ds_requests_delete_request),
                             destructive = true,
-                        ) { model.scope.launch("taskRequests.hide", json("request" to id), workspaceParameter = false) }.show()
+                        ) { model.scope.launch("taskRequests.hide", json("request" to id)) }.show()
                     }
                 }
             }
@@ -306,6 +317,15 @@ internal class TaskRequestsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.str
         val more = activity.moreButton(activity.getString(R.string.ds_requests_manage, name)) { anchor ->
             val menu = ActionMenu(activity)
             val id = grant.string("id")
+            if (isTeamWorkspace) {
+                val userId = grant.optJSONObject("grantee")?.string("id")
+                if (userId != null) {
+                    menu.item(activity.getString(R.string.people_block, name), destructive = true) {
+                        model?.scope?.launch("taskRequests.block", json("user" to userId))
+                    }.show(anchor)
+                }
+                return@moreButton
+            }
             if (invited) grant.string("invite_url")?.let { link -> menu.item(activity.getString(R.string.ds_requests_copy_link)) { activity.copySensitive(link) } }
             else {
                 val mode = if (grant.string("mode") == "auto_accept") "review" else "auto_accept"
@@ -593,7 +613,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
         val menu = ActionMenu(activity)
         if (status == "pending") {
             menu.item(activity.getString(R.string.ds_requests_withdraw), destructive = true) {
-                model.scope.launch("taskRequests.withdraw", json("request" to id), workspaceParameter = false)
+                model.scope.launch("taskRequests.withdraw", json("request" to id))
             }
         } else {
             menu.item(activity.getString(R.string.ds_requests_delete_request), R.drawable.ic_trash_can, destructive = true) {
@@ -604,7 +624,7 @@ internal class RequestDetailPage(ctx: SettingsContext, private val model: TaskRe
                     activity.getString(R.string.ds_requests_delete_request),
                     destructive = true,
                 ) {
-                    model.scope.launch("taskRequests.hide", json("request" to id), workspaceParameter = false) { ctx.back() }
+                    model.scope.launch("taskRequests.hide", json("request" to id)) { ctx.back() }
                 }.show()
             }
         }

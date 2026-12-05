@@ -131,8 +131,7 @@ defmodule Comma.ObanPlugins.OperationLifeline do
           Comma.Workers.RecommendationRunTimeout,
           Comma.Workers.RecommendationReconcile,
           CommaWeb.MemberSourceIngest,
-          CommaWeb.ProactiveCheck,
-          CommaWeb.ProactiveNotebook
+          CommaWeb.ProactiveCheck
         ],
         &(Atom.to_string(&1) |> String.replace_prefix("Elixir.", ""))
       )

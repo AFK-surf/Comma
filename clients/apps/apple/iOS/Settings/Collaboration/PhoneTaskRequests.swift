@@ -103,7 +103,7 @@ struct PhoneTaskRequestsView: View {
             if let id = deletingSent {
                 Button("Delete request", role: .destructive) {
                     deletingSent = nil
-                    Task { _ = await model.scope.perform("taskRequests.hide", ["request": id], workspaceParameter: false) }
+                    Task { _ = await model.scope.perform("taskRequests.hide", ["request": id]) }
                 }
             }
         } message: { Text("It will be removed from your lists across devices. The recipient's task is not affected.") }
@@ -125,31 +125,43 @@ struct PhoneTaskRequestsView: View {
         }
     }
 
+    private var isTeamWorkspace: Bool { model.scope.workspace.kind == "team" }
+
     private var access: some View {
         section("task_requests_senders", action: {
-            Button {
-                Task {
-                    await model.invitePerson()
-                    if let invite = model.invite { copy(invite.absoluteString) }
-                }
-            } label: { Label { Text("task_requests_create_invite") } icon: { CentralIcon("central-plus-small", size: 16) } }
-                .buttonStyle(CommaButtonStyle(hierarchy: .secondary, compact: true))
+            if !isTeamWorkspace {
+                Button {
+                    Task {
+                        await model.invitePerson()
+                        if let invite = model.invite { copy(invite.absoluteString) }
+                    }
+                } label: { Label { Text("task_requests_create_invite") } icon: { CentralIcon("central-plus-small", size: 16) } }
+                    .buttonStyle(CommaButtonStyle(hierarchy: .secondary, compact: true))
+            }
         }) {
             ForEach(model.rows("grants").filter { $0.string("status") != "revoked" }, id: \.self) { grant in
                 HStack(spacing: GroupedSurface.groupSpacing) {
                     description(grant.string("status") == "invited" ? String(localized: "task_requests_open_invite") : personName(grant.object("grantee")),
                                 detail: grantDescription(grant))
                     Menu {
-                        if grant.string("status") == "invited" {
-                            if let link = grant.string("invite_url") { Button("task_requests_copy_link") { copy(link) } }
-                        } else {
-                            let mode = grant.string("mode") == "auto_accept" ? "review" : "auto_accept"
-                            Button(mode == "auto_accept" ? "task_requests_switch_auto" : "task_requests_switch_review") {
-                                if let id = grant.string("id") { Task { await model.setMode(grant: id, mode: mode) } }
+                        if isTeamWorkspace {
+                            if let userID = grant.object("grantee")?.string("id") {
+                                Button("Block \(personName(grant.object("grantee")))", role: .destructive) {
+                                    Task { _ = await model.scope.perform("taskRequests.block", ["user": userID]) }
+                                }
                             }
+                        } else {
+                            if grant.string("status") == "invited" {
+                                if let link = grant.string("invite_url") { Button("task_requests_copy_link") { copy(link) } }
+                            } else {
+                                let mode = grant.string("mode") == "auto_accept" ? "review" : "auto_accept"
+                                Button(mode == "auto_accept" ? "task_requests_switch_auto" : "task_requests_switch_review") {
+                                    if let id = grant.string("id") { Task { await model.setMode(grant: id, mode: mode) } }
+                                }
+                            }
+                            Divider()
+                            Button("Revoke access", role: .destructive) { revoking = grant.string("id") }
                         }
-                        Divider()
-                        Button("Revoke access", role: .destructive) { revoking = grant.string("id") }
                     } label: {
                         CentralIcon("inbox-actions", size: 20, relativeTo: .body)
                             .foregroundStyle(CommaTheme.textSecondary)
@@ -171,9 +183,11 @@ struct PhoneTaskRequestsView: View {
 
     private var targets: some View {
         section("task_requests_targets", action: {
-            Button { acceptingInvitation = true } label: {
-                Label { Text("task_requests_enter_invite") } icon: { CentralIcon("central-plus-small", size: 16) }
-            }.buttonStyle(CommaButtonStyle(hierarchy: .secondary, compact: true))
+            if !isTeamWorkspace {
+                Button { acceptingInvitation = true } label: {
+                    Label { Text("task_requests_enter_invite") } icon: { CentralIcon("central-plus-small", size: 16) }
+                }.buttonStyle(CommaButtonStyle(hierarchy: .secondary, compact: true))
+            }
         }) {
             ForEach(model.rows("targets"), id: \.self) { target in
                 NavigationLink { PhoneSendRequestView(model: model, target: target) } label: {
@@ -212,7 +226,7 @@ struct PhoneTaskRequestsView: View {
                     }.buttonStyle(.plain)
                     if request.string("status") == "pending", let id = request.string("id") {
                         Button("Withdraw request", role: .destructive) {
-                            Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": id], workspaceParameter: false) }
+                            Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": id]) }
                         }.font(.subheadline)
                     } else if let id = request.string("id") {
                         Button("Delete", role: .destructive) { deletingSent = id }.font(.subheadline)
@@ -427,7 +441,7 @@ struct PhoneRequestDetail: View {
                     Menu {
                         if current.string("status") == "pending" {
                             Button(role: .destructive) {
-                                Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": id], workspaceParameter: false) }
+                                Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": id]) }
                             } label: {
                                 Label { Text("Withdraw request") } icon: { MenuIcon.destructive("icon-close") }
                             }
@@ -461,7 +475,7 @@ struct PhoneRequestDetail: View {
         .confirmationDialog("Delete this request?", isPresented: $deleting, titleVisibility: .visible) {
             Button("Delete request", role: .destructive) {
                 Task {
-                    if await model.scope.perform("taskRequests.hide", ["request": id], workspaceParameter: false) != nil {
+                    if await model.scope.perform("taskRequests.hide", ["request": id]) != nil {
                         dismiss()
                     }
                 }

@@ -427,6 +427,125 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter)
   end
 
+  test "ProactiveEvidence.linked/5 with web: false skips web unfurling and short-circuits without grants",
+       ctx do
+    matter = %{
+      "toolkit" => "slack",
+      "url" => "https://acme.slack.com/archives/C1/p100",
+      "excerpt" =>
+        "Check https://github.com/acme/app/pull/42 and https://blog.example.com/release-notes"
+    }
+
+    web_targets = CommaWeb.ProactiveEvidence.targets(matter, web: true)
+
+    assert Enum.any?(
+             web_targets,
+             &match?({:web, "https://blog.example.com/release-notes", _}, &1)
+           )
+
+    no_web_targets = CommaWeb.ProactiveEvidence.targets(matter, web: false)
+    refute Enum.any?(no_web_targets, &match?({:web, _, _}, &1))
+    assert Enum.any?(no_web_targets, &match?({:github, _, :issue}, &1))
+
+    # No enabled GitHub/Slack managed_oauth source -> returns [] with zero HTTP calls.
+    assert [] == CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [], matter, web: false)
+
+    source = Map.put(github_source(ctx), "enabled", true)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      assert conn.request_path == "/repos/acme/app/pulls/42"
+
+      Req.Test.json(conn, %{
+        "html_url" => "https://github.com/acme/app/pull/42",
+        "title" => "Simplify UI",
+        "state" => "closed",
+        "merged" => true,
+        "merged_at" => "2026-12-04T19:42:18Z"
+      })
+    end)
+
+    assert [
+             %{
+               "kind" => "github_pull_request",
+               "state" => "closed",
+               "merged" => true,
+               "merged_at" => "2026-12-04T19:42:18Z"
+             }
+           ] =
+             CommaWeb.ProactiveEvidence.linked(ctx.workspace, "user", [source], matter,
+               web: false,
+               deadline: CommaWeb.RecommendationMemberRead.deadline(5_000)
+             )
+  end
+
+  test "ProactiveEvidence.linked/5 rejects in-place rebound GitHub and Slack bindings when expected_subjects no longer matches",
+       ctx do
+    gh_source = Map.put(github_source(ctx), "enabled", true)
+    sl_source = Map.put(slack_source(ctx), "enabled", true)
+
+    {:ok, gh_subject_a} = RecommendationMemberIdentity.resolve(ctx.workspace, "user", gh_source)
+    {:ok, sl_subject_a} = RecommendationMemberIdentity.resolve(ctx.workspace, "user", sl_source)
+
+    # Rebind both existing binding IDs in place to different underlying connections/accounts.
+    :ok =
+      SalixStore.OAuth.put(
+        "github-b",
+        Map.merge(ctx.connection, %{
+          "connection_id" => "github-b",
+          "provider" => "github",
+          "access_token" => "github-b-token",
+          "metadata" => %{"metadata" => %{"user_id" => 99, "login" => "other-member"}}
+        })
+      )
+
+    {:ok, gh_rebound, _} = OAuthBindings.put("tenant", "group", "github", "github", "github-b")
+    assert gh_rebound["binding_id"] == gh_source["connectionId"]
+
+    :ok =
+      SalixStore.OAuth.put(
+        "slack-b",
+        Map.merge(ctx.connection, %{
+          "connection_id" => "slack-b",
+          "provider" => "slack",
+          "access_token" => "slack-b-token",
+          "metadata" => %{"metadata" => %{"authed_user_id" => "UOTHER", "team_id" => "TOTHER"}}
+        })
+      )
+
+    {:ok, sl_rebound, _} = OAuthBindings.put("tenant", "group", "slack", "slack", "slack-b")
+    assert sl_rebound["binding_id"] == sl_source["connectionId"]
+
+    hits = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :atomics.add(hits, 1, 1)
+      Req.Test.json(conn, %{"ok" => true})
+    end)
+
+    matter = %{
+      "toolkit" => "slack",
+      "url" => "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000",
+      "excerpt" => "Check https://github.com/acme/app/pull/42"
+    }
+
+    expected_subjects = %{
+      gh_source["connectionId"] => gh_subject_a,
+      sl_source["connectionId"] => sl_subject_a
+    }
+
+    assert [] ==
+             CommaWeb.ProactiveEvidence.linked(
+               ctx.workspace,
+               "user",
+               [gh_source, sl_source],
+               matter,
+               web: false,
+               expected_subjects: expected_subjects
+             )
+
+    assert :atomics.get(hits, 1) == 0
+  end
+
   test "a handoff about a channel message reads the channel's hour after it", ctx do
     source = Map.put(slack_source(ctx), "enabled", true)
 
@@ -925,23 +1044,37 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
            )
   end
 
-  test "Slack generic reads bound responses and report provider errors", ctx do
+  test "Slack member reads bound responses and report provider errors", ctx do
     source = slack_source(ctx)
 
     Req.Test.stub(__MODULE__, fn conn ->
-      assert conn.request_path == "/api/search.messages"
-      assert conn.query_params["count"] == "12"
-      Req.Test.json(conn, %{"ok" => false, "error" => "missing_scope"})
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        _ ->
+          Req.Test.json(conn, %{"ok" => false, "error" => "missing_scope"})
+      end
     end)
 
     assert {:error, {:member_provider_error, "missing_scope"}} =
-             RecommendationOAuthSource.read(ctx.workspace, source)
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
 
     Req.Test.stub(__MODULE__, fn conn ->
-      Req.Test.json(conn, %{"ok" => true, "padding" => String.duplicate("x", 512_001)})
+      case conn.request_path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/users.info" ->
+          Req.Test.json(conn, %{"ok" => true, "user" => %{"id" => "UMEMBER", "name" => "member"}})
+
+        _ ->
+          Req.Test.json(conn, %{"ok" => true, "padding" => String.duplicate("x", 1_500_001)})
+      end
     end)
 
-    assert {:error, :response_too_large} = RecommendationOAuthSource.read(ctx.workspace, source)
+    assert {:error, :response_too_large} =
+             RecommendationOAuthSource.read_member(ctx.workspace, "user", source)
   end
 
   test "a grant only the member can repair is a reconnect failure, not a read failure", ctx do
@@ -952,7 +1085,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     end)
 
     assert {:ok, %{facts: [], failures: [%{"class" => "reconnect", "appId" => "slack"}]}} =
-             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
+               member_user_id: "user"
+             )
 
     # A provider outage clears on its own; the member has nothing to reconnect.
     Req.Test.stub(__MODULE__, fn conn ->
@@ -960,7 +1095,9 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     end)
 
     assert {:ok, %{failures: [%{"class" => "read"}]}} =
-             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
+               member_user_id: "user"
+             )
   end
 
   test "a grant Slack revoked is marked for reauthorization, so Plugins asks to reconnect",
@@ -972,15 +1109,13 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     end)
 
     assert {:ok, %{failures: [%{"class" => "reconnect"}]}} =
-             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
+             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
+               member_user_id: "user"
+             )
 
     assert {:ok, %{"status" => "reauthorization_required"}} = SalixStore.OAuth.get("conn-1")
 
-    # Subsequent polls (both workspace and member mode) keep reporting
-    # class="reconnect" rather than flipping to "identity" or "read".
-    assert {:ok, %{failures: [%{"class" => "reconnect"}]}} =
-             CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source])
-
+    # Subsequent polls keep reporting class="reconnect" rather than flipping to "identity" or "read".
     assert {:ok, %{failures: [%{"class" => "reconnect"}]}} =
              CommaWeb.RecommendationSourceCollector.collect(ctx.workspace, [source],
                member_user_id: "user"
@@ -1202,8 +1337,15 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert fact["memberSubject"]["provider_user_id"] == "viewer"
     assert fact["data"]["issues"]["nodes"] |> Enum.map(& &1["id"]) == ["mine"]
     assert failure["sourceId"] == "notion-binding"
-    context = Comma.RecommendationDraft.prepare([fact], %{})
-    refute Map.has_key?(hd(context.input), "memberSubject")
+
+    context =
+      Comma.RecommendationDraft.prepare([fact], %{
+        fact["sourceId"] => [fact["data"]["issues"]["nodes"] |> hd() |> Map.fetch!("url")]
+      })
+
+    candidates = Comma.RecommendationMemberSelection.model_candidates(context)
+    assert length(candidates) == 1
+    refute Enum.any?(candidates, &Map.has_key?(&1, "memberSubject"))
   end
 
   test "GitHub adds the last day's failed runs of the repositories the portrait names", ctx do

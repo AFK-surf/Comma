@@ -30,8 +30,11 @@ const membership = (id: string, status: string, invitedAt: number) => ({
   status,
   title: `Joined ${id}`,
   task: { id, group_id: `g_host_${id}`, workspace_id: "ws_host" },
-  host: { id: "u_host", name: "Host", email: null },
-  members: [],
+  host: { id: "u_host", name: "Host", email: null, avatar_id: "rev_host" },
+  members: [
+    { person: { id: "u_member", name: "Member", email: null }, status: "active" },
+    { person: { id: "u_left", name: "Left", email: null }, status: "left" },
+  ],
   member_count: 2,
   invited_at: invitedAt,
 });
@@ -101,6 +104,10 @@ describe("Sending a message into a Task together", () => {
         workspaceId: "ws_acme",
         title: "Hosted t_hosted",
         memberCount: 3,
+        people: [
+          { id: "u2", name: null, avatar: null },
+          { id: "u3", name: null, avatar: null },
+        ],
         hosted: true,
         activeAt: 1_700_000_500_000,
       },
@@ -110,6 +117,21 @@ describe("Sending a message into a Task together", () => {
         workspaceId: "ws_acme",
         title: "Joined t_joined",
         memberCount: 3,
+        // Its host first, then who is in it; one who left is not.
+        people: [
+          {
+            id: "u_host",
+            name: "Host",
+            avatar: {
+              source: "collaboration-avatar",
+              group: "g_host_t_joined",
+              task: "t_joined",
+              user: "u_host",
+              revision: "rev_host",
+            },
+          },
+          { id: "u_member", name: "Member", avatar: null },
+        ],
         hosted: false,
         activeAt: 1_700_000_100_000,
       },

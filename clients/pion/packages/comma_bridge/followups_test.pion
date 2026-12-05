@@ -1,0 +1,272 @@
+// The follow-ups end to end over the demo core: a settled task turn's suggestions reach the model and a chip sends its
+// words; a reply goes as a reply; Home's Routines read, a row handled; Tasks' paging; a new Task on a station; a task
+// switch loading, never empty; the OAuth handle resumed only on the API's origin.
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "comma_app"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn fu_run() -> Run {
+  signed_in()
+}
+
+fn fu_body(r : Run, method : String, prefix : String) -> String {
+  let mut out = ""
+  for s in r.app.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+test "follow-ups: a settled task turn's suggestions reach the model; a chip sends; a switch says loading first" {
+  let r = fu_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/suggestions") == 1, "asked once for the settled turn")
+  for s in r.app.host.sent {
+    if s.req.path.contains("/t-smoke/suggestions") {
+      debug_assert(s.req.path.contains("message_id=m-t3"), "for the newest reply")
+    }
+  }
+  debug_assert(m.suggestions.get().length() == 2 && m.suggestions_for.get() == "t-smoke", "in the model")
+  debug_assert(!m.chat_loading.get(), "history known: not loading")
+  r.b.act(comma_app_state::AppAction::ChooseSuggestion("sg-2"))
+  debug_assert(fu_body(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages").contains("What should I do next?"), "the chip's words sent")
+  debug_assert(m.suggestions.get().length() == 0, "hidden after the choice")
+  // (another task: loading at once, then its history)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip"))))
+  debug_assert(!m.chat_loading.get(), "the demo answers at once: known by the end of the sync")
+  debug_assert(m.suggestions_for.get() == "t-trip", "suggestions follow the open thread")
+}
+
+test "follow-ups: a reply target goes with the next send of its thread" {
+  let r = fu_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  r.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-t2", thread: "t-smoke", from: "Worker", excerpt: "简报已完成" }))
+  r.b.act(comma_app_state::AppAction::Send("Thanks"))
+  debug_assert(fu_body(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages").contains("\"reply_to_message_id\":\"m-t2\""), "sent as a reply")
+  debug_assert(r.b.model.reply_target.get() == None, "used")
+}
+
+test "follow-ups: Home's Routines read while Home shows; a handled row leaves and is marked on the server" {
+  let r = fu_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/recommendations") >= 1, "read at Home")
+  let feed = m.recommendations.get()
+  debug_assert(feed.state == "fresh" && feed.cards.length() == 1 && feed.cards[0].items.length() == 2, "in the model")
+  debug_assert(feed.cards[0].items[0].title == "Answer Kai about the launch date" && feed.cards[0].items[0].source_id == "slack:demo:1", "row")
+  r.b.act(comma_app_state::AppAction::HandleRecommendation("r-launch"))
+  debug_assert(fu_body(r, "POST", "/v1/comma/workspaces/ws_demo/recommendations/dismissals").contains("\"reason\":\"handled\""), "marked handled")
+  debug_assert(m.recommendations.get().cards[0].items.length() == 1, "gone, and stays gone after the server's answer")
+  r.b.act(comma_app_state::AppAction::RefreshRecommendations)
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/recommendations/refresh") == 1, "refreshed")
+  debug_assert(!m.recommendations.get().refreshing && m.recommendations.get().cards[0].items.length() == 1, "refresh answered; the handled row still hidden")
+}
+
+test "follow-ups: a new Task on a station of the device's workspace; its devices listed when the panel opens" {
+  let r = fu_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins/stillfail/stillfail-stations") == 1, "devices listed")
+  debug_assert(m.new_task_devices.get().length() == 1 && m.new_task_devices.get()[0].stations.length() == 2, "in the model")
+  r.b.act(comma_app_state::AppAction::NewTaskType("Run the nightly"))
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetStation("dev_demo", "st_b")))
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  debug_assert(fu_body(r, "POST", "/v1/comma/workspaces/ws_demo/tasks").contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_demo\",\"station\":\"st_b\"}"), "station body")
+  debug_assert(m.new_task.get() == None, "made and opened")
+}
+
+test "follow-ups: an OAuth handle is scrubbed from the URL and resumed only on the configured API origin" {
+  let r = fu_run()
+  let cleaned = r.b.capture_oauth("https://app.example.com/login?oauth_handle=3F2504E0-4F89-11D3-9A0C-0305E82C3301&next=x")
+  debug_assert(cleaned == Some("https://app.example.com/login?next=x"), "scrubbed")
+  let api = r.app.host.core.config().api_base_url
+  debug_assert(r.opened.contains(comma_protocol::oauth_resume_url(api, "3f2504e0-4f89-11d3-9a0c-0305e82c3301")), "resumed on the API's origin")
+  let before = r.opened.length()
+  debug_assert(r.b.capture_oauth("https://evil.example/login?oauth_handle=https%3A%2F%2Fevil.example") == Some("https://evil.example/login"), "malformed scrubbed")
+  debug_assert(r.opened.length() == before, "nothing opened for it")
+  for u in r.opened {
+    debug_assert(!u.contains("evil.example"), "never the URL's host")
+  }
+}
+
+test "follow-ups: Tasks' facets reach the core; the ids they let through come back" {
+  let r = fu_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::TaskFacetChoice::{ labels: ["nothing-has-this"], origins: [], client_platforms: [] }))
+  debug_assert(m.task_facet_hits.get() == Some([]), "nothing matches")
+  r.b.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none))
+  debug_assert(m.task_facet_hits.get() == None, "no facet: no narrowing")
+  debug_assert(!m.task_paging.get().has_more, "the demo has one page")
+}
+
+// The demo signed in with one more Task whose history the demo never answers (`t-cold`).
+fn fu_cold_run() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=[demo_task("t-cold", "Cold", "active", 1719999990L)])
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+test "follow-ups: a task switched to loads until its history comes; a failed read ends loading with its error" {
+  let r = fu_cold_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-cold"))))
+  debug_assert(r.b.model.chat_loading.get(), "loading, not an empty thread")
+  debug_assert(r.app.host.fail("GET", "/v1/comma/groups/g_demo/conversations/t-cold/messages", "offline"), "the read fails")
+  r.app.settle()
+  debug_assert(!r.b.model.chat_loading.get(), "a failed read is no longer loading")
+  match r.app.host.core.chat_view("t-cold") {
+    Some(v) => debug_assert(v.error == Some("network"), "the error kept for the page")
+    None => debug_assert(false, "no chat")
+  }
+}
+
+test "follow-ups: no suggestions under an unanswered question or a request the Router brought" {
+  let r = fu_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip"))))
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-trip/suggestions") == 0, "the question waits for its answer")
+  let raw = match json::parse("{\"message_id\":\"d1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"delegator\",\"metadata\":{\"task_request\":true},\"content\":[{\"type\":\"text\",\"text\":\"Do it\"}]}") {
+    Ok(v) => v
+    Err(_) => panic("bad json")
+  }
+  let row = match comma_protocol::decode_message(raw, "$") {
+    Ok(m) => m
+    Err(e) => panic(e.to_string())
+  }
+  let view = comma_core::ChatView::{
+    conversation_id: "c",
+    group_id: "g",
+    title: "",
+    rows: [comma_core::ChatRow::Message(row)],
+    composer: "",
+    has_older: false,
+    loading: false,
+    loading_older: false,
+    live: false,
+    error: None,
+    history_known: true,
+    reply_to: None,
+  }
+  let cards = comma_core::ChatCards::{
+    questions: [],
+    dynamic_uis: [],
+    requests: [],
+    requests_loading: false,
+    requests_error: false,
+    requests_live: false,
+    requests_busy: [],
+    request_error: None,
+  }
+  debug_assert(settled_reply(view, cards) == None, "a Router's task request is no reply")
+}
+
+test "follow-ups: Channels and a channel's return read the bindings into the model, Plugins never visited; Revisit reaches the core" {
+  let r = fu_run()
+  debug_assert(r.b.model.plugins.get().length() == 0, "Plugins never visited: nothing yet")
+  let before = asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat")
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkChannelReturn("telegram")))
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat") == before + 1, "bindings read once on opening Channels")
+  debug_assert(r.b.model.plugins.get().length() > 0, "the answer reaches the model")
+  r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkChannelReturn("telegram")))
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/integrations/wechat") == before + 2, "already on Channels: read again")
+  debug_assert(r.b.model.plugins.get().length() > 0, "still in the model")
+  let r2 = fu_run()
+  r2.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+  debug_assert(r2.b.model.plugins.get().length() > 0, "Settings › Channels opened directly: the bindings in the model")
+  let others = sent(r, "other")
+  r.b.act(comma_app_state::AppAction::RevisitRecommendations)
+  debug_assert(sent(r, "other") == others + 1, "revisit sent to the core")
+}
+
+// The demo signed in with one more Task carrying a label, an origin and a client platform.
+fn fu_labeled_run() -> Run {
+  let labeled = "{\"group_id\":\"g_demo\",\"id\":\"t-lab\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Labeled\",\"updated_at\":1719999990,\"labels\":[\"Bug\"],\"origin\":\"slack\",\"client_platform\":\"macos\"}"
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=[labeled])
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+test "follow-ups: what the Tasks filter offers comes from the core's Tasks, and the window's Tasks page offers it" {
+  let r = fu_labeled_run()
+  let m = r.b.model
+  let o = m.task_facet_options.get()
+  debug_assert(o.labels == ["Bug"] && o.origins == ["slack"] && o.client_platforms == ["macos"], "offered: \{o.labels.length()} \{o.origins.length()} \{o.client_platforms.length()}")
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg("tasks_filter"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label="Bug")
+  t.run_shown(300.0)
+  debug_assert(m.task_facet_hits.get() == Some(["t-lab"]), "narrowed by the core")
+  t.dispose()
+  // (another account: nothing of these kept)
+  m.act(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.task_facet_options.get() == comma_app_state::task_facet_options_none, "signed out: nothing offered")
+}
+
+test "follow-ups: Plugins opened lists the workspace's MCP servers in the model" {
+  let r = fu_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  let xs = m.mcp_servers.get()
+  debug_assert(xs.length() == 2 && xs[0].name == "Docs search" && xs[0].status == "connected" && xs[0].tools == 4 && xs[1].status == "needs_authorization", "servers: \{xs.length()}")
+}
+
+test "in the window, Tab in the empty composer of a task takes its first follow-up in" {
+  let r = fu_run()
+  let m = r.b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  t.run_shown(300.0)
+  debug_assert(m.suggestions.get().length() == 2, "the turn's follow-ups")
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_shown(100.0)
+  t.key(ui::key_tab)
+  t.run_shown(300.0)
+  debug_assert(t.field_words() == "Summarize the result in three bullets", "taken in: \{t.field_words()}")
+  debug_assert(m.suggestions.get().length() == 0, "the chips go")
+  t.dispose()
+}

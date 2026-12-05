@@ -273,6 +273,7 @@ test("a Home left for another page keeps its loops paused and its Routines as th
       .first();
     await expect(shine).toBeVisible();
     // The Router is thinking: its bubble breathes.
+    await stub.waitForStreamingReplyReady();
     stub.publishStreamingParticipantStatus("is thinking...");
     const thinking = content
       .getByTestId("participant-status-slot")

@@ -1,0 +1,192 @@
+// Login, Shell, WindowBar, LeftRail, Command Palette, and Toast overlay end-to-end journeys (W12-C2).
+// Covers StagedLoginScreen, CaptchaChallenge, AppShell, WindowBar, LeftRail, AppCommandPalette, and toast layers.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "Login journey: email validation & trim, Google pending dedup, OTP normalize/retry/field sync, Security Check Escape" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 16)])
+  t.run_shown(400.0)
+  // Invalid email shows error under field and emits no RequestCode
+  t.click(view::Role::TextField, label=msg("auth_email_label"))
+  t.type_text("not-an-email")
+  t.click(view::Role::Button, label=msg("auth_continue_email"))
+  t.run_shown(250.0)
+  debug_assert(m.trouble.get() == comma_app_state::LoginTrouble::BadEmail, "invalid email trouble")
+  debug_assert(shows(t, msg("auth_email_invalid")), "invalid email copy shown: \{joined(drawn_words(t))}")
+  debug_assert(!fx.contains(comma_app_state::Effect::RequestCode("not-an-email")), "no code sent for invalid email")
+  // Valid trimmed email emits RequestCode
+  m.act(comma_app_state::AppAction::TypeEmail("  lin@example.com  "))
+  m.act(comma_app_state::AppAction::SubmitEmail)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::RequestCode("lin@example.com")), "trimmed email sent")
+  // Google sign-in deduplicates repeated clicks while GooglePending
+  t.click(view::Role::Button, label=msg("auth_sign_in_google"))
+  t.run_shown(200.0)
+  debug_assert(m.login.get() == comma_app_state::LoginStage::GooglePending, "google pending")
+  t.click(view::Role::Button, label=msg("auth_sign_in_google"))
+  t.run_shown(150.0)
+  let mut google_starts = 0
+  for e in fx {
+    if e == comma_app_state::Effect::StartGoogle {
+      google_starts += 1
+    }
+  }
+  debug_assert(google_starts == 1, "Google click while pending must not emit duplicate StartGoogle: \{google_starts}")
+  // Refused error shown and cleared on code step
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::Refused("Google popup closed")))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Google popup closed"), "refusal copy shown")
+  // Security check opens dialog; Escape closes dialog and syncs LoginTrouble back to NoTrouble
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::SecurityCheck))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("auth_captcha_title")), "security check dialog opens")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(m.trouble.get() == comma_app_state::LoginTrouble::NoTrouble, "Escape on security check clears LoginTrouble")
+  // OTP step: non-digit punctuation stripped, 6 digits auto-verifies, rejection shows retry, RetryCode clears/retries
+  m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("auth_check_email_title")), "code step shown")
+  t.click(view::Role::TextField, label=msg("auth_verification_code_label"))
+  t.type_text("12-34 56")
+  t.run_shown(250.0)
+  debug_assert(fx.contains(comma_app_state::Effect::VerifyCode("lin@example.com", "123456")), "OTP normalized and verified")
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected("Code expired")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Code expired") && shows(t, msg("auth_try_again")), "code rejected copy & retry button")
+  // Short code RetryCode clears code and keeps hidden field synced so retyping works from digit 1
+  m.act(comma_app_state::AppAction::TypeCode("12"))
+  m.act(comma_app_state::AppAction::RetryCode)
+  t.run_shown(200.0)
+  debug_assert(m.login.get() == comma_app_state::LoginStage::Code("lin@example.com", ""), "code cleared on short retry")
+  t.type_text("654321")
+  t.run_shown(250.0)
+  debug_assert(fx.contains(comma_app_state::Effect::VerifyCode("lin@example.com", "654321")), "retyped 6-digit OTP verified after field sync")
+  // Use a different email returns to address step
+  t.click(view::Role::Button, label=msg("auth_use_different_email"))
+  t.run_shown(250.0)
+  debug_assert(m.login.get() == comma_app_state::LoginStage::Email && shows(t, msg("auth_welcome_title")), "back to email step")
+  // SignedIn transitions into shell
+  m.act(comma_app_state::AppAction::SignedIn)
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && shows(t, msg("chat_empty_title")), "signed in to Home")
+  t.dispose()
+}
+
+test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, workspaces, LeftRail badges & live locale" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  m.act(surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-smoke", name: "Smoke Workspace" },
+    comma_app_state::WorkspaceRef::{ id: "ws-design", name: "Design Studio" },
+  ], "ws-smoke")))
+  m.act(comma_app_state::AppAction::RouterUnread(2L))
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 16)])
+  t.run_shown(400.0)
+  // Clicking the WindowBar search pill opens the command palette
+  t.click(view::Role::Button, label="Use ⌘K for search")
+  t.run_shown(250.0)
+  debug_assert(m.palette.get() is Some(_), "WindowBar search pill opens command palette")
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  debug_assert(m.palette.get() == None, "Escape closes palette")
+  // Back / Forward buttons react to route history
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(250.0)
+  t.click(view::Role::Button, label="Back")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "Back button navigates to Drive")
+  t.click(view::Role::Button, label="Forward")
+  t.run_shown(250.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Forward button navigates to Tasks")
+  // Workspace switcher menu opens and selects another workspace
+  t.click(view::Role::Button, label="Smoke Workspace")
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Design Studio") is Some(_), "workspace menu lists Design Studio")
+  match t.query(view::Role::MenuItem, label="Design Studio") {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "Design Studio menu item")
+  }
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace("ws-design"))), "workspace switch effect emitted")
+  // Live locale switch updates LeftRail labels immediately
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(200.0)
+  let zh_tasks = msg("nav_tasks")
+  let rail_zh = shows(t, zh_tasks)
+  set_locale(comma_i18n::Locale::En)
+  t.run_shown(200.0)
+  let rail_en = shows(t, msg("nav_tasks"))
+  debug_assert(rail_zh && rail_en && zh_tasks != "Tasks", "LeftRail updates live across EN <-> ZH")
+  // Narrow viewport on Home hides rail column (rail_shown = false) and folds deck; ToggleLeftRail toggles left_rail_open
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  m.act(comma_app_state::AppAction::Resized(480.0, 760.0, 100.0))
+  t.resize(480.0, 760.0)
+  t.run_shown(250.0)
+  debug_assert(!m.rail_shown() && m.folds.get().tasks, "narrow viewport hides rail and folds deck")
+  m.act(comma_app_state::AppAction::ToggleLeftRail)
+  t.run_shown(200.0)
+  debug_assert(!m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open off")
+  m.act(comma_app_state::AppAction::ToggleLeftRail)
+  t.run_shown(200.0)
+  debug_assert(m.left_rail_open.get(), "ToggleLeftRail toggles left_rail_open back on")
+  t.dispose()
+}
+
+test "Command palette journey: arrow wrap, file->Drive preview, English query in Chinese locale, resize & toast over Settings" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(250.0)
+  // Open palette and verify arrow wrap + query filtering to a Drive file
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_shown(250.0)
+  debug_assert(m.palette.get() is Some(_), "palette open")
+  m.act(comma_app_state::AppAction::PaletteMove(-1, comma_app_state::palette_flat(palette_groups_now(m)).length()))
+  t.run_shown(150.0)
+  let wrapped = match m.palette.get() { Some(p) => p.active > 0; None => false }
+  debug_assert(wrapped, "Up from index 0 wraps to last palette row")
+  m.act(comma_app_state::AppAction::PaletteType("smoke-brief"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "smoke-brief.md"), "file result shown in palette: \{joined(drawn_words(t))}")
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) && m.drive.get().preview == Some("f-brief"), "choosing file opens Drive with preview")
+  // Chinese locale still matches English action names ("drive", "settings")
+  set_locale(comma_i18n::Locale::ZhCn)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  m.act(comma_app_state::AppAction::PaletteType("settings"))
+  t.run_shown(250.0)
+  let zh_settings = msg("settings_go_settings")
+  let matched_en_in_zh = shows(t, zh_settings)
+  // Resize while open switches dialog width reactively without crashing or clipping
+  m.act(comma_app_state::AppAction::Resized(600.0, 700.0, 200.0))
+  t.resize(600.0, 700.0)
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::ClosePalette)
+  set_locale(comma_i18n::Locale::En)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 300.0))
+  t.resize(1440.0, 900.0)
+  t.run_shown(200.0)
+  debug_assert(matched_en_in_zh, "English query matches Settings action in Chinese locale")
+  // Toast notice renders over open Settings modal
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  m.act(surface(comma_app_state::SurfaceAct::Notify("Saved preferences", "All changes synced", comma_app_state::NoticeTone::NoticeDone)))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Saved preferences"), "toast visible over Settings modal")
+  t.dispose()
+}

@@ -302,28 +302,79 @@ pub fn VaultBook::to_document(self : VaultBook) -> String {
   ]))
 }
 
+fn cred_ref_num(ref_ : String) -> Int64 {
+  if !ref_.starts_with("cred_") || ref_.length() <= 5 {
+    return 0L
+  }
+  let mut n = 0L
+  for i in 5..<ref_.length() {
+    let c = ref_.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0L
+    }
+    let d = (c - 48).to_int64()
+    if n > (9223372036854775807L - d) / 10L {
+      return 0L
+    }
+    n = n * 10L + d
+  }
+  n
+}
+
 // None when the document cannot be read (the vault is then indeterminate, never silently empty).
 pub fn VaultBook::from_document(text : String) -> Option[VaultBook] {
   let doc = match json::parse(text) {
     Ok(d) => d
     Err(_) => return None
   }
-  let b = VaultBook::new()
-  b.next_ref = doc.get_i64("next_ref").unwrap_or(1L)
-  match doc.get("active") {
-    Some(a) => b.active = cred_of(a)
-    None => ()
+  match doc {
+    json::Json::Object(_) => ()
+    _ => return None
   }
-  match doc.get_array("pending") {
-    Some(ps) => {
+  if doc.get_i64("version") != Some(1L) {
+    return None
+  }
+  let b = VaultBook::new()
+  match doc.get("next_ref") {
+    None => ()
+    Some(json::Json::Int(n)) => if n >= 1L { b.next_ref = n } else { return None }
+    Some(_) => return None
+  }
+  let mut max_ref = 0L
+  match doc.get("active") {
+    None | Some(json::Json::Null) => ()
+    Some(a) =>
+      match cred_of(a) {
+        Some(c) => {
+          let rn = cred_ref_num(c.ref_)
+          if rn > max_ref {
+            max_ref = rn
+          }
+          b.active = Some(c)
+        }
+        None => return None
+      }
+  }
+  match doc.get("pending") {
+    None => ()
+    Some(json::Json::Array(ps)) => {
       for p in ps {
         match cred_of(p) {
-          Some(c) => b.pending.push(c)
-          None => ()
+          Some(c) => {
+            let rn = cred_ref_num(c.ref_)
+            if rn > max_ref {
+              max_ref = rn
+            }
+            b.pending.push(c)
+          }
+          None => return None
         }
       }
     }
-    None => ()
+    Some(_) => return None
+  }
+  if b.next_ref <= max_ref {
+    b.next_ref = max_ref + 1L
   }
   Some(b)
 }

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PluginCatalog,
   PluginDetail,
+  PluginInstalledList,
   PluginListItem,
   type PluginCategory,
   type PluginDefinition,
@@ -1344,6 +1345,89 @@ describe("Plugins", () => {
     expect(
       screen.getByRole("button", { name: "在聊天中试用 Linear" })
     ).toHaveTextContent("在聊天中试用");
+  });
+
+  it("adds an MCPs tab, cycles tabs with arrow keys, and notifies search changes on it", async () => {
+    const user = userEvent.setup();
+    const onSearchQueryChange = vi.fn();
+    render(
+      <PluginCatalog
+        categories={[
+          { id: "productivity", name: "Productivity", plugins: [linearPlugin] },
+        ]}
+        installedPlugins={[notionPlugin]}
+        mcps={<div data-testid="mcps-panel">all-mcps</div>}
+        onSearchQueryChange={onSearchQueryChange}
+        skills={[{ id: "s1", name: "Skill One" }]}
+      />
+    );
+
+    const pluginsTab = screen.getByRole("tab", { name: "Plugins" });
+    const skillsTab = screen.getByRole("tab", { name: "Skills" });
+    const mcpsTab = screen.getByRole("tab", { name: "MCPs" });
+    expect(pluginsTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByTestId("mcps-panel")).toBeNull();
+
+    pluginsTab.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(skillsTab).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{ArrowRight}");
+    expect(mcpsTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("mcps-panel")).toHaveTextContent("all-mcps");
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Search MCP servers" }),
+      "mobbin"
+    );
+    expect(onSearchQueryChange).toHaveBeenLastCalledWith("mobbin");
+
+    mcpsTab.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(pluginsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("renders installed plugins in a horizontal strip with a View all trigger and list page", async () => {
+    const user = userEvent.setup();
+    const onViewAllInstalled = vi.fn();
+    const onPluginOpen = vi.fn();
+    const onBack = vi.fn();
+
+    const { unmount } = render(
+      <PluginCatalog
+        categories={[]}
+        installedPlugins={[notionPlugin, linearPlugin]}
+        onPluginOpen={onPluginOpen}
+        onViewAllInstalled={onViewAllInstalled}
+      />
+    );
+
+    expect(
+      document.querySelector('[data-slot="plugin-installed-strip"]')
+    ).not.toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "View all installed plugins" })
+    );
+    expect(onViewAllInstalled).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(
+      <PluginInstalledList
+        onBack={onBack}
+        onPluginOpen={onPluginOpen}
+        plugins={[notionPlugin, linearPlugin]}
+      />
+    );
+
+    expect(screen.getByRole("heading", { level: 1, name: "Installed" })).toBeVisible();
+    await user.type(screen.getByRole("textbox", { name: "Search plugins" }), "Linear");
+    expect(screen.queryByText("Notion")).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "View Linear plugin details" })
+    );
+    expect(onPluginOpen).toHaveBeenCalledWith(linearPlugin, "pointer");
+
+    await user.click(screen.getByRole("button", { name: "Back to plugins" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 });
 

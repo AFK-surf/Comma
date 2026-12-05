@@ -642,7 +642,7 @@ export const Composer = memo(function Composer({
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented || disabled || isImeKeyEvent(event.nativeEvent)) return;
     if (
-      event.key === "Tab" &&
+      (event.key === "Tab" || event.key === "ArrowRight") &&
       !event.shiftKey &&
       !event.altKey &&
       !event.metaKey &&

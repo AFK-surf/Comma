@@ -7,15 +7,6 @@ defmodule CommaWeb.RecommendationOAuthSource do
   @managed_toolkits CommaWeb.RecommendationPreviewCatalog.managed_toolkits()
   @member_toolkits CommaWeb.RecommendationPreviewCatalog.member_toolkits()
 
-  # Bounded reads: the existing resolver owns authorization and refresh,
-  # and Req owns HTTP/JSON. Official provider SDKs target other languages;
-  # keep the Elixir REST/GraphQL adapter isolated and test it through Req.Test.
-  def read(workspace, source) do
-    with {:ok, token, connection_id} <- group_token(workspace, source) do
-      request(source["appId"], {token, connection_id})
-    end
-  end
-
   @doc """
   The Group's current access token for a managed OAuth source. The binding
   must be the provider's own alias in this Group; the resolver owns refresh.
@@ -46,8 +37,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
            }) do
       {:ok, token, binding["connection_id"]}
     else
-      {:error, {:missing_oauth, "OAuth connection requires reauthorization"}} ->
-        {:error, :reauthorization_required}
+      {:error, {:missing_oauth, reason}} when is_binary(reason) ->
+        if CommaWeb.ProactiveSourceError.reconnect_credential_error?(reason),
+          do: {:error, :reauthorization_required},
+          else: {:error, :oauth_source_unavailable}
 
       _ ->
         {:error, :oauth_source_unavailable}
@@ -248,19 +241,28 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   @doc """
   One GET of a GitHub or Slack API URL with the member's managed grant of
-  `source`, bounded like a member read. The proactive check reads the current
-  state of a matter's links this way (`CommaWeb.ProactiveEvidence`).
+  `source`, bounded like a member read. The proactive check and Routine card
+  authoring read the current state of a matter's links this way
+  (`CommaWeb.ProactiveEvidence`).
+
+  Option `:expected_subject` verifies that the live resolved identity still
+  matches the subject recorded for the current run before consulting either
+  `SlackLocalMirror` or the pinned OAuth token.
   """
   def member_get(
         workspace,
         user_id,
         %{"appId" => provider} = source,
         url,
-        deadline \\ RecommendationMemberRead.deadline()
+        deadline \\ RecommendationMemberRead.deadline(),
+        opts \\ []
       )
       when provider in ~w(github slack) do
+    expected_subject = Keyword.fetch(opts, :expected_subject)
+
     with {:ok, identity} <-
-           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) do
+           CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+         :ok <- verify_expected_subject(identity, expected_subject) do
       case provider == "slack" &&
              CommaWeb.SlackLocalMirror.fetch_url(
                workspace["salix_tenant_id"],
@@ -281,6 +283,15 @@ defmodule CommaWeb.RecommendationOAuthSource do
       end
     end
   end
+
+  defp verify_expected_subject(_identity, :error), do: :ok
+
+  defp verify_expected_subject(identity, {:ok, expected})
+       when is_map(expected) and identity == expected,
+       do: :ok
+
+  defp verify_expected_subject(_identity, {:ok, _expected}),
+    do: {:error, :member_source_identity_mismatch}
 
   @doc """
   The member's own Slack messages through the source's managed grant, as
@@ -411,8 +422,10 @@ defmodule CommaWeb.RecommendationOAuthSource do
       {:ok, %{"TOKEN" => token}} ->
         {:ok, {token, identity["connection_id"]}}
 
-      {:error, {:missing_oauth, "OAuth connection requires reauthorization"}} ->
-        {:error, :reauthorization_required}
+      {:error, {:missing_oauth, reason}} = error when is_binary(reason) ->
+        if CommaWeb.ProactiveSourceError.reconnect_credential_error?(reason),
+          do: {:error, :reauthorization_required},
+          else: error
 
       {:error, _} = error ->
         error
@@ -1087,8 +1100,6 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp recent?(_timestamp), do: false
 
-  defp request(provider, token), do: request(provider, token, request_options(provider))
-
   # Slack refusing the grant itself, or a 401 from a provider, marks the
   # connection for reauthorization so Plugins asks the member to reconnect.
   # A 401 is left to the next refresh for a connection that can refresh.
@@ -1189,43 +1200,6 @@ defmodule CommaWeb.RecommendationOAuthSource do
       ) <>
         path
 
-  defp request_options("github"),
-    do:
-      {:get, "https://api.github.com/notifications",
-       [params: [all: false, per_page: 12, page: 1]]}
-
-  defp request_options("linear") do
-    {:ok, {_slug, recipe}} = CommaWeb.RecommendationSourceCatalog.recipe("linear", nil)
-
-    {:post, "https://api.linear.app/graphql",
-     [json: %{"query" => recipe["query_or_mutation"], "variables" => recipe["variables"]}]}
-  end
-
-  defp request_options("slack"),
-    do:
-      {:get, CommaWeb.SlackWebAPI.url("search.messages"),
-       [
-         params: [
-           count: 12,
-           page: 1,
-           sort: "timestamp",
-           sort_dir: "desc",
-           query: "after:#{Date.add(Date.utc_today(), -1)}"
-         ]
-       ]}
-
-  defp request_options("notion"),
-    do:
-      {:post, "https://api.notion.com/v1/search",
-       [
-         headers: [{"notion-version", "2022-06-28"}, {"user-agent", "Comma"}],
-         json: %{
-           "page_size" => 12,
-           "filter" => %{"property" => "object", "value" => "page"},
-           "sort" => %{"direction" => "descending", "timestamp" => "last_edited_time"}
-         }
-       ]}
-
   defp normalize("slack", :response_too_large), do: {:error, :response_too_large}
 
   defp normalize("slack", body) when is_binary(body) do
@@ -1281,7 +1255,6 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp normalize("github_graphql", %{"errors" => [_ | _]}),
     do: {:error, :oauth_provider_query_failed}
 
-  defp normalize("github", body) when is_list(body), do: {:ok, %{"notifications" => body}}
   defp normalize("linear", %{"errors" => [_ | _]}), do: {:error, :oauth_provider_query_failed}
   defp normalize("linear", %{"data" => data}) when is_map(data), do: {:ok, data}
 

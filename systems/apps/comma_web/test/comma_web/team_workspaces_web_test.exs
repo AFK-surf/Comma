@@ -4,7 +4,7 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
   import Plug.Test
   import Plug.Conn
 
-  alias Comma.Data.{TaskRequest, Workspace}
+  alias Comma.Data.{TaskRequest, TaskRequestGrant, Workspace}
   alias Comma.{Repo, TeamWorkspaces, Workspaces}
   alias CommaWeb.{CftBridgeTools, Router, TaskRequestReceipts, TaskRequestTools}
   alias SalixStore.Ids
@@ -679,6 +679,108 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
     assert_received {:audit, "unblocked", _owner}
     assert [%{"grant_id" => again}] = targets.()
     assert send_to.(again, "req-4").status == 201
+  end
+
+  test "block persists across suspend/reactivate, broadcasts sent_changed, and unblocks even after colleague workspace deletion" do
+    org_id = unique("org_block_lifecycle")
+    {owner, owner_token} = create_user_and_token!("block_lc_owner")
+    {colleague, colleague_token} = create_user_and_token!("block_lc_colleague")
+    tenant = Ids.new_tenant_id()
+    owner_bft = unique("bft_lc_o")
+    colleague_bft = unique("bft_lc_c")
+    owner_ws = provision_active_team!(owner, org_id, "Lifecycle Org", owner_bft, tenant)
+    colleague_ws = provision_active_team!(colleague, org_id, "Lifecycle Org", colleague_bft, tenant)
+
+    # Subscribe to colleague's org-scoped sent_changed PubSub topic before blocking (with 0 pending requests).
+    :ok = Comma.TaskRequests.subscribe_sent(colleague, colleague_ws)
+
+    assert call_router(
+             :post,
+             "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks",
+             owner_token,
+             %{"user_id" => colleague["id"]}
+           ).status == 200
+
+    colleague_id = colleague["id"]
+    assert_received {:sent_task_requests_changed, ^colleague_id, {:org, ^org_id}}
+
+    # Suspending and reactivating owner's Team Workspace preserves the blocked row.
+    assert :ok =
+             TeamWorkspaces.suspend_for_member(%{
+               org_id: org_id,
+               bft_user_id: owner_bft,
+               binding_id: "bnd_#{owner_bft}",
+               binding_version: 2
+             })
+
+    assert Repo.exists?(
+             from(g in TaskRequestGrant,
+               where:
+                 g.workspace_id == ^owner_ws["id"] and g.grantee_user_id == ^colleague["id"] and
+                   g.status == "blocked"
+             )
+           )
+
+    # Reactivating owner's Team Workspace restores membership while preserving the blocked row.
+    assert {:ok, _} =
+             TeamWorkspaces.provision_for_member(%{
+               org_id: org_id,
+               org_name: "Lifecycle Org",
+               org_salix_tenant_id: tenant,
+               bft_user_id: owner_bft,
+               comma_user_id: owner["id"],
+               binding_id: "bnd_#{owner_bft}",
+               binding_version: 3
+             })
+
+    Repo.update_all(from(w in Workspace, where: w.id == ^owner_ws["id"]),
+      set: [status: "active"]
+    )
+
+    # Even if colleague's Team Workspace is deleted, owner can still unblock the colleague.
+    Repo.update_all(from(w in Workspace, where: w.id == ^colleague_ws["id"]),
+      set: [status: "deleted"]
+    )
+
+    assert call_router(
+             :delete,
+             "/v1/comma/workspaces/#{owner_ws["id"]}/task-request-blocks/#{colleague["id"]}",
+             owner_token
+           ).status == 200
+
+    refute Repo.exists?(
+             from(g in TaskRequestGrant,
+               where:
+                 g.workspace_id == ^owner_ws["id"] and g.grantee_user_id == ^colleague["id"] and
+                   g.status == "blocked"
+             )
+           )
+
+    # Expired personal invites do not count toward the 100-grant limit.
+    {:ok, personal} = Workspaces.create_for_user(colleague["id"], %{"name" => "Personal"})
+    Repo.update_all(from(w in Workspace, where: w.id == ^personal["id"]), set: [status: "active"])
+    past = DateTime.add(SystemsClock.utc_now(), -3600, :second)
+
+    for i <- 1..100 do
+      Repo.insert!(%TaskRequestGrant{
+        id: unique("trg_exp_#{i}"),
+        workspace_id: personal["id"],
+        created_by: colleague["id"],
+        status: "invited",
+        mode: "review",
+        daily_limit: 10,
+        pending_limit: 5,
+        invite_token: unique("tok_exp_#{i}"),
+        invite_expires_at: past
+      })
+    end
+
+    assert call_router(
+             :post,
+             "/v1/comma/workspaces/#{personal["id"]}/task-request-grants",
+             colleague_token,
+             %{}
+           ).status == 201
   end
 
   test "only the owner of a Team Workspace blocks for it" do

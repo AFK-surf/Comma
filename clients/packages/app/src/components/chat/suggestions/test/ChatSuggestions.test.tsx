@@ -77,23 +77,26 @@ describe("chat follow-up placeholder", () => {
     expect(core.asked.map((topic) => topic.locale)).toEqual(["en", "zh-CN"]);
   });
 
-  it("accepts Tab into the draft without sending", async () => {
-    const user = userEvent.setup();
-    const actions = createActions();
-    renderConversation({ actions, core: scriptedCore(), state: settled() });
-    const input = await waitFor(() => {
-      const candidate = suggestionInput();
-      expect(candidate).toBeTruthy();
-      return candidate!;
-    });
-    await user.click(input);
-    await user.keyboard("{Tab}");
-    expect(actions.setDraft).toHaveBeenCalledWith(
-      "Open a pull request for this change."
-    );
-    expect(actions.send).not.toHaveBeenCalled();
-    expect(input).toHaveFocus();
-  });
+  it.each(["{Tab}", "{ArrowRight}"])(
+    "accepts %s into the draft without sending",
+    async (key) => {
+      const user = userEvent.setup();
+      const actions = createActions();
+      renderConversation({ actions, core: scriptedCore(), state: settled() });
+      const input = await waitFor(() => {
+        const candidate = suggestionInput();
+        expect(candidate).toBeTruthy();
+        return candidate!;
+      });
+      await user.click(input);
+      await user.keyboard(key);
+      expect(actions.setDraft).toHaveBeenCalledWith(
+        "Open a pull request for this change."
+      );
+      expect(actions.send).not.toHaveBeenCalled();
+      expect(input).toHaveFocus();
+    }
+  );
 
   it.each([
     { key: "Tab", shiftKey: true },
@@ -101,6 +104,11 @@ describe("chat follow-up placeholder", () => {
     { key: "Tab", altKey: true },
     { key: "Tab", metaKey: true },
     { key: "Tab", isComposing: true },
+    { key: "ArrowRight", shiftKey: true },
+    { key: "ArrowRight", ctrlKey: true },
+    { key: "ArrowRight", altKey: true },
+    { key: "ArrowRight", metaKey: true },
+    { key: "ArrowRight", isComposing: true },
     { key: "Enter" },
   ])("does not accept the placeholder for %j", async (key) => {
     const actions = createActions();
@@ -115,17 +123,20 @@ describe("chat follow-up placeholder", () => {
     expect(actions.send).not.toHaveBeenCalled();
   });
 
-  it("preserves a draft when a suggestion arrives and Tab is pressed", async () => {
-    const actions = createActions();
-    const core = scriptedCore();
-    renderConversation({ actions, core, state: settled({ draft: "half typed" }) });
-    await waitFor(() => expect(core.asked).toHaveLength(1));
-    const input = screen.getByRole("textbox", { name: "AI prompt" });
-    fireEvent.keyDown(input, { key: "Tab" });
-    expect(input).toHaveTextContent("half typed");
-    expect(actions.setDraft).not.toHaveBeenCalled();
-    expect(actions.send).not.toHaveBeenCalled();
-  });
+  it.each(["Tab", "ArrowRight"])(
+    "preserves a draft when a suggestion arrives and %s is pressed",
+    async (key) => {
+      const actions = createActions();
+      const core = scriptedCore();
+      renderConversation({ actions, core, state: settled({ draft: "half typed" }) });
+      await waitFor(() => expect(core.asked).toHaveLength(1));
+      const input = screen.getByRole("textbox", { name: "AI prompt" });
+      fireEvent.keyDown(input, { key });
+      expect(input).toHaveTextContent("half typed");
+      expect(actions.setDraft).not.toHaveBeenCalled();
+      expect(actions.send).not.toHaveBeenCalled();
+    }
+  );
 
   it("clears the suggestion during a new round and replaces it when that round settles", async () => {
     const core = scriptedCore((topic) =>

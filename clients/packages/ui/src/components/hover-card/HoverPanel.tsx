@@ -12,6 +12,7 @@ import {
   type ReactElement,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from "react";
 import {
   OverlayContainer,
@@ -23,6 +24,11 @@ import { getInteractionModality } from "react-aria/private/interactions/useFocus
 import type { TooltipProps as AriaTooltipProps } from "react-aria-components";
 import { uiClock, type CancelUiTimer } from "../../clock";
 import { spacing } from "../../tokens/spacing";
+import {
+  useBoundaryMaxWidth,
+  useOverlayBoundary,
+  useOverlayBoundaryElement,
+} from "../portal";
 import { cx } from "../utils";
 import { suspendHoverCards } from "./HoverCard";
 
@@ -34,6 +40,7 @@ type HoverPanelTriggerProps = HTMLAttributes<HTMLElement> & {
 };
 
 export interface HoverPanelProps {
+  boundaryRef?: RefObject<Element | null> | undefined;
   /** The trigger: a link or button that forwards its ref. */
   children: ReactElement<HoverPanelTriggerProps>;
   className?: string;
@@ -60,6 +67,7 @@ export interface HoverPanelProps {
  * content that grows extends upward.
  */
 export function HoverPanel({
+  boundaryRef,
   children,
   className,
   closeDelay = 150,
@@ -68,12 +76,16 @@ export function HoverPanel({
   label,
   placement = "top start",
 }: HoverPanelProps) {
+  const inheritedBoundaryRef = useOverlayBoundary();
+  const resolvedBoundaryRef = boundaryRef ?? inheritedBoundaryRef;
+  const align = placement.endsWith(" end") ? "end" : undefined;
   const panelId = useId();
   const triggerRef = useRef<HTMLElement | null>(null);
   const panelRef = useRef<HTMLDialogElement | null>(null);
   const timer = useRef<CancelUiTimer | undefined>(undefined);
   const dismissed = useRef(false);
   const [isOpen, setOpen] = useState(false);
+  const boundaryElement = useOverlayBoundaryElement(resolvedBoundaryRef, isOpen);
 
   const clearTimer = useCallback(() => {
     if (timer.current !== undefined) timer.current();
@@ -106,13 +118,25 @@ export function HoverPanel({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [close, isOpen]);
 
-  const { overlayProps, placement: actualPlacement } = useOverlayPosition({
+  const {
+    overlayProps,
+    placement: actualPlacement,
+    updatePosition,
+  } = useOverlayPosition({
+    ...(boundaryElement ? { boundaryElement } : {}),
     targetRef: triggerRef,
     overlayRef: panelRef,
     placement,
     offset: spacing.md,
     isOpen,
     onClose: () => close(false),
+  });
+  const boundaryMaxWidth = useBoundaryMaxWidth({
+    active: isOpen,
+    boundaryElement,
+    className,
+    overlayRef: panelRef,
+    updatePosition,
   });
 
   const pointerEnter = (event: PointerEvent) => {
@@ -188,11 +212,17 @@ export function HoverPanel({
               "comma-hover-panel z-50 m-0 rounded-xl border-[0.5px] border-primary bg-popup-primary p-0 text-primary shadow-lg outline-none",
               className
             )}
+            data-align={align}
+            data-bounded={resolvedBoundaryRef ? "true" : undefined}
             data-placement={actualPlacement ?? undefined}
             data-slot="hover-panel"
             id={panelId}
             ref={panelRef}
             open
+            style={{
+              ...overlayProps.style,
+              ...(boundaryMaxWidth !== undefined ? { maxWidth: boundaryMaxWidth } : {}),
+            }}
             onBlur={focusOut}
             onClick={(event) => {
               // An item does its own work, such as opening a page, then the panel closes.

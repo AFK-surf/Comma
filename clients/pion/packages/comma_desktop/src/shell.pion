@@ -113,11 +113,7 @@ pub fn update_step(w : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit) -> Uni
           Ok(Some(a)) => {
             let base = url_dir(url)
             // (a delta from this build: the host takes it, and the whole package where it fails)
-            let delta = if a.is_delta {
-              "{\"url\":" + quoted(base + a.file) + ",\"sha256\":" + quoted(a.sha256) + ",\"size\":" + a.size.to_string() + ",\"makes_sha256\":" + quoted(feed.sha256) + ",\"makes_size\":" + feed.size.to_string() + "}"
-            } else {
-              ""
-            }
+            let delta = if a.is_delta { delta_json(base, a, feed) } else { "" }
             emit(UpdateEv::Newer(feed.version, base + feed.file, feed.sha256, feed.size.to_double(), feed.file, delta))
           }
         }
@@ -383,7 +379,7 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
         (self.bridge.ports.open_url)(c.url)
         return false
       }
-      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md) }).fill()
+      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md) }).fill().fills_across(view::Live::Is(true))
       true
     }
     comma_app::WebSlot::DocumentSlot(id) => {
@@ -403,7 +399,7 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
         page.close()
         return false
       }
-      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill()
+      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill().fills_across(view::Live::Is(true))
       true
     }
     comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)

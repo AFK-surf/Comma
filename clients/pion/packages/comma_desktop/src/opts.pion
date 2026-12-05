@@ -5,15 +5,24 @@
 //   comma_desktop --smoke-test <url>   the whole chain against a scripted API, no window; JSON on stdout, exit 0 if it held
 //   comma_desktop --probe [<url>]      one unauthenticated HTTPS exchange with the API (TLS through the system trust store)
 //   comma_desktop --shots <dir>        the app's pages drawn offscreen (the demo account), light and dark
+//   comma_desktop --version            this build's version, version code and channel (build.json: release.pion)
+//   comma_desktop --check-feed <file> [--from <code>]
+//                                      a release feed read as build <code> (default this build's) would read it
+//
+// Without --env the channel is the one the build was packed for (staging for a dev build).
 
 import "comma_protocol"
 
+#derive(Eq)
 pub enum Mode {
   Window
   Demo
   Smoke(String)
   Probe(String)
   Shots(String)
+  Version
+  // A release feed's file, and the version code it is read as (-1: this build's).
+  CheckFeed(String, Int)
   Help
   Bad(String)
 }
@@ -28,12 +37,13 @@ pub struct Opts {
   pub update_feed : String
 }
 
-pub let USAGE : String = "usage: comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]\n       comma_desktop --smoke-test <url> | --probe [<url>] | --shots <dir>"
+pub let USAGE : String = "usage: comma_desktop [--env staging|prod] [--api-base <url>] [--demo] [--data-dir <dir>] [--update-feed <url>] [<link>]\n       comma_desktop --smoke-test <url> | --probe [<url>] | --shots <dir> | --version | --check-feed <file> [--from <code>]"
 
-// `args` without the program's name.
-pub fn parse_opts(args : Array[String]) -> Opts {
+// `args` without the program's name; `default_channel` the channel without --env (the build's own).
+pub fn parse_opts(args : Array[String], default_channel~ : comma_protocol::CommaChannel = comma_protocol::CommaChannel::Staging) -> Opts {
   let mut mode = Mode::Window
-  let mut channel = comma_protocol::CommaChannel::Staging
+  let mut channel = default_channel
+  let mut check_from = -1
   let mut api_base = ""
   let mut data_dir = ""
   let mut update_feed = ""
@@ -104,6 +114,25 @@ pub fn parse_opts(args : Array[String]) -> Opts {
         None => return bad("--shots needs a directory")
       }
       i = i + 2
+    } else if a == "--version" {
+      mode = Mode::Version
+      i = i + 1
+    } else if a == "--check-feed" {
+      match value(i) {
+        Some(v) => mode = Mode::CheckFeed(v, -1)
+        None => return bad("--check-feed needs a release.json file")
+      }
+      i = i + 2
+    } else if a == "--from" {
+      match value(i) {
+        Some(v) =>
+        match parse_code(v) {
+          Some(n) => check_from = n
+          None => return bad("--from needs a version code (0 or more)")
+        }
+        None => return bad("--from needs a version code")
+      }
+      i = i + 2
     } else if a == "--help" || a == "-h" {
       mode = Mode::Help
       i = i + 1
@@ -117,7 +146,29 @@ pub fn parse_opts(args : Array[String]) -> Opts {
       return bad("unknown argument " + a)
     }
   }
+  if check_from >= 0 {
+    match mode {
+      Mode::CheckFeed(f, _) => mode = Mode::CheckFeed(f, check_from)
+      _ => return bad("--from goes with --check-feed")
+    }
+  }
   Opts::{ mode, channel, api_base, data_dir, update_feed }
+}
+
+// (a version code: decimal digits, at most 9 of them)
+fn parse_code(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 9 {
+    return None
+  }
+  let mut n = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    n = n * 10 + (c - 0x30)
+  }
+  Some(n)
 }
 
 fn bad(why : String) -> Opts {

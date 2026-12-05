@@ -74,6 +74,9 @@ defmodule SalixWeb.GroupTriageEvaluator do
       chat or thread for background reference only: do not respond to messages in
       "recent_context" directly, and decide strictly for the newest messages in
       "messages".
+    - A message with "reply_to_message_id" quotes that earlier message, which is
+      in "recent_context" or "messages": read the two together ("same here",
+      "how do I fix this" refers to the quoted message).
     - If "team_context" is present, use it to judge whether the topic fits your
       team's responsibilities.
     - If "team_knowledge" is present, it contains active project-scoped facts

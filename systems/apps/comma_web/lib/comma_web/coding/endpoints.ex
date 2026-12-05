@@ -2,7 +2,8 @@ defmodule CommaWeb.Coding.Endpoints do
   @moduledoc """
   Coding sessions (Tasks that run `{kind: sandbox}`) for a Workspace's members:
 
-    * `GET …/coding/repo-owners?page=`: the connected account and one page of its organizations;
+    * `GET …/coding/repo-owners?page=`: the connected account and one page of its organizations,
+      each with its avatar's signed reference (`avatar_ref`, `CommaWeb.LinkPreviewAvatar`);
     * `GET …/coding/repo-search?owner=&kind=&q=&page=`: one page within an owner, with server-side name search;
     * `GET  /v1/comma/workspaces/:ws/coding/repos?page=` and
       `GET  …/coding/repos/:owner/:name/branches?page=`: one page (100) of what
@@ -81,7 +82,7 @@ defmodule CommaWeb.Coding.Endpoints do
     with_workspace(conn, workspace_id, :read, fn workspace, _user ->
       with {:ok, %{token: token}} <- github(workspace),
            {:ok, result} <- github_client().repo_owners(token, browse_page(conn)) do
-        json(conn, 200, result)
+        json(conn, 200, %{result | owners: Enum.map(result.owners, &with_avatar_ref/1)})
       end
     end)
   end
@@ -720,7 +721,10 @@ defmodule CommaWeb.Coding.Endpoints do
   (`SalixWeb.CodingSandboxes.Keepalive.status/3`): `active` while the
   sandbox runs and an active Task holds an unexpired lease, `until` (ISO
   8601, the latest expiry), how many Tasks hold one (`task_count`) and the
-  first 200 of them (`task_ids`). Two indexed reads.
+  first 200 of them (`task_ids`). Also includes `eligible` (true only for an
+  active Team Workspace when the caller manages its stations), `quota`
+  (`%{limit, occupied}` via `canonical_quota_tenant` when eligible, else
+  nil), and optional member monthly cap reference.
   """
   def keepalive(conn, workspace_id) do
     with_workspace(conn, workspace_id, :read, fn workspace, user ->
@@ -731,7 +735,68 @@ defmodule CommaWeb.Coding.Endpoints do
           user["id"]
         )
 
-      json(conn, 200, keepalive_view(status))
+      context = keepalive_context(workspace, user)
+      json(conn, 200, Map.merge(keepalive_view(status), context))
+    end)
+  end
+
+  @doc """
+  Reads a single Task's always-on keepalive status (`active`, `keepalive_until`,
+  `sandbox_kind`) along with Workspace eligibility, organization quota, and
+  optional member monthly cap reference. Covers both shared
+  `member_coding_sandbox` and isolated `coding_sandbox` workloads.
+  """
+  def task_keepalive(conn, workspace_id, task_id) do
+    with_workspace(conn, workspace_id, :read, fn workspace, user ->
+      with {:ok, _conversation} <- coding_task(workspace, task_id) do
+        task_status = read_task_keepalive(workspace, task_id)
+        context = keepalive_context(workspace, user)
+        json(conn, 200, Map.merge(task_status, context))
+      end
+    end)
+  end
+
+  @doc """
+  Grants or renews a Task-level always-on keepalive lease (`days` in 1..30,
+  default 7) in the Workspace.
+  """
+  def set_task_keepalive(conn, workspace_id, task_id) do
+    with_workspace(conn, workspace_id, :write, fn workspace, user ->
+      with {:ok, days} <- keepalive_days(conn.body_params),
+           {:ok, _conversation} <- coding_task(workspace, task_id),
+           {:ok, lease} <-
+             SalixWeb.CodingSandboxes.Keepalive.set(
+               workspace.salix_group_id,
+               task_id,
+               days,
+               actor: user["id"]
+             ) do
+        json(conn, 200, %{
+          keepalive_until: lease["keepalive_until"],
+          quota: team_quota_for_workspace(workspace)
+        })
+      end
+    end)
+  end
+
+  @doc """
+  Releases a Task-level always-on keepalive lease in the Workspace.
+  """
+  def delete_task_keepalive(conn, workspace_id, task_id) do
+    with_workspace(conn, workspace_id, :write, fn workspace, user ->
+      with {:ok, _conversation} <- coding_task(workspace, task_id),
+           :ok <- require_keepalive_manager(workspace, user),
+           {:ok, lease} <-
+             SalixWeb.CodingSandboxes.Keepalive.set(
+               workspace.salix_group_id,
+               task_id,
+               false
+             ) do
+        json(conn, 200, %{
+          keepalive_until: lease["keepalive_until"],
+          quota: team_quota_for_workspace(workspace)
+        })
+      end
     end)
   end
 
@@ -753,14 +818,26 @@ defmodule CommaWeb.Coding.Endpoints do
         end
 
       if member == user["id"] or SalixStore.StationMembers.manager?(tenant, group, user["id"]) do
+        context = keepalive_context(workspace, user)
+
         case SalixWeb.CodingSandboxes.Keepalive.release_all(tenant, group, member) do
           {:ok, released} ->
             status = SalixWeb.CodingSandboxes.Keepalive.status(tenant, group, member)
-            json(conn, 200, Map.put(keepalive_view(status), :released, released))
+
+            json(
+              conn,
+              200,
+              keepalive_view(status) |> Map.merge(context) |> Map.put(:released, released)
+            )
 
           {:error, :not_found} ->
             status = SalixWeb.CodingSandboxes.Keepalive.status(tenant, group, member)
-            json(conn, 200, Map.put(keepalive_view(status), :released, 0))
+
+            json(
+              conn,
+              200,
+              keepalive_view(status) |> Map.merge(context) |> Map.put(:released, 0)
+            )
 
           {:error, reason} ->
             Logger.warning("sandbox keepalive not released: #{inspect(reason)}")
@@ -782,6 +859,104 @@ defmodule CommaWeb.Coding.Endpoints do
       task_ids: status.task_ids
     }
   end
+
+  defp keepalive_context(workspace, user) do
+    tenant = workspace.salix_tenant_id
+    group = workspace.salix_group_id
+
+    with {:ok, quota_tenant} <- SalixStore.StationMembers.canonical_quota_tenant(tenant, group),
+         true <- SalixStore.StationMembers.manager?(tenant, group, user["id"]) do
+      {cap_credits, remaining_credits} = read_member_cap(workspace.id)
+
+      %{
+        eligible: true,
+        quota: read_always_on_quota(quota_tenant),
+        member_cap_credits: cap_credits,
+        member_remaining_credits: remaining_credits
+      }
+    else
+      _ ->
+        %{
+          eligible: false,
+          quota: nil,
+          member_cap_credits: nil,
+          member_remaining_credits: nil
+        }
+    end
+  end
+
+  defp team_quota_for_workspace(workspace) do
+    case SalixStore.StationMembers.canonical_quota_tenant(
+           workspace.salix_tenant_id,
+           workspace.salix_group_id
+         ) do
+      {:ok, quota_tenant} -> read_always_on_quota(quota_tenant)
+      _ -> nil
+    end
+  end
+
+  defp read_task_keepalive(workspace, task_id) do
+    case SalixStore.CodingSandboxes.get_by_conversation(workspace.salix_tenant_id, task_id) do
+      {:ok, %{kind: kind, spec: %{"group_id" => group} = spec}}
+      when group == workspace.salix_group_id ->
+        until_ms = spec["keepalive_until"]
+        now_ms = SystemsClock.system_time(:millisecond)
+        running? = spec["state"] in ~w(starting ready)
+        unexpired? = is_integer(until_ms) and until_ms > now_ms
+
+        %{
+          active: running? and unexpired?,
+          keepalive_until:
+            if(unexpired?,
+              do: until_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+            ),
+          sandbox_kind: kind
+        }
+
+      _ ->
+        %{active: false, keepalive_until: nil, sandbox_kind: nil}
+    end
+  end
+
+  defp read_always_on_quota(quota_tenant) do
+    usage = SalixWeb.CodingSandboxes.Keepalive.usage(quota_tenant)
+    %{limit: usage["limit"], occupied: usage["occupied"]}
+  rescue
+    error ->
+      Logger.warning("always-on quota not read: #{Exception.message(error)}")
+      nil
+  end
+
+  defp read_member_cap(workspace_id) do
+    account_id = BillingCore.TeamWorkspacePools.member_billing_account_id(workspace_id)
+
+    case BillingCore.TeamWorkspacePools.get_member_summary(account_id, SystemsClock.utc_now()) do
+      {:ok, summary} -> {summary.cap_credits, summary.member_remaining_credits}
+      _ -> {nil, nil}
+    end
+  rescue
+    error ->
+      Logger.warning("member billing cap not read: #{Exception.message(error)}")
+      {nil, nil}
+  end
+
+  defp require_keepalive_manager(workspace, user) do
+    if SalixStore.StationMembers.manager?(
+         workspace.salix_tenant_id,
+         workspace.salix_group_id,
+         user["id"]
+       ) do
+      :ok
+    else
+      {:error, :keepalive_forbidden}
+    end
+  end
+
+  defp keepalive_days(nil), do: {:ok, 7}
+  defp keepalive_days(%{"days" => nil}), do: {:ok, 7}
+  defp keepalive_days(%{"days" => days}) when is_integer(days) and days in 1..30, do: {:ok, days}
+  defp keepalive_days(%{"days" => _}), do: {:error, :invalid_days}
+  defp keepalive_days(%{}), do: {:ok, 7}
 
   defp terminal_owner(group, %{"group_id" => group, "member_user_id" => user}, user), do: :ok
 
@@ -912,6 +1087,10 @@ defmodule CommaWeb.Coding.Endpoints do
     if String.length(line) <= 80, do: line, else: String.slice(line, 0, 79) <> "…"
   end
 
+  # Web and desktop read an owner's avatar through this server, by its signed reference.
+  defp with_avatar_ref(owner),
+    do: Map.put(owner, :avatar_ref, CommaWeb.LinkPreviewAvatar.ref(owner[:avatar_url]))
+
   defp browse_page(conn) do
     case Integer.parse(conn.query_params["page"] || "1") do
       {n, ""} when n >= 1 -> n
@@ -950,16 +1129,81 @@ defmodule CommaWeb.Coding.Endpoints do
   defp error(conn, {:error, {:bad_request, message}}),
     do: json(conn, 400, %{error: "bad_request", message: message})
 
+  defp error(conn, {:error, :invalid_days}),
+    do:
+      json(conn, 400, %{
+        error: "invalid_days",
+        message: "days must be an integer between 1 and 30"
+      })
+
   defp error(conn, {:error, :not_found}), do: json(conn, 404, %{error: "not_found"})
+
+  defp error(conn, {:error, :keepalive_forbidden}),
+    do:
+      json(conn, 403, %{
+        error: "keepalive_forbidden",
+        message: "Only workspace managers can manage always-on sandboxes"
+      })
+
+  defp error(conn, {:error, :keepalive_enterprise_only}),
+    do:
+      json(conn, 403, %{
+        error: "keepalive_enterprise_only",
+        message: "Always-on sandboxes are only available in Team Workspaces"
+      })
+
+  defp error(conn, {:error, :keepalive_workspace_inactive}),
+    do:
+      json(conn, 403, %{
+        error: "keepalive_workspace_inactive",
+        message: "Workspace is not active"
+      })
+
+  defp error(conn, {:error, :keepalive_disallowed_in_privacy_swarm}),
+    do:
+      json(conn, 403, %{
+        error: "keepalive_disallowed_in_privacy_swarm",
+        message: "Always-on sandboxes are not supported in Privacy Swarm"
+      })
+
+  defp error(conn, {:error, :keepalive_unknown_workspace}),
+    do:
+      json(conn, 403, %{
+        error: "keepalive_unknown_workspace",
+        message: "Workspace is not recognized for always-on sandboxes"
+      })
+
+  defp error(conn, {:error, {:keepalive_limit_reached, limit}}),
+    do:
+      json(conn, 409, %{
+        error: "keepalive_limit_reached",
+        limit: limit,
+        message: "Always-on sandbox seat limit reached (#{limit})"
+      })
+
+  defp error(conn, {:error, :keepalive_requires_metered_billing}),
+    do:
+      json(conn, 402, %{
+        error: "keepalive_requires_metered_billing",
+        message: "Always-on sandboxes require metered billing"
+      })
 
   defp error(conn, {:error, reason})
        when reason in [
               :github_not_connected,
               :github_reauthorization_required,
               :sandbox_unavailable,
-              :sandbox_not_running
+              :sandbox_not_running,
+              :no_sandbox,
+              :task_detached,
+              :pool_grant_pending,
+              :keepalive_not_supported_in_collaboration
             ],
        do: json(conn, 409, %{error: to_string(reason)})
+
+  defp error(conn, {:error, reason})
+       when reason in [:keepalive_metering_unconfigured, :quota_tenant_unavailable],
+       do: json(conn, 503, %{error: to_string(reason)})
 
   defp error(conn, {:error, {:runs_on, {:billing_unavailable, decision}, _source}}) do
     {status, body} = CommaWeb.BillingErrors.billing_response(decision)

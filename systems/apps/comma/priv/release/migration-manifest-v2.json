@@ -7971,6 +7971,23 @@
         "postgres.index/compute_workloads_keepalive_quota_tenant_idx=valid"
       ],
       "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261205090000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261205090000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261205090000_add_org_sandbox_admin_audit_actions.exs",
+      "postconditions": [
+        "postgres.comma_admin_audit_events.action=allows-org-sandbox-admin-actions"
+      ],
+      "checksum": "sha256:826f31e54246007ed6286b818cc11f046492d8cdd00e1df45cbea85d5e04307f",
+      "execution": {
+        "transactional": false,
+        "idempotent": true
+      },
+      "repair": "retry_exact_version_idempotently"
     }
   ],
   "orderingConstraints": [

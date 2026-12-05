@@ -1,0 +1,397 @@
+// The desktop's follow-up surfaces over comma_app_state's follow-ups (W13-B): a turn's suggestion chips and Tab in the
+// empty composer, a reply's quote over the composer, a task's history loading, two and three or more Tasks a message
+// outputs, Home's briefing rows and its refresh, Tasks' facets and next page, where a new Task runs, Plugins' MCPs tab
+// and the installed list.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn smoke_task_page() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn sug(id : String, label : String) -> comma_app_state::ChatSuggestion {
+  comma_app_state::ChatSuggestion::{ id, label, prompt: label + " please" }
+}
+
+test "Chat: a turn's chips send their words; Tab in the empty composer takes the first in; other threads' are not shown" {
+  let (m, fx, t) = smoke_task_page()
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-q4", "turn-0", [sug("x", "Elsewhere")]))
+  t.run_shown(200.0)
+  debug_assert(!shows(t, "Elsewhere"), "another thread's follow-ups are not this one's")
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn-1", [sug("a", "Ship it"), sug("b", "Write tests")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Ship it") && shows(t, "Write tests"), "chips: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="Ship it")
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("t-smoke", "Ship it please")), "a chip sends its prompt")
+  debug_assert(!shows(t, "Ship it") && !shows(t, "Write tests"), "chosen: the turn's chips go")
+  // (the next turn's: Tab in the empty composer puts the first one there, and the chips go)
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn-2", [sug("c", "Open a PR"), sug("d", "Explain")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Open a PR"), "the next turn's chips")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_shown(100.0)
+  t.key(ui::key_tab)
+  t.run_shown(300.0)
+  debug_assert(t.field_words() == "Open a PR please", "Tab took the first in: \{t.field_words()}")
+  debug_assert(!shows(t, "Open a PR") && m.suggestions.get().length() == 0, "taken in: the chips go")
+  // (with words typed, Right-Arrow is the caret's again)
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn-3", [sug("e", "Retry")]))
+  t.run_shown(200.0)
+  t.key(ui::key_code_right)
+  t.run_shown(200.0)
+  debug_assert(t.field_words() == "Open a PR please" && m.suggestions.get().length() == 1, "a draft keeps Right-Arrow for its caret")
+  t.dispose()
+}
+
+test "Chat: Reply quotes a message over the composer; the close button lets it go; a send goes as the reply" {
+  let (m, fx, t) = smoke_task_page()
+  // (seen, and pressed, with the pointer on the message)
+  let (wx, wy) = drawn_at(t, "Worker")
+  t.move_to(wx + 4.0, wy + 4.0)
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("chat_reply")), "Reply under the pointer")
+  t.click(view::Role::Button, label=msg("chat_reply"))
+  t.run_shown(300.0)
+  match m.reply_target.get() {
+    Some(r) => debug_assert(r.message_id == "m-t2" && r.thread == "t-smoke" && r.from == "Worker" && r.excerpt == "简报已完成：", "the target: \{r.excerpt}")
+    None => debug_assert(false, "Reply set no target")
+  }
+  debug_assert(shows(t, "Worker: 简报已完成："), "the quote over the composer: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("common_close") + " " + msg("chat_reply"))
+  t.run_shown(300.0)
+  debug_assert(m.reply_target.get() == None && !shows(t, "Worker: 简报已完成："), "closed: no quote")
+  t.move_to(wx + 4.0, wy + 4.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("chat_reply"))
+  t.run_shown(200.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("Agreed")
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendReply("t-smoke", "Agreed", "m-t2")), "sent as the reply")
+  debug_assert(m.reply_target.get() == None && !shows(t, "Worker: 简报已完成："), "sent: the quote goes")
+  t.dispose()
+}
+
+test "Chat: a task switched to shows Loading task until its history is known, never the empty thread" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_loading")), "loading: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-q4", [comma_app_state::Message::{ id: "m-q1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Q4 draft ready")] }]))
+  m.act(comma_app_state::AppAction::ChatLoading(false))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("tasks_loading")) && shows(t, "Q4 draft ready"), "known: the thread")
+  t.dispose()
+}
+
+fn cards_chat(ids : Array[String]) -> Array[comma_app_state::Message] {
+  let parts : Array[comma_app_state::Part] = [comma_app_state::Part::Markdown("Started these.")]
+  for id in ids {
+    parts.push(comma_app_state::Part::TaskCard(id))
+  }
+  [comma_app_state::Message::{ id: "m-cards", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts }]
+}
+
+test "Chat: two Tasks a message outputs are two cards side by side; three or more one compact list that opens a Task" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", cards_chat(["t-q4", "t-trip"]))])
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(found(t, view::Role::Group, msg("tasks_title")), "the pair")
+  debug_assert(!found(t, view::Role::List, msg("tasks_title")), "two are no list")
+  let (qx, _) = drawn_at(t, "整理 Q4 季度报告")
+  let (tx, _) = drawn_at(t, "预订下周上海出差行程")
+  debug_assert(tx > qx + 200.0, "side by side: \{qx} \{tx}")
+  t.dispose()
+  let m3 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", cards_chat(["t-q4", "t-trip", "t-smoke"]))])
+  let t3 = page(m3)
+  t3.run_shown(300.0)
+  debug_assert(found(t3, view::Role::List, msg("tasks_title")), "three: one list")
+  let (lx, ly) = drawn_at(t3, "整理 Q4 季度报告")
+  let (lx2, ly2) = drawn_at(t3, "预订下周上海出差行程")
+  debug_assert(lx == lx2 && ly2 > ly, "rows under one another: \{ly} \{ly2}")
+  t3.click(view::Role::Button, label="预订下周上海出差行程")
+  t3.run_shown(300.0)
+  debug_assert(m3.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip")), "a row opens its Task")
+  t3.dispose()
+}
+
+fn found(t : ui::Tester, role : view::Role, label : String) -> Bool {
+  match t.try_get(role, label=label) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+fn target_of(m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskTarget] {
+  match m.new_task.get() {
+    Some(d) => Some(d.target)
+    None => None
+  }
+}
+
+fn drawn_at(t : ui::Tester, w : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x, d.y)
+    }
+  }
+  (-1.0, -1.0)
+}
+
+fn briefing(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::RoutinesFeed {
+  comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w-smoke",
+    state: "fresh",
+    cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
+  }
+}
+
+fn routine(id : String, title : String, action : Option[comma_app_state::RoutineAction]) -> comma_app_state::RoutineItem {
+  comma_app_state::RoutineItem::{ id, title, text: "From the release channel", action, source_id: "src-" + id, source_url: "https://example.com/" + id, image_url: "" }
+}
+
+test "Home: the briefing's rows in the deck; an action handles its row, Don't remind me dismisses one, Refresh asks once" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("recommendations_dismiss")), "no briefing: nothing of it")
+  let reply = comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Draft a reply", prompt: "Draft a reply to the release thread", href: "" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(briefing([routine("r1", "Reply to the release thread", Some(reply)), routine("r2", "Review the roadmap", None)])))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Reply to the release thread") && shows(t, "Review the roadmap") && shows(t, "Draft a reply"), "rows: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="Draft a reply")
+  t.run_shown(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Draft a reply to the release thread")), "its prompt sent to the Router")
+  debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r1", "https://example.com/r1")) && !shows(t, "Reply to the release thread"), "handled: gone")
+  t.click(view::Role::Button, label=msg("recommendations_dismiss"))
+  t.run_shown(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")) && !shows(t, "Review the roadmap"), "dismissed: gone")
+  debug_assert(m.recommendations.get().cards.length() == 0 && !shows(t, msg("recommendations_dismiss")), "every row gone: nothing left of it")
+  t.click(view::Role::Button, label=msg("common_refresh"))
+  t.click(view::Role::Button, label=msg("common_refresh"))
+  t.run_shown(200.0)
+  let mut asked = 0
+  for e in fx {
+    if e == comma_app_state::Effect::RefreshRecommendations {
+      asked += 1
+    }
+  }
+  debug_assert(asked == 1 && m.recommendations.get().refreshing, "one refresh while one runs: \{asked}")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), refreshing: false, failure: "rate_limited" }))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("recommendations_rate_limited")), "the hourly budget said")
+  t.dispose()
+}
+
+test "Tasks: the facets narrow the list as the host lets through; Load more asks the next page once" {
+  let bare = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t0 = page(bare)
+  t0.run_shown(300.0)
+  debug_assert(!found(t0, view::Role::Button, msg("tasks_filter")), "nothing on offer: no facet filter")
+  t0.dispose()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let fx = effects_of(m)
+  let _ = m.dispatch(comma_app_state::AppAction::TaskFacetOptionsLoaded(comma_app_state::TaskFacetOptions::{ labels: ["Bug"], origins: ["slack"], client_platforms: ["macos"] }))
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_filter_label")) && shows(t, "Bug") && shows(t, msg("task_panel_origin_slack")) && shows(t, msg("task_panel_platform_macos")), "the facets: \{joined(drawn_words(t))}")
+  t.click(view::Role::MenuItem, label=msg("task_panel_origin_slack"))
+  t.run_shown(300.0)
+  let chosen = comma_app_state::TaskFacetChoice::{ labels: [], origins: ["slack"], client_platforms: [] }
+  debug_assert(m.task_facets.get() == chosen && fx.contains(comma_app_state::Effect::SetTaskFacets(chosen)), "a platform narrows")
+  m.act(comma_app_state::AppAction::TaskFacetHits(Some(["t-q4"])))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "整理 Q4 季度报告") && !shows(t, "预订下周上海出差行程") && !shows(t, "冒烟任务"), "only the hits: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::TaskFacetHits(None))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "预订下周上海出差行程"), "no facet: all")
+  debug_assert(!shows(t, msg("common_load_more")), "no next page: no Load more")
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: false }))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("common_load_more"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::LoadMoreTasks) && m.task_paging.get().loading_more, "the next page asked")
+  let mut asked = 0
+  for e in fx {
+    if e == comma_app_state::Effect::LoadMoreTasks {
+      asked += 1
+    }
+  }
+  t.click(view::Role::Button, label=msg("common_loading_more"))
+  t.run_shown(200.0)
+  let mut again = 0
+  for e in fx {
+    if e == comma_app_state::Effect::LoadMoreTasks {
+      again += 1
+    }
+  }
+  debug_assert(asked == 1 && again == 1, "while it is read, not again")
+  t.dispose()
+}
+
+test "New task: the place chosen from the Machine chip: a Monoid workspace's station, then a repository typed" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
+    comma_app_state::NewTaskDevice::{ id: "dev-1", name: "Smoke Lab", own_station: "st-a", stations: [("st-a", "alpha"), ("st-b", "beta")] },
+  ]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("station_task_cloud")) && shows(t, "Smoke Lab · alpha") && shows(t, "Smoke Lab · beta"), "the places: \{joined(drawn_words(t))}")
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud by default")
+  t.click(view::Role::Radio, label="Smoke Lab · beta")
+  t.run_shown(300.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetStation("dev-1", "st-b")), "the station chosen")
+  t.click(view::Role::Radio, label=msg("coding_repo"))
+  t.run_shown(300.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("", "", "")), "a repository, not named yet")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  debug_assert(match m.new_task.get() { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskEditing; None => false }, "an unnamed repository is not created")
+  t.click(view::Role::TextField, label=msg("coding_repo"))
+  t.type_text("acme/site@main")
+  t.run_shown(300.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("acme", "site", "main")), "the repository typed")
+  debug_assert(parse_repo("acme") == None && parse_repo("a/b/c") == None && parse_repo("acme/site") == Some(comma_app_state::NewTaskTarget::TargetRepo("acme", "site", "")), "owner/name[@ref] only")
+  t.dispose()
+}
+
+test "Plugins: the MCPs tab lists the MCP servers and searches them; View all lists every installed plugin" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Slack") && shows(t, msg("plugins_mcps")), "Plugins first, MCPs beside it")
+  t.click(view::Role::Tab, label=msg("plugins_mcps"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_empty")) && !shows(t, "Slack"), "none yet: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::McpServersLoaded([
+    comma_app_state::McpServerItem::{ id: "s1", name: "Docs search", url: "https://mcp.example.com/docs", status: "connected", tools: 4 },
+    comma_app_state::McpServerItem::{ id: "s2", name: "Ticket desk", url: "", status: "needs_authorization", tools: 0 },
+  ]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_servers")) && shows(t, "Docs search") && shows(t, "https://mcp.example.com/docs") && shows(t, msg("plugins_mcp_status_connected", args=[("count", "4")])), "the servers: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Ticket desk") && shows(t, msg("team_settings_mcp_needs_authorization")) && !shows(t, "Linear") && !shows(t, "Slack"), "their state; no catalog plugin")
+  m.act(comma_app_state::AppAction::PluginsQuery("ticket"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Ticket desk") && !shows(t, "Docs search"), "searched")
+  m.act(comma_app_state::AppAction::PluginsQuery("zzz"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_no_results")), "none found")
+  m.act(comma_app_state::AppAction::PluginsQuery(""))
+  t.click(view::Role::Tab, label=msg("plugins_title"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Slack") && shows(t, msg("plugins_installed")), "back on Plugins")
+  t.click(view::Role::Button, label=msg("plugins_view_all"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_back")) && shows(t, "Telegram") && shows(t, "Linear") && !shows(t, "GitHub"), "installed only: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("plugins_back"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "GitHub") && !shows(t, msg("plugins_back")), "the catalog again")
+  t.dispose()
+}
+
+test "New task: a repository emptied or malformed is unnamed again, and Create waits for one" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskType("Fix the footer"))
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=msg("coding_repo"))
+  t.type_text("acme/site")
+  t.run_shown(200.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("acme", "site", "")), "named")
+  for _ in 0..<9 {
+    t.backspace()
+  }
+  t.run_shown(200.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("", "", "")), "emptied: unnamed")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  debug_assert(match m.new_task.get() { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskEditing; None => false }, "not created")
+  debug_assert(parse_repo("acme / site") == None && parse_repo("acme/site@") == None && parse_repo("acme/site@main") == Some(comma_app_state::NewTaskTarget::TargetRepo("acme", "site", "main")), "spaces and an empty ref refused")
+  t.dispose()
+}
+
+test "Chat: Reply on the Router's reply in Home quotes it over Home's composer; an excerpt never cuts an emoji in two" {
+  let m2 = comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat())
+  let t2 = page(m2)
+  t2.run_shown(300.0)
+  let (hx, hy) = drawn_at(t2, "本周发布计划")
+  t2.move_to(hx + 4.0, hy + 4.0)
+  t2.run_shown(200.0)
+  t2.click(view::Role::Button, label=msg("chat_reply"))
+  t2.run_shown(300.0)
+  match m2.reply_target.get() {
+    Some(r) => debug_assert(r.thread == "home" && r.message_id == "m-2", "Home's reply target")
+    None => debug_assert(false, "no target")
+  }
+  debug_assert(shows(t2, "Comma: 本周发布计划"), "quoted over Home's composer: \{joined(drawn_words(t2))}")
+  t2.dispose()
+  let a138 = { let sb = StringBuilder::new(); for _ in 0..<138 { sb.write_string("a") }; sb.to_string() }
+  let long = a138 + "😀" + "tail"
+  let cut = cut_words(long, 139)
+  debug_assert(cut == a138 + "…", "the emoji's halves kept together: \{cut.length()}")
+  debug_assert(cut_words("short", 139) == "short", "short words kept")
+}
+
+test "Inbox: a conversation switched to shows Loading task until its history is known" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("t-q4"))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_loading")), "loading: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::ChatLoading(false))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("tasks_loading")), "known")
+  t.dispose()
+}
+
+test "Home: a briefing card of a template the app does not draw shows its fallback words, with nothing to mark" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    state: "fresh",
+    cards: [comma_app_state::RoutineCard::{ id: "c-x", title: "Weekly digest", template: "chart@2", fallback_text: "3 launches shipped this week.", items: [] }],
+  }))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Weekly digest") && shows(t, "3 launches shipped this week.") && !shows(t, msg("recommendations_dismiss")), "fallback: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Tasks: a long list scrolls to its last row and Load more" {
+  let ts : Array[comma_app_state::TaskItem] = []
+  for i in 0..<40 {
+    ts.push(comma_app_state::TaskItem::{ id: "t-\{i}", title: "Task number \{i}", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "" })
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=ts)
+  let fx = effects_of(m)
+  let t = page(m)
+  m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: false }))
+  t.run_shown(300.0)
+  let (_, y0) = drawn_at(t, msg("common_load_more"))
+  debug_assert(y0 > 900.0, "below the window at first: \{y0}")
+  t.scroll_all_to_end()
+  t.run_shown(300.0)
+  let (_, y1) = drawn_at(t, msg("common_load_more"))
+  let (_, yl) = drawn_at(t, "Task number 39")
+  debug_assert(y1 > 0.0 && y1 < 900.0 && yl > 0.0 && yl < y1, "reached: \{y1} \{yl}")
+  t.tap_text(msg("common_load_more"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::LoadMoreTasks), "asked")
+  t.dispose()
+}

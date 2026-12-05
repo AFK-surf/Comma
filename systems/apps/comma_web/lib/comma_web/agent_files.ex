@@ -4,22 +4,51 @@ defmodule CommaWeb.AgentFiles do
   one page of a listing, a read, a replacement and a delete.
   """
 
+  alias CommaWeb.ProactiveNotebook
   alias SalixAgent.AgentWorkspace
 
   @default_limit 500
+  @notebook_path ProactiveNotebook.path()
 
   @doc "One page of the files under `dir`, in path order."
   def list(scope, dir, opts) do
     agent_id = scope["router_agent_id"]
     limit = Keyword.get(opts, :limit) || @default_limit
     cursor = Keyword.get(opts, :cursor)
+    reader = Keyword.get(opts, :reader)
 
     with {:ok, vfs} <- AgentWorkspace.manifest(agent_id) do
-      entries =
+      vfs_entries =
         vfs
+        |> Enum.reject(fn {path, _meta} -> path == @notebook_path end)
         |> Enum.filter(fn {path, _meta} ->
           String.starts_with?(path, dir) and (cursor == nil or path > cursor)
         end)
+
+      virtual_entries =
+        if String.starts_with?(@notebook_path, dir) and
+             (cursor == nil or @notebook_path > cursor) and
+             reader == scope["owner_user_id"] do
+          case ProactiveNotebook.render_for(scope, reader) do
+            {:ok, body} ->
+              [
+                {@notebook_path,
+                 %{
+                   "size" => byte_size(body),
+                   "hash" => SalixStore.Crypto.hex(body),
+                   "modified_at" => SystemsClock.system_time(:second)
+                 }}
+              ]
+
+            _ ->
+              []
+          end
+        else
+          []
+        end
+
+      entries =
+        (vfs_entries ++ virtual_entries)
         |> Enum.sort_by(&elem(&1, 0))
         |> Enum.take(limit + 1)
 
@@ -37,6 +66,17 @@ defmodule CommaWeb.AgentFiles do
   One file, at most `max_bytes` of it, with the content hash a later write or
   delete names as its precondition.
   """
+  def read(scope, @notebook_path, max_bytes, reader) do
+    if reader == scope["owner_user_id"] do
+      with {:ok, body} <- ProactiveNotebook.render_for(scope, reader),
+           true <- byte_size(body) <= max_bytes || {:error, :too_large} do
+        {:ok, %{"content" => body, "hash" => SalixStore.Crypto.hex(body)}}
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
   def read(scope, path, max_bytes, _reader) do
     agent_id = scope["router_agent_id"]
 

@@ -22,7 +22,10 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
     use Agent
 
     def start_link(_),
-      do: Agent.start_link(fn -> %{lost: true, invites: [], sessions: %{}} end, name: __MODULE__)
+      do:
+        Agent.start_link(fn -> %{lost: true, invites: [], starts: [], sessions: %{}} end,
+          name: __MODULE__
+        )
 
     def state, do: Agent.get(__MODULE__, & &1)
 
@@ -34,6 +37,7 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
           state
           | lost: false,
             invites: state.invites ++ [{run, params["task"]}],
+            starts: state.starts ++ [params["start"]],
             sessions: Map.put(state.sessions, params["task"], session)
         }
 
@@ -153,6 +157,46 @@ defmodule SalixWeb.RuntimeTaskPlacementTest do
 
     assert second_conversation["runs_on"]["device_id"] == device
     assert length(Station.state().invites) == 2
+  end
+
+  test "a Monoid workspace's station is named to its relay station; no other device takes one",
+       %{scope: scope} do
+    {monoid, run} = physical(scope, "monoid-relay", "alice")
+    {:ok, _} = Registry.update_meta(run, &Map.put(&1, "device_kind", "stillfail"))
+    {desktop, _run} = physical(scope, "plain-desktop", "alice")
+    Agent.update(Station, &%{&1 | lost: false})
+
+    assert {:ok, created} =
+             TaskPlacement.create_task_conversation(
+               scope.group_id,
+               scope.agent_id,
+               %{
+                 "content" => "Run the nightly build",
+                 "client_request_id" => "monoid-station",
+                 "runs_on" => %{
+                   "kind" => "station",
+                   "device_id" => monoid,
+                   "station" => " st_linux "
+                 }
+               },
+               %{requester_user_id: "alice"}
+             )
+
+    task = created["conversation_id"]
+
+    assert {:ok, %{"runs_on" => %{"device_id" => ^monoid, "station" => "st_linux"}}} =
+             SalixIM.Conversations.get_group_conversation(scope.group_id, task)
+
+    assert [{_, ^task}] = Station.state().invites
+    assert [%{"station" => "st_linux"}] = Station.state().starts
+
+    # A desktop station has no workspace stations; a blank station names none.
+    for {device, station} <- [{desktop, "st_linux"}, {monoid, " "}] do
+      runs_on = %{"kind" => "station", "device_id" => device, "station" => station}
+
+      assert {:error, {:runs_on, :invalid_runs_on, :requested}} =
+               TaskPlacement.resolve(scope, scope.agent_id, %{"runs_on" => runs_on}, false)
+    end
   end
 
   test "a lost invitation reply pins the same Station across automatic candidate changes", %{

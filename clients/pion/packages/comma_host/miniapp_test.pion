@@ -1,0 +1,23 @@
+test "mini app: its first script can use the host SDK" {
+  let html = "<!doctype html><html><HEAD><script src=\"/main.js\"></script></HEAD></html>"
+  let served = with_sdk(html)
+  let sdk = served.index_of("<script src=\"/__comma/sdk.js\"></script>")
+  let main = served.index_of("<script src=\"/main.js\"></script>")
+  debug_assert(sdk > served.index_of("<HEAD>") && main > sdk, "SDK must run first inside the head")
+}
+
+test "mini app: served HTML carries the frame's isolation policy" {
+  let sent = page_headers("text/html; charset=utf-8")
+  let mut policy = ""
+  for header in sent {
+    if header.0 == "content-security-policy" {
+      policy = header.1
+    }
+  }
+  let directives = policy.split("; ")
+  debug_assert(directives.contains("default-src 'self'"), "other origins are denied by default")
+  debug_assert(directives.contains("connect-src 'self'"), "only requests to the bundle host are allowed")
+  debug_assert(directives.contains("frame-src 'none'") && directives.contains("form-action 'none'"), "children and form submission are disabled")
+  debug_assert(directives.contains("base-uri 'none'"), "the bundle cannot change the origin of relative requests")
+  debug_assert(sent.contains(("cache-control", "no-store")), "the response is not cached across sessions")
+}

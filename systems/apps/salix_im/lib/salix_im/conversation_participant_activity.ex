@@ -101,7 +101,7 @@ defmodule SalixIM.ConversationParticipantActivity do
       "participant_id" => participant_id,
       "activity" =>
         canonical
-        |> Map.take(~w(state status updated_at issue issue_detail))
+        |> Map.take(~w(state status updated_at issue issue_detail subscription_auth_scope))
         |> put_optional("working_provider", working_provider(canonical))
         |> put_optional("loop_wake", loop_wake(canonical))
         |> put_optional("waiting", waiting(canonical))

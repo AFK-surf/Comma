@@ -85,6 +85,17 @@ function fromItem(item: ProductInboxItem): TaskSummary {
     ...(item.together === undefined ? {} : { together: item.together }),
     ...(item.togetherCount === undefined ? {} : { together_count: item.togetherCount }),
     ...(item.loop === undefined ? {} : { loop: item.loop }),
+    ...(item.model
+      ? { model: item.model }
+      : item.host?.model || item.host?.runtime
+        ? {
+            model: {
+              kind: "runtime" as const,
+              ...(item.host.runtime ? { provider: item.host.runtime } : {}),
+              ...(item.host.model ? { name: item.host.model } : {}),
+            },
+          }
+        : {}),
     ...(item.runStartedAt === undefined ? {} : { run_started_at: item.runStartedAt }),
   };
 }

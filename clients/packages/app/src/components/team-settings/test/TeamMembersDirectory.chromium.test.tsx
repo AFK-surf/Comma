@@ -111,16 +111,21 @@ describe("TeamMembersDirectory row overflow trigger", () => {
     for (const dark of [false, true]) {
       document.documentElement.classList.toggle("dark", dark);
       await userEvent.hover(trigger);
+      // Measure the settled hover color independently of browser frame timing.
+      for (const animation of trigger.getAnimations()) {
+        if (
+          animation instanceof CSSTransition &&
+          animation.transitionProperty === "background-color"
+        ) {
+          animation.finish();
+        }
+      }
       const rowBg = getComputedStyle(cell).backgroundColor;
       const btnBg = getComputedStyle(trigger).backgroundColor;
       const rowLum = renderedLuminance(rowBg, "transparent");
       const btnLum = renderedLuminance(rowBg, btnBg);
-      // Light mode darkens over the hovered row (never lighter); dark mode lightens over it.
-      if (dark) {
-        expect(btnLum - rowLum).toBeGreaterThanOrEqual(12);
-      } else {
-        expect(rowLum - btnLum).toBeGreaterThanOrEqual(12);
-      }
+      // Light mode darkens over the hovered row; dark mode lightens over it.
+      expect(dark ? btnLum - rowLum : rowLum - btnLum).toBeGreaterThanOrEqual(12);
     }
   });
 

@@ -67,8 +67,8 @@ defmodule CommaWeb.HomeMail do
          "app_active" => Comma.Accounts.present?(user["id"]),
          # Where a notify also reaches the owner while the App is not in use.
          "personal_targets" => CommaWeb.ProactiveDelivery.personal_targets(workspace, user["id"]),
-         # The owner's notebook in the Router's VFS, when it exists.
-         "notebook" => CommaWeb.ProactiveNotebook.locate(ctx)
+         # The owner's virtual notebook in Drive's System Files, when sole member.
+         "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, user["id"])
        }
        |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
     end
@@ -100,12 +100,11 @@ defmodule CommaWeb.HomeMail do
           source_action(ctx, home, args)
 
         "draft" ->
-          draft_action(user, session, ctx, home, args) |> changed(group, user)
+          draft_action(user, session, ctx, home, args)
 
         action when action in ~w(snooze handled resume link_task notify quiet) ->
           mutate(ctx, home, args)
           |> maybe_enqueue_unread_fallback(workspace, user, home, args)
-          |> changed(group, user)
 
         _ ->
           {:error, :invalid_mail_action}
@@ -134,14 +133,6 @@ defmodule CommaWeb.HomeMail do
   end
 
   defp maybe_enqueue_unread_fallback(result, _workspace, _user, _home, _args), do: result
-
-  # A changed matter changes the owner's notebook.
-  defp changed({:ok, _} = result, group, user) do
-    CommaWeb.ProactiveNotebook.enqueue(group, user["id"])
-    result
-  end
-
-  defp changed(result, _group, _user), do: result
 
   @doc false
   def retire_completed_task(command, ctx, home) do
@@ -642,7 +633,6 @@ defmodule CommaWeb.HomeMail do
              command
            ) do
         {:ok, _} ->
-          CommaWeb.ProactiveNotebook.enqueue(ctx.group_id, value["owner_id"])
           {:ok, :fired}
 
         {:error, reason} when reason in [:mail_source_changed, :mail_source_handled] ->

@@ -238,6 +238,18 @@ pub fn scroll_area_node(parent : view::View, body : (view::View) -> Unit, label~
 
 // ---- AiInput
 
+fn has_non_space(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let b = s.code_unit_at(i)
+    if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
 ///|
 /// Comma's AI input (composer) in `parent` editing `field`: its shell (`max-w-[744px] rounded-3xl border border-primary
 /// bg-ai-input-panel-bg-input shadow-xs px-lg pt-lg pb-md`, `gap-xs` between prompt and toolbar), its prompt (text-sm
@@ -257,7 +269,6 @@ pub fn ai_input_node(
   disabled~ : () -> Bool = fn() { false },
   extra~ : (view::View) -> Unit = fn(_v : view::View) { () },
 ) -> view::View {
-  let typed : signals::Signal[String] = signals::signal("")
   let prompt : view::View = parent.box(fn(shell : view::View) -> Unit {
     let _ = shell
     .max_width(view::Live::Is(Some(744.0)))
@@ -274,14 +285,16 @@ pub fn ai_input_node(
     min_lines=2,
     max_lines=16,
     enter_sends=true,
-    submitted=fn(s : String) { if s != "" && !running() { send(s) } },
-    edited=fn(s : String) { typed.set(s) },
+    submitted=fn(s : String) { if has_non_space(s) && !running() && !disabled() { send(s) } },
     size_by=fn() { role.size },
     line=role.line,
     colors_by=fn() { let c = colors(); (c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder, c.fg_brand_primary) },
     label=placeholder,
   )
-  let _ = t.grow(view::Live::Is(1.0))
+  let _ = t
+  .grow(view::Live::Is(1.0))
+  .presses(view::Live::By(fn() { !disabled() }))
+  .focusable(view::Live::By(fn() { !disabled() }), keys=0)
   let _ = prompt.box(fn(bar : view::View) -> Unit {
     let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).height(view::Live::Is(Some(tw(9.0))))
     let _ = bar.box(fn(lead : view::View) -> Unit {
@@ -292,7 +305,7 @@ pub fn ai_input_node(
       }
       extra(lead)
     })
-    let can_send = fn() { typed.get() != "" && !disabled() }
+    let can_send = fn() { has_non_space(field.text()) && !disabled() }
     let _ = bar.box(fn(tail : view::View) -> Unit {
       let _ = tail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
       tail.show(fn() { running() }, fn(s : view::View) -> Unit {
@@ -303,7 +316,7 @@ pub fn ai_input_node(
           s,
           comma_icons::outlined_arrow_up,
           fn() { "Send message" },
-          fn() { let v = signals::untracked(fn() { typed.get() }); if v != "" { send(v) } },
+          fn() { let v = signals::untracked(fn() { field.text() }); if has_non_space(v) && !running() && !disabled() { send(v) } },
           fn() { let c = colors(); if can_send() { c.button_primary_bg } else { c.ai_input_panel_bg_disabled } },
           fn() { let c = colors(); if can_send() { c.button_primary_bg_hover } else { c.ai_input_panel_bg_disabled } },
           fn() { let c = colors(); if can_send() { c.ai_input_panel_icon_fg } else { c.ai_input_panel_icon_disabled } },
@@ -416,28 +429,33 @@ pub fn chat_bubble_node(parent : view::View, words : () -> String, side~ : Bubbl
   })
 }
 
-// (inline Markdown as runs: strong semibold, emphasis italic, code `markdown-text-inline-code` on
-// `markdown-bg-inline-code` at 0.92em, links `font-medium markdown-text-link`)
-fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : Int, italic : Bool) -> Unit {
+// (inline Markdown as runs: strong semibold, emphasis italic, strikethrough, code `markdown-text-inline-code` on
+// `markdown-bg-inline-code` at 0.92em, links `font-medium markdown-text-link` preserving inner styles, image alt text)
+fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : Int, italic : Bool, strike : Bool) -> Unit {
   for i in inl {
     match i {
       markdown::Inline::Text(s) => {
         let r = text::plain(s)
-        out.push(text::Run::{ ..r, weight, italic })
+        out.push(text::Run::{ ..r, weight, italic, strike })
       }
-      markdown::Inline::Code(s) => out.push(text::code(s))
+      markdown::Inline::Code(s) => {
+        let r = text::code(s)
+        out.push(text::Run::{ ..r, strike })
+      }
       markdown::Inline::SoftBreak => out.push(text::plain(" "))
       markdown::Inline::HardBreak => out.push(text::plain("\n"))
-      markdown::Inline::Emphasis(xs) => inline_runs(xs, out, weight, true)
-      markdown::Inline::Strong(xs) => inline_runs(xs, out, comma_tokens::weight_semibold, italic)
-      markdown::Inline::Strikethrough(xs) => inline_runs(xs, out, weight, italic)
+      markdown::Inline::Emphasis(xs) => inline_runs(xs, out, weight, true, strike)
+      markdown::Inline::Strong(xs) => inline_runs(xs, out, comma_tokens::weight_semibold, italic, strike)
+      markdown::Inline::Strikethrough(xs) => inline_runs(xs, out, weight, italic, true)
       markdown::Inline::Link(href, _title, xs) => {
         let inner : Array[text::Run] = []
-        inline_runs(xs, inner, comma_tokens::weight_medium, italic)
+        inline_runs(xs, inner, comma_tokens::weight_medium, italic, strike)
         for r in inner {
-          out.push(text::link(r.text, href))
+          let linked = text::link(r.text, href)
+          out.push(text::Run::{ ..r, link: linked.link })
         }
       }
+      markdown::Inline::Image(_url, _title, alt) => inline_runs(alt, out, weight, italic, strike)
       _ => ()
     }
   }
@@ -445,7 +463,7 @@ fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : I
 
 fn runs_node(parent : view::View, inl : Array[markdown::Inline], role : comma_tokens::TypeRole, weight : Int) -> Unit {
   let runs : Array[text::Run] = []
-  inline_runs(inl, runs, weight, false)
+  inline_runs(inl, runs, weight, false, false)
   let _ = parent.box(fn(w : view::View) -> Unit {
     let _ = w
     .words_runs(view::Live::Is(runs), look=words_in(role, weight=weight, wrap=true))
@@ -462,6 +480,7 @@ fn block_kind(b : markdown::Block) -> Int {
     markdown::Block::Heading(_, _) => 1
     markdown::Block::CodeBlock(_, _, _) => 2
     markdown::Block::ThematicBreak => 3
+    markdown::Block::Table(_, _, _) => 4
     _ => 0
   }
 }
@@ -470,6 +489,51 @@ fn block_kind(b : markdown::Block) -> Int {
 // heading lg; a rule 4xl either side)
 fn gap_before(prev : Int, b : Int) -> Double {
   if b == 3 || prev == 3 { comma_tokens::space_4xl } else if prev == 1 { comma_tokens::space_lg } else if b == 1 { comma_tokens::space_2xl } else if b == 2 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+}
+
+fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], rows : Array[Array[markdown::TableCell]]) -> Unit {
+  let cols = head.length()
+  if cols == 0 {
+    return
+  }
+  let _ = parent.box(fn(tbl : view::View) -> Unit {
+    let _ = tbl.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    face(tbl, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_bg_tool })
+    let head_bot = if rows.length() == 0 { comma_tokens::radius_xl } else { 0.0 }
+    let _ = tbl.box(fn(tr : view::View) -> Unit {
+      let _ = tr
+      .row(view::Live::Is(true))
+      .ground(view::Live::By(fn() { colors().markdown_bg_table }))
+      .corners(view::Live::Is(Some((comma_tokens::radius_xl, comma_tokens::radius_xl, head_bot, head_bot))))
+      for cell in head {
+        let _ = tr.box(fn(td : view::View) -> Unit {
+          let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+          runs_node(td, cell.inlines, comma_tokens::type_small, comma_tokens::weight_semibold)
+        })
+      }
+    })
+    for row in rows {
+      let _ = tbl.box(fn(rule : view::View) -> Unit {
+        let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().markdown_border_table }))
+      })
+      let _ = tbl.box(fn(tr : view::View) -> Unit {
+        let _ = tr.row(view::Live::Is(true))
+        let mut ci = 0
+        while ci < cols {
+          let inlines = if ci < row.length() { row[ci].inlines } else { [] }
+          let _ = tr.box(fn(td : view::View) -> Unit {
+            let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+            runs_node(td, inlines, comma_tokens::type_small, comma_tokens::weight_regular)
+          })
+          ci += 1
+        }
+      })
+    }
+    let _ = tbl.box(fn(o : view::View) -> Unit {
+      let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+      face(o, fn() { comma_tokens::radius_xl }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
+    })
+  })
 }
 
 fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double) -> Unit {
@@ -501,13 +565,18 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
             })
           })
         }
+        markdown::Block::Table(_, head, rows) => markdown_table_node(slot, head, rows)
         markdown::Block::List(start, _tight, items) => {
           // (`padding-inline-start: 2xl`, items `padding-inline-start: xxs`, `margin-top: md` between)
           let mut n = match start { Some(s) => s.to_int(); None => 0 }
           let ordered = match start { Some(_) => true; None => false }
           let mut first = true
           for it in items {
-            let marker = if ordered { "\{n}." } else { "•" }
+            let marker = match it.checked {
+              Some(true) => "☑"
+              Some(false) => "☐"
+              None => if ordered { "\{n}." } else { "•" }
+            }
             n += 1
             let _ = slot.box(fn(li : view::View) -> Unit {
               let _ = li.row(view::Live::Is(true)).margin(view::Live::Is((0.0, if first { 0.0 } else { comma_tokens::space_md }, 0.0, 0.0)))
@@ -526,6 +595,9 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
         markdown::Block::BlockQuote(inner) => {
           let _ = slot.box(fn(q : view::View) -> Unit {
             let _ = q.padding(view::Live::Is((comma_tokens::space_lg, 0.0, 0.0, 0.0)))
+            let _ = q.box(fn(bar : view::View) -> Unit {
+              let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_md), None, Some(comma_tokens::space_md))).width(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_xxs)).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().markdown_border_table }))
+            })
             blocks_node(q, inner, 0.0)
           })
         }

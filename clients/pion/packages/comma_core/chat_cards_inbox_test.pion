@@ -1,0 +1,227 @@
+// Ported tests covering chat (history, coordinator, recovery, question cards), dynamic UI,
+// agent requests, tasks (loops, buckets, ordering, list SSE), inbox marks, and Home Router chat.
+
+import "comma_protocol"
+
+fn cc_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn cc_msg_no_seq(id : String, actor : String, text : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
+}
+
+test "chat: open_chat avoids duplicate history fetch while loading and merge_messages orders across unsequenced gaps" {
+  let h = signed_in_host()
+  // OpenChat called twice while messages is empty & loading is true -> MUST send only 1 GET /messages!
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages") == 1, "no duplicate history fetch while loading")
+
+  // Unsorted sequenced messages interleaved with unsequenced messages.
+  let body = "{\"data\":[" +
+    msg("m5", 5, "agent", "five", "") + "," +
+    cc_msg_no_seq("u1", "user", "unseq-1") + "," +
+    msg("m1", 1, "user", "one", "") + "," +
+    msg("m3", 3, "agent", "three", "") + "," +
+    cc_msg_no_seq("u2", "agent", "unseq-2") +
+    "],\"has_older\":false}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, body), "history answered")
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      debug_assert(v.rows.length() == 5, "five rows")
+      let ids : Array[String] = []
+      for row in v.rows {
+        match row {
+          ChatRow::Message(m) => ids.push(m.message_id)
+          _ => ()
+        }
+      }
+      debug_assert(ids == ["m1", "m3", "m5", "u1", "u2"], "sequenced sorted ascending across gaps, unsequenced preserved in arrival order")
+    }
+    None => debug_assert(false, "chat view expected")
+  }
+}
+
+test "chat: tasks stream 409 session_changed triggers re-probe; chat stream backoff caps at 15s and 401 signs out" {
+  // Tasks stream 409 session_changed closes stream and re-probes session (instead of silent retry).
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 409, "{\"error\":{\"code\":\"session_changed\"}}"), "tasks 409")
+  debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/events"), "tasks stream closed")
+  debug_assert(h.has_request("GET", "/v1/comma/auth/session"), "session re-probe triggered by tasks 409")
+  debug_assert(phase(h) == "signed_in", "stays signed_in while probing")
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_1"))
+
+  // Tasks stream clean close (reason = None) reopens stream immediately without backoff or full list refetch.
+  h.cmd(CoreCmd::RefreshTasks)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "tasks stream open")
+  let reads_before_clean = cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include")
+  debug_assert(h.stream_end("/v1/comma/groups/g_1/conversations/events", None), "tasks stream clean close")
+  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/events"), "tasks stream reopened immediately on clean close")
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include") == reads_before_clean, "no full task-list refetch on clean close")
+
+  // Chat stream 500 backoff sequence: 1s, 2s, 4s, 8s, 15s, 15s; then 401 signs out immediately.
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  for wait in [1000L, 2000L, 4000L, 8000L, 15000L, 15000L] {
+    debug_assert(h.stream_accept(path, 500, "{\"error\":\"internal\"}"), "500 refused")
+    h.advance(wait - 1L)
+    debug_assert(!h.stream_open(path), "not before backoff")
+    h.advance(1L)
+    debug_assert(h.stream_open(path), "reconnected at backoff")
+  }
+  debug_assert(h.stream_accept(path, 401, "{\"error\":\"unauthorized\"}"), "chat stream 401")
+  debug_assert(phase(h) == "signed_out", "chat stream 401 signs out immediately")
+}
+
+test "cards: multi-select deduplicates choices, enforces allow_other, and dismiss skip formats in locale" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  let multi_q = "{\"message_id\":\"m_multi\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":true,\"allow_other\":false,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"a\",\"label\":\"Alpha\"},{\"id\":\"b\",\"label\":\"Beta\"}]}]}"
+  let single_q = "{\"message_id\":\"m_single\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"One\",\"multi_select\":false,\"allow_other\":true,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"x\",\"label\":\"X\"},{\"id\":\"y\",\"label\":\"Y\"}]}]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + multi_q + "," + single_q + "]}"), "history")
+
+  // Disallowed other text is rejected.
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", ["a"].to_imm(), Some("extra"), false))
+  debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 0, "allow_other=false refused")
+
+  // Empty picks and empty other without skip is rejected.
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", [].to_imm(), None, false))
+  debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 0, "empty answer refused")
+
+  // Duplicate picks ["a", "a", "b"] are deduplicated to ["a", "b"]!
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", ["a", "a", "b"].to_imm(), None, false))
+  let body1 = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages")
+  debug_assert(body1.contains("\"choice_ids\":[\"a\",\"b\"]") && body1.contains("\"text\":\"Alpha, Beta\""), "deduped multi picks: " + body1)
+
+  // Single-select rejects 2 distinct picks, accepts dismiss skip with empty choice_ids.
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_single", ["x", "y"].to_imm(), None, false))
+  debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 1, "single-select refuses 2 picks")
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_single", ["x"].to_imm(), Some("ignored"), true))
+  debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 2, "skip sent")
+  // Check the second POST body for dismiss text and empty choice_ids.
+  let mut second_body = ""
+  let mut seen = 0
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_1/conversations/t_run/messages") {
+      seen = seen + 1
+      if seen == 2 {
+        second_body = r.req.body.unwrap_or("")
+      }
+    }
+  }
+  debug_assert(second_body.contains("\"skipped\":true") && second_body.contains("\"choice_ids\":[]") && second_body.contains("\"text\":\"Dismissed.\""), second_body)
+
+  // SystemLocale with profile.locale = "zh-CN" uses comma_i18n::locale_of -> Chinese dismiss text.
+  let h_zh = FakeHost::new(test_host_info())
+  h_zh.start()
+  h_zh.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h_zh.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h_zh.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h_zh.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1"))
+  let _ = h_zh.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"zh-CN\"}")
+  let _ = h_zh.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = h_zh.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  let _ = h_zh.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  h_zh.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  let _ = h_zh.respond("GET", "/v1/comma/groups/g_1/conversations/t_run/messages?limit=50", 200, "{\"data\":[" + single_q + "]}")
+  h_zh.cmd(CoreCmd::AnswerCard("t_run", "m_single", [].to_imm(), None, true))
+  debug_assert(lv_body(h_zh, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages").contains("已忽略。"), "zh-CN profile uses zh dismiss text")
+}
+
+test "cards: dynamic UI 404 fails without retry, double-503 stops after 1 retry, and agent request backoff + decline" {
+  let h = lv_chat_with_card()
+  // 404 is non-transient: fails immediately, no retry at 2s.
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 2))
+  let path2 = "/v1/comma/groups/g_1/conversations/t_run/messages/m_q/attachments/2"
+  debug_assert(h.respond("GET", path2, 404, "{\"error\":\"not_found\"}"), "404")
+  debug_assert(match h.core.dynamic_ui("g_1", "t_run", "m_q", 2) { DynamicUiStatus::Failed(_, _) => true; _ => false }, "404 failed immediately")
+  h.advance(5000L)
+  debug_assert(cc_count(h, "GET", path2) == 1, "no retry after 404")
+
+  // Double 503 retries once at 2s then stops (no infinite loop).
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t_run", "m_q", 3))
+  let path3 = "/v1/comma/groups/g_1/conversations/t_run/messages/m_q/attachments/3"
+  debug_assert(h.respond("GET", path3, 503, ""), "first 503")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", path3, 503, ""), "second 503")
+  debug_assert(match h.core.dynamic_ui("g_1", "t_run", "m_q", 3) { DynamicUiStatus::Failed(_, _) => true; _ => false }, "fails after 1 retry")
+  h.advance(10000L)
+  debug_assert(cc_count(h, "GET", path3) == 2, "bounded to 1 retry")
+
+  // Agent requests stream 1s -> 5s -> 30s backoff + DeclineRequest path.
+  h.cmd(CoreCmd::WatchRequests("g_1", "t_run"))
+  let ev = "/v1/comma/groups/g_1/conversations/t_run/requests/events"
+  debug_assert(h.stream_accept(ev, 200, ""), "open")
+  let snap = "{\"data\":[{\"id\":\"rq_loc\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"near me\"}}]}"
+  debug_assert(h.stream_push(ev, "event: snapshot\ndata: " + snap + "\n\n"), "snap")
+  h.cmd(CoreCmd::DeclineRequest("g_1", "t_run", "rq_loc"))
+  debug_assert(h.has_request("POST", "/v1/comma/groups/g_1/conversations/t_run/requests/rq_loc/decline"), "decline posted")
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/conversations/t_run/requests/rq_loc/decline", 200, "{\"id\":\"rq_loc\",\"type\":\"location\",\"status\":\"cancelled\",\"outcome\":\"declined\",\"location\":{\"reason\":\"near me\"}}")
+  for wait in [1000L, 5000L, 30000L] {
+    debug_assert(h.stream_end(ev, Some("drop")), "dropped")
+    h.advance(wait - 1L)
+    debug_assert(!h.stream_open(ev), "wait backoff")
+    h.advance(1L)
+    debug_assert(h.stream_open(ev), "reopened")
+  }
+}
+
+test "tasks & inbox: Loops bucket, deduped list invalidation version, LoadMore error recovery, and FIFO Home queue" {
+  let list_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_loop\",\"kind\":\"agent_task\",\"status\":\"active\",\"loop\":{\"state\":\"running\"},\"title\":\"Monitor\",\"updated_at\":50},{\"group_id\":\"g_1\",\"id\":\"t_err\",\"kind\":\"agent_task\",\"status\":\"error\",\"title\":\"Failed\",\"updated_at\":40}],\"has_more\":true,\"next_cursor\":\"p2\"}"
+  let h = lv_host_with(list_json)
+
+  // Loops bucket and error->cancelled folding.
+  h.cmd(CoreCmd::SetTaskFilter(Some(comma_protocol::TaskBucket::Loops)))
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].id == "t_loop", "loops bucket")
+  h.cmd(CoreCmd::SetTaskFilter(Some(comma_protocol::TaskBucket::Cancelled)))
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].id == "t_err", "error in cancelled bucket")
+
+  // Duplicate conversation_list_invalidated version does not re-fetch; new resync_required version does.
+  let before_reads = cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50")
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v9\"}\n\n")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50", 200, list_json)
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v9\"}\n\n")
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50") == before_reads + 1, "same version deduped")
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events", "data: {\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v10\"}\n\n")
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50") == before_reads + 2, "resync_required new version refetches")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50", 200, list_json)
+
+  // LoadMoreInbox failure surfaces error and allows retry.
+  h.cmd(CoreCmd::LoadMoreInbox)
+  debug_assert(h.fail("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=p2", "offline"), "page 2 failed")
+  debug_assert(!h.core.inbox().loading_more && h.core.inbox().error == Some("network"), "error surfaced")
+  h.cmd(CoreCmd::LoadMoreInbox)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=p2", 200, "{\"data\":[],\"has_more\":false}"), "retry succeeds")
+  debug_assert(!h.core.inbox().has_more, "cursor cleared")
+
+  // Home Router chat queues multiple messages in FIFO order while resolving.
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::SendHomeMessage("first"))
+  h.cmd(CoreCmd::SendHomeMessage("second"))
+  debug_assert(h.core.home_chat().queued == 2, "two queued")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved")
+  let sent_msgs : Array[String] = []
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_1/conversations/r_1/messages") {
+      sent_msgs.push(r.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(sent_msgs.length() == 2 && sent_msgs[0].contains("\"text\":\"first\"") && sent_msgs[1].contains("\"text\":\"second\""), "FIFO drain")
+}

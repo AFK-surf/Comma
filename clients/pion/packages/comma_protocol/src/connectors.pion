@@ -1,0 +1,749 @@
+// The workspace's connectors and channels past WeChat and Signal (plugins.pion), 1:1 with
+// `clients/packages/core/src`: custom MCP servers' writes (`plugins.ts` :525-:600, :1762 `#changeMcpServers`, the
+// answer `mcpServersSchema` comma/schemas.ts:142), iMessage (`imessage.ts`, schemas :990), LINE (`line.ts`, :1028),
+// Telegram (`telegram.ts`, :1068), Linear (`linear.ts`, :1135), Tailscale (`tailnet.ts`, :1165) and the Inbound API's
+// Router keys (`router-keys.ts`, :1223).
+
+import "json"
+
+// --- MCP servers -----------------------------------------------------------------------------------------------------
+
+// `MCP_CONNECT_TIMEOUT_MS`, `CHECK_EVERY_MS`, `MCP_AUTHORIZATION_MS` (plugins.ts:71-79): a write may take five minutes
+// (the server connects to the MCP server); a server that waits for the person's sign-in is read every 2 s for at most
+// ten minutes.
+pub let MCP_CONNECT_TIMEOUT_MS : Int64 = 300000L
+pub let MCP_CHECK_EVERY_MS : Int64 = 2000L
+pub let MCP_AUTHORIZATION_MS : Int64 = 600000L
+
+pub fn mcp_server_path(workspace : String, server : String) -> String {
+  mcp_servers_path(workspace) + "/" + enc(server)
+}
+
+// `/connect`, `/bind` (POST) and `/definition` (PATCH, DELETE) of one server.
+pub fn mcp_server_action_path(workspace : String, server : String, action : String) -> String {
+  mcp_server_path(workspace, server) + "/" + action
+}
+
+// `mcpServer.add`: the URL, and the name when one is given.
+pub fn mcp_add_body(url : String, name : Option[String]) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("url", jstr(url))]
+  match name {
+    Some(n) => pairs.push(("name", jstr(n)))
+    None => ()
+  }
+  jobj(pairs)
+}
+
+// `mcpServer.editDefinition`: an organization server's name, URL and transport.
+pub fn mcp_definition_body(name : String, url : String, transport : String) -> json::Json {
+  jobj([("name", jstr(name)), ("url", jstr(url)), ("transport", jstr(transport))])
+}
+
+// `organization_servers[]` (comma/schemas.ts:156): the organization's servers a Group may bind.
+pub struct OrgMcpServer {
+  pub id : String
+  pub name : String
+  pub url : Option[String]
+  pub transport : Option[String]
+  pub bound : Bool
+  pub bound_groups_count : Int64
+}
+
+// A write's answer: the Group's servers, the organization's (None: the answer had none, an older binding write), and a
+// sign-in page when the server waits for the person (`authorizationUrl`).
+pub struct McpServersAnswer {
+  pub servers : Array[McpServer]
+  pub organization : Option[Array[OrgMcpServer]]
+  pub authorization_url : Option[String]
+}
+
+pub fn decode_mcp_answer(v : json::Json, path : String) -> Result[McpServersAnswer, DecodeError] {
+  let servers = decode_mcp_servers(v, path)?
+  let organization = match opt_array(v, "organization_servers", path)? {
+    None => None
+    Some(rows) => {
+      let out : Array[OrgMcpServer] = []
+      for i, r in rows {
+        let p = path + ".organization_servers[" + i.to_string() + "]"
+        let _ = obj_of(r, p)?
+        out.push(OrgMcpServer::{
+          id: req_str(r, "id", p)?,
+          name: req_str(r, "name", p)?,
+          url: nullish_str(r, "url", p)?,
+          transport: nullish_str(r, "transport", p)?,
+          bound: req_bool(r, "bound", p)?,
+          bound_groups_count: req_num(r, "bound_groups_count", p)?.to_int64(),
+        })
+      }
+      Some(out)
+    }
+  }
+  Ok(McpServersAnswer::{ servers, organization, authorization_url: opt_str(v, "authorizationUrl", path)? })
+}
+
+// Whether a server still waits for the person's sign-in (`#awaitMcpAuthorization`'s `waiting`).
+pub fn mcp_waiting(servers : Array[McpServer]) -> Bool {
+  for s in servers {
+    if s.status == "needs_authorization" {
+      return true
+    }
+  }
+  false
+}
+
+// --- Channels: shared shapes -------------------------------------------------------------------------------------------
+
+// How often an attempt that waits on the person is read again: iMessage, LINE and Tailscale every 3 s (`imessage.ts:16`,
+// `line.ts:16`, `tailnet.ts:16`), Telegram and Linear every 1.5 s (`telegram.ts:21`, `linear.ts:21`) for at most 200
+// reads (`limits.telegramLoginReads`, `MAX_CHECKS`), Linear failing after 3 failed reads in a row (`MAX_FAILED_CHECKS`).
+pub let CHANNEL_CHECK_MS : Int64 = 3000L
+pub let LOGIN_CHECK_MS : Int64 = 1500L
+pub let LOGIN_MAX_CHECKS : Int = 200
+pub let LINEAR_MAX_FAILED_CHECKS : Int = 3
+
+pub fn integration_path(workspace : String, channel : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/integrations/" + channel
+}
+
+pub fn integration_connect_path(workspace : String, channel : String) -> String {
+  integration_path(workspace, channel) + "/connect"
+}
+
+// An object or null under `key` (a missing key is null, as `.nullable()` with `.strip()` reads it).
+fn obj_or_null(v : json::Json, key : String, path : String) -> Result[Option[json::Json], DecodeError] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(j) => {
+      let _ = obj_of(j, path + "." + key)?
+      Ok(Some(j))
+    }
+  }
+}
+
+fn bool_or(v : json::Json, key : String, path : String, d : Bool) -> Result[Bool, DecodeError] {
+  Ok(opt_bool(v, key, path)?.unwrap_or(d))
+}
+
+fn unit_at(s : String, unit : Int) -> Option[Int] {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == unit {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn pct_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+// A query value or path segment decoded as `URLSearchParams` and `decodeURIComponent` read it: each `%XX` its byte
+// (a `%` not followed by two hex digits kept as it is), `+` a space when `plus`, the bytes read as UTF-8.
+pub fn percent_decode(s : String, plus : Bool) -> String {
+  let src = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let c = src[i].to_int()
+    if c == 0x25 && i + 2 < src.length() && pct_hex(src[i + 1].to_int()) >= 0 && pct_hex(src[i + 2].to_int()) >= 0 {
+      out.push((pct_hex(src[i + 1].to_int()) * 16 + pct_hex(src[i + 2].to_int())).to_byte())
+      i = i + 3
+    } else if c == 0x2B && plus {
+      out.push(0x20.to_byte())
+      i = i + 1
+    } else {
+      out.push(src[i])
+      i = i + 1
+    }
+  }
+  let b = Bytes::new(out.length())
+  for j in 0..<out.length() {
+    b[j] = out[j]
+  }
+  b.to_string()
+}
+
+// The query parameter `name` of a URL (`new URL(u).searchParams.get(name)`), None when there is none or it is empty.
+pub fn url_param(u : String, name : String) -> Option[String] {
+  let q = match unit_at(u, 0x3F) {
+    Some(i) => u.slice(i + 1, u.length())
+    None => return None
+  }
+  let q = match unit_at(q, 0x23) {
+    Some(i) => q.slice(0, i)
+    None => q
+  }
+  for part in q.split("&") {
+    let s = part.to_string()
+    match unit_at(s, 0x3D) {
+      Some(i) =>
+        if s.slice(0, i) == name {
+          let v = percent_decode(s.slice(i + 1, s.length()), true)
+          return if v == "" { None } else { Some(v) }
+        }
+      None => ()
+    }
+  }
+  None
+}
+
+// --- iMessage ----------------------------------------------------------------------------------------------------------
+
+// `imessageAttemptSchema`: the code the person sends; Photon's names the handle that sends it and the line it goes to.
+pub struct IMessageAttempt {
+  pub code : String
+  // Unix seconds.
+  pub expires_at : Int64
+  // relay | photon
+  pub transport : String
+  pub sender_handle : Option[String]
+  pub line_handle : Option[String]
+}
+
+pub struct IMessageLink {
+  pub sender_handle : String
+  pub transport : String
+  pub connection_id : String
+  pub connected_at : Int64
+}
+
+pub struct IMessageIntegration {
+  pub photon_configured : Bool
+  pub connection_active : Bool
+  pub photon_online : Bool
+  pub pending : Option[IMessageAttempt]
+  pub link : Option[IMessageLink]
+}
+
+pub fn decode_imessage(v : json::Json, path : String) -> Result[IMessageIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let pending = match obj_or_null(v, "pending_claim", path)? {
+    None => None
+    Some(a) => {
+      let p = path + ".pending_claim"
+      let code = req_str_bounded(a, "code", p, 1, 1000000)?
+      Some(IMessageAttempt::{
+        code,
+        expires_at: req_int(a, "expires_at", p)?,
+        transport: opt_enum(a, "transport", p, ["relay", "photon"])?.unwrap_or("relay"),
+        sender_handle: nullish_str(a, "sender_handle", p)?,
+        line_handle: nullish_str(a, "line_handle", p)?,
+      })
+    }
+  }
+  let link = match obj_or_null(v, "link", path)? {
+    None => None
+    Some(l) => {
+      let p = path + ".link"
+      Some(IMessageLink::{
+        sender_handle: req_str_bounded(l, "sender_handle", p, 1, 1000000)?,
+        transport: opt_enum(l, "transport", p, ["relay", "photon"])?.unwrap_or("relay"),
+        connection_id: req_str_bounded(l, "connection_id", p, 1, 1000000)?,
+        connected_at: req_int(l, "connected_at", p)?,
+      })
+    }
+  }
+  Ok(IMessageIntegration::{
+    photon_configured: bool_or(v, "photon_configured", path, false)?,
+    connection_active: req_bool(v, "connection_active", path)?,
+    photon_online: bool_or(v, "photon_online", path, false)?,
+    pending,
+    link,
+  })
+}
+
+// `imessage.start`: the handle iMessage uses, or none (a dedicated line takes the code from whoever sends it).
+pub fn imessage_start_body(handle : Option[String]) -> json::Json {
+  match handle {
+    Some(h) => jobj([("handle", jstr(h.trim()))])
+    None => jobj([("transport", jstr("photon"))])
+  }
+}
+
+// `imessage.cancel` and `line.cancel`: the attempt's code.
+pub fn cancel_code_body(code : String) -> json::Json {
+  jobj([("code", jstr(code))])
+}
+
+// --- LINE ----------------------------------------------------------------------------------------------------------------
+
+pub struct LineAttempt {
+  pub code : String
+  pub expires_at : Int64
+  // Opens the chat with `link <code>` typed.
+  pub message_url : String
+}
+
+pub struct LineLink {
+  pub line_user_id : String
+  pub line_display_name : Option[String]
+  pub connection_id : String
+  pub connected_at : Int64
+}
+
+pub struct LineIntegration {
+  pub configured : Bool
+  pub basic_id : Option[String]
+  pub add_friend_url : Option[String]
+  pub connection_active : Bool
+  pub pending : Option[LineAttempt]
+  pub link : Option[LineLink]
+}
+
+pub fn decode_line(v : json::Json, path : String) -> Result[LineIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let pending = match obj_or_null(v, "pending_claim", path)? {
+    None => None
+    Some(a) => {
+      let p = path + ".pending_claim"
+      Some(LineAttempt::{
+        code: req_str_bounded(a, "code", p, 1, 1000000)?,
+        expires_at: req_int(a, "expires_at", p)?,
+        message_url: req_str_bounded(a, "message_url", p, 1, 1000000)?,
+      })
+    }
+  }
+  let link = match obj_or_null(v, "link", path)? {
+    None => None
+    Some(l) => {
+      let p = path + ".link"
+      Some(LineLink::{
+        line_user_id: req_str_bounded(l, "line_user_id", p, 1, 1000000)?,
+        line_display_name: nullish_str(l, "line_display_name", p)?,
+        connection_id: req_str_bounded(l, "connection_id", p, 1, 1000000)?,
+        connected_at: req_int(l, "connected_at", p)?,
+      })
+    }
+  }
+  Ok(LineIntegration::{
+    configured: req_bool(v, "configured", path)?,
+    basic_id: nullish_str(v, "basic_id", path)?,
+    add_friend_url: nullish_str(v, "add_friend_url", path)?,
+    connection_active: req_bool(v, "connection_active", path)?,
+    pending,
+    link,
+  })
+}
+
+// --- Telegram ------------------------------------------------------------------------------------------------------------
+
+pub struct TelegramLink {
+  pub telegram_user_id : String
+  pub telegram_username : Option[String]
+  pub connection_id : Option[String]
+  pub connected_at : Int64
+  pub updated_at : Int64
+}
+
+pub struct TelegramIntegration {
+  pub bot_url : Option[String]
+  pub bot_username : Option[String]
+  pub configured : Bool
+  pub link : Option[TelegramLink]
+  pub connection_active : Option[Bool]
+  pub official_login_available : Bool
+  pub workspace_id : String
+  pub workspace_name : String
+}
+
+pub fn decode_telegram(v : json::Json, path : String) -> Result[TelegramIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let link = match obj_or_null(v, "link", path)? {
+    None => None
+    Some(l) => {
+      let p = path + ".link"
+      Some(TelegramLink::{
+        telegram_user_id: req_str_bounded(l, "telegram_user_id", p, 1, 1000000)?,
+        telegram_username: nullish_str(l, "telegram_username", p)?,
+        connection_id: opt_str(l, "connection_id", p)?,
+        connected_at: req_int(l, "connected_at", p)?,
+        updated_at: req_int(l, "updated_at", p)?,
+      })
+    }
+  }
+  Ok(TelegramIntegration::{
+    bot_url: nullish_str(v, "bot_url", path)?,
+    bot_username: nullish_str(v, "bot_username", path)?,
+    configured: req_bool(v, "configured", path)?,
+    link,
+    connection_active: opt_bool(v, "connection_active", path)?,
+    official_login_available: req_bool(v, "official_login_available", path)?,
+    workspace_id: req_str_bounded(v, "workspace_id", path, 1, 1000000)?,
+    workspace_name: req_str_bounded(v, "workspace_name", path, 1, 1000000)?,
+  })
+}
+
+// `telegram.ts` `linked`: the login linked an account (another one, or the same one again) and it is active.
+pub fn telegram_linked(next : TelegramIntegration, before : Option[TelegramLink]) -> Bool {
+  let link = match next.link {
+    Some(l) => l
+    None => return false
+  }
+  if next.connection_active == Some(false) {
+    return false
+  }
+  match before {
+    None => true
+    Some(b) => link.connection_id != b.connection_id || link.telegram_user_id != b.telegram_user_id || link.updated_at != b.updated_at
+  }
+}
+
+// `telegramConnectAttemptSchema` and `linearConnectAttemptSchema`: the page the person signs in on.
+pub fn decode_authorization_url(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  let u = req_str_bounded(v, "authorization_url", path, 1, 1000000)?
+  if !(u.starts_with("https://") || u.starts_with("http://")) {
+    return Err(DecodeError::new(path + ".authorization_url", "expected a URL"))
+  }
+  Ok(u)
+}
+
+// `telegram.connect` and `linear.connect`: the app's environment, which the server's callback returns to.
+pub fn connect_environment_body(environment : String) -> json::Json {
+  jobj([("environment", jstr(environment))])
+}
+
+// `telegram.cancel`: the attempt's state.
+pub fn cancel_state_body(state : String) -> json::Json {
+  jobj([("state", jstr(state))])
+}
+
+// --- Linear --------------------------------------------------------------------------------------------------------------
+
+pub struct LinearInstallation {
+  pub id : String
+  pub organization_id : String
+  pub organization_name : Option[String]
+  pub installer : Bool
+  pub revoked : Bool
+}
+
+pub struct LinearMember {
+  pub id : String
+  pub linear_user_id : String
+  pub linear_user_name : Option[String]
+  pub linear_user_email : Option[String]
+  // unchanged | in_review | done
+  pub completion_state_policy : String
+  pub updated_at : String
+}
+
+pub struct LinearIntegration {
+  pub configured : Bool
+  pub installation : Option[LinearInstallation]
+  pub member : Option[LinearMember]
+  pub completion_state_policies : Array[String]
+  pub workspace_id : String
+  pub workspace_name : String
+}
+
+pub let LINEAR_POLICIES : Array[String] = ["unchanged", "in_review", "done"]
+
+pub fn decode_linear_member(m : json::Json, p : String) -> Result[LinearMember, DecodeError] {
+  let _ = obj_of(m, p)?
+  Ok(LinearMember::{
+    id: req_str_bounded(m, "id", p, 1, 1000000)?,
+    linear_user_id: req_str_bounded(m, "linear_user_id", p, 1, 1000000)?,
+    linear_user_name: nullish_str(m, "linear_user_name", p)?,
+    linear_user_email: nullish_str(m, "linear_user_email", p)?,
+    completion_state_policy: req_enum(m, "completion_state_policy", p, LINEAR_POLICIES)?,
+    updated_at: req_str_bounded(m, "updated_at", p, 1, 1000000)?,
+  })
+}
+
+pub fn decode_linear(v : json::Json, path : String) -> Result[LinearIntegration, DecodeError] {
+  let _ = obj_of(v, path)?
+  let installation = match obj_or_null(v, "installation", path)? {
+    None => None
+    Some(i) => {
+      let p = path + ".installation"
+      Some(LinearInstallation::{
+        id: req_str_bounded(i, "id", p, 1, 1000000)?,
+        organization_id: req_str_bounded(i, "organization_id", p, 1, 1000000)?,
+        organization_name: nullish_str(i, "organization_name", p)?,
+        installer: req_bool(i, "installer", p)?,
+        revoked: req_bool(i, "revoked", p)?,
+      })
+    }
+  }
+  let member = match obj_or_null(v, "member", path)? {
+    None => None
+    Some(m) => Some(decode_linear_member(m, path + ".member")?)
+  }
+  Ok(LinearIntegration::{
+    configured: req_bool(v, "configured", path)?,
+    installation,
+    member,
+    completion_state_policies: opt_str_array(v, "completion_state_policies", path)?.unwrap_or([]),
+    workspace_id: req_str_bounded(v, "workspace_id", path, 1, 1000000)?,
+    workspace_name: req_str_bounded(v, "workspace_name", path, 1, 1000000)?,
+  })
+}
+
+// `linear.ts` `linked`: a member linked (another, or the same one changed) under an installation not revoked.
+pub fn linear_linked(next : LinearIntegration, before : Option[LinearMember]) -> Bool {
+  let member = match next.member {
+    Some(m) => m
+    None => return false
+  }
+  match next.installation {
+    Some(i) => if i.revoked { return false }
+    None => return false
+  }
+  match before {
+    None => true
+    Some(b) => member.id != b.id || member.updated_at != b.updated_at
+  }
+}
+
+// `linear.disconnect`: this workspace's link, or (the installer) Comma from the whole organization.
+pub fn linear_disconnect_path(workspace : String, organization : Bool) -> String {
+  integration_path(workspace, "linear") + if organization { "?scope=organization" } else { "" }
+}
+
+pub fn linear_settings_body(policy : String) -> json::Json {
+  jobj([("completion_state_policy", jstr(policy))])
+}
+
+// --- Tailscale ---------------------------------------------------------------------------------------------------------
+
+pub let TAILNET_STATES : Array[String] = ["disabled", "idle", "starting", "needs_login", "needs_approval", "running", "error"]
+
+pub struct TailnetSettings {
+  pub tags : Array[String]
+  pub accept_routes : Bool
+  pub expected_tailnet : Option[String]
+}
+
+pub struct TailnetStatus {
+  pub enabled : Bool
+  // One of `TAILNET_STATES`; a state this client does not know reads as `error` (`.catch("error")`).
+  pub state : String
+  pub approved : Bool
+  pub login_url : Option[String]
+  pub tailnet : Option[String]
+  pub node_name : Option[String]
+  pub addresses : Array[String]
+  pub error_code : Option[String]
+  pub error_message : Option[String]
+  pub settings : TailnetSettings
+}
+
+pub struct TailnetPeer {
+  pub name : String
+  pub dns_name : Option[String]
+  pub ips : Array[String]
+  pub os : Option[String]
+  pub online : Bool
+}
+
+fn str_array_or_empty(v : json::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match v.get(key) {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) => out.push(s)
+          _ => return []
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn text_or_none(v : json::Json, key : String) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+pub fn decode_tailnet_status(v : json::Json, path : String) -> Result[TailnetStatus, DecodeError] {
+  let _ = obj_of(v, path)?
+  let state = match v.get("state") {
+    Some(json::Json::Str(s)) => if TAILNET_STATES.contains(s) { s } else { "error" }
+    _ => "error"
+  }
+  let approved = match v.get("approved") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+  let s = match v.get("settings") {
+    Some(j) => j
+    None => return Err(DecodeError::new(path + ".settings", "expected object"))
+  }
+  let sp = path + ".settings"
+  let _ = obj_of(s, sp)?
+  let tags = match opt_str_array(s, "tags", sp)? {
+    Some(t) => t
+    None => return Err(DecodeError::new(sp + ".tags", "expected array"))
+  }
+  let (error_code, error_message) = match v.get("error") {
+    Some(e) =>
+      match e {
+        json::Json::Object(_) => (text_or_none(e, "code"), text_or_none(e, "message"))
+        _ => (None, None)
+      }
+    None => (None, None)
+  }
+  Ok(TailnetStatus::{
+    enabled: req_bool(v, "enabled", path)?,
+    state,
+    approved,
+    login_url: nullish_str(v, "login_url", path)?,
+    tailnet: nullish_str(v, "tailnet", path)?,
+    node_name: nullish_str(v, "node_name", path)?,
+    addresses: str_array_or_empty(v, "addresses"),
+    error_code,
+    error_message,
+    settings: TailnetSettings::{
+      tags,
+      accept_routes: req_bool(s, "accept_routes", sp)?,
+      expected_tailnet: nullish_str(s, "expected_tailnet", sp)?,
+    },
+  })
+}
+
+pub fn decode_tailnet_peers(v : json::Json, path : String) -> Result[Array[TailnetPeer], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[TailnetPeer] = []
+  for i, r in req_array(v, "peers", path)? {
+    let p = path + ".peers[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(TailnetPeer::{
+      name: req_str(r, "name", p)?,
+      dns_name: nullish_str(r, "dns_name", p)?,
+      ips: str_array_or_empty(r, "ips"),
+      os: nullish_str(r, "os", p)?,
+      online: match r.get("online") { Some(json::Json::Bool(b)) => b; _ => false },
+    })
+  }
+  Ok(out)
+}
+
+// The node waits for the person or the server: read again (`WAITING`, tailnet.ts:17).
+pub fn tailnet_waiting(state : String) -> Bool {
+  state == "starting" || state == "needs_login" || state == "needs_approval"
+}
+
+fn is_tag(t : String) -> Bool {
+  // `/^tag:[A-Za-z][A-Za-z0-9-]{0,62}$/`
+  if !t.starts_with("tag:") || t.length() < 5 || t.length() > 67 {
+    return false
+  }
+  for i in 4..<t.length() {
+    let c = t.code_unit_at(i)
+    let alpha = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    let ok = if i == 4 { alpha } else { alpha || (c >= 0x30 && c <= 0x39) || c == 0x2D }
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+// `params.settings` (tailnet.ts:36): at most 8 tags like `tag:name`; an empty expected tailnet is none.
+pub fn tailnet_settings_body(tags : Array[String], accept_routes : Bool, expected : String) -> Result[json::Json, String] {
+  if tags.length() > 8 {
+    return Err("tags are at most 8 tags like tag:name")
+  }
+  let rows : Array[json::Json] = []
+  for t in tags {
+    if !is_tag(t) {
+      return Err("tags are at most 8 tags like tag:name")
+    }
+    rows.push(jstr(t))
+  }
+  let e = expected.trim()
+  Ok(jobj([
+    ("tags", json::Json::Array(rows)),
+    ("accept_routes", json::Json::Bool(accept_routes)),
+    ("expected_tailnet", if e == "" { json::Json::Null } else { jstr(e) }),
+  ]))
+}
+
+// --- Inbound API (Router keys) -----------------------------------------------------------------------------------------
+
+pub fn router_keys_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/router-api-keys"
+}
+
+pub fn router_key_path(workspace : String, key : String) -> String {
+  router_keys_path(workspace) + "/" + enc(key)
+}
+
+pub struct RouterKey {
+  pub key_id : String
+  pub name : String
+  pub prefix : String
+  // active | disabled
+  pub status : String
+  pub created_at : Option[Double]
+  pub last_used_at : Option[Double]
+  pub expires_at : Option[Double]
+  // Where an external service posts with this key.
+  pub post_message_url : Option[String]
+}
+
+pub fn decode_router_key(v : json::Json, path : String) -> Result[RouterKey, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(RouterKey::{
+    key_id: req_str_bounded(v, "key_id", path, 1, 1000000)?,
+    name: req_str(v, "name", path)?,
+    prefix: req_str(v, "prefix", path)?,
+    status: req_enum(v, "status", path, ["active", "disabled"])?,
+    created_at: opt_num(v, "created_at", path)?,
+    last_used_at: nullish_num(v, "last_used_at", path)?,
+    expires_at: nullish_num(v, "expires_at", path)?,
+    post_message_url: opt_str(v, "post_message_url", path)?,
+  })
+}
+
+pub fn decode_router_keys(v : json::Json, path : String) -> Result[Array[RouterKey], DecodeError] {
+  match v {
+    json::Json::Array(rows) => {
+      let out : Array[RouterKey] = []
+      for i, r in rows {
+        out.push(decode_router_key(r, path + "[" + i.to_string() + "]")?)
+      }
+      Ok(out)
+    }
+    _ => Err(DecodeError::new(path, "expected array"))
+  }
+}
+
+// `routerKeyCreatedSchema`: the key once, with where it posts. The secret is shown once and never kept.
+pub struct RouterKeyCreated {
+  pub key : RouterKey
+  pub secret : String
+  pub post_message_url : String
+}
+
+pub fn decode_router_key_created(v : json::Json, path : String) -> Result[RouterKeyCreated, DecodeError] {
+  let key = decode_router_key(v, path)?
+  Ok(RouterKeyCreated::{
+    key,
+    secret: req_str_bounded(v, "key", path, 1, 1000000)?,
+    post_message_url: req_str_bounded(v, "post_message_url", path, 1, 1000000)?,
+  })
+}
+
+// `params.name` (router-keys.ts:27): 1..128 characters, trimmed.
+pub fn router_key_name(name : String) -> Option[String] {
+  let t = name.trim()
+  if t == "" || name.length() > 128 {
+    None
+  } else {
+    Some(t)
+  }
+}

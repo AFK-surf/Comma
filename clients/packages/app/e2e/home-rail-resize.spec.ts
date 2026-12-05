@@ -892,7 +892,7 @@ test("folding Greet reallocates constrained width to Tasks without remounting co
   });
   try {
     // This leaves both rails open, while Tasks is below its preferred width.
-    await page.setViewportSize({ width: 1107, height: 640 });
+    await page.setViewportSize({ width: 1103, height: 640 });
     await page.addInitScript(() => {
       localStorage.setItem("comma.home.desk.v1", "0");
     });

@@ -1,6 +1,7 @@
 import { useTopic } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
-import { memo, useEffect, useState } from "react";
+import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   screenPageId,
   useOptionalChatSidebar,
@@ -10,16 +11,52 @@ import { useDeviceScreenSource } from "../../remote-screen/useDeviceScreenSource
 import { useScreenDevicesEnabled } from "../../remote-screen/useScreenListing";
 import type { CodingPanelTarget } from "./CodingSession";
 
+// macOS clears NSWindowOcclusionStateVisible for ~500 ms across fullscreen Space
+// transitions, flipping `document.visibilityState` to "hidden". Keeping an open
+// view alive while fullscreen (and briefly across hidden transitions) prevents
+// unmounting `document.fullscreenElement` mid-animation—which drops HTML
+// fullscreen and bounces the window back out—and avoids tearing down the stream
+// across the exit-fullscreen animation.
+const HIDE_RELEASE_MS = 1_500;
+
 function useDocumentVisible(): boolean {
   const [visible, setVisible] = useState(
     () => typeof document === "undefined" || document.visibilityState === "visible"
   );
+  const visibleRef = useRef(visible);
   useEffect(() => {
     if (typeof document === "undefined") return undefined;
-    const onChange = () => setVisible(document.visibilityState === "visible");
-    onChange();
-    document.addEventListener("visibilitychange", onChange);
-    return () => document.removeEventListener("visibilitychange", onChange);
+    let cancelHide: CancelUiTimer | undefined;
+    const clearHide = () => {
+      cancelHide?.();
+      cancelHide = undefined;
+    };
+    const update = (next: boolean) => {
+      visibleRef.current = next;
+      setVisible(next);
+    };
+    const sync = () => {
+      clearHide();
+      if (document.visibilityState === "visible") {
+        update(true);
+        return;
+      }
+      if (!visibleRef.current || document.fullscreenElement) return;
+      cancelHide = uiClock.after(HIDE_RELEASE_MS, () => {
+        cancelHide = undefined;
+        if (document.visibilityState !== "visible" && !document.fullscreenElement) {
+          update(false);
+        }
+      });
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    document.addEventListener("fullscreenchange", sync);
+    return () => {
+      clearHide();
+      document.removeEventListener("visibilitychange", sync);
+      document.removeEventListener("fullscreenchange", sync);
+    };
   }, []);
   return visible;
 }
@@ -33,9 +70,10 @@ function useDocumentVisible(): boolean {
  * hidden until its first frame arrives, can be dragged or closed, opens in the
  * side panel on expand, and hides while the screen already has a tab there.
  *
- * It asks nothing by itself. It holds a view only while the page is visible,
- * and that view asks the sandbox to show its screen as it opens and while it is
- * open (`devices.openScreenView` with `task`).
+ * It asks nothing by itself. It opens a view only while the page is visible,
+ * keeps an open view across fullscreen and brief occlusion transitions, and
+ * asks the sandbox to show its screen as it opens and while it is open
+ * (`devices.openScreenView` with `task`).
  */
 export const CodingScreenInline = memo(function CodingScreenInline({
   coding,

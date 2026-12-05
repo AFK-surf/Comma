@@ -4,7 +4,9 @@
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { flush } from "@comma/test-utils/fake-clock";
 import { cleanup, render, screen } from "@comma/test-utils/render";
+import { stubProperty } from "@comma/test-utils/stub-property";
 import userEvent from "@testing-library/user-event";
+import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   screenPageId,
@@ -49,6 +51,21 @@ const host = { workspaceId: "w1", groupId: "grp_1", conversationId: "cnv_1" };
 const openScreen = vi.fn();
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 let visibility: DocumentVisibilityState = "visible";
+let fullscreenElement: Element | null = null;
+
+function setVisibility(next: DocumentVisibilityState) {
+  visibility = next;
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+function setFullscreen(next: Element | null) {
+  fullscreenElement = next;
+  act(() => {
+    document.dispatchEvent(new Event("fullscreenchange"));
+  });
+}
 
 async function mountScreen(viewer = OWNER, containment?: HTMLElement | null) {
   const sent: string[] = [];
@@ -79,7 +96,9 @@ async function mountScreen(viewer = OWNER, containment?: HTMLElement | null) {
 
 beforeEach(() => {
   visibility = "visible";
+  fullscreenElement = null;
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  stubProperty(document, "fullscreenElement", { get: () => fullscreenElement });
   windowed.props = [];
   openScreen.mockClear();
   vi.mocked(useDeviceScreenSource).mockClear();
@@ -135,9 +154,71 @@ it("shows nothing to another member", async () => {
 
 it("holds no view while the page is hidden", async () => {
   visibility = "hidden";
+  fullscreenElement = document.createElement("div");
   await mountScreen();
   expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
   expect(vi.mocked(useDeviceScreenSource)).not.toHaveBeenCalled();
+});
+
+it("keeps the floating screen mounted when the page turns hidden while fullscreen, then releases once hidden and out of fullscreen", async () => {
+  await mountScreen();
+  const card = screen.getByTestId("sandbox-screen-window");
+  setFullscreen(card);
+  setVisibility("hidden");
+
+  await act(async () => {
+    vi.advanceTimersByTime(10_000);
+  });
+  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
+
+  setFullscreen(null);
+  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
+
+  await act(async () => {
+    vi.advanceTimersByTime(1_500);
+  });
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
+});
+
+it("survives brief occlusion flickers (such as Space transitions) and releases when the page stays hidden", async () => {
+  await mountScreen();
+  const card = screen.getByTestId("sandbox-screen-window");
+
+  setVisibility("hidden");
+  await act(async () => {
+    vi.advanceTimersByTime(600);
+  });
+  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
+
+  setVisibility("visible");
+  await act(async () => {
+    vi.advanceTimersByTime(2_000);
+  });
+  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
+
+  setVisibility("hidden");
+  await act(async () => {
+    vi.advanceTimersByTime(1_500);
+  });
+  expect(screen.queryByTestId("sandbox-screen-window")).toBeNull();
+
+  setVisibility("visible");
+  expect(screen.getByTestId("sandbox-screen-window")).toBeTruthy();
+});
+
+it("does not unmount if visibilitychange hidden arrives just before fullscreenchange", async () => {
+  await mountScreen();
+  const card = screen.getByTestId("sandbox-screen-window");
+
+  setVisibility("hidden");
+  await act(async () => {
+    vi.advanceTimersByTime(50);
+  });
+  setFullscreen(card);
+  await act(async () => {
+    vi.advanceTimersByTime(5_000);
+  });
+  expect(screen.getByTestId("sandbox-screen-window")).toBe(card);
 });
 
 it("leaves the picture to the side panel while the screen has a tab there", async () => {

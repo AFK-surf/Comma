@@ -54,6 +54,28 @@ fn read_u32(b : Bytes, at : Int) -> Int {
   b[at].to_int() | (b[at + 1].to_int() << 8) | (b[at + 2].to_int() << 16) | (b[at + 3].to_int() << 24)
 }
 
+fn decode_dump_entries(b : Bytes) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let n = b.length()
+  let mut at = 0
+  while at <= n - 8 {
+    let kn = read_u32(b, at)
+    if kn < 0 || kn > n - at - 8 {
+      break
+    }
+    let k = b.slice(at + 4, at + 4 + kn).to_string()
+    at = at + 4 + kn
+    let vn = read_u32(b, at)
+    if vn < 0 || vn > n - at - 4 {
+      break
+    }
+    let v = b.slice(at + 4, at + 4 + vn).to_string()
+    at = at + 4 + vn
+    out.push((k, v))
+  }
+  out
+}
+
 impl KvStore for SqliteStore {
   fn get(self : SqliteStore, key : String) -> Option[String] {
     let lb = len_buf()
@@ -84,24 +106,11 @@ impl KvStore for SqliteStore {
   }
 
   fn entries(self : SqliteStore) -> Array[(String, String)] {
-    let out : Array[(String, String)] = []
     let lb = len_buf()
     let p = comma_kv_dump(self.handle, lb)
     match take_bytes(p, lb) {
-      None => out
-      Some(b) => {
-        let mut at = 0
-        while at + 4 <= b.length() {
-          let kn = read_u32(b, at)
-          let k = b.slice(at + 4, at + 4 + kn).to_string()
-          at = at + 4 + kn
-          let vn = read_u32(b, at)
-          let v = b.slice(at + 4, at + 4 + vn).to_string()
-          at = at + 4 + vn
-          out.push((k, v))
-        }
-        out
-      }
+      None => []
+      Some(b) => decode_dump_entries(b)
     }
   }
 }

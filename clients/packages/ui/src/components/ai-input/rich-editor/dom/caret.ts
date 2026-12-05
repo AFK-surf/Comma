@@ -73,6 +73,16 @@ export function placeSelectionAtPoint(editor: HTMLElement, x: number, y: number)
   selection.addRange(range);
 }
 
+export function placeCaretBefore(node: Node) {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.setStartBefore(node);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 export function placeCaretAfter(node: Node) {
   const selection = window.getSelection();
   if (!selection) return;
@@ -81,6 +91,40 @@ export function placeCaretAfter(node: Node) {
   range.collapse(true);
   selection.removeAllRanges();
   selection.addRange(range);
+}
+
+export function placeCaretAfterToken(tokenElement: HTMLElement) {
+  const trailingSpacer =
+    tokenElement.nextSibling instanceof HTMLElement &&
+    tokenElement.nextSibling.dataset.aiInputTokenSpacer !== undefined
+      ? tokenElement.nextSibling
+      : null;
+  placeCaretAfter(trailingSpacer ?? tokenElement);
+}
+
+export function isSelectionAtToken(
+  editor: HTMLElement,
+  tokenElement: HTMLElement
+): boolean {
+  if (editor.ownerDocument.activeElement === tokenElement) return true;
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) {
+    return false;
+  }
+  const { anchorNode, anchorOffset } = selection;
+  if (!anchorNode || !editor.contains(anchorNode)) return false;
+
+  const boundary = editor.ownerDocument.createRange();
+  const trailingSpacer =
+    tokenElement.nextSibling instanceof HTMLElement &&
+    tokenElement.nextSibling.dataset.aiInputTokenSpacer !== undefined
+      ? tokenElement.nextSibling
+      : null;
+  boundary.setStartAfter(trailingSpacer ?? tokenElement);
+  boundary.collapse(true);
+  return (
+    boundary.startContainer === anchorNode && boundary.startOffset === anchorOffset
+  );
 }
 
 export function placeCaretAtEnd(editor: HTMLElement) {

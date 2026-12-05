@@ -22,6 +22,10 @@ func orgCommands() []consoleCommand {
 		{Name: "context", Method: http.MethodGet, Path: "/orgs/{org}/context", Summary: "Organization context for the signed-in user.", Params: withOrg()},
 		{Name: "health", Method: http.MethodGet, Path: "/orgs/{org}/health", Summary: "Organization health (owner/admin).", Params: withOrg()},
 		{Name: "audit", Method: http.MethodGet, Path: "/orgs/{org}/audit", Summary: "One page of the organization audit log (owner/admin).", Params: withOrg(cursorParam())},
+		{Name: "sandboxes list", Method: http.MethodGet, Path: "/orgs/{org}/sandboxes/always-on", Summary: "List always-on sandbox seats and leases (owner/admin).", Params: withOrg()},
+		{Name: "sandboxes release", Method: http.MethodPost, Path: "/orgs/{org}/sandboxes/always-on/{workload}/release", Summary: "Release a sandbox's always-on leases (owner/admin).", Params: withOrg(
+			pathParam("workload", "workload", "sandbox workload id"),
+		)},
 		{Name: "group-coverage", Method: http.MethodGet, Path: "/orgs/{org}/group-coverage/chats", Summary: "Group chats and which Swarm covers each.", Params: withOrg(
 			queryParam("provider", "provider", "provider filter"),
 			consoleParam{Flag: "swarm", Aliases: []string{"project"}, Field: "project", In: inQuery, Help: "Agent Swarm filter"},

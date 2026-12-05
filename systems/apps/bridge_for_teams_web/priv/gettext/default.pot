@@ -3609,3 +3609,45 @@ msgstr ""
 #, elixir-autogen, elixir-format
 msgid "This organization already has an Agent Swarm of this type."
 msgstr ""
+
+msgid "There are no always-on sandbox seats available."
+msgstr ""
+
+msgid "Always-on sandbox not found."
+msgstr ""
+
+msgid "Only organization owners and admins can manage these seats."
+msgstr ""
+
+msgid "Only Agent Swarm managers can change this lease."
+msgstr ""
+
+msgid "Privacy Swarms cannot use always-on sandboxes."
+msgstr ""
+
+msgid "Collaborative tasks cannot use always-on sandboxes."
+msgstr ""
+
+msgid "Choose a whole number of days from 1 to 30."
+msgstr ""
+
+msgid "This task needs a running sandbox to use always-on."
+msgstr ""
+
+msgid "Ask your organization admin to contact platform support to switch to a monthly credit pool."
+msgstr ""
+
+msgid "Sandbox metering is unavailable. Contact platform support."
+msgstr ""
+
+msgid "This workspace is inactive."
+msgstr ""
+
+msgid "The organization pool cannot cover this sandbox. Check billing and try again."
+msgstr ""
+
+msgid "The organization pool is being renewed. Try again shortly."
+msgstr ""
+
+msgid "Could not update or read always-on sandbox leases. Try again shortly."
+msgstr ""

@@ -32,8 +32,21 @@ enum LiveReq {
   PushUnregister
   // (the new Task's key)
   StartTask(String)
+  // (the new Collaborative Task's key)
+  StartCollaboration(String)
   // (a file sent into the workspace's files: its key)
   GroupUpload(String)
+  // (suggestions' key, token)
+  Suggestions(String, Int)
+  // (workspace, epoch)
+  RecRead(String, Int)
+  RecRefresh(String, Int)
+  // (workspace)
+  RecDismiss(String)
+  // (workspace, cursor)
+  TasksMore(String, String)
+  // (workspace)
+  TaskDevices(String)
 }
 
 enum LiveTimer {
@@ -43,6 +56,8 @@ enum LiveTimer {
   RequestsReconnect(String, Int)
   DynamicUiRetry(String)
   PluginsRetry(String)
+  // (Routines' epoch)
+  RecPoll(Int)
 }
 
 pub enum HomeStatus {
@@ -334,6 +349,12 @@ fn Core::forget_live(self : Core) -> Unit {
   l.bump_all()
   self.forget_mini_apps()
   self.forget_extra()
+  self.forget_suggestions()
+  self.forget_recommendations()
+  self.forget_task_devices()
+  self.forget_connectors()
+  self.forget_chat_more()
+  self.forget_team()
 }
 
 // The lease closed: every stream of these areas closes (they open again with the next lease).
@@ -375,6 +396,12 @@ fn Core::close_live_streams(self : Core) -> Unit {
   l.bump_all()
   self.close_mini_apps()
   self.close_extra()
+  self.close_suggestions()
+  self.close_recommendations_reads()
+  self.devices.loading = false
+  self.close_connectors()
+  self.close_chat_more()
+  self.close_team()
 }
 
 // A lease opened: what is shown is read again.
@@ -396,6 +423,8 @@ fn Core::reopen_live(self : Core) -> Unit {
     self.open_plugins()
   }
   self.reopen_mini_apps()
+  self.reopen_suggestions()
+  self.reopen_recommendations()
 }
 
 fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
@@ -418,6 +447,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SubmitRequest(group, conv, req, values) =>
     self.request_action(group, conv, req, "input", comma_protocol::agent_fill_body(self.request_input(group, conv, req), values.to_array()))
     CoreCmd::StartTask(key, text) => self.start_task(key, text)
+    CoreCmd::StartCollaboration(key, ws, people, text) => self.start_collaboration(key, ws, people.to_array(), text)
     CoreCmd::DeclineRequest(group, conv, req) => self.request_action(group, conv, req, "decline", comma_protocol::jobj([]))
     CoreCmd::DecideRequest(group, conv, req, approved) =>
     self.request_action(group, conv, req, "decision", comma_protocol::agent_decision_body(approved))
@@ -436,6 +466,20 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::UnregisterPushToken => self.unregister_push()
     CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
     CoreCmd::MiniApp(c) => self.on_mini_cmd(c)
+    CoreCmd::ShowSuggestions(group, conv, message, locale) => self.show_suggestions(group, conv, message, locale)
+    CoreCmd::HideSuggestions(group, conv) => self.hide_suggestions(group, conv)
+    CoreCmd::OpenRecommendations(ws, tz) => self.open_recommendations(ws, tz)
+    CoreCmd::CloseRecommendations => self.close_recommendations()
+    CoreCmd::VisitRecommendations => self.visit_recommendations()
+    CoreCmd::RevisitRecommendations => self.revisit_recommendations()
+    CoreCmd::RefreshRecommendations => self.refresh_recommendations()
+    CoreCmd::HandleRecommendation(src, url) => self.mark_recommendation(src, url, true)
+    CoreCmd::DismissRecommendation(src, url) => self.mark_recommendation(src, url, false)
+    CoreCmd::SetTaskFacets(labels, origins, clients) => self.set_task_facets(labels.to_array(), origins.to_array(), clients.to_array())
+    CoreCmd::LoadMoreTasks => self.load_more_tasks()
+    CoreCmd::StartTaskAt(key, ws, text, place) => self.start_task_at(key, ws, text, place)
+    CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
+    CoreCmd::SetReplyTo(conv, message) => self.set_reply_to(conv, message)
     _ => ()
   }
 }
@@ -449,6 +493,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     if ws == self.live.plugins.workspace && self.live.plugins.open && !self.live.plugins.loaded {
       self.request_catalog()
     }
+    LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
   }
 }
 
@@ -473,6 +518,13 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PushRegister(session, token) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_push_registered(session, token, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_push_registered(session, token, Err(e.code)) })
     LiveReq::PushUnregister => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_push_unregistered(None) }, fn(e : comma_protocol::ApiError) { self.on_push_unregistered(Some(e.code)) })
     LiveReq::StartTask(key) => self.on_start_task(gen, key, r, timed_out)
+    LiveReq::StartCollaboration(key) => self.on_start_collaboration(gen, key, r, timed_out)
+    LiveReq::Suggestions(key, token) => self.on_suggestions_http(gen, key, token, r, timed_out)
+    LiveReq::RecRead(ws, epoch) => self.on_rec_read(gen, ws, epoch, r, timed_out)
+    LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
+    LiveReq::RecDismiss(ws) => self.on_rec_dismiss(gen, ws, r, timed_out)
+    LiveReq::TasksMore(ws, cursor) => self.on_tasks_more(gen, ws, cursor, r, timed_out)
+    LiveReq::TaskDevices(ws) => self.on_task_devices(gen, ws, r, timed_out)
   }
 }
 

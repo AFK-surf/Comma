@@ -63,6 +63,15 @@ defmodule SalixStore.Stations.Events do
       else: :ok
   end
 
+  @doc "Subscribe to workspace account changes for `tenant_id` when PubSub is running."
+  def subscribe_profiles(tenant_id) when is_binary(tenant_id) and tenant_id != "" do
+    if SystemsRuntime.Proc.whereis(@pubsub),
+      do: subscribe(profiles_topic(tenant_id)),
+      else: :ok
+  end
+
+  def subscribe_profiles(_tenant_id), do: :ok
+
   @doc "Cluster-wide CMFT execution mode change for a Salix Group."
   def cmft_mode_changed(group_id, mode) when is_binary(group_id) and mode in ["cloud", "cmft"],
     do: broadcast(cmft_mode_topic(), {:cmft_mode_changed, group_id, mode})

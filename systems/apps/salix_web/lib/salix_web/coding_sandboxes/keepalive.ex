@@ -408,8 +408,10 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   @doc """
   Sets the always-on seats of `quota_tenant` (0..#{SalixStore.CodingSandboxes.always_on_max()}).
   `expected_revision:` applies it only at that revision
-  (`{:error, {:revision_conflict, current}}`). Answers `{:ok, %{"limit",
-  "revision"}}` or `{:error, :invalid_limit}`. A lower limit stops nothing.
+  (`{:error, {:revision_conflict, current}}`); `command_id:` answers a retry
+  of the same write (`SalixStore.CodingSandboxes.put_always_on_limit/3`).
+  Answers `{:ok, %{"limit", "revision", "previous_limit"}}` or
+  `{:error, :invalid_limit}`. A lower limit stops nothing.
   """
   def put_limit(quota_tenant, limit, opts \\ []),
     do: Store.put_always_on_limit(quota_tenant, limit, opts)
@@ -448,9 +450,26 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   stops by its usual idle rules. Answers `{:ok, released}` (the unexpired
   leases released) or `{:error, :not_found}` for a sandbox that holds no
   seat of `quota_tenant`.
+
+  `command_id:` makes it a Comma Admin command's release: under the
+  command's lock, the release and its receipt
+  (`SalixStore.CodingSandboxes.command_receipt/2`) commit in one
+  transaction, and the same `command_id` answers the receipt again and
+  releases nothing. A command whose answer was lost converges on retry and
+  never releases a lease granted after it.
   """
-  def release_workload(quota_tenant, workload_id)
+  def release_workload(quota_tenant, workload_id, opts \\ [])
       when is_binary(quota_tenant) and is_binary(workload_id) do
+    case Keyword.get(opts, :command_id) do
+      command_id when is_binary(command_id) ->
+        release_once(quota_tenant, workload_id, command_id)
+
+      _ ->
+        release_seat(quota_tenant, workload_id)
+    end
+  end
+
+  defp release_seat(quota_tenant, workload_id) do
     with {:ok, workload} <- Store.get(workload_id),
          true <- Store.seat_of?(workload, quota_tenant) do
       if Store.shared?(workload),
@@ -458,6 +477,63 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
         else: release_isolated(workload)
     else
       _ -> {:error, :not_found}
+    end
+  end
+
+  defp release_once(quota_tenant, workload_id, command_id) do
+    result =
+      SalixStore.Repo.transaction(fn ->
+        Store.lock_scope(quota_tenant, "admin_sandbox_cmd:" <> command_id)
+
+        case Store.command_receipt(quota_tenant, command_id) do
+          %{"released" => released} ->
+            released
+
+          _ ->
+            released = release_locked!(quota_tenant, workload_id)
+            :ok = Store.put_command_receipt(quota_tenant, command_id, %{"released" => released})
+            released
+        end
+      end)
+
+    case result do
+      {:ok, released} ->
+        poke()
+        {:ok, released}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # In the caller's transaction, under the Workload's row lock: every write
+  # below is decided under that lock and none rolls back on its own, so the
+  # receipt commits with the release.
+  defp release_locked!(quota_tenant, workload_id) do
+    workload = Store.lock_workload(workload_id)
+
+    if is_nil(workload) or not Store.seat_of?(workload, quota_tenant),
+      do: SalixStore.Repo.rollback(:not_found)
+
+    cond do
+      Store.shared?(workload) ->
+        {:ok, released} = Store.release_keepalives(workload, now_ms())
+
+        {:ok, _} =
+          Store.next_shared_check(
+            workload.id,
+            workload.generation,
+            DateTime.to_iso8601(SystemsClock.utc_now())
+          )
+
+        released
+
+      isolated_lease?(workload, nil) ->
+        {:ok, _} = Store.update(workload.id, fn w -> {:ok, released_isolated(w.spec)} end)
+        1
+
+      true ->
+        0
     end
   end
 
@@ -480,10 +556,9 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   # with `generation` only while it still runs that generation.
   defp release_isolated(workload, generation \\ nil) do
     case Store.update(workload.id, fn w ->
-           if w.spec["state"] in ["starting", "ready"] and held?(w.spec) and
-                (is_nil(generation) or w.generation == generation),
-              do: {:ok, w.spec |> Map.merge(@released) |> Map.put("next_check_at", iso_in(0))},
-              else: {:error, :no_lease}
+           if isolated_lease?(w, generation),
+             do: {:ok, released_isolated(w.spec)},
+             else: {:error, :no_lease}
          end) do
       {:ok, _} ->
         poke()
@@ -496,6 +571,14 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
         {:error, reason}
     end
   end
+
+  defp isolated_lease?(w, generation) do
+    w.spec["state"] in ["starting", "ready"] and held?(w.spec) and
+      (is_nil(generation) or w.generation == generation)
+  end
+
+  defp released_isolated(spec),
+    do: spec |> Map.merge(@released) |> Map.put("next_check_at", iso_in(0))
 
   @doc "Whether Task spec `spec` holds an unexpired lease now."
   def held?(%{"keepalive_until" => until}) when is_integer(until), do: until > now_ms()

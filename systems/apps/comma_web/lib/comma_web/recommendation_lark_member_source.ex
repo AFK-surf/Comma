@@ -84,9 +84,10 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
 
         matches =
           messages
-          |> Enum.reject(&(get_in(&1, ["sender", "id"]) == me or &1["deleted"] == true))
+          |> Enum.reject(&(&1["deleted"] == true))
           |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
           |> Enum.uniq_by(& &1["chat_id"])
+          |> Enum.reject(&(get_in(&1, ["sender", "id"]) == me))
           |> Enum.take(@chats)
 
         {message_records, chat_name_failure} =

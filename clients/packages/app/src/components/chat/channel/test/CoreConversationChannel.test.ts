@@ -118,6 +118,30 @@ async function flush(rounds = 50) {
 }
 
 describe("a window's channel on a conversation", () => {
+  it("reports loading while waiting for the core's first view instead of idle", async () => {
+    installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
+    const view = scriptView();
+    const channel = open(view.core);
+
+    // Before the core delivers its first `chatView` snapshot, the started
+    // unseeded channel is loading, never idle (which would paint EmptyThread).
+    expect(channel.getSnapshot()).toMatchObject({
+      connection: "connecting",
+      conversation: undefined,
+      messages: [],
+      status: "loading",
+    });
+
+    view.show({ messages: [message("m1", "Loaded")] });
+    await flush();
+    expect(channel.getSnapshot()).toMatchObject({
+      messages: [message("m1", "Loaded")],
+      status: "ready",
+    });
+
+    channel.stop();
+  });
+
   it("shows the core's view for its own session only, and lets the view go when it stops", async () => {
     installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
     const view = scriptView();
@@ -358,7 +382,11 @@ describe("a window's channel on a conversation", () => {
     lost = false;
     view.core.client.resume();
     await flush();
-    expect(view.core.sentTo("chatView.send")).toHaveLength(2);
+    const sends = view.core.sentTo("chatView.send") as { clientRequestId?: string }[];
+    expect(sends).toHaveLength(2);
+    expect(typeof sends[0]?.clientRequestId).toBe("string");
+    expect(sends[0]?.clientRequestId?.length).toBeGreaterThan(0);
+    expect(sends[1]?.clientRequestId).toBe(sends[0]?.clientRequestId);
     await flush();
     expect(sent).toBe(true);
   });

@@ -270,75 +270,158 @@ defmodule CommaWeb.ProactiveNotebookTest do
     refute Enum.any?(rows, &(&1["id"] == "d"))
   end
 
-  test "MemberSourceIngest.notebook_dirty?/6 skips same-hour unchanged polls and fires on arrivals, failures, recoveries, source changes, and hour rollovers" do
-    now = ~U[2026-12-04 08:30:00Z]
-    same_hour = ~U[2026-12-04 08:15:00Z]
-    prev_hour = ~U[2026-12-04 07:45:00Z]
-    state = %Comma.Data.MemberSourceState{source_id: "s1", collected_at: same_hour, failure: nil}
-    ok_coll = %{failures: []}
-    zero = %{new: 0, changed: 0}
+  test "ProactiveNotebook.locate/2 returns the virtual notebook path only while the owner is the sole member" do
+    solo = %{"members" => [%{"user_id" => "u1"}]}
+    shared = %{"members" => [%{"user_id" => "u1"}, %{"user_id" => "u2"}]}
 
-    refute CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [state],
-             ["s1"],
-             ok_coll,
-             zero,
-             "Etc/UTC",
-             now
-           )
+    assert ProactiveNotebook.private?(solo, "u1")
+    assert ProactiveNotebook.locate(solo, "u1") == "/Comma/Notebook.md"
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [state],
-             ["s1"],
-             ok_coll,
-             %{new: 1, changed: 0},
-             "Etc/UTC",
-             now
-           )
+    refute ProactiveNotebook.private?(solo, "u2")
+    assert ProactiveNotebook.locate(solo, "u2") == nil
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [state],
-             ["s1"],
-             %{failures: [%{"sourceId" => "s1"}]},
-             zero,
-             "Etc/UTC",
-             now
-           )
+    refute ProactiveNotebook.private?(shared, "u1")
+    assert ProactiveNotebook.locate(shared, "u1") == nil
+  end
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [%{state | failure: %{"message" => "502"}}],
-             ["s1"],
-             ok_coll,
-             zero,
-             "Etc/UTC",
-             now
-           )
+  test "MemberSourceIngest.next_interval_s/4 backs off zero-source, billing-cooled, reconnect-broken, and webhook-backed profiles" do
+    now = ~U[2026-12-05 12:00:00Z]
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [%{state | collected_at: prev_hour}],
-             ["s1"],
-             ok_coll,
-             zero,
-             "Etc/UTC",
-             now
-           )
+    profile = fn ids ->
+      %Comma.Data.RecommendationProfile{
+        sources: Enum.map(ids, &%{"connectionId" => &1, "enabled" => true})
+      }
+    end
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [state],
-             ["s1", "s2"],
-             ok_coll,
-             zero,
-             "Etc/UTC",
-             now
-           )
+    # Zero enabled sources -> 24h
+    assert CommaWeb.MemberSourceIngest.next_interval_s(profile.([]), [], false, now) == 24 * 3_600
 
-    assert CommaWeb.MemberSourceIngest.notebook_dirty?(
-             [state],
-             [],
-             ok_coll,
-             zero,
-             "Etc/UTC",
+    # Billing cooldown active -> 2h (even with enabled polling sources)
+    assert CommaWeb.MemberSourceIngest.next_interval_s(profile.(["s1"]), [], true, now) ==
+             2 * 3_600
+
+    # All enabled sources failing with permanent reconnect/identity -> 1h / 6h / 24h backoff
+    reconnect_30m = %MemberSourceState{
+      source_id: "s1",
+      failure: %{"class" => "reconnect", "message" => "401"},
+      collected_at: DateTime.add(now, -30 * 60, :second)
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [reconnect_30m],
+             false,
              now
-           )
+           ) == 3_600
+
+    reconnect_4h = %{reconnect_30m | collected_at: DateTime.add(now, -4 * 3_600, :second)}
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [reconnect_4h],
+             false,
+             now
+           ) == 6 * 3_600
+
+    reconnect_18h = %{reconnect_30m | collected_at: DateTime.add(now, -18 * 3_600, :second)}
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [reconnect_18h],
+             false,
+             now
+           ) == 24 * 3_600
+
+    # All enabled sources healthy with active webhook triggers -> 60m fallback
+    webhook_ok = %MemberSourceState{
+      source_id: "s1",
+      failure: nil,
+      trigger_id: "trig_1",
+      collected_at: now
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [webhook_ok],
+             false,
+             now
+           ) == 3_600
+
+    # Mixed webhook + polling (no trigger) -> stays 15m
+    polling_ok = %MemberSourceState{
+      source_id: "s2",
+      failure: nil,
+      trigger_id: nil,
+      collected_at: now
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1", "s2"]),
+             [webhook_ok, polling_ok],
+             false,
+             now
+           ) == 15 * 60
+
+    # Transient failure keeps normal 15m cadence for fast recovery
+    transient_fail = %MemberSourceState{
+      source_id: "s1",
+      failure: %{"class" => "transient", "message" => "502"},
+      collected_at: DateTime.add(now, -18 * 3_600, :second)
+    }
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [transient_fail],
+             false,
+             now
+           ) == 15 * 60
+  end
+
+  test "MemberSourceIngest.stale_source_ids/5 re-collects only missing, failed, expired, or rebound sources" do
+    now = ~U[2026-12-05 12:00:00Z]
+
+    profile = %Comma.Data.RecommendationProfile{
+      sources: [
+        %{"connectionId" => "fresh", "enabled" => true},
+        %{"connectionId" => "failed", "enabled" => true},
+        %{"connectionId" => "expired", "enabled" => true},
+        %{"connectionId" => "missing", "enabled" => true}
+      ]
+    }
+
+    sources = [
+      %{
+        collected: true,
+        state: %MemberSourceState{
+          source_id: "fresh",
+          attempted_at: DateTime.add(now, -60, :second),
+          subject: nil
+        }
+      },
+      %{
+        collected: false,
+        state: %MemberSourceState{
+          source_id: "failed",
+          attempted_at: DateTime.add(now, -30, :second),
+          failure: %{"class" => "transient"}
+        }
+      },
+      %{
+        collected: true,
+        state: %MemberSourceState{
+          source_id: "expired",
+          attempted_at: DateTime.add(now, -20 * 60, :second),
+          subject: nil
+        }
+      }
+    ]
+
+    assert CommaWeb.MemberSourceIngest.stale_source_ids(
+             profile,
+             ["fresh", "failed", "expired", "missing"],
+             sources,
+             15 * 60,
+             now
+           ) == ["failed", "expired", "missing"]
   end
 end

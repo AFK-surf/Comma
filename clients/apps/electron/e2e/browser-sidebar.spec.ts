@@ -1125,10 +1125,7 @@ test(
         .toEqual({ overflow: true, scrolled: true, selectedVisible: true });
 
       await content
-        .getByRole("button", {
-          name: `Task: ${chatSmokeTaskConversation.title}`,
-          exact: true,
-        })
+        .getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`)
         .click();
       await sidebar.getByRole("button", { name: "Open task", exact: true }).click();
       await content
@@ -1197,10 +1194,7 @@ test(
         await bridge.browserSidebar.close({ sessionId });
       }, taskOldPageSessionId);
       await content
-        .getByRole("button", {
-          name: `Task: ${chatSmokeTaskConversation.title}`,
-          exact: true,
-        })
+        .getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`)
         .click();
       await sidebar.getByRole("button", { name: "Open task" }).click();
       await expect(appWindow).toHaveURL(
@@ -1315,10 +1309,7 @@ test(
         )
       );
       await content
-        .getByRole("button", {
-          name: `Task: ${chatSmokeTaskConversation.title}`,
-          exact: true,
-        })
+        .getByTestId(`chat-task-card-${chatSmokeTaskConversation.id}`)
         .click();
       await sidebar.getByRole("button", { name: "Open task" }).click();
       await expect(appWindow).toHaveURL(

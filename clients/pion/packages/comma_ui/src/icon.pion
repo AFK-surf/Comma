@@ -1,98 +1,81 @@
 // Comma's icons (comma_icons: Central Icons as Comma renders them, and the product mark) as nodes of the window's
-// tree. A stroke keeps Comma's width on the screen at every size (styles.css `[data-comma-icon]`: stroke-width 2 and
-// 1.5 draw at `--comma-icon-stroke-width`, a finer sub-stroke at its ratio to 2), round-capped or square-capped as the
-// glyph says; a fill scales with the icon.
+// tree, drawn by Invar's `ui_svg`: the glyph's own SVG, rasterized at the screen's pixels and tinted on the GPU as an
+// alpha mask in the icon's ink (a change of ink, such as the theme's, draws again without rasterizing again).
+// On the desktop and in the browser a stroke keeps Comma's width on the screen at every size, as the React clients
+// draw it (styles.css `[data-comma-icon]`: `vector-effect: non-scaling-stroke`, stroke-width 2 and 1.5 draw at
+// `--comma-icon-stroke-width`, a finer sub-stroke at its ratio to 2). On the phone a glyph draws as the iOS app's
+// template asset does (Assets.xcassets `Navigation/icon-inbox.svg`: Central's SVG, its strokes scaled with the icon).
+// A fill scales with the icon everywhere.
 
 import "comma_icons"
 import "comma_tokens"
-import "paint"
-import "pixels"
+import "ui"
+import "ui_svg"
 import "view"
 
 ///|
 /// How wide a glyph stroke of `w` (in its view box) draws on the screen.
-pub fn icon_stroke_on_screen(w : Double) -> Double {
+pub fn icon_stroke_on_screen(w : Double, stroke~ : Double = comma_tokens::icon_stroke_width) -> Double {
   if w == 2.0 || w == 1.5 {
-    comma_tokens::icon_stroke_width
+    stroke
   } else {
-    comma_tokens::icon_stroke_width * w / 2.0
+    stroke * w / 2.0
   }
-}
-
-// (an open line's ends pushed out by `by` along it: a square cap)
-fn squared(points : Array[(Double, Double)], by : Double) -> Array[(Double, Double)] {
-  let n = points.length()
-  if n < 2 {
-    return points
-  }
-  let push = fn(a : (Double, Double), b : (Double, Double)) -> (Double, Double) {
-    let dx = a.0 - b.0
-    let dy = a.1 - b.1
-    let len = (dx * dx + dy * dy).sqrt()
-    if len <= 0.0 { a } else { (a.0 + dx / len * by, a.1 + dy / len * by) }
-  }
-  points[0] = push(points[0], points[1])
-  points[n - 1] = push(points[n - 1], points[n - 2])
-  points
 }
 
 ///|
-/// The lines and shapes of `icon` drawn `side` across in `ink` at `scale` pixels a point.
-pub fn icon_paint(icon : comma_icons::Icon, side : Double, ink : Int64, scale : Double) -> (Array[paint::Line], Array[paint::Shape]) {
-  let k = side / icon.view
-  let lines : Array[paint::Line] = []
-  let shapes : Array[paint::Shape] = []
-  for l in icon.layers {
-    let color = if l.opacity >= 1.0 { ink } else { alpha(ink, l.opacity) }
-    if l.fill {
-      let outlines : Array[(Array[Double], Bool)] = []
-      for sub in pixels::svg_path(l.d, k * scale) {
-        let (pts, closed) = sub
-        let out : Array[Double] = []
-        for v in pts {
-          out.push(v * k)
-        }
-        outlines.push((out, closed))
+/// The screen's stroke icons draw with where none is asked for: Comma's `--comma-icon-stroke-width` on the desktop and in
+/// the browser; none (0, the glyph's own strokes, scaled with it) on the phone, as the iOS app's assets draw.
+pub fn icon_stroke_default() -> Double {
+  let p = ui::platform()
+  if p == 1 || p == 2 { 0.0 } else { comma_tokens::icon_stroke_width }
+}
+
+///|
+/// `icon`'s SVG drawn `side` across: with a `stroke` (> 0), each `stroke-width` of the glyph made the view box's width
+/// that draws `icon_stroke_on_screen` on the screen, as a non-scaling stroke does; with none, the glyph's own SVG.
+pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comma_tokens::icon_stroke_width) -> String {
+  let attr = "stroke-width=\""
+  let parts = icon.svg.split(attr)
+  if parts.length() <= 1 || side <= 0.0 || stroke <= 0.0 {
+    return icon.svg
+  }
+  let out = StringBuilder::new()
+  out.write_string(parts[0])
+  for i in 1..<parts.length() {
+    let p = parts[i]
+    let end = p.index_of("\"")
+    let width = if end > 0 { p.view(0, end).to_string().to_double() } else { None }
+    match width {
+      Some(w) => {
+        out.write_string(attr)
+        out.write_string((icon_stroke_on_screen(w, stroke=stroke) * icon.view / side).to_string())
+        out.write_string(p.view(end, p.length()).to_string())
       }
-      shapes.push(paint::shape_of(outlines, fill=color, even_odd=l.even_odd))
-    } else {
-      let w = icon_stroke_on_screen(l.width)
-      for sub in pixels::svg_path(l.d, k * scale) {
-        let (pts, closed) = sub
-        let points : Array[(Double, Double)] = []
-        let mut j = 0
-        while j + 1 < pts.length() {
-          points.push((pts[j] * k, pts[j + 1] * k))
-          j += 2
-        }
-        if closed && points.length() > 0 {
-          points.push(points[0])
-        }
-        let drawn = if l.square && !closed { squared(points, w / 2.0) } else { points }
-        lines.push(paint::line(drawn, width=w, color=color))
+      None => {
+        out.write_string(attr)
+        out.write_string(p)
       }
     }
   }
-  (lines, shapes)
+  out.to_string()
 }
 
 ///|
 /// Comma's `icon` in `parent`, `side` across, in `ink`: decorative (taking no press; read out as an image named
-/// `label` where one is given). The node.
-pub fn icon_node(parent : view::View, icon : comma_icons::Icon, side : Double, ink : () -> Int64, label~ : String = "") -> view::View {
-  parent.box(fn(b : view::View) -> Unit {
-    let _ = b
-    .width(view::Live::Is(Some(side)))
-    .height(view::Live::Is(Some(side)))
-    .shrink(view::Live::Is(0.0))
-    .points(view::Live::Is(false))
-    if label != "" {
-      let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
-    }
-    let _ = b
-    .lines(view::Live::By(fn() { icon_paint(icon, side, ink(), b.pixel_scale()).0 }))
-    .shapes(view::Live::By(fn() { icon_paint(icon, side, ink(), b.pixel_scale()).1 }))
-  })
+/// `label` where one is given). `stroke` is the screen's stroke (`--comma-icon-stroke-width`; `icon_stroke_default`
+/// where none is given). The node.
+pub fn icon_node(parent : view::View, icon : comma_icons::Icon, side : Double, ink : () -> Int64, label~ : String = "", stroke? : Double) -> view::View {
+  let screen = match stroke {
+    Some(w) => w
+    None => icon_stroke_default()
+  }
+  let b = ui_svg::svg_node(parent, view::Live::Is(icon_svg(icon, side, stroke=screen)), size=side, tint=view::Live::By(ink))
+  let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+  if label != "" {
+    let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+  }
+  b
 }
 
 ///|

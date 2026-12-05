@@ -194,3 +194,49 @@ it("drops stale-session upkeep but keeps the error for actions the person waits 
   stale = false;
   expect(() => actions.refresh()).toThrow(unexpected);
 });
+
+it("preserves a draft written before the retain effect attaches the channel", () => {
+  let snapshot: ConversationChannelState = {
+    ...idleConversationChannelState,
+    status: "loading",
+  };
+  const listeners = new Set<() => void>();
+  const setDraftSpy = vi.fn((draft: string) => {
+    snapshot = { ...snapshot, draft };
+    listeners.forEach((listener) => listener());
+  });
+  context.registry = {
+    retain: () => ({
+      channel: {
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        getSnapshot: () => snapshot,
+        setDraft: setDraftSpy,
+      },
+      release: vi.fn(),
+    }),
+    getRetainedSnapshot: () => undefined,
+  };
+
+  let layoutDraft = "";
+  let latestDraft = "";
+  function Probe() {
+    const conversation = useConversation("workspace", "group", "cnv_early");
+    latestDraft = useComposerDraft(conversation.draftSource);
+    useLayoutEffect(() => {
+      if (!conversation.channel) {
+        conversation.setDraft("Keep this draft");
+        layoutDraft = conversation.draftSource.getSnapshot();
+      }
+    }, [conversation]);
+    return null;
+  }
+
+  render(<Probe />);
+  expect(layoutDraft).toBe("Keep this draft");
+  expect(setDraftSpy).toHaveBeenCalledTimes(1);
+  expect(setDraftSpy).toHaveBeenCalledWith("Keep this draft");
+  expect(latestDraft).toBe("Keep this draft");
+});

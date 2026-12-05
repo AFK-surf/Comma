@@ -1,0 +1,107 @@
+// Follow-up suggestions for a settled chat turn, 1:1 with `clients/packages/core/src/chat-suggestions.ts` (`#read`)
+// and `comma/api-schemas.ts` (`commaChatSuggestionsResponseSchema`): `POST
+// /v1/comma/groups/:group/conversations/:conversation/suggestions?locale=&message_id=&known_target_message_id=`, body
+// `{}`. The server writes them with one model call for the turn's last assistant message, in the asked locale. With
+// `known_target_message_id` it only checks that the turn is still the same one (`unchanged`, no model call).
+//
+// Also which runtime notes a person never reads (`HIDDEN_TASK_WATCH_TYPES`, chat/model/conversationChannel.ts).
+
+import "json"
+
+// `commaChatSuggestionSchema`.
+#derive(Eq, Debug)
+pub struct ChatSuggestion {
+  pub id : String
+  pub label : String
+  pub prompt : String
+}
+
+// The answer's `status` (absent: `ready`).
+#derive(Eq, Debug)
+pub enum SuggestionsStatus {
+  // The list for the turn (an empty list is a real answer: it is kept).
+  SuggestionsReady
+  // Not yet (the turn is not settled on the server): asked again when the conversation is idle.
+  SuggestionsDeferred
+  // The model call failed: nothing shown, asked again the next time the chat shows them.
+  SuggestionsFailed
+  // `known_target_message_id` is still the turn: what is kept stays.
+  SuggestionsUnchanged
+}
+
+pub struct SuggestionsAnswer {
+  pub items : Array[ChatSuggestion]
+  pub status : SuggestionsStatus
+  // The message the list is for (`target_message_id`, nullable).
+  pub target_message_id : Option[String]
+}
+
+pub fn decode_suggestions(v : json::Json, path : String) -> Result[SuggestionsAnswer, DecodeError] {
+  let _ = obj_of(v, path)?
+  let items : Array[ChatSuggestion] = []
+  for i, r in req_array(v, "data", path)? {
+    let rp = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    items.push(ChatSuggestion::{
+      id: req_str_bounded(r, "id", rp, 1, 1 << 20)?,
+      label: req_str_bounded(r, "label", rp, 1, 1 << 20)?,
+      prompt: req_str_bounded(r, "prompt", rp, 1, 1 << 20)?,
+    })
+  }
+  let status = match opt_enum(v, "status", path, ["ready", "deferred", "failed", "unchanged"])? {
+    Some("deferred") => SuggestionsStatus::SuggestionsDeferred
+    Some("failed") => SuggestionsStatus::SuggestionsFailed
+    Some("unchanged") => SuggestionsStatus::SuggestionsUnchanged
+    _ => SuggestionsStatus::SuggestionsReady
+  }
+  Ok(SuggestionsAnswer::{ items, status, target_message_id: nullish_str(v, "target_message_id", path)? })
+}
+
+// The suggestions' route with its query (`URLSearchParams` order: locale, message_id, known_target_message_id).
+pub fn chat_suggestions_path(
+  group : String,
+  conversation : String,
+  locale : String,
+  message_id : Option[String],
+  known_target : Option[String],
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(conversation_path(group, conversation))
+  sb.write_string("/suggestions?locale=")
+  sb.write_string(enc(locale))
+  match message_id {
+    Some(m) => sb.write_string("&message_id=" + enc(m))
+    None => ()
+  }
+  match known_target {
+    Some(k) => sb.write_string("&known_target_message_id=" + enc(k))
+    None => ()
+  }
+  sb.to_string()
+}
+
+// The runtime's notes for a Task's Router or Worker (watch nudges and alerts, manual status changes, cancellation
+// notices): kept in the history, never shown to a person (`HIDDEN_TASK_WATCH_TYPES`; `task_manual_status`: #6515).
+pub let HIDDEN_RUNTIME_MESSAGE_TYPES : Array[String] = [
+  "task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled", "task_manual_status",
+]
+
+// The message's `metadata.message_type`, if it has one.
+pub fn message_type(m : SalixMessage) -> Option[String] {
+  match m.raw.get("metadata") {
+    Some(meta) =>
+    match meta.get("message_type") {
+      Some(json::Json::Str(t)) => Some(t)
+      _ => None
+    }
+    None => None
+  }
+}
+
+// Whether a person never reads `m` (`isHiddenTaskWatchMessage`).
+pub fn hidden_runtime_message(m : SalixMessage) -> Bool {
+  match message_type(m) {
+    Some(t) => HIDDEN_RUNTIME_MESSAGE_TYPES.contains(t)
+    None => false
+  }
+}

@@ -8,9 +8,9 @@ defmodule CommaWeb.ProactiveEvidence do
   a failure that a rerun already fixed or a mention the owner already
   answered in the channel.
 
-  Only matters that the proactive check hands to the Router are read, at most
-  three links each, with the owner's own managed GitHub or Slack grant. A link
-  that cannot be read is left out.
+  Only selected matters (proactive check candidates, tracked open threads, and
+  selected Routine decision items) are read, at most three links each, with the
+  owner's own managed GitHub or Slack grant. A link that cannot be read is left out.
   """
 
   alias CommaWeb.{
@@ -140,16 +140,17 @@ defmodule CommaWeb.ProactiveEvidence do
   end
 
   @doc "The links of a matter to read, newest item first, at most #{@limit}."
-  def targets(matter) do
+  def targets(matter, opts \\ []) do
     [matter]
     |> ProactiveMatters.items()
     |> Enum.sort_by(&(get_in(&1, ["facts", "ts"]) || ""), :desc)
-    |> Enum.flat_map(&targets_of/1)
+    |> Enum.flat_map(&targets_of(&1, opts))
     |> Enum.uniq()
     |> Enum.take(@limit)
   end
 
-  defp targets_of(item) do
+  defp targets_of(item, opts) do
+    include_web? = Keyword.get(opts, :web, true)
     text = Enum.map_join([item["url"], item["excerpt"]], "\n", &(&1 || ""))
 
     runs =
@@ -230,7 +231,7 @@ defmodule CommaWeb.ProactiveEvidence do
       end
 
     web =
-      if unfurl_allowed_item?(item) do
+      if include_web? and unfurl_allowed_item?(item) do
         body =
           Enum.map_join([item["excerpt"], get_in(item, ["context", "text"])], "\n", &(&1 || ""))
 
@@ -444,49 +445,117 @@ defmodule CommaWeb.ProactiveEvidence do
     |> Enum.sort_by(&ts_value(&1["ts"]))
   end
 
-  @doc "Reads the matter's links with the owner's managed grants and bounded Exa web contents."
-  def linked(workspace, owner, sources, matter) do
+  @doc """
+  Reads the matter's links with the owner's managed grants and bounded Exa web
+  contents. Options:
+  - `:web` (default `true`): whether to unfurl public HTTPS web links via Exa.
+  - `:deadline` (monotonic ms): optional per-request deadline forwarded to
+    `RecommendationOAuthSource.member_get/6`.
+  - `:expected_subjects` (`%{source_id => subject}`): when provided, restricts
+    managed reads to sources present in the map and verifies that each live
+    resolved identity still matches its recorded subject before any mirror or
+    provider read.
+  """
+  def linked(workspace, owner, sources, matter, opts \\ []) do
+    include_web? = Keyword.get(opts, :web, true)
+    deadline = Keyword.get(opts, :deadline)
+    expected_subjects = Keyword.fetch(opts, :expected_subjects)
+
     grants =
       for %{"enabled" => true, "kind" => "managed_oauth", "appId" => app} = source <-
             sources || [],
           app in ~w(github slack),
+          subject_allowed?(expected_subjects, source["connectionId"]),
           into: %{},
           do: {app, source}
 
-    get = fn
-      :web, url ->
-        case Web.contents([url], max_characters: @web_text_chars, receive_timeout: 8_000) do
-          {:ok, [page | _]} -> {:ok, page}
-          {:ok, []} -> {:error, :empty}
-          {:error, reason} -> {:error, reason}
-        end
+    if not include_web? and map_size(grants) == 0 do
+      []
+    else
+      targets =
+        matter
+        |> targets(web: include_web?)
+        |> Enum.filter(fn
+          {:web, _, _} -> include_web?
+          {provider, _, _} -> Map.has_key?(grants, Atom.to_string(provider))
+        end)
 
-      provider, url ->
-        case grants[Atom.to_string(provider)] do
-          nil -> {:error, :no_grant}
-          source -> RecommendationOAuthSource.member_get(workspace, owner, source, url)
-        end
-    end
-
-    targets = targets(matter)
-
-    slack_scope =
-      with true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
-           %{} = slack_source <- grants["slack"],
-           {:ok, %{"provider_workspace_id" => team_id} = identity} <-
-             RecommendationMemberIdentity.resolve(workspace, owner, slack_source) do
-        %{team_id: team_id, user_id: identity["provider_user_id"]}
+      if targets == [] do
+        []
       else
-        _ -> %{}
+        get = fn
+          :web, url ->
+            case Web.contents([url], max_characters: @web_text_chars, receive_timeout: 8_000) do
+              {:ok, [page | _]} -> {:ok, page}
+              {:ok, []} -> {:error, :empty}
+              {:error, reason} -> {:error, reason}
+            end
+
+          provider, url ->
+            case grants[Atom.to_string(provider)] do
+              nil ->
+                {:error, :no_grant}
+
+              source ->
+                member_opts =
+                  case expected_subjects do
+                    :error ->
+                      []
+
+                    {:ok, %{} = subjects} ->
+                      [expected_subject: Map.get(subjects, source["connectionId"])]
+
+                    {:ok, _invalid} ->
+                      [expected_subject: nil]
+                  end
+
+                effective_deadline =
+                  if is_integer(deadline),
+                    do: deadline,
+                    else: CommaWeb.RecommendationMemberRead.deadline()
+
+                RecommendationOAuthSource.member_get(
+                  workspace,
+                  owner,
+                  source,
+                  url,
+                  effective_deadline,
+                  member_opts
+                )
+            end
+        end
+
+        slack_scope =
+          with true <- Enum.any?(targets, &(elem(&1, 0) == :slack)),
+               %{} = slack_source <- grants["slack"],
+               {:ok, %{"provider_workspace_id" => team_id} = identity} <-
+                 RecommendationMemberIdentity.resolve(workspace, owner, slack_source),
+               true <- subject_matches?(expected_subjects, slack_source["connectionId"], identity) do
+            %{team_id: team_id, user_id: identity["provider_user_id"]}
+          else
+            _ -> %{}
+          end
+
+        targets =
+          if slack_scope == %{},
+            do: targets,
+            else: Enum.map(targets, &attach_slack_scope(&1, slack_scope))
+
+        read(targets, get)
       end
-
-    targets =
-      if slack_scope == %{},
-        do: targets,
-        else: Enum.map(targets, &attach_slack_scope(&1, slack_scope))
-
-    read(targets, get)
+    end
   end
+
+  defp subject_allowed?(:error, _source_id), do: true
+  defp subject_allowed?({:ok, %{} = subjects}, source_id), do: is_map(Map.get(subjects, source_id))
+  defp subject_allowed?({:ok, _invalid}, _source_id), do: false
+
+  defp subject_matches?(:error, _source_id, _identity), do: true
+
+  defp subject_matches?({:ok, %{} = subjects}, source_id, identity),
+    do: is_map(Map.get(subjects, source_id)) and identity == Map.get(subjects, source_id)
+
+  defp subject_matches?({:ok, _invalid}, _source_id, _identity), do: false
 
   defp attach_slack_scope({:slack, url, {:thread, owner, since, %{} = ctx}}, scope),
     do: {:slack, url, {:thread, owner, since, Map.merge(ctx, scope)}}

@@ -86,6 +86,7 @@ export type HomeReviewPrimaryAction =
       kind: "open_url";
       label: string;
       href: string;
+      sourceId?: string | undefined;
     };
 
 export interface HomeReviewItem {
@@ -247,6 +248,14 @@ function resolveSource(
   return sources.find(
     (source) => source.connectionId === sourceId || source.appId === sourceId
   );
+}
+
+function resolveExactConnectionId(
+  sources: readonly RecommendationSource[],
+  candidateId: string | undefined
+): string | undefined {
+  if (!candidateId) return undefined;
+  return sources.find((source) => source.connectionId === candidateId)?.connectionId;
 }
 
 function isMailApp(appId: string | undefined): boolean {
@@ -654,6 +663,10 @@ export function buildHomeReviewItems({
       card.sourceIds.length === 1
         ? resolveSource(sources, card.sourceIds[0])
         : undefined;
+    const cardConnectionId =
+      card.sourceIds.length === 1
+        ? resolveExactConnectionId(sources, card.sourceIds[0])
+        : undefined;
 
     for (const row of card.items) {
       const firstLink = row.parts.find(
@@ -663,6 +676,8 @@ export function buildHomeReviewItems({
       const origin = firstLink?.origin;
       const brief = firstLink?.brief;
       const source = resolveSource(sources, firstLink?.sourceId) ?? cardSource;
+      const linkConnectionId =
+        resolveExactConnectionId(sources, firstLink?.sourceId) ?? cardConnectionId;
       const sourceLabel = source?.appName ?? card.title;
       const title =
         row.parts.length === 1 && firstLink?.objective
@@ -736,6 +751,25 @@ export function buildHomeReviewItems({
           promptPrefix: title,
         };
       } else if (row.action.type === "open_url") {
+        const actionHref = row.action.href;
+        const actionLinkIds = new Set(
+          row.parts.flatMap((part) => {
+            if (part.kind !== "inline-link" || part.link.href !== actionHref) {
+              return [];
+            }
+            const id = resolveExactConnectionId(sources, part.link.sourceId);
+            return id ? [id] : [];
+          })
+        );
+        const hasMatchingActionLink = row.parts.some(
+          (part) => part.kind === "inline-link" && part.link.href === actionHref
+        );
+        const actionSourceId =
+          actionLinkIds.size === 1
+            ? [...actionLinkIds][0]
+            : actionLinkIds.size === 0 && (hasMatchingActionLink || !firstLink)
+              ? cardConnectionId
+              : undefined;
         body = {
           kind: "task_action",
           summary: cleanedQuoteText || undefined,
@@ -743,7 +777,8 @@ export function buildHomeReviewItems({
         primaryAction = {
           kind: "open_url",
           label: pickActionLabel(row.action.label, title, copy.openLink),
-          href: row.action.href,
+          href: actionHref,
+          ...(actionSourceId ? { sourceId: actionSourceId } : {}),
         };
       } else {
         body = {
@@ -764,7 +799,7 @@ export function buildHomeReviewItems({
         title,
         reason: sourceLabel,
         source,
-        sourceId: source?.connectionId ?? firstLink?.sourceId,
+        sourceId: linkConnectionId,
         sourceLabel,
         sourceUrl: firstLink?.href,
         ...(origin ? { origin } : {}),

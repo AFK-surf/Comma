@@ -625,6 +625,8 @@ export function TaskDetailsPanel({
                 coding={coding}
                 onOpenTerminal={onOpenCodingTerminal}
                 place={run.place}
+                shown={shown}
+                working={activityWorking}
               />
             ) : null}
           </section>

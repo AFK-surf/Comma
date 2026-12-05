@@ -43,7 +43,7 @@ struct PersonView: View {
             .frame(maxWidth: 600).frame(maxWidth: .infinity)
         }
         .refreshable { await model.refresh() }
-        .toolbar { if person.sends != nil { ToolbarItem(placement: .topBarTrailing) { menu(person) } } }
+        .toolbar { if person.sends != nil || model.isTeamWorkspace { ToolbarItem(placement: .topBarTrailing) { menu(person) } } }
         .sheet(isPresented: $collaborating) { CollaborateSheet(store: store, model: model, initial: [person.id]) }
         .sheet(item: Binding(get: { requesting.map(RequestTarget.init) }, set: { requesting = $0?.target })) { target in
             PersonRequestSheet(model: model.requests, person: person, target: target.target)
@@ -59,7 +59,7 @@ struct PersonView: View {
             if let requestID = deletingRequest {
                 Button("Delete request", role: .destructive) {
                     deletingRequest = nil
-                    Task { _ = await model.scope.perform("taskRequests.hide", ["request": requestID], workspaceParameter: false) }
+                    Task { _ = await model.scope.perform("taskRequests.hide", ["request": requestID]) }
                 }
             }
         } message: { Text("It will be removed from your lists across devices. The recipient's task is not affected.") }
@@ -76,10 +76,17 @@ struct PersonView: View {
                 if let email = person.email, email != person.name {
                     Text(verbatim: email).font(.subheadline).foregroundStyle(CommaTheme.textTertiary)
                 }
+                if person.blocked {
+                    Text("Blocked: \(person.name) cannot send you requests.")
+                        .font(.footnote).foregroundStyle(CommaTheme.textTertiary)
+                        .multilineTextAlignment(.center)
+                }
             }
             HStack(spacing: 12) {
                 action("Collaborate", icon: "icon-people", id: "personCollaborate") { collaborating = true }
-                if let target = model.target(for: person) {
+                    .disabled(person.blocked)
+                    .opacity(person.blocked ? 0.45 : 1)
+                if !person.blocked, let target = model.target(for: person) {
                     action("Request their Comma", short: "Request", icon: "central-arrow-up-right", id: "personRequest") {
                         requesting = target
                     }
@@ -115,10 +122,24 @@ struct PersonView: View {
         .accessibilityIdentifier(id)
     }
 
-    /// How their requests are taken, and stopping them.
+    /// How their requests are taken, and stopping/blocking them.
     private func menu(_ person: PeoplePerson) -> some View {
         Menu {
-            if let sends = person.sends {
+            if model.isTeamWorkspace {
+                if person.blocked {
+                    Button {
+                        Task { await model.unblock(person.id) }
+                    } label: {
+                        Text("Unblock \(person.name)")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        Task { await model.block(person.id) }
+                    } label: {
+                        Label { Text("Block \(person.name)") } icon: { MenuIcon.destructive("icon-close") }
+                    }
+                }
+            } else if let sends = person.sends {
                 Section("Their requests") {
                     Picker("Their requests", selection: Binding(get: { sends.mode }, set: { mode in
                         Task { await model.requests.setMode(grant: sends.grant, mode: mode) }
@@ -188,7 +209,7 @@ struct PersonView: View {
                 AnyView(link.contextMenu {
                     if status == "pending" {
                         Button(role: .destructive) {
-                            Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": requestID], workspaceParameter: false) }
+                            Task { _ = await model.scope.perform("taskRequests.withdraw", ["request": requestID]) }
                         } label: {
                             Label { Text("Withdraw request") } icon: { MenuIcon.destructive("icon-close") }
                         }

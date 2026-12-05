@@ -1,0 +1,104 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+test "desktop shell: system events route and Drive saves go through the native host" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let registered : Array[(String, String)] = []
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let native = hostapi::host()
+    let prior_hotkey = native.hotkey_set
+    native.hotkey_set = fn(id : String, keys : String) {
+      registered.push((id, keys))
+      true
+    }
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    native.hotkey_set = prior_hotkey
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  let native = hostapi::host()
+  let prior_front = native.window_front_id
+  let native_ext = hostapi::host_ext()
+  let prior_visible = native_ext.window_set_visible
+  let fronted : Array[Int] = []
+  let visibility : Array[(Int, Bool)] = []
+  native_ext.window_set_visible = fn(id : Int, visible : Bool) {
+    visibility.push((id, visible))
+  }
+  native.window_front_id = fn(id : Int) {
+    fronted.push(id)
+    true
+  }
+  tester.post("mbui.hotkey", "{\"id\":\"open-comma\"}")
+  tester.frame(ms=16.0)
+  native.window_front_id = prior_front
+  native_ext.window_set_visible = prior_visible
+
+  bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  tester.post(hostapi::system_channel, "{\"link\":\"comma://home\"}")
+  tester.frame(ms=16.0)
+  let after_production_link = signals::untracked(fn() { bridge.model.route.get() })
+  tester.post(hostapi::system_channel, "{\"link\":\"comma-staging://home\"}")
+  tester.frame(ms=16.0)
+  let after_staging_link = signals::untracked(fn() { bridge.model.route.get() })
+  bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let saved : Array[(String, String)] = []
+  let prior_save = native.save_file
+  native.save_file = fn(name : String, bytes : Bytes) {
+    saved.push((name, bytes.to_string()))
+    true
+  }
+  let download = comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts"))
+  bridge.act(download)
+  native.save_file = fn(_name : String, _bytes : Bytes) { false }
+  bridge.act(download)
+  native.save_file = prior_save
+  let transfers = signals::untracked(fn() { bridge.model.ui.transfers.get() })
+  let prior_auto_launch = native.auto_launch
+  let prior_set_auto_launch = native.set_auto_launch
+  let launch_requests : Array[Bool] = []
+  native.auto_launch = fn() { false }
+  native.set_auto_launch = fn(enabled : Bool) {
+    launch_requests.push(enabled)
+    false
+  }
+  bridge.act(comma_app_state::AppAction::SetLaunchAtLogin(true))
+  native.auto_launch = prior_auto_launch
+  native.set_auto_launch = prior_set_auto_launch
+  let launch_at_login = signals::untracked(fn() { bridge.model.desktop.get().launch_at_login })
+
+  // Clear the shell's app-wide callbacks before any assertion can fail.
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+
+  debug_assert(registered == [("open-comma", "Alt+,")], "the shell registers its default shortcut")
+  debug_assert(visibility == [(0, true)], "the shortcut shows the main window")
+  debug_assert(fronted == [0], "the shortcut raises the main window")
+  debug_assert(after_production_link == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "a production link cannot move the staging app")
+  debug_assert(after_staging_link == comma_app_state::Route::Home, "a matching system link opens Home")
+  debug_assert(saved.length() == 1 && saved[0].0 == "greet.ts" && saved[0].1.starts_with("export function greet"), "Downloads receives the displayed name and the file bytes")
+  debug_assert(transfers.length() == 2, "both requests have a result")
+  debug_assert(transfers[0].stage is comma_app_state::TransferStage::Moved(_), "successful save completes")
+  debug_assert(transfers[1].stage is comma_app_state::TransferStage::Refused(_), "a refused native write is shown as a failed transfer")
+  debug_assert(launch_requests == [true], "request login launch through the system")
+  debug_assert(!launch_at_login, "refused changes read the real system setting back")
+}

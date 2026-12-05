@@ -629,24 +629,36 @@ defmodule Salix.Bindings.AgentConversations do
   defp resolve_runs_on(scope, %{"kind" => "automatic", "model" => model}),
     do: SalixWeb.TaskStations.resolve(scope, model)
 
+  # A Monoid (`stillfail`) workspace's station may take the Task on one of the
+  # workspace's stations (`station`, the id the workspace gave it). Its relay
+  # station decides whether that station takes it (`task.invite`'s
+  # `start.station`): the workspace's list may have changed since it said it.
   defp resolve_runs_on(scope, %{"kind" => "station", "device_id" => device_id} = request)
-       when map_size(request) == 2 and is_binary(device_id) and device_id != "" do
-    if device_id == SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id) do
-      group_vm_station(scope, device_id)
-    else
-      with :ok <-
-             SalixStore.ComputeStation.admit_device(
-               scope.tenant_id,
-               scope.group_id,
-               device_id
-             ),
-           {:ok, device} <- device(scope, device_id),
-           {:ok, _device} <- connected_station(device),
-           {:ok, _owner} <-
-             SalixEnv.StationConnection.authorize(
-               SalixStore.ComputeStation.connection(scope.tenant_id, scope.group_id, device)
-             ),
-           do: {:ok, %{"kind" => "station", "device_id" => device_id}}
+       when map_size(request) in [2, 3] and is_binary(device_id) and device_id != "" do
+    with {:ok, station} <- requested_station(request) do
+      cond do
+        device_id != SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id) ->
+          with :ok <-
+                 SalixStore.ComputeStation.admit_device(
+                   scope.tenant_id,
+                   scope.group_id,
+                   device_id
+                 ),
+               {:ok, device} <- device(scope, device_id),
+               :ok <- station_of_stillfail(device, station),
+               {:ok, _device} <- connected_station(device),
+               {:ok, _owner} <-
+                 SalixEnv.StationConnection.authorize(
+                   SalixStore.ComputeStation.connection(scope.tenant_id, scope.group_id, device)
+                 ),
+               do: {:ok, station_place(device_id, station)}
+
+        is_nil(station) ->
+          group_vm_station(scope, device_id)
+
+        true ->
+          {:error, :invalid_runs_on}
+      end
     end
   end
 
@@ -690,6 +702,28 @@ defmodule Salix.Bindings.AgentConversations do
   end
 
   defp resolve_runs_on(_scope, _request), do: {:error, :invalid_runs_on}
+
+  defp requested_station(request) when map_size(request) == 2, do: {:ok, nil}
+
+  defp requested_station(%{"station" => station}) when is_binary(station) do
+    station = String.trim(station)
+    if byte_size(station) in 1..256, do: {:ok, station}, else: {:error, :invalid_runs_on}
+  end
+
+  defp requested_station(_request), do: {:error, :invalid_runs_on}
+
+  defp station_place(device_id, nil), do: %{"kind" => "station", "device_id" => device_id}
+
+  defp station_place(device_id, station),
+    do: %{"kind" => "station", "device_id" => device_id, "station" => station}
+
+  defp station_of_stillfail(_device, nil), do: :ok
+
+  defp station_of_stillfail(device, _station) do
+    if get_in(device, ["meta", "device_kind"]) == "stillfail",
+      do: :ok,
+      else: {:error, :invalid_runs_on}
+  end
 
   @github_name ~r/^[A-Za-z0-9_.-]{1,100}$/
   @git_ref ~r/^(?!\/)(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._\/-]{1,255}(?<!\/)(?<!\.lock)$/

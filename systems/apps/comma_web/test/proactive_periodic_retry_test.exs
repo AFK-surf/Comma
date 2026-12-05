@@ -95,4 +95,72 @@ defmodule CommaWeb.ProactivePeriodicRetryTest do
                ProactivePeriodicRetry.disposition(reason, job(1), cancel_source_errors: true)
     end
   end
+
+  test "ProactiveSourceError unifies Slack and Feishu/Lark reconnect codes, OAuth revocation messages, and ProactiveCheck job dispositions" do
+    alias CommaWeb.{ProactiveCheck, ProactiveSourceError}
+
+    # All 5 Feishu/Lark reconnect codes classify as "reconnect" AND cancel permanent source workers.
+    for code <- ~w(99991679 99991672 99991663 99991668 99991677) do
+      err = {:member_provider_error, code}
+      assert ProactiveSourceError.failure_class(err) == "reconnect"
+      assert ProactiveSourceError.permanent_source_error?(err)
+
+      assert {:cancel, ^err} =
+               ProactivePeriodicRetry.disposition(err, job(1), cancel_source_errors: true)
+    end
+
+    # All three OAuth credential failure messages map to reconnect consistently.
+    for msg <- [
+          "OAuth connection requires reauthorization",
+          "OAuth connection is revoked",
+          "OAuth connection is missing required scopes"
+        ] do
+      assert ProactiveSourceError.reconnect_credential_error?(msg)
+      assert ProactiveSourceError.failure_class({:missing_oauth, msg}) == "reconnect"
+      assert ProactiveSourceError.permanent_source_error?({:missing_oauth, msg})
+    end
+
+    # ProactiveCheck.job_error_disposition handles map-form billing denials, permanent LLM errors,
+    # and bounded snoozes cleanly without infinite snooze loops.
+    for denied <- [
+          :insufficient_credits,
+          {:billing_unavailable, %{reason: "insufficient_credits"}},
+          {:billing_unavailable, "account_inactive"},
+          {:provider_unavailable, "account_inactive", 60_000}
+        ] do
+      assert {:cancel, ^denied} = ProactiveCheck.job_error_disposition(denied, 1)
+    end
+
+    for perm <- [
+          {:provider_unavailable, "http_401", nil},
+          {:provider_unavailable, "quota_exhausted", nil},
+          {:provider_unavailable, "subscription_authentication_required", nil}
+        ] do
+      assert {:cancel, ^perm} = ProactiveCheck.job_error_disposition(perm, 1)
+    end
+
+    rate_limited = {:provider_unavailable, "rate_limited", 1_800_000}
+    assert {:snooze, 1_800} = ProactiveCheck.job_error_disposition(rate_limited, 1)
+    assert {:snooze, 1_800} = ProactiveCheck.job_error_disposition(rate_limited, 6)
+    assert {:cancel, ^rate_limited} = ProactiveCheck.job_error_disposition(rate_limited, 7)
+
+    transient = {:model_error, "transport_error"}
+    assert {:snooze, _} = ProactiveCheck.job_error_disposition(transient, 1)
+    assert {:cancel, ^transient} = ProactiveCheck.job_error_disposition(transient, 7)
+
+    # billing_cancel_errors? accepts billing denials and rejects manual/non-billing cancels.
+    assert ProactiveSourceError.billing_cancel_errors?([
+             %{"error" => "... failed with {:cancel, :insufficient_credits}"}
+           ])
+
+    assert ProactiveSourceError.billing_cancel_errors?([
+             %{"error" => "... {:billing_unavailable, %{reason: \"account_inactive\"}}"}
+           ])
+
+    refute ProactiveSourceError.billing_cancel_errors?([])
+
+    refute ProactiveSourceError.billing_cancel_errors?([
+             %{"error" => "... failed with {:cancel, {:provider_unavailable, \"http_401\", nil}}"}
+           ])
+  end
 end

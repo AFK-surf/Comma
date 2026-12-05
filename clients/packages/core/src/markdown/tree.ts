@@ -57,9 +57,17 @@ const OMITTED = new Set([
 const SOURCE_SHOWN = new Set(["html_block", "html_inline"]);
 
 export function toMarkdownTree(
-  nodes: MarkdownDocumentNodes | readonly MarkdownNode[]
+  nodes: MarkdownDocumentNodes | readonly MarkdownNode[],
+  cache?: WeakMap<MarkdownNode, MarkdownTreeNode>
 ): MarkdownTree {
-  return (nodes as readonly MarkdownNode[]).map(toTreeNode);
+  if (!cache) return (nodes as readonly MarkdownNode[]).map(toTreeNode);
+  return (nodes as readonly MarkdownNode[]).map((node) => {
+    const cached = cache.get(node);
+    if (cached !== undefined) return cached;
+    const converted = toTreeNode(node);
+    cache.set(node, converted);
+    return converted;
+  });
 }
 
 function toTreeNode(node: MarkdownNode): MarkdownTreeNode {
@@ -117,6 +125,11 @@ function childrenOf(node: MarkdownNode): MarkdownNode[] | undefined {
   return Array.isArray(node.children) ? node.children : undefined;
 }
 
+// Immutable tree nodes keep their decoded MarkdownNode by identity so
+// streaming deltas only decode the changed tail block while settled blocks
+// keep exact object references across React renders.
+const fromTreeNodeCache = new WeakMap<object, MarkdownNode>();
+
 export function fromMarkdownTree(tree: MarkdownTree): MarkdownDocumentNodes {
   return tree.map(fromTreeNode) as unknown as MarkdownDocumentNodes;
 }
@@ -124,13 +137,15 @@ export function fromMarkdownTree(tree: MarkdownTree): MarkdownDocumentNodes {
 function fromTreeNode(node: MarkdownTreeNode): MarkdownNode {
   if (typeof node === "string")
     return { type: "text", content: node, raw: node, center: false };
+  const cached = fromTreeNodeCache.get(node);
+  if (cached !== undefined) return cached;
   const [kind, first, second] = node;
   const type = PARSER_KINDS[kind] ?? kind;
   const children = Array.isArray(first) ? first : undefined;
   const attributes = (Array.isArray(first) ? second : first) ?? {};
   if (type === trustedInlineTag) {
     const key = typeof attributes.key === "string" ? attributes.key : "";
-    return {
+    const out: MarkdownNode = {
       commaTrustedInline: true,
       attrs: [["data-key", key]],
       autoClosed: false,
@@ -141,6 +156,8 @@ function fromTreeNode(node: MarkdownTreeNode): MarkdownNode {
       tag: trustedInlineTag,
       type,
     };
+    fromTreeNodeCache.set(node, out);
+    return out;
   }
   const nested = (children ?? []).map(fromTreeNode);
   const out: MarkdownNode = {
@@ -157,6 +174,7 @@ function fromTreeNode(node: MarkdownTreeNode): MarkdownNode {
   } else if (type === "table_row") out.cells = nested;
   else if (children) out.children = nested;
   if ((type === "heading" || type === "link") && children) out.text = textOf(nested);
+  fromTreeNodeCache.set(node, out);
   return out;
 }
 

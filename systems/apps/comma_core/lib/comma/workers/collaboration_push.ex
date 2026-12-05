@@ -11,6 +11,8 @@ defmodule Comma.Workers.CollaborationPush do
     max_attempts: 3,
     unique: [period: :infinity, fields: [:worker, :args]]
 
+  import Ecto.Query
+
   require Logger
 
   alias Comma.{Accounts, Notifications, Repo}
@@ -107,7 +109,9 @@ defmodule Comma.Workers.CollaborationPush do
   defp deliver_collaboration_invite(id) do
     with %TaskCollaborator{status: "invited", user_id: user_id} = row <-
            Repo.get(TaskCollaborator, id),
-         true <- is_binary(user_id) and user_id != "" do
+         true <- is_binary(user_id) and user_id != "",
+         %Workspace{status: "active"} = host_workspace <- Repo.get(Workspace, row.workspace_id),
+         {:ok, invitee_workspace} <- recipient_workspace(user_id, host_workspace) do
       targets =
         Notifications.user_device_targets([user_id])
         |> Enum.map(&elem(&1, 1))
@@ -115,13 +119,43 @@ defmodule Comma.Workers.CollaborationPush do
 
       if targets != [] do
         host_name = display_name(row.host_user_id)
-        deliver_all(targets, &collaboration_invite_payload(&1, row, host_name))
+        deliver_all(targets, &collaboration_invite_payload(&1, row, host_name, invitee_workspace))
       end
 
       :ok
     else
       _ -> :ok
     end
+  end
+
+  defp recipient_workspace(user_id, %Workspace{kind: "team", org_id: org_id})
+       when is_binary(org_id) do
+    case Repo.one(
+           from(w in Workspace,
+             where:
+               w.owner_user_id == ^user_id and w.kind == "team" and w.org_id == ^org_id and
+                 w.status == "active",
+             order_by: [asc: w.inserted_at, asc: w.id],
+             limit: 1
+           )
+         ) do
+      %Workspace{} = ws -> {:ok, ws}
+      nil -> :skip
+    end
+  end
+
+  defp recipient_workspace(user_id, _personal_host_workspace) do
+    ws =
+      Repo.one(
+        from(w in Workspace,
+          where:
+            w.owner_user_id == ^user_id and w.kind == "standard" and w.status == "active",
+          order_by: [asc: w.inserted_at, asc: w.id],
+          limit: 1
+        )
+      )
+
+    {:ok, ws}
   end
 
   defp deliver_all(targets, build_payload) do
@@ -155,7 +189,7 @@ defmodule Comma.Workers.CollaborationPush do
     }
   end
 
-  defp collaboration_invite_payload(target, row, host_name) do
+  defp collaboration_invite_payload(target, row, host_name, invitee_workspace) do
     %{
       "aps" => %{
         "alert" => %{
@@ -168,8 +202,9 @@ defmodule Comma.Workers.CollaborationPush do
       # Opaque routing correlation only; clients must still recheck authority.
       "type" => "collaboration_invite",
       "session_id" => target.auth_session_id,
-      "workspace_id" => target.workspace_id,
-      "group_id" => target.group_id,
+      "workspace_id" => (invitee_workspace && invitee_workspace.id) || target.workspace_id,
+      "group_id" =>
+        (invitee_workspace && invitee_workspace.salix_group_id) || target.group_id,
       "collaboration_id" => row.id
     }
   end

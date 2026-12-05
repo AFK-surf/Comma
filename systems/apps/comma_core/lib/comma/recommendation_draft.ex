@@ -5,11 +5,11 @@ defmodule Comma.RecommendationDraft do
 
   @max_response_bytes 65_536
 
-  def prepare(facts, evidence, mode \\ "generic") when is_list(facts) and is_map(evidence) do
-    {sources, references, input} =
+  def prepare(facts, evidence, _mode \\ "member") when is_list(facts) and is_map(evidence) do
+    {sources, references} =
       facts
       |> Enum.with_index(1)
-      |> Enum.reduce({%{}, %{}, []}, fn {fact, index}, {sources, references, input} ->
+      |> Enum.reduce({%{}, %{}}, fn {fact, index}, {sources, references} ->
         source = "s#{index}"
 
         refs =
@@ -20,42 +20,21 @@ defmodule Comma.RecommendationDraft do
             {"#{source}r#{index}", %{"href" => url, "sourceId" => fact["sourceId"]}}
           end)
 
-        input =
-          if mode == "member" do
-            input
-          else
-            [
-              %{
-                "source" => source,
-                "app" => fact["appName"],
-                "data" => fact["data"],
-                "references" =>
-                  refs
-                  |> Enum.sort()
-                  |> Enum.map(fn {id, link} -> %{"id" => id, "url" => link["href"]} end)
-              }
-              | input
-            ]
-          end
-
-        {Map.put(sources, source, fact), Map.merge(references, refs), input}
+        {Map.put(sources, source, fact), Map.merge(references, refs)}
       end)
 
     context = %{
       sources: sources,
       references: references,
-      input: Enum.reverse(input),
+      input: [],
       prepared_at: SystemsClock.utc_now()
     }
 
-    if mode == "member",
-      do:
-        Map.put(
-          context,
-          :member_candidates,
-          Comma.RecommendationMemberSelection.candidates(context)
-        ),
-      else: context
+    Map.put(
+      context,
+      :member_candidates,
+      Comma.RecommendationMemberSelection.candidates(context)
+    )
   end
 
   @doc """
@@ -123,9 +102,10 @@ defmodule Comma.RecommendationDraft do
   end
 
   def compile(draft, context, run, failures, opts \\ []) do
-    with {:ok, draft} <- project(draft, context, run, opts[:locale]),
-         :ok <- ExJsonSchema.Validator.validate(projected_schema(run), draft),
-         context = member_prompt_context(context, draft, run, opts[:locale]),
+    with {:ok, draft} <-
+           Comma.RecommendationMemberSelection.project(draft, context, opts[:locale]),
+         :ok <- ExJsonSchema.Validator.validate(schema(), draft),
+         context = member_prompt_context(context, draft, opts[:locale]),
          context = Map.put(context, :locale, opts[:locale]),
          {:ok, paragraphs} <- map_ok(draft["paragraphs"], &parts(&1, context)),
          {:ok, cards} <- map_ok(draft["routines"], &card(&1, context)),
@@ -175,7 +155,7 @@ defmodule Comma.RecommendationDraft do
 
   # A selected task owns one structured prompt. Cards, summary citations and
   # composer actions reference it; the client assembles the same displayed text.
-  defp member_prompt_context(context, draft, %{relevance_mode: "member"}, locale) do
+  defp member_prompt_context(context, draft, locale) do
     candidates = Map.new(Comma.RecommendationMemberSelection.candidates(context), &{&1["id"], &1})
     context_label = if locale == "zh-CN", do: "原始上下文（引用）", else: "Original context (quoted)"
 
@@ -211,8 +191,6 @@ defmodule Comma.RecommendationDraft do
     |> Map.put(:prompts, prompts)
     |> Map.put(:origins, origins)
   end
-
-  defp member_prompt_context(context, _draft, _run, _locale), do: context
 
   # Verified source coordinates collected from provider facts and quotes, kept
   # separate from AI-authored prose so every card carries trustworthy origin
@@ -272,12 +250,13 @@ defmodule Comma.RecommendationDraft do
 
   defp clean_origin_avatar_ref(_value), do: nil
 
-  defp origin_timestamp_ms(facts) when is_map(facts) do
+  @doc false
+  def origin_timestamp_ms(facts) when is_map(facts) do
     ~w(messageTimestamp ts updatedAt updated_at modifiedTime start)
     |> Enum.find_value(&parse_origin_ms(facts[&1]))
   end
 
-  defp origin_timestamp_ms(_facts), do: nil
+  def origin_timestamp_ms(_facts), do: nil
 
   defp parse_origin_ms(%{"dateTime" => value}), do: parse_origin_ms(value)
 
@@ -440,22 +419,11 @@ defmodule Comma.RecommendationDraft do
     binary_part(excerpt, 0, cut)
   end
 
-  defp project(draft, context, %{relevance_mode: "member"}, locale),
-    do: Comma.RecommendationMemberSelection.project(draft, context, locale)
-
-  defp project(draft, _context, _run, _locale), do: {:ok, draft}
-
-  # Member paragraphs are server-built: intro plus three text/source/separator groups.
-  # Keep the generic model contract unchanged.
-  defp projected_schema(%{relevance_mode: "member"}),
-    do: put_in(schema(), ["properties", "paragraphs", "items", "maxItems"], 10)
-
-  defp projected_schema(_run), do: schema()
-
   def schema do
     text = object(%{"text" => string(1_200)})
     reference = object(%{"reference" => string(128), "label" => string(120)})
     parts = array(%{"anyOf" => [text, reference]}, 1, 5)
+    paragraph_parts = array(%{"anyOf" => [text, reference]}, 1, 10)
 
     action = %{
       "anyOf" => [
@@ -479,27 +447,10 @@ defmodule Comma.RecommendationDraft do
         "items" => array(object(%{"parts" => parts, "action" => action}), 1, 4)
       })
 
-    media_routine =
-      object(%{
-        "source" => string(32),
-        "layout" => enum(["media"]),
-        "items" =>
-          array(
-            object(%{
-              "title" => string(160),
-              "description" => string(240),
-              "imageReference" => string(128),
-              "action" => action
-            }),
-            1,
-            4
-          )
-      })
-
     object(%{
       "title" => string(48),
-      "paragraphs" => array(parts, 1, 4),
-      "routines" => array(%{"anyOf" => [text_routine, media_routine]}, 0, 6)
+      "paragraphs" => array(paragraph_parts, 1, 4),
+      "routines" => array(text_routine, 0, 6)
     })
   end
 
@@ -525,7 +476,7 @@ defmodule Comma.RecommendationDraft do
        %{
          "id" => source["toolkit"],
          "title" => source["appName"],
-         "template" => if(draft["layout"] == "text", do: "text-list@1", else: "media-list@1"),
+         "template" => "text-list@1",
          "sourceIds" => [source["sourceId"]],
          "fallbackText" => source["appName"],
          "items" => items
@@ -538,20 +489,6 @@ defmodule Comma.RecommendationDraft do
          task = task_request(row_text(parts), context[:locale]),
          {:ok, action} <- action(draft["action"], context, task) do
       {:ok, %{"id" => "item-#{index}", "parts" => parts, "action" => action}}
-    end
-  end
-
-  defp item(draft, "media", index, context) do
-    with {:ok, image} <- fetch(context.references, draft["imageReference"]),
-         {:ok, action} <- action(draft["action"], context, draft["title"]) do
-      {:ok,
-       %{
-         "id" => "item-#{index}",
-         "title" => draft["title"],
-         "description" => draft["description"],
-         "imageUrl" => image["href"],
-         "action" => action
-       }}
     end
   end
 

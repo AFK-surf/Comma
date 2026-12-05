@@ -1,7 +1,8 @@
 import { flush } from "@comma/test-utils/fake-clock";
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, renderHook } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type {
   ComputeNodeState,
@@ -9,42 +10,41 @@ import type {
   LocalComputeWorkloads,
 } from "@comma/native-bridge";
 
-const mock = vi.hoisted(() => ({
+import { useLocalComputeCategory } from "../useLocalComputeCategory";
+
+const mock = {
   listener: undefined as ((state: ComputeNodeState) => void) | undefined,
   overview: vi.fn(),
   workloads: vi.fn(),
   dispose: vi.fn(),
   resume: vi.fn(),
-  maintenance: vi.fn().mockResolvedValue({
+  maintenance: vi.fn(),
+};
+beforeEach(() => {
+  mock.maintenance.mockReset().mockResolvedValue({
     installation: "installed",
     selectedReleaseId: "test",
     updateAvailable: false,
-  }),
-}));
-vi.mock("@comma/native-bridge", async (original) => ({
-  ...(await original<object>()),
-  getNativeBridge: () => bridge,
-}));
-const bridge = {
-  platform: "electron",
-  computeNode: {
-    state: {
-      subscribe: (listener: (state: ComputeNodeState) => void) => {
-        mock.listener = listener;
-        listener({ confirmationId: "A" } as ComputeNodeState);
-        return () => {
-          mock.listener = undefined;
-        };
-      },
+  });
+  const bridge = installNativeBridgeMock({
+    platform: "electron",
+    computeNode: {
+      hostMaintenanceState: mock.maintenance,
+      localOverview: mock.overview,
+      localWorkloads: mock.workloads,
+      disposeLocal: mock.dispose,
+      resumeLocalDisposal: mock.resume,
     },
-    hostMaintenanceState: mock.maintenance,
-    localOverview: mock.overview,
-    localWorkloads: mock.workloads,
-    disposeLocal: mock.dispose,
-    resumeLocalDisposal: mock.resume,
-  },
-};
-import { useLocalComputeCategory } from "../useLocalComputeCategory";
+  });
+  bridge.computeNode.state.subscribe = (listener) => {
+    mock.listener = listener;
+    listener({ confirmationId: "A" } as ComputeNodeState);
+    return () => {
+      mock.listener = undefined;
+    };
+  };
+});
+
 const page: LocalComputeOverview = {
   availability: "available",
   environments: [

@@ -107,6 +107,8 @@ test("device cards keep connection and readiness separate and target management 
         ],
         next_cursor: null,
       };
+    } else if (path.endsWith("/compute")) {
+      body = { environments: [], workloads: [], next_workload_cursor: null };
     } else if (path.endsWith("/devices")) {
       if (failRefresh) {
         await route.fulfill({
@@ -119,7 +121,7 @@ test("device cards keep connection and readiness separate and target management 
       body = {
         devices: [
           ...(removed ? [] : [device()]),
-          ...Array.from({ length: 18 }, (_, i) => ({
+          ...Array.from({ length: 24 }, (_, i) => ({
             ...device(),
             device_id: `dev_extra_${i}`,
             name: `Computer ${i + 1}`,
@@ -171,21 +173,21 @@ test("device cards keep connection and readiness separate and target management 
   const devicesCategory = page.getByRole("button", { name: "Devices", exact: true });
   await devicesCategory.click();
   const panel = page.locator('[data-slot="device-settings"]');
-  const card = panel.getByRole("article").first();
-  await expect(card.getByRole("heading", { name: "office-mini" })).toBeVisible();
-  // The offline computer folds into its own section; the Cloud VM has its own and is not one of the person's computers.
-  await expect(panel.getByRole("region", { name: "Offline (1)" })).toBeVisible();
-  const cloud = panel
-    .getByRole("region", { name: "Cloud VM" })
-    .getByRole("article", { name: "Cloud Workspace", exact: true });
-  await expect(cloud).toBeVisible();
-  await cloud.getByRole("button", { name: /More actions for/ }).click();
-  await expect(page.getByRole("menuitem", { name: "Rename device" })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Delete device" })).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  // A closing menu stays in the page while it fades (inert, which Playwright's
-  // role locator does not see); the next menu opens after it has gone.
-  await expect(page.locator('[data-slot="menu-popover"]')).toHaveCount(0);
+  const row = (name: string) =>
+    panel.getByRole("button", { name: `Open ${name}`, exact: true });
+  const back = () =>
+    panel.getByRole("button", { name: "Devices", exact: true }).click();
+  const officeRow = row("office-mini");
+  await expect(officeRow).toBeVisible();
+  // Online computers come first, then the Cloud VM, then offline computers at the end.
+  await expect(row("Cloud Workspace")).toBeVisible();
+  await expect(row("Computer 1")).toBeVisible();
+  await row("Cloud Workspace").click();
+  await expect(
+    panel.getByRole("button", { name: "Rename device Cloud Workspace", exact: true })
+  ).toBeVisible();
+  await expect(panel.getByRole("button", { name: /Delete device/ })).toHaveCount(0);
+  await back();
   // Add device is the 28px button of Drive's Transfer: 8px before its icon,
   // 12px after its label.
   const addDevice = panel.getByRole("button", { name: "Add device", exact: true });
@@ -200,48 +202,74 @@ test("device cards keep connection and readiness separate and target management 
       ];
     })
   ).toEqual([28, "8px", "12px"]);
+  const firstRow = (await officeRow.boundingBox())!;
+  const offlineRow = (await row("Computer 1").boundingBox())!;
+  expect(Math.round(offlineRow.x)).toBe(Math.round(firstRow.x));
+  expect(offlineRow.y).toBeGreaterThanOrEqual(firstRow.y + firstRow.height);
+
+  // Open the computer's page for its agents, access and folded hardware details.
+  await officeRow.click();
   await expect(
-    card
+    panel.getByRole("heading", { name: "office-mini", exact: true })
+  ).toBeVisible();
+  await expect(
+    panel
       .locator(".comma-device__agent-status")
       .getByText("Operations are disabled", { exact: true })
       .first()
   ).toBeVisible();
-  // Versions, sign-in, hardware and identity are in the computer's details.
-  await card.getByRole("button", { name: /More actions for/ }).click();
-  await page.getByRole("menuitem", { name: "Details" }).click();
-  const details = page.getByRole("dialog", { name: "office-mini", exact: true });
-  await expect(details).toContainText("Version1.0.0");
-  await expect(details).toContainText("AuthenticationNot signed in");
+  await expect(
+    panel.getByRole("region", { name: "Coding agents", exact: true })
+  ).toContainText("1.0.0");
+  await panel.getByRole("button", { name: "Device details", exact: true }).click();
+  const details = panel.getByRole("region", { name: "Device details", exact: true });
   await expect(details).toContainText("16 GB");
-  await page.keyboard.press("Escape");
-  const offline = panel
-    .getByRole("region", { name: "Offline (1)" })
-    .getByRole("article", { name: "Computer 1", exact: true });
-  const firstCard = (await card.boundingBox())!;
-  // The offline computers' panel lines up with the cards, after them.
-  const secondCard = (await panel.locator(".comma-devices__offline").boundingBox())!;
-  expect(Math.round(secondCard.x)).toBe(Math.round(firstCard.x));
-  expect(secondCard.y).toBeGreaterThanOrEqual(firstCard.y + firstCard.height);
-
-  // An offline computer is one line: no agents and no access to change.
-  await expect(offline.getByRole("button", { name: /Access/ })).toHaveCount(0);
-  await expect(card).not.toContainText("Disconnected at");
-  await offline.getByRole("button", { name: /More actions for/ }).click();
-  await page.getByRole("menuitem", { name: "Details" }).click();
-  const offlineDetails = page.getByRole("dialog", { name: "Computer 1", exact: true });
-  await expect(offlineDetails).toContainText("Disconnected at");
-  await expect(offlineDetails).toContainText("studio.local");
-  await page.keyboard.press("Escape");
-  // Access is chosen on the card.
-  const localAccess = card.getByRole("button", { name: /office-mini Access/ });
+  await expect(details).toContainText("studio.local");
+  await expect(details).not.toContainText("Disconnected at");
+  // Access is chosen on the computer's page.
+  const localAccess = panel.getByRole("button", { name: /office-mini Access/ });
   await expect(localAccess).toContainText("Read");
   await chooseDropdownOption(localAccess, /^Full/);
   await expect(localAccess).toContainText("Full");
   expect(accessChanges).toEqual(["full"]);
-  const otherCard = panel.getByRole("article", { name: "Computer 2", exact: true });
+  await expect(panel.locator(".comma-device__agent-status")).toHaveText([
+    "Installed",
+    "Installed",
+  ]);
+  failRefresh = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(panel.locator(".comma-device__agent-status")).toHaveText([
+    "Status unavailable",
+    "Status unavailable",
+  ]);
+  failRefresh = false;
+  validUntil = Math.floor(Date.now() / 1000) - 1;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(
-    otherCard.getByRole("button", { name: /Computer 2 Access/ })
-  ).toContainText("Read");
+    panel
+      .locator(".comma-device__agent-status")
+      .getByText("Check expired", { exact: true })
+  ).toHaveCount(2);
+  await back();
+
+  // An offline computer keeps Access disabled and records when it disconnected in Device details.
+  await row("Computer 1").click();
+  await expect(panel.getByRole("button", { name: /Computer 1 Access/ })).toBeDisabled();
+  await panel.getByRole("button", { name: "Device details", exact: true }).click();
+  const offlineDetails = panel.getByRole("region", {
+    name: "Device details",
+    exact: true,
+  });
+  await expect(offlineDetails).toContainText("Disconnected at");
+  await expect(offlineDetails).toContainText("studio.local");
+  await back();
+  await row("Computer 2").click();
+  await expect(panel.getByRole("button", { name: /Computer 2 Access/ })).toContainText(
+    "Read"
+  );
+  await back();
+
   const title = panel.getByRole("heading", { name: "Devices", exact: true });
   const titlePosition = await title.boundingBox();
   const viewport = panel.locator(".comma-scroll-area__viewport");
@@ -249,69 +277,45 @@ test("device cards keep connection and readiness separate and target management 
   const assertScrollbarPosition = async () => {
     const track = (await scrollbar.boundingBox())!;
     const bounds = (await panel.boundingBox())!;
-    const deviceCard = (await card.boundingBox())!;
+    const deviceRow = (await officeRow.boundingBox())!;
     expect(bounds.x + bounds.width - track.x - track.width).toBeLessThanOrEqual(12);
-    expect(track.x).toBeGreaterThan(deviceCard.x + deviceCard.width);
+    expect(track.x).toBeGreaterThan(deviceRow.x + deviceRow.width);
   };
   await assertScrollbarPosition();
-  await panel
-    .getByRole("heading", { name: "Computer 18", exact: true })
-    .scrollIntoViewIfNeeded();
-  await expect(
-    panel.getByRole("heading", { name: "Computer 18", exact: true })
-  ).toBeInViewport();
+  await row("Computer 1").scrollIntoViewIfNeeded();
+  await expect(row("Computer 1")).toBeInViewport();
   // The title belongs to the page, so it scrolls away with the list.
   expect((await title.boundingBox())!.y).toBeLessThan(titlePosition!.y);
   await expect
     .poll(() => viewport.evaluate((element) => element.scrollTop))
     .toBeGreaterThan(0);
   // The last computer of the page in view asks for the next page by itself.
-  await expect(panel.getByRole("heading", { name: "Next page computer" })).toHaveCount(
-    1
-  );
-  await card.scrollIntoViewIfNeeded();
+  await expect(row("Next page computer")).toHaveCount(1);
+  await officeRow.scrollIntoViewIfNeeded();
   await page.setViewportSize({ width: 850, height: 700 });
   await assertScrollbarPosition();
-  const cards = panel.getByRole("article");
+  const rows = panel.locator('[data-slot="device-row"]');
   await expect
     .poll(
       async () =>
-        Math.round((await cards.nth(0).boundingBox())!.x) -
-        Math.round((await cards.nth(1).boundingBox())!.x)
+        Math.round((await rows.nth(0).boundingBox())!.x) -
+        Math.round((await rows.nth(1).boundingBox())!.x)
     )
     .toBe(0);
   expect(
     await viewport.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)
   ).toBe(true);
   await page.setViewportSize({ width: 1280, height: 800 });
-  await card.scrollIntoViewIfNeeded();
+  await officeRow.scrollIntoViewIfNeeded();
   await viewport.evaluate((element) => {
     element.scrollTop = 0;
   });
-  await expect(card.getByRole("heading", { name: "office-mini" })).toBeInViewport();
-  // A working agent says nothing; only Codex, signed out, says so.
-  await expect(card.locator(".comma-device__agent-status")).toHaveCount(1);
-  await expect(card.locator(".comma-device__agent-status")).toHaveText(
-    "Sign in required"
-  );
-  failRefresh = true;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(panel.getByRole("alert")).toBeVisible();
-  await expect(card.locator(".comma-device__agent-status")).toHaveCount(2);
-  failRefresh = false;
-  validUntil = Math.floor(Date.now() / 1000) - 1;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(
-    card
-      .locator(".comma-device__agent-status")
-      .getByText("Check expired", { exact: true })
-  ).toHaveCount(1);
-  // The refresh dropped the page read when "Computer 18" scrolled into view.
+  await expect(officeRow).toBeInViewport();
+  // A refresh drops the page read when "Computer 1" scrolled into view.
   // Scrolling to the end asks for it again; this time it fails, and the list
   // offers Retry instead of asking again on its own.
-  await expect(panel.getByRole("heading", { name: "Next page computer" })).toHaveCount(
-    0
-  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(row("Next page computer")).toHaveCount(0);
   failNext = true;
   await viewport.evaluate((element) => {
     element.scrollTop = element.scrollHeight;
@@ -319,35 +323,39 @@ test("device cards keep connection and readiness separate and target management 
   await expect(panel.getByRole("alert")).toBeVisible();
   failNext = false;
   await panel.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(
-    panel.getByRole("heading", { name: "Next page computer" })
-  ).toBeVisible();
-  await expect(panel.getByRole("heading", { name: "office-mini" })).toBeVisible();
+  await expect(row("Next page computer")).toBeVisible();
+  await expect(officeRow).toBeVisible();
   // Away from the end, so the refresh below is the only read.
   await viewport.evaluate((element) => {
     element.scrollTop = 0;
   });
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(panel.getByRole("heading", { name: "Next page computer" })).toHaveCount(
-    0
-  );
-  await card.getByRole("button", { name: /More actions for/ }).click();
-  await page.getByRole("menuitem", { name: "Rename device" }).click();
+  await expect(row("Next page computer")).toHaveCount(0);
+
+  await officeRow.click();
+  await panel
+    .getByRole("button", { name: "Rename device office-mini", exact: true })
+    .click();
   const rename = page.getByRole("dialog", { name: "Rename device" });
   await rename.getByRole("textbox", { name: "Device name" }).fill("Studio Mac");
   await rename.getByRole("button", { name: "Save" }).click();
-  await expect(panel.getByRole("heading", { name: "Studio Mac" })).toBeVisible();
+  await expect(
+    panel.getByRole("heading", { name: "Studio Mac", exact: true })
+  ).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Devices", exact: true }).click();
-  await expect(panel.getByRole("heading", { name: "Studio Mac" })).toBeVisible();
-  await card.getByRole("button", { name: /More actions for/ }).click();
-  await page.getByRole("menuitem", { name: "Delete device" }).click();
+  await expect(row("Studio Mac")).toBeVisible();
+  await row("Studio Mac").click();
+  await panel
+    .getByRole("button", { name: "Delete device Studio Mac", exact: true })
+    .click();
   const deletion = page.getByRole("dialog", { name: "Delete device" });
   await expect(deletion).toContainText("Studio Mac");
   await deletion.getByRole("button", { name: "Cancel" }).click();
   expect(removed).toBe(false);
-  await card.getByRole("button", { name: /More actions for/ }).click();
-  await page.getByRole("menuitem", { name: "Delete device" }).click();
+  await panel
+    .getByRole("button", { name: "Delete device Studio Mac", exact: true })
+    .click();
   failRemove = true;
   await deletion.getByRole("button", { name: "Delete device", exact: true }).click();
   await expect(deletion.getByRole("alert")).toBeVisible();
@@ -355,14 +363,14 @@ test("device cards keep connection and readiness separate and target management 
   failRemove = false;
   await deletion.getByRole("button", { name: "Delete device", exact: true }).click();
   await expect(deletion).not.toBeVisible();
-  await expect(panel.getByRole("heading", { name: "Studio Mac" })).not.toBeVisible();
+  await expect(row("Studio Mac")).not.toBeVisible();
   expect(removed).toBe(true);
   removed = false;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(panel.getByRole("heading", { name: "Studio Mac" })).toBeVisible();
+  await expect(panel.getByText("Studio Mac", { exact: true })).toBeVisible();
   removed = true;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(panel.getByRole("heading", { name: "Studio Mac" })).not.toBeVisible();
+  await expect(panel.getByText("Studio Mac", { exact: true })).not.toBeVisible();
   // Adding a computer shows the one-time station install command, in a browser too.
   await panel.getByRole("button", { name: "Add device" }).click();
   const adding = page.getByRole("dialog", { name: "Add device" });

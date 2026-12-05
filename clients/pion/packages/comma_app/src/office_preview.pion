@@ -277,14 +277,17 @@ fn read_word(z : ooxml_zip::ZipReader) -> Option[OfficeDoc] {
     let l = local(n)
     if l == "p" {
       let w = words_in(n)
+      let wt = w.trim(" \t\r\n").to_string()
       let h = heading_level(n)
       if h > 0 {
-        if w != "" {
+        if wt != "" {
           blocks.push(WordBlock::WordHeading(h, w))
         }
       } else if is_list_item(n) {
-        blocks.push(WordBlock::WordItem(w))
-      } else if w != "" {
+        if wt != "" {
+          blocks.push(WordBlock::WordItem(w))
+        }
+      } else if wt != "" {
         blocks.push(WordBlock::WordPara(w))
       }
     } else if l == "tbl" {

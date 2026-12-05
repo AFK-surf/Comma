@@ -170,20 +170,21 @@ Every second-level page (`SettingsDetailView`, and the Devices pages through
 ## Devices pages
 
 The Devices list is one card: this computer first, then the others online, the
-Cloud VM, Shells, and the offline computers last. A row that needs the person
-shows the whole sentence under its name and "Needs attention" at its trailing
-edge.
+Cloud VM, any retired external workers or workloads that need user recovery,
+and the offline computers last. Healthy system-managed Shells and Services stay
+out of the Devices list. A row that needs the person shows the whole sentence
+under its name and "Needs attention" at its trailing edge.
 
 A device's page has this order: the head (name and connection state), the
 banner (what keeps it from Tasks), Access as one row, Coding agents (installed
-state and version, with Check again in the section header), what it hosts (the
-sandbox), Manage (rename, remove), and the closed Device details (how this app
-reaches it, hardware, identity). A Shell's page follows the same order: Manage,
-then one closed Advanced card with its limits and diagnostics.
+state and version; Check again appears only when a check failed), what it hosts
+(the sandbox), Manage (rename, remove), and the closed Device details (how this
+app reaches it, hardware, identity). When a workload surfaces for recovery or
+cleanup, its page keeps only Manage (rename, delete) and any recovery banner.
 
 Add device leads with the install command on one line that scrolls sideways.
-Other ways in (a Linux server, a Shell, a Comma device) stay folded under More
-options. Ask Router shows only where a Router can be asked.
+Other ways in (a Linux server, a Comma device) stay folded under More options.
+Ask Router shows only where a Router can be asked.
 
 ## Rendering
 

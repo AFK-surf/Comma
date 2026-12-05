@@ -1,6 +1,7 @@
 // Base parts as a person uses them: pressed by pointer and keyboard, their roles and states as a screen reader reads
 // them, their sizes from Comma's classes, and Comma's colours at rest and under the hand.
 
+import "comma_icons"
 import "comma_tokens"
 import "signals"
 import "ui"
@@ -140,4 +141,14 @@ test "the whole gallery lays out in light and dark" {
     debug_assert(t.get(view::Role::Button, label="primary").rect.3 > 0.0, "the gallery's buttons are there")
     t.dispose()
   }
+}
+
+test "with no theme sample picked, what the framework draws itself has the components' greys, light and dark" {
+  set_theme(None)
+  for d in [false, true] {
+    set_dark(Some(d))
+    let t = ui_theme()
+    debug_assert(t.bg == colors().bg_primary && t.faint == colors().bg_secondary && t.border == colors().border_primary, "dark \{d}: the window's ground and lines are the components' own")
+  }
+  set_dark(None)
 }

@@ -124,6 +124,7 @@ const stubs: Record<string, WebAppStubOptions["stub"]> = {
     priorAssistantReply: longPriorReply,
     priorUserMessage: "先讲讲背景",
     taskStatus: "in_progress",
+    thinkingChunk: "正在整理这一步的结果。".repeat(4),
   },
   "Home task row stays mounted and does not reveal again across Inbox refresh: settled":
     {
@@ -1001,11 +1002,9 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
     const [box, view] = await Promise.all([chip.boundingBox(), viewport.boundingBox()]);
     return box!.y + box!.height - view!.y;
   };
-  // A fixed time, not until the layout shows it: how soon the thinking (a sentence every 140 ms) outgrows the
-  // viewport depends on the machine's fonts, and the run's next steps on the server would move with it (its record
-  // holds their times). The Home desk folds its deck beside the open Task, so Router Chat has the desk's full
-  // height: sixteen seconds outgrow it on every machine it runs on (ten came within 15 px).
-  await testClock().advance(16_000);
+  // Larger thinking chunks fill the viewport in fewer stream updates. Use a
+  // fixed time so the recorded server steps stay aligned across font metrics.
+  await testClock().advance(5_500);
   expect(
     (await distanceFromBottom()) - (await chipBottom()),
     "more than a viewport of thinking lies below the chip"
@@ -1050,8 +1049,7 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   // composer walks back into the transcript and lands on the chip: the reader
   // moved there, so the thread shows it and parks, and the next message is
   // announced in the pill.
-  // A fixed time again, as above: the thinking's growth past the chip depends on the machine's fonts.
-  await testClock().advance(8_000);
+  await testClock().advance(3_000);
   expect(
     await chipAboveViewport(),
     "the run's next thinking scrolled the chip away"

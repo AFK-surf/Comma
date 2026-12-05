@@ -236,6 +236,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
 
     get("/orgs/:org/context", DashboardAPIController, :context)
     get("/orgs/:org/overview", DashboardAPIController, :overview)
+    get("/orgs/:org/sandboxes/always-on", DashboardAlwaysOnController, :index)
+
+    post(
+      "/orgs/:org/sandboxes/always-on/:workload_id/release",
+      DashboardAlwaysOnController,
+      :release_workload
+    )
+
     get("/orgs/:org/group-coverage/chats", DashboardAPIController, :group_coverage_chats)
     post("/orgs/:org/group-coverage/refresh", DashboardAPIController, :group_coverage_refresh)
     # The first-run checklist on the Overview.
@@ -521,6 +529,9 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       # Task detail: the thread (polled with `after`, paged with `before`),
       # steering, review acceptance and the task's own schedule.
       get("/tasks/:task_id", DashboardAPIController, :project_task)
+      get("/tasks/:task_id/keepalive", DashboardAlwaysOnController, :task)
+      put("/tasks/:task_id/keepalive", DashboardAlwaysOnController, :put_task)
+      delete("/tasks/:task_id/keepalive", DashboardAlwaysOnController, :release_task)
       get("/tasks/:task_id/messages", DashboardAPIController, :project_task_messages)
       post("/tasks/:task_id/messages", DashboardAPIController, :send_project_task_message)
       post("/tasks/:task_id/review", DashboardAPIController, :accept_project_task_review)
@@ -1202,6 +1213,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/settings", SPAController, :index)
     get("/orgs/:org/settings/general", SPAController, :settings_general)
     get("/orgs/:org/settings/billing", SPAController, :index)
+    get("/orgs/:org/settings/always-on", SPAController, :index)
     get("/orgs/:org/settings/models", SPAController, :index)
     get("/orgs/:org/settings/sso", SPAController, :index)
     get("/orgs/:org/settings/oauth", SPAController, :index)

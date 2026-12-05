@@ -23,6 +23,14 @@ pub struct CoreSignals {
   pub push : signals::Signal[PushView]
   // Bumped whenever a chat's cards changed (answers, generated UI, requests); a chat page reads `Core::chat_cards`.
   pub cards_version : signals::Signal[Int]
+  // Bumped whenever the shown chats' follow-up suggestions changed; a chat reads `Core::chat_suggestions`.
+  pub suggestions_version : signals::Signal[Int]
+  // Home's Routines, and the devices a new Task can run on.
+  pub recommendations : signals::Signal[RecommendationsView]
+  pub task_devices : signals::Signal[TaskDevicesView]
+  mut seen_suggestions : Int
+  mut seen_recommendations : Int
+  mut seen_devices : Int
   mut seen_session : Int
   mut seen_account : Int
   mut seen_tasks : Int
@@ -53,6 +61,12 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     plugins: signals::signal_ref(core.plugins()),
     push: signals::signal_ref(core.push()),
     cards_version: signals::signal(core.version_cards() + core.version_chats()),
+    suggestions_version: signals::signal(core.version_suggestions()),
+    recommendations: signals::signal_ref(core.recommendations()),
+    task_devices: signals::signal_ref(core.task_devices()),
+    seen_suggestions: core.version_suggestions(),
+    seen_recommendations: core.version_recommendations(),
+    seen_devices: core.version_task_devices(),
     seen_session: core.version_session(),
     seen_account: core.version_account(),
     seen_tasks: core.version_tasks(),
@@ -124,6 +138,21 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
     if core.version_plugins() != self.seen_plugins {
       self.seen_plugins = core.version_plugins()
       self.plugins.set(core.plugins())
+      n = n + 1
+    }
+    if core.version_suggestions() != self.seen_suggestions {
+      self.seen_suggestions = core.version_suggestions()
+      self.suggestions_version.set(self.seen_suggestions)
+      n = n + 1
+    }
+    if core.version_recommendations() != self.seen_recommendations {
+      self.seen_recommendations = core.version_recommendations()
+      self.recommendations.set(core.recommendations())
+      n = n + 1
+    }
+    if core.version_task_devices() != self.seen_devices {
+      self.seen_devices = core.version_task_devices()
+      self.task_devices.set(core.task_devices())
       n = n + 1
     }
     if core.version_push() != self.seen_push {

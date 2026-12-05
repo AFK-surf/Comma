@@ -1565,6 +1565,7 @@
     "call": "chatView.send",
     "params": {
      "text": "Create tasks",
+     "clientRequestId": "f00e1d7a-fd46-401e-8e6f-d661ad378cee",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1642,7 +1643,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "7ea8e62e-2408-47c6-b963-43dd35abca35"
+      "set": "f00e1d7a-fd46-401e-8e6f-d661ad378cee"
      },
      {
       "path": [
@@ -1667,11 +1668,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "7ea8e62e-2408-47c6-b963-43dd35abca35",
+       "clientRequestId": "f00e1d7a-fd46-401e-8e6f-d661ad378cee",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:7ea8e62e-2408-47c6-b963-43dd35abca35",
+       "messageId": "pending:f00e1d7a-fd46-401e-8e6f-d661ad378cee",
        "display": {
         "body": "Create tasks",
         "quotes": [],
@@ -1700,7 +1701,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "7ea8e62e-2408-47c6-b963-43dd35abca35",
+       "clientRequestId": "f00e1d7a-fd46-401e-8e6f-d661ad378cee",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "Create tasks"
@@ -1791,7 +1792,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"Create tasks\"}]",
-        "clientRequestId": "7ea8e62e-2408-47c6-b963-43dd35abca35",
+        "clientRequestId": "f00e1d7a-fd46-401e-8e6f-d661ad378cee",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1896,7 +1897,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"Create tasks\"}]",
-        "clientRequestId": "7ea8e62e-2408-47c6-b963-43dd35abca35",
+        "clientRequestId": "f00e1d7a-fd46-401e-8e6f-d661ad378cee",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {

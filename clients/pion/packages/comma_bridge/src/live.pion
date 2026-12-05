@@ -732,6 +732,12 @@ fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   self.plugins_ver = core.version_plugins()
   let v = core.plugins()
   self.model_do(comma_app_state::AppAction::PluginsLoaded(plugin_rows(v)))
+  // (the workspace's MCP servers: Plugins' MCPs tab)
+  let servers : Array[comma_app_state::McpServerItem] = []
+  for x in v.mcp_servers {
+    servers.push(comma_app_state::McpServerItem::{ id: x.id, name: x.name, url: x.url.unwrap_or(""), status: x.status, tools: x.tools.to_int() })
+  }
+  self.model_do(comma_app_state::AppAction::McpServersLoaded(servers))
   // (an install that waits on the provider's page: the page opens, once)
   match v.authorization {
     Some((_, page)) =>

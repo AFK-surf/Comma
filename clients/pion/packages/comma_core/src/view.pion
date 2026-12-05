@@ -81,6 +81,10 @@ pub struct ChatView {
   pub loading_older : Bool
   pub live : Bool
   pub error : Option[String]
+  // The history was read (or kept on the device): false, the chat is loading, not empty (#6541).
+  pub history_known : Bool
+  // The message the next send replies to.
+  pub reply_to : Option[String]
 }
 
 pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
@@ -89,7 +93,10 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
     Some(c) => {
       let rows : Array[ChatRow] = []
       for m in c.messages {
-        rows.push(ChatRow::Message(m))
+        // (the runtime's notes for a Task's Router or Worker are never shown to a person: #6515)
+        if !comma_protocol::hidden_runtime_message(m) {
+          rows.push(ChatRow::Message(m))
+        }
       }
       for s in c.sends {
         match s.status {
@@ -112,6 +119,8 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         loading_older: c.loading_older,
         live: c.stream_id.is_some(),
         error: c.error,
+        history_known: c.history_known,
+        reply_to: c.reply_to,
       })
     }
   }
@@ -130,19 +139,27 @@ pub fn Core::open_chats(self : Core) -> Array[String] {
 
 pub struct TasksView {
   pub filter : Option[comma_protocol::TaskBucket]
+  // The Tasks in the filter's bucket the facets let through.
   pub items : Array[comma_protocol::TaskConversation]
   pub loading : Bool
   pub error : Option[String]
   pub live : Bool
+  pub facets : comma_protocol::TaskFacets
+  // A next page is there (`LoadMoreTasks`), and one is being read.
+  pub has_more : Bool
+  pub loading_more : Bool
 }
 
 pub fn Core::tasks_view(self : Core) -> TasksView {
   TasksView::{
     filter: self.task_filter,
-    items: self.tasks_in(self.task_filter),
+    items: self.tasks_matching(self.task_filter),
     loading: self.tasks.loading,
     error: self.tasks.error,
     live: self.tasks.stream_id.is_some(),
+    facets: self.tasks.facets,
+    has_more: self.tasks.next_cursor.is_some(),
+    loading_more: self.tasks.loading_more,
   }
 }
 

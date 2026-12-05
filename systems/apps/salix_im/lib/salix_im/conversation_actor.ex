@@ -7285,26 +7285,31 @@ defmodule SalixIM.ConversationActor do
   end
 
   # A Message the Worker is given (not one it wrote) in a coding Task or a
-  # parent-reported child Task in review: its Session takes up the work again.
-  # On multi-session Tasks, any message waking any active worker participant
-  # reopens the Task.
+  # parent-reported child Task in review or escalated: its Session takes up the
+  # work again. On multi-session Tasks, any message waking any active worker
+  # participant reopens the Task.
   defp put_coding_reopen(
          committed,
          %{
            "kind" => "agent_task",
-           "status" => "ready_for_review",
+           "status" => status,
            "task_worker_agent_id" => worker
          } = conversation,
          %{"kind" => "message"} = message,
          :inserted,
          participant_identity_state
        )
-       when is_map_key(conversation, "runs_on") or is_map_key(conversation, "worker_child_task") do
+       when status in ["ready_for_review", "escalated"] and
+              (is_map_key(conversation, "runs_on") or
+                 is_map_key(conversation, "worker_child_task")) do
     if auto_reopen_review_task?(conversation) do
       wake_targets = get_in(message, ["metadata", "wake_targets"])
 
       reopen? =
         cond do
+          status == "escalated" and message["actor_type"] == "system" ->
+            false
+
           message["actor_type"] == "system" and
               get_in(message, ["metadata", "message_type"]) == "task_loop_wake" ->
             true
@@ -7344,16 +7349,21 @@ defmodule SalixIM.ConversationActor do
          committed,
          %{
            "kind" => "agent_task",
-           "status" => "ready_for_review",
+           "status" => status,
            "task_worker_agent_id" => worker
          } = conversation,
          %{"kind" => "message"} = message,
          :inserted
        )
-       when is_map_key(conversation, "runs_on") or is_map_key(conversation, "worker_child_task") do
+       when status in ["ready_for_review", "escalated"] and
+              (is_map_key(conversation, "runs_on") or
+                 is_map_key(conversation, "worker_child_task")) do
     cond do
       not auto_reopen_review_task?(conversation) ->
         put_collaboration_reopen(committed, conversation, message)
+
+      status == "escalated" and message["actor_type"] == "system" ->
+        committed
 
       message["agent_id"] == worker ->
         committed
@@ -7426,8 +7436,9 @@ defmodule SalixIM.ConversationActor do
 
         %{
           "kind" => "agent_task",
-          "status" => "ready_for_review"
-        } = record ->
+          "status" => status
+        } = record
+        when status in ["ready_for_review", "escalated"] ->
           if auto_reopen_review_task?(record) do
             record
             |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "active"})

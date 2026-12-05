@@ -4,6 +4,7 @@ import { useCommaMessages } from "@comma/i18n/react";
 import { Dialog } from "@comma/ui/components/dialog";
 import type { ComputeWorkload as CommaComputeWorkload } from "@comma/core/contract";
 import { useWorkspacePreference } from "./activeWorkspace";
+import { useSettingsSubpage } from "./settingsPageTrail";
 
 const preparing = (w: CommaComputeWorkload) =>
   (!!w.deletion && !["complete", "cloud_retired"].includes(w.deletion.phase)) ||
@@ -546,6 +547,18 @@ export function useComputeWorkloadsSection(
         {dialogError ? <p role="alert">{dialogError}</p> : null}
       </Dialog>
     ) : undefined;
+  // A workload's page and New workload, in Devices.
+  useSettingsSubpage(
+    "devices",
+    "devices.workload",
+    mode === "workload" ? `workload:${selectedUse?.id ?? selected?.id ?? ""}` : mode,
+    mode,
+    (restored) => {
+      selectionEpoch.current++;
+      setMode(restored);
+    }
+  );
+
   return {
     overlay,
     close,

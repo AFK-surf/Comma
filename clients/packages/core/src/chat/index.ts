@@ -72,7 +72,12 @@ import { imageMediaTypeOfName } from "./coordinator/workspace/GroupImagePreviews
 import type { ChatEnv } from "./env.ts";
 import { createChatApi } from "./http.ts";
 import { messageContextInputSchema, readMessageContext } from "./message-context.ts";
-import { prepareInputSchema, readPreparedConversation } from "./prepare.ts";
+import {
+  peekKeptInputSchema,
+  prepareInputSchema,
+  readKeptPreparedConversations,
+  readPreparedConversation,
+} from "./prepare.ts";
 import { ChatStore } from "./persist.ts";
 import { asCoreError, parse } from "./calls.ts";
 import { route } from "../api.ts";
@@ -960,6 +965,14 @@ export class Chat {
             readPreparedConversation(this.#ctx, parse(prepareInputSchema, p))
           ).pipe(Effect.catchDefect((defect) => Effect.fail(asCoreError(defect)))),
       },
+      /** Already-persisted local snapshots for nearby Tasks, read from device storage with no network request. */
+      "chat.peekKept": {
+        cancellable: true,
+        run: (p) =>
+          Effect.suspend(() =>
+            readKeptPreparedConversations(this.#ctx, parse(peekKeptInputSchema, p))
+          ).pipe(Effect.catchDefect((defect) => Effect.fail(asCoreError(defect)))),
+      },
       /** The messages around one message, for a reply that quotes one the transcript has not loaded. */
       "chat.messageContext": {
         cancellable: true,
@@ -1048,6 +1061,7 @@ export class Chat {
             stillfail: z
               .object({
                 deviceId: z.string().min(1).max(256),
+                station: z.string().min(1).max(256).optional(),
                 provider: z.string().min(1).max(64).optional(),
                 model: z.string().min(1).max(256).optional(),
               })
@@ -1081,7 +1095,13 @@ export class Chat {
                   text: composeMessageWithAttachments(i.text, i.uploads ?? []),
                   ...(i.stillfail
                     ? {
-                        runs_on: { kind: "station", device_id: i.stillfail.deviceId },
+                        runs_on: {
+                          kind: "station",
+                          device_id: i.stillfail.deviceId,
+                          ...(i.stillfail.station
+                            ? { station: i.stillfail.station }
+                            : {}),
+                        },
                         ...(i.stillfail.provider
                           ? {
                               model: {

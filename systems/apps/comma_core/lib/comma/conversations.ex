@@ -925,10 +925,18 @@ defmodule Comma.Conversations do
   end
 
   def task_participant_statuses(stream_context) do
+    {payload, _next_context} = task_participant_statuses_with_state(stream_context)
+    payload
+  end
+
+  def task_participant_statuses_with_state(stream_context) do
     worker_sessions_entries = Map.get(stream_context, :worker_sessions, [])
 
     credits_availability =
       maybe_check_task_credits_availability(stream_context, worker_sessions_entries)
+
+    subscription_auth_recovery =
+      compute_task_subscription_auth_recovery(stream_context, worker_sessions_entries)
 
     bound_worker =
       Enum.find_value(worker_sessions_entries, fn session ->
@@ -953,7 +961,10 @@ defmodule Comma.Conversations do
         match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, participant.status)
       end)
       |> Enum.flat_map(fn {_id, participant} ->
-        participant_ctx = put_credits_availability(participant, credits_availability)
+        participant_ctx =
+          participant
+          |> put_credits_availability(credits_availability)
+          |> put_subscription_auth_recovery(subscription_auth_recovery)
 
         case public_participant_status(participant.status["activity"], participant_ctx) do
           nil ->
@@ -980,7 +991,7 @@ defmodule Comma.Conversations do
     worker_sessions =
       worker_sessions_entries
       |> Enum.take(6)
-      |> Enum.map(&public_worker_session(&1, credits_availability))
+      |> Enum.map(&public_worker_session(&1, credits_availability, subscription_auth_recovery))
 
     %{
       "type" => "task_participant_statuses",
@@ -995,16 +1006,41 @@ defmodule Comma.Conversations do
         else: Map.put(payload, "worker_sessions", worker_sessions)
     end)
     |> put_optional("run", stream_context[:task_run])
+    |> then(fn payload ->
+      {payload,
+       Map.put(stream_context, :last_subscription_auth_recovery, subscription_auth_recovery)}
+    end)
   end
 
-  defp public_worker_session(session, credits_availability) do
+  @doc """
+  Re-checks any `subscription_authentication_required` stops on a Task stream after a workspace
+  account change. Returns `{updated_context, true}` whenever any stop transitions between
+  unrecovered and recovered in either direction, preserving the underlying Participant activity
+  so a rejected background refresh can re-surface the error to open streams.
+  """
+  def recheck_subscription_auth(stream_context) do
+    worker_sessions_entries = Map.get(stream_context, :worker_sessions, [])
+    recovery = compute_task_subscription_auth_recovery(stream_context, worker_sessions_entries)
+    previous = Map.get(stream_context, :last_subscription_auth_recovery) || %{}
+
+    changed? =
+      Enum.any?(recovery, fn {key, recovered?} ->
+        Map.get(previous, key, false) != recovered?
+      end)
+
+    {Map.put(stream_context, :last_subscription_auth_recovery, recovery), changed?}
+  end
+
+  defp public_worker_session(session, credits_availability, subscription_auth_recovery) do
     waiting? = match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, session.status)
 
     activity_status =
       if is_map(session.status) do
         public_participant_status(
           session.status["activity"],
-          put_credits_availability(session, credits_availability)
+          session
+          |> put_credits_availability(credits_availability)
+          |> put_subscription_auth_recovery(subscription_auth_recovery)
         )
       end
 
@@ -2232,7 +2268,8 @@ defmodule Comma.Conversations do
       when state in ["active", "error", "stopped"] and is_binary(status) and
              is_number(updated_at) and is_binary(participant_id) and
              is_binary(conversation_id) do
-    if stale_insufficient_credits?(activity, stream_context) do
+    if stale_insufficient_credits?(activity, stream_context) or
+         stale_subscription_auth?(activity, stream_context) do
       %{
         "type" => "participant_status",
         "conversation_id" => conversation_id,
@@ -2359,6 +2396,73 @@ defmodule Comma.Conversations do
 
   defp maybe_put_recheck_settlement(request, "default"), do: request
 
+  defp compute_task_subscription_auth_recovery(stream_context, worker_sessions_entries) do
+    keys =
+      (Enum.map(stream_context.task_participants, fn {_id, participant} ->
+         if is_map(participant.status),
+           do: subscription_auth_recheck_key(participant.status["activity"], participant)
+       end) ++
+         Enum.map(worker_sessions_entries, fn session ->
+           if is_map(session.status),
+             do: subscription_auth_recheck_key(session.status["activity"], session)
+         end))
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    Map.new(keys, fn {tenant_id, detail, scope} = key ->
+      {key, SalixAgent.AccountPool.subscription_auth_recovered?(tenant_id, detail, scope)}
+    end)
+  end
+
+  defp put_subscription_auth_recovery(context, recovery)
+       when is_map(recovery) and map_size(recovery) > 0,
+       do: Map.put(context, :subscription_auth_recovery, recovery)
+
+  defp put_subscription_auth_recovery(context, _recovery), do: context
+
+  defp subscription_auth_recheck_key(
+         %{
+           "state" => "error",
+           "issue" => "subscription_authentication_required",
+           "issue_detail" => %{} = detail
+         } = activity,
+         %{workspace: %{"salix_tenant_id" => tenant_id}}
+       )
+       when is_binary(tenant_id) and tenant_id != "" do
+    scope =
+      if is_map(activity["subscription_auth_scope"]), do: activity["subscription_auth_scope"]
+
+    unpinned_source? =
+      is_map(scope) and scope["pinned"] == false and is_binary(detail["source"]) and
+        detail["source"] != ""
+
+    named_profile? = is_binary(detail["profile_id"]) and detail["profile_id"] != ""
+
+    if unpinned_source? or named_profile? do
+      {tenant_id, detail, scope}
+    else
+      nil
+    end
+  end
+
+  defp subscription_auth_recheck_key(_activity, _stream_context), do: nil
+
+  defp stale_subscription_auth?(activity, stream_context) do
+    case subscription_auth_recheck_key(activity, stream_context) do
+      nil ->
+        false
+
+      {tenant_id, detail, scope} = key ->
+        case stream_context[:subscription_auth_recovery] do
+          %{^key => recovered?} ->
+            recovered? == true
+
+          _ ->
+            SalixAgent.AccountPool.subscription_auth_recovered?(tenant_id, detail, scope)
+        end
+    end
+  end
+
   defp put_public_working_provider(%{"state" => "active"} = public, %{
          "working_provider" => provider
        })
@@ -2442,7 +2546,7 @@ defmodule Comma.Conversations do
   # What a member can fix after a funding stop: the catalog source and the
   # Profile they named for their own key, or when their own subscription
   # resets. Each field is bounded; provider error text never crosses.
-  @funding_issues ~w(provider_quota_exhausted quota_exhausted rate_limited)
+  @funding_issues ~w(provider_quota_exhausted quota_exhausted rate_limited subscription_authentication_required)
   defp put_public_issue_detail(%{"issue" => issue} = public, %{"issue_detail" => %{} = detail})
        when issue in @funding_issues do
     %{
@@ -3449,6 +3553,7 @@ defmodule Comma.Conversations do
       "parent_message_id",
       "latest_agent_text",
       "loop",
+      "model",
       "pull_request",
       "created_at",
       "updated_at"
@@ -3900,19 +4005,23 @@ defmodule Comma.Conversations do
     "undeliverable" => "undeliverable"
   }
 
-  # What the list adds to each Task beside its Salix row: its Loop and its pull request.
+  # What the list adds to each Task beside its Salix row: its Loop, its model and its pull request.
   defp put_task_loops(bindings, workspace) do
     ids = for %{"kind" => "agent_task", "id" => id} <- bindings, uniq: true, do: id
 
     with {:ok, loops} <- task_loops(workspace, ids) do
       pull_requests = task_pull_requests(workspace, ids)
+      models = task_models(workspace, bindings)
       people = together_people(bindings)
 
       {:ok,
        Enum.map(bindings, fn binding ->
+         group_id = binding["group_id"] || workspace["default_group_id"]
+
          binding
          |> put_public_task_loop(loops[binding["id"]])
          |> put_optional("pull_request", pull_requests[binding["id"]])
+         |> put_optional("model", models[{group_id, binding["id"]}])
          |> put_together(people)
        end)}
     end
@@ -3958,6 +4067,37 @@ defmodule Comma.Conversations do
     |> Enum.reduce(%{}, fn batch, pull_requests ->
       {:ok, read} = Comma.Salix.Client.task_pull_requests(workspace, batch)
       Map.merge(pull_requests, read)
+    end)
+  end
+
+  defp task_models(workspace, bindings) do
+    home_group = workspace["default_group_id"]
+
+    bindings
+    |> Enum.reduce(%{}, fn
+      %{"kind" => "agent_task", "id" => id} = binding, grouped when is_binary(id) ->
+        group_id = binding["group_id"] || home_group
+        Map.update(grouped, group_id, [id], &[id | &1])
+
+      _other, grouped ->
+        grouped
+    end)
+    |> Enum.reduce(%{}, fn {group_id, group_ids}, models ->
+      group_ws =
+        if group_id == home_group,
+          do: workspace,
+          else: Workspaces.scope_collaboration_group(workspace, group_id)
+
+      group_ids
+      |> Enum.uniq()
+      |> Enum.chunk_every(@task_loops_batch)
+      |> Enum.reduce(models, fn batch, acc ->
+        {:ok, read} = Comma.Salix.Client.task_models(group_ws, batch)
+
+        Enum.reduce(read, acc, fn {id, model}, inner ->
+          Map.put(inner, {group_id, id}, model)
+        end)
+      end)
     end)
   end
 

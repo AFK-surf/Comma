@@ -524,4 +524,166 @@ class LiveTimelineTest {
         assertEquals("附件", byText["Later answer"]!!.replyPreviewText)
         assertEquals("加载更早的消息", byText["Old answer"]!!.replyPreviewText)
     }
+
+    @Test fun `more than two agent_task refs collapse into a single task list row`() {
+        val twoRefs = canonical(1, "agent", text("First answer"),
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t1"); put("title", "One") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t2"); put("title", "Two") },
+        )
+        val fourRefs = canonical(2, "agent", text("Second answer"),
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t1"); put("title", "One") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t2"); put("title", "Two") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t3"); put("title", "Three") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t4"); put("title", "Four") },
+        )
+        val rows = mapConversation(state(twoRefs, fourRefs)).rows
+        assertEquals(
+            listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.TASK_REF, null, LiveRowKinds.TASK_LIST),
+            rows.map { it.cardKind },
+        )
+        val listed = LiveRowKinds.decodeTaskList(rows.last().cardPayload)
+        assertEquals(listOf("t1", "t2", "t3", "t4"), listed.map { it.conversationId })
+    }
+
+    @Test fun `three or more inline tasks promote to a list row and strip bare inline task bullets`() {
+        val inlineBullets = JSONArray()
+            .put(JSONArray().put("p").put(JSONArray().put("Here are the recent tasks:")))
+            .put(JSONArray().put("list").put(JSONArray()
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-1")))))
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-3")))))
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-5")))))))
+            .toString()
+        val base = (canonical(10, "agent", text("First answer")) as TimelineEntry.Message).message
+        val earlier = base.copy(
+            messageId = "msg_earlier_pair",
+            parts = listOf(
+                MessagePart.TaskChip("t1", "One", "active", null, false),
+                MessagePart.TaskChip("t2", "Two", "completed", null, false),
+            ),
+            markdown = null,
+        )
+        val msg = base.copy(
+            messageId = "msg_inline_list",
+            parts = listOf(
+                MessagePart.Text("Here are the recent tasks:\n- "),
+                MessagePart.TaskChip("t1", "One", "active", null, false),
+                MessagePart.Text("\n- "),
+                MessagePart.TaskChip("t2", "Two", "completed", null, false),
+                MessagePart.Text("\n- "),
+                MessagePart.TaskChip("t3", "Three", "ready_for_review", null, false),
+            ),
+            markdown = inlineBullets,
+        )
+        val rows = mapConversation(state(
+            TimelineEntry.Message("m:msg_earlier_pair", earlier),
+            TimelineEntry.Message("m:msg_inline_list", msg),
+        )).rows
+        val listRow = rows.last()
+        assertEquals(LiveRowKinds.TASK_LIST, listRow.cardKind)
+        val textRow = rows[rows.lastIndex - 1]
+        val blocks = MarkdownTree.blocks(JSONArray(textRow.markdown))
+        assertEquals(1, blocks.size)
+        assertEquals("Here are the recent tasks:", (blocks[0] as MessageContent.Paragraph).text.text)
+        assertEquals(listOf("t1", "t2", "t3"), LiveRowKinds.decodeTaskList(listRow.cardPayload).map { it.conversationId })
+    }
+
+    @Test fun `strips bare two-task inline bullet list when block refs already present both cards`() {
+        val inlineBullets = JSONArray()
+            .put(JSONArray().put("p").put(JSONArray().put("Created two tasks:")))
+            .put(JSONArray().put("list").put(JSONArray()
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-1")))))
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-3")))))))
+            .toString()
+        val base = (canonical(20, "agent", text("First answer"),
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t1"); put("title", "One") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t2"); put("title", "Two") },
+        ) as TimelineEntry.Message).message
+        val msg = base.copy(
+            parts = listOf(
+                MessagePart.Text("Created two tasks:\n- "),
+                MessagePart.TaskChip("t1", "One", "active", null, false),
+                MessagePart.Text("\n- "),
+                MessagePart.TaskChip("t2", "Two", "completed", null, false),
+            ),
+            markdown = inlineBullets,
+        )
+        val rows = mapConversation(state(TimelineEntry.Message("m:two_refs", msg))).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.TASK_REF), rows.map { it.cardKind })
+        val blocks = MarkdownTree.blocks(JSONArray(rows[0].markdown))
+        assertEquals(1, blocks.size)
+        assertEquals("Created two tasks:", (blocks[0] as MessageContent.Paragraph).text.text)
+    }
+
+    @Test fun `repeated 2-item bare inline bullet list promotes to cards and strips inline bullets`() {
+        val inlineBullets = JSONArray()
+            .put(JSONArray().put("p").put(JSONArray().put("Here are those two tasks again:")))
+            .put(JSONArray().put("list").put(JSONArray()
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-1")))))
+                .put(JSONArray().put("li").put(JSONArray()
+                    .put(JSONArray().put("comma-inline").put(JSONObject().put("key", "element-3")))))))
+            .toString()
+        val earlier = canonical(30, "agent", text("First answer"),
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t1"); put("title", "One") },
+            block("conversation_ref") { put("kind", "agent_task"); put("conversation_id", "t2"); put("title", "Two") },
+        ) as TimelineEntry.Message
+        val repeated = earlier.message.copy(
+            messageId = "msg_repeat_two",
+            refs = emptyList(),
+            parts = listOf(
+                MessagePart.Text("Here are those two tasks again:\n- "),
+                MessagePart.TaskChip("t1", "One", "active", null, false),
+                MessagePart.Text("\n- "),
+                MessagePart.TaskChip("t2", "Two", "completed", null, false),
+            ),
+            markdown = inlineBullets,
+        )
+        val rows = mapConversation(state(earlier, TimelineEntry.Message("m:msg_repeat_two", repeated))).rows
+        // Earlier message: text + 2 cards. Repeated message: intro text + 2 promoted cards (bare bullet list stripped).
+        val repeatedRows = rows.drop(3)
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.TASK_REF), repeatedRows.map { it.cardKind })
+        val blocks = MarkdownTree.blocks(JSONArray(repeatedRows[0].markdown))
+        assertEquals(1, blocks.size)
+        assertEquals("Here are those two tasks again:", (blocks[0] as MessageContent.Paragraph).text.text)
+        assertEquals(
+            listOf("t1", "t2"),
+            repeatedRows.drop(1).map { LiveRowKinds.decodeTask(it.cardPayload).conversationId },
+        )
+    }
+
+    @Test fun `quick chat user message groups 3+ tasks while another member user message does not`() {
+        val baseUser = (canonical(40, "user", text("hello"), requestId = "req-qc") as TimelineEntry.Message).message
+        val threeRefs = listOf(
+            surf.comma.android.conversation.ConversationRef("t1", "agent_task", "One", "active", null),
+            surf.comma.android.conversation.ConversationRef("t2", "agent_task", "Two", "active", null),
+            surf.comma.android.conversation.ConversationRef("t3", "agent_task", "Three", "active", null),
+        )
+        val quickChat = baseUser.copy(
+            messageId = "msg_qc",
+            createdBy = "u_self",
+            messageType = "quick_chat",
+            refs = threeRefs,
+        )
+        val otherMember = baseUser.copy(
+            messageId = "msg_other",
+            createdBy = "u_peer",
+            messageType = null,
+            refs = threeRefs,
+        )
+        val writers = MessageWriters(selfId = "u_self", task = true)
+        val quickRows = mapConversation(state(TimelineEntry.Message("m:msg_qc", quickChat)), writers = writers).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_LIST), quickRows.map { it.cardKind })
+        assertEquals(listOf("t1", "t2", "t3"), LiveRowKinds.decodeTaskList(quickRows.last().cardPayload).map { it.conversationId })
+
+        val otherRows = mapConversation(state(TimelineEntry.Message("m:msg_other", otherMember)), writers = writers).rows
+        assertEquals(
+            listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.TASK_REF, LiveRowKinds.TASK_REF),
+            otherRows.map { it.cardKind },
+        )
+    }
 }

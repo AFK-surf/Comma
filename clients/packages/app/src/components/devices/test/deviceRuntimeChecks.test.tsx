@@ -139,10 +139,17 @@ it("checks expired devices once per visit, two at a time, and retries on request
   await t.open("Devices");
   expect(t.visits).toEqual(["1"]);
 
-  // A running check shows itself; a computer it cannot check now offers no check to run.
+  // A running check shows itself; computers without a failed check hide Check again.
   expect(await page("Expired A")).toHaveTextContent("Checking…");
-  expect(buttonIn(await page("Offline"), "Check again")).toBeDisabled();
-  expect(buttonIn(await page("Read only"), "Check again")).toBeDisabled();
+  expect(
+    within(await page("Fresh")).queryByRole("button", { name: "Check again" })
+  ).toBeNull();
+  expect(
+    within(await page("Offline")).queryByRole("button", { name: "Check again" })
+  ).toBeNull();
+  expect(
+    within(await page("Read only")).queryByRole("button", { name: "Check again" })
+  ).toBeNull();
 
   // B and C pass, A fails.
   const passed = (index: number) =>

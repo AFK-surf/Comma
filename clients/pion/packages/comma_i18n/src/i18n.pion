@@ -18,15 +18,58 @@ pub struct Key {
   id : Int
 }
 
+fn normalize_tag(tag : String) -> String {
+  let trimmed = tag.trim()
+  let sb = StringBuilder::new()
+  for i in 0..<trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      sb.write_byte((c + 32).to_byte())
+    } else if c == 0x5F {
+      sb.write_byte(0x2D.to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn is_simplified_zh_tag(n : String) -> Bool {
+  n == "zh-cn" || n.starts_with("zh-cn-") ||
+  n == "zh-sg" || n.starts_with("zh-sg-") ||
+  n == "zh-hans" || n.starts_with("zh-hans-")
+}
+
 ///|
-/// The locale for a BCP 47 tag Comma's locale code says ("zh", "zh-CN", "zh-Hans-CN" → ZhCn; anything else → En).
+/// The locale for a BCP 47 tag Comma's locale code says ("zh", "zh-CN", "zh-SG", "zh-Hans", "zh-Hans-CN" → ZhCn;
+/// Traditional Chinese tags like "zh-TW"/"zh-HK"/"zh-Hant" and anything else → En).
 pub fn locale_of(tag : String) -> Locale {
-  if tag.length() >= 2 && tag.code_unit_at(0) == 0x7A && tag.code_unit_at(1) == 0x68 &&
-    (tag.length() == 2 || tag.code_unit_at(2) == 0x2D || tag.code_unit_at(2) == 0x5F) {
+  let n = normalize_tag(tag)
+  if n == "zh" || is_simplified_zh_tag(n) {
     Locale::ZhCn
   } else {
     Locale::En
   }
+}
+
+///|
+/// Resolves an ordered preference list of BCP 47 tags (`resolveLocale` in `clients/packages/i18n/src/locale.ts`):
+/// returns the first supported locale (`zh-CN`/`zh-SG`/`zh-Hans` → ZhCn, `en`/`en-*` → En), skipping unsupported
+/// Chinese variants (`zh-TW`, `zh-HK`, `zh-Hant`, bare `zh`) and other locales, falling back to En.
+pub fn resolve_locale(tags : Array[String]) -> Locale {
+  for tag in tags {
+    let n = normalize_tag(tag)
+    if is_simplified_zh_tag(n) {
+      return Locale::ZhCn
+    }
+    if n == "zh" || n.starts_with("zh-") {
+      continue
+    }
+    if n == "en" || n.starts_with("en-") {
+      return Locale::En
+    }
+  }
+  Locale::En
 }
 
 ///|
@@ -120,7 +163,7 @@ pub fn format(loc : Locale, key : Key, args : Array[(String, String)]) -> String
 /// The plural category of `count` in `loc` (Intl.PluralRules): "one" or "other".
 pub fn plural_category(loc : Locale, count : Int) -> String {
   match loc {
-    Locale::En => if count == 1 { "one" } else { "other" }
+    Locale::En => if count == 1 || count == -1 { "one" } else { "other" }
     Locale::ZhCn => "other"
   }
 }

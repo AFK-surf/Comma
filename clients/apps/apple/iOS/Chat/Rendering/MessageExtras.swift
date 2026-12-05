@@ -6,7 +6,11 @@ import CommaCore
 /// Task references and attachments under a message's bubbles. A Task referenced inline sits in the text instead.
 struct MessageExtras: View {
     let message: ChatItem
-    /// Current Task summary for a referenced id, when the task list has it.
+    /// Tasks presented under this message (1–2 cards or 3+ list view).
+    var taskPresentation: ChatTaskPresentation? = nil
+    var store: CommaStore? = nil
+    var people: PeopleModel? = nil
+    /// Current Task summary for a referenced id, from the task list or subscribed summaries.
     var taskSummary: ((String) -> TaskSummary?)?
     var openTask: ((String) -> Void)?
     var openMiniApp: ((MiniAppCardValue) -> Void)?
@@ -17,15 +21,36 @@ struct MessageExtras: View {
     @Environment(\.chatMedia) private var images
 
     /// Whether anything renders under the text bubbles, a question card included; the last bubble then gives up its tail.
-    static func hasContent(_ message: ChatItem) -> Bool { hasChips(message) || message.question != nil }
+    static func hasContent(_ message: ChatItem, taskPresentation: ChatTaskPresentation? = nil) -> Bool {
+        hasChips(message, taskPresentation: taskPresentation) || message.question != nil
+    }
 
-    /// Whether the message has Task references or attachments, which this view draws.
-    static func hasChips(_ message: ChatItem) -> Bool { !message.refs.isEmpty || !message.attachments.isEmpty || !message.miniApps.isEmpty || !message.dynamicUIs.isEmpty }
+    /// Whether the message has Task cards/list, references or attachments, which this view draws.
+    static func hasChips(_ message: ChatItem, taskPresentation: ChatTaskPresentation? = nil) -> Bool {
+        let hasPresentedTasks = !(taskPresentation?.tasks.isEmpty ?? true)
+        return hasPresentedTasks || !message.refs.isEmpty || !message.attachments.isEmpty || !message.miniApps.isEmpty || !message.dynamicUIs.isEmpty
+    }
 
     var body: some View {
-        let showsExtras = !message.refs.isEmpty || !message.miniApps.isEmpty || !message.dynamicUIs.isEmpty || (includeAttachments && !message.attachments.isEmpty)
+        let presentedIDs = Set(taskPresentation?.tasks.map(\.conversationID) ?? [])
+        let visibleRefs = taskPresentation != nil
+            ? message.refs.filter { $0.kind != "agent_task" && !presentedIDs.contains($0.conversationID) }
+            : message.refs
+        let hasPresentedTasks = !(taskPresentation?.tasks.isEmpty ?? true)
+        let showsExtras = hasPresentedTasks || !visibleRefs.isEmpty || !message.miniApps.isEmpty || !message.dynamicUIs.isEmpty || (includeAttachments && !message.attachments.isEmpty)
         if showsExtras {
             VStack(alignment: message.isUser ? .trailing : .leading, spacing: 6) {
+                if let taskPresentation, !taskPresentation.tasks.isEmpty {
+                    ChatTaskCardsView(
+                        presentation: taskPresentation,
+                        store: store,
+                        people: people,
+                        taskSummary: taskSummary,
+                        openTask: openTask
+                    )
+                    .frame(maxWidth: 560, alignment: .leading)
+                    .padding(.trailing, message.isUser ? 0 : 12)
+                }
                 ForEach(message.dynamicUIs) { ui in
                     DynamicUIChatCard(ui: ui, disabled: openDynamicUI == nil) {
                         openDynamicUI?(ui)
@@ -36,7 +61,7 @@ struct MessageExtras: View {
                 ForEach(message.miniApps) { app in
                     MiniAppChatCard(app: app) { openMiniApp?(app) }.disabled(openMiniApp == nil)
                 }
-                ForEach(Array(message.refs.enumerated()), id: \.offset) { _, ref in
+                ForEach(Array(visibleRefs.enumerated()), id: \.offset) { _, ref in
                     Button { openTask?(ref.conversationID) } label: {
                         TaskReferenceLabel(title: ref.title, task: taskSummary?(ref.conversationID))
                     }

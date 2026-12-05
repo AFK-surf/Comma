@@ -43,6 +43,7 @@ export { PostHogProviderLogo } from "./PostHogProviderLogo";
 export { StillfailProviderLogo } from "./StillfailProviderLogo";
 export { StripeProviderLogo } from "./StripeProviderLogo";
 export { WeChatProviderLogo } from "./WeChatProviderLogo";
+export { WeComProviderLogo } from "./WeComProviderLogo";
 export { SignalProviderLogo, SignalProviderMark } from "./SignalProviderLogo";
 export { IMessageProviderLogo, IMessageProviderMark } from "./IMessageProviderLogo";
 export { LineProviderLogo } from "./LineProviderLogo";

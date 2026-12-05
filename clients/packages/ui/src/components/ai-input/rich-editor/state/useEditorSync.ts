@@ -1,6 +1,8 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { AiInputRichValue } from "../../richText";
+import { isSelectionAtToken } from "../dom/caret";
 import { writeRichValue } from "../dom/writeEditor";
+import { findTokenElement } from "../tokens/tokenElement";
 import { syncTokenMap } from "../tokens/tokenMap";
 import {
   CLOSED_TOKEN_TOOLTIP,
@@ -145,6 +147,21 @@ export function useEditorSync(
       if (token instanceof HTMLButtonElement) token.disabled = immutable;
     });
   }, [activeTokenId, editorRef, externalSignature, immutable]);
+
+  useEffect(() => {
+    if (!activeTokenId) return undefined;
+    const editor = editorRef.current;
+    if (!editor) return undefined;
+    const handleSelectionChange = () => {
+      const tokenElement = findTokenElement(editor, activeTokenId);
+      if (!tokenElement || !isSelectionAtToken(editor, tokenElement)) {
+        setActiveTokenId(null);
+      }
+    };
+    const doc = editor.ownerDocument;
+    doc.addEventListener("selectionchange", handleSelectionChange);
+    return () => doc.removeEventListener("selectionchange", handleSelectionChange);
+  }, [activeTokenId, editorRef, setActiveTokenId]);
 
   useLayoutEffect(() => {
     if (!immutable) return;

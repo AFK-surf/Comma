@@ -14,6 +14,8 @@ struct PeoplePerson: Identifiable, Equatable {
     let sends: (grant: String, mode: String)?
     /// The grant of a workspace of theirs the member may send a request to now; nil when they take none.
     let requestGrant: String?
+    /// Whether the owner has blocked this colleague in a Team Workspace.
+    let blocked: Bool
 
     init?(_ contact: NSDictionary) {
         guard let id = contact.string("id") else { return nil }
@@ -26,11 +28,13 @@ struct PeoplePerson: Identifiable, Equatable {
         }
         let receives = contact.objects("receives")
         requestGrant = (receives.first { !$0.bool("full") } ?? receives.first)?.string("grant")
+        blocked = contact.bool("blocked")
     }
 
     static func == (a: PeoplePerson, b: PeoplePerson) -> Bool {
         a.id == b.id && a.name == b.name && a.email == b.email && a.sends?.grant == b.sends?.grant
             && a.sends?.mode == b.sends?.mode && a.requestGrant == b.requestGrant
+            && a.blocked == b.blocked
             && (a.avatar?.isEqual(b.avatar) ?? (b.avatar == nil))
     }
 }
@@ -91,6 +95,7 @@ struct PeopleCollaboration: Identifiable, Equatable {
 
     var scope: WorkspaceSettingsScope { requests.scope }
     var workspace: Workspace { scope.workspace }
+    var isTeamWorkspace: Bool { workspace.kind == "team" }
     var loaded: Bool { requests.feed.loaded && requests.feed.value.object?["people"] is NSArray }
 
     /// Everyone, by name.
@@ -143,6 +148,16 @@ struct PeopleCollaboration: Identifiable, Equatable {
     func makeInvite() async {
         await requests.invitePerson()
         shareInvite = requests.invite
+    }
+
+    /// Blocks a colleague from sending requests or collaborating in this Team Workspace.
+    func block(_ personID: String) async {
+        _ = await scope.perform("taskRequests.block", ["user": personID])
+    }
+
+    /// Unblocks a colleague in this Team Workspace.
+    func unblock(_ personID: String) async {
+        _ = await scope.perform("taskRequests.unblock", ["user": personID])
     }
 
     /// Joins or declines an invitation; joined, its Task opens.

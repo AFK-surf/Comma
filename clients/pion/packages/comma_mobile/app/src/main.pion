@@ -2,7 +2,8 @@
 // its model by comma_bridge.
 //
 // - `COMMA_MOBILE_ENV` unset: the demo (comma_bridge's scripted API, every value made up, no network).
-//   `COMMA_MOBILE_PAGE` opens it signed in on a page (home, tasks, chat, task, inbox, settings, profile, apps, app: the
+//   `COMMA_MOBILE_PAGE` opens it signed in on a page (home, tasks, chat, task, task-menu, inbox,
+//   inbox-filter, tabmenu, newtask, settings, profile, apps, app: the
 //   stand-up Mini App running; `login`, or unset, stays at the sign-in page) and `COMMA_MOBILE_DARK` (1 or 0) sets
 //   dark or light over the system's appearance: the simulator's pictures are taken this way (scripts/build-mobile.sh).
 // - `COMMA_MOBILE_ENV=staging|prod`: live, signed out at the start. The render thread runs the core (comma_host's
@@ -35,20 +36,49 @@ import "view"
 // The bundle the push registration names (scripts/build-mobile.sh's CFBundleIdentifier).
 let BUNDLE_ID : String = "dev.comma.pion.mobile"
 
-// Where the demo opens: signed in for every page but the sign-in page, the phone's navigation there.
+// Where the demo opens: signed in for every page but the sign-in page, the phone's navigation there. A tab is chosen
+// on the first frame, once the phone has landed where the sign-in put it (Home): chosen before, the landing takes it
+// back.
 fn open_page(b : comma_bridge::Bridge, nav : comma_mobile::MobileNav, page : String) -> Unit {
   if page == "" || page == "login" {
     return
   }
   comma_mobile::demo_sign_in(b)
+  if page == "inbox" || page == "inbox-filter" || page == "settings" || page == "profile" || page == "apps" || page == "app" {
+    let mut done = false
+    let _ = ui::on_before_frame(fn() {
+      if !done {
+        done = true
+        open_tab(b, nav, page)
+        hostapi::request_frame()
+      }
+    })
+    return
+  }
   if page == "tasks" {
     nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
   } else if page == "chat" {
     nav.open_router()
   } else if page == "task" {
     nav.open_task("t-smoke")
-  } else if page == "inbox" {
+  } else if page == "task-menu" {
+    comma_mobile::open_menu_first("Task actions")
+    nav.open_task("t-smoke")
+  } else if page == "tabmenu" {
+    nav.toggle_menu()
+  } else if page == "newtask" {
+    b.act(comma_app_state::AppAction::OpenNewTask)
+  }
+}
+
+// A tab page of the demo's (`open_page`).
+fn open_tab(b : comma_bridge::Bridge, nav : comma_mobile::MobileNav, page : String) -> Unit {
+  if page == "inbox" {
     nav.select(comma_mobile::Tab::Inbox)
+  } else if page == "inbox-filter" {
+    nav.select(comma_mobile::Tab::Inbox)
+    b.act(comma_app_state::AppAction::SetInboxFilter(Some(comma_app_state::TaskState::NeedsReview)))
+    nav.open_filters()
   } else if page == "settings" {
     nav.select(comma_mobile::Tab::Settings)
   } else if page == "profile" {
@@ -66,9 +96,9 @@ fn open_page(b : comma_bridge::Bridge, nav : comma_mobile::MobileNav, page : Str
 fn set_look() -> Unit {
   let d = ui::env("COMMA_MOBILE_DARK")
   if d == "1" {
-    comma_ui::set_dark(Some(true))
+    comma_mobile::set_dark(Some(true))
   } else if d == "0" {
-    comma_ui::set_dark(Some(false))
+    comma_mobile::set_dark(Some(false))
   }
 }
 

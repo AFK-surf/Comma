@@ -1,0 +1,759 @@
+// Sharing, Team Workspaces, a Task's always-on sandbox and Drive's System Files, over comma_protocol's team.pion:
+// - a Task's public link and a document's: read when the dialog opens (none: 404), published, reset to the Task as it
+//   is now, revoked; a Group's document links a page at a time (`task-shares.ts`, `document-shares.ts`);
+// - a new Team Workspace (its slug checked as typed; a create that did not succeed sent again under the same key, so
+//   the server resumes it; the new workspace read and selected), the invitations answered (`team-workspaces.ts`);
+// - Settings › Team Workspace: the overview and a page of members, and the writes an owner or admin makes, each then
+//   read again; leaving the organization (`team-admin.ts`);
+// - a Task's always-on sandbox (1..30 days, the seats it takes; `coding.ts`, Cue #6434);
+// - Drive's System Files: listed, read, written and deleted under the hash read (`system-files.ts`).
+//
+// Bounds: each change one request, then at most one read of what it changed; a page of members or files at a time.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What sharing, Team Workspaces, a Task's sandbox and System Files ask of the core.
+pub enum TeamCmd {
+  // A Task's link (group, conversation).
+  ReadTaskShare(String, String)
+  PublishTaskShare(String, String)
+  ResetTaskShare(String, String)
+  RevokeTaskShare(String, String)
+  // A document's link (group, conversation, file name; to publish, the message and attachment it shows).
+  ReadDocumentShare(String, String, String)
+  PublishDocumentShare(String, String, String, String, Int)
+  ResetDocumentShare(String, String, String)
+  RevokeDocumentShare(String, String, String)
+  // A Group's document links: the first page, or the next.
+  ListDocumentShares(String, Bool)
+  // A new Team Workspace: a slug checked; made (name, slug "" the server's).
+  CheckTeamSlug(String)
+  CreateTeam(String, String)
+  ReadInvitations
+  AcceptInvitation(String)
+  DeclineInvitation(String)
+  // Settings › Team Workspace (workspace, members' limit, offset, query).
+  OpenTeamAdmin(String, Int, Int, String)
+  SaveTeamName(String, String)
+  SaveTeamSlug(String, String)
+  // (workspace, the default locale; None: none)
+  SaveTeamLocale(String, Option[String])
+  // (workspace, allowed models, default Router model, default Task model: each JSON as the overview gave it, "" kept)
+  SaveTeamModels(String, String, String, String)
+  // (workspace, email, role "", Comma email "", cap credits -1 none)
+  InviteMember(String, String, String, String, Int64)
+  SetMemberRole(String, String, String)
+  // (workspace, member, cap credits; -1 back to the default)
+  SetMemberCap(String, String, Int64)
+  UnbindMember(String, String)
+  RemoveTeamMember(String, String)
+  LeaveTeam(String)
+  // A Task's always-on sandbox (workspace, task; days 0 the server's default).
+  ReadTaskKeepalive(String, String)
+  SetTaskKeepalive(String, String, Int)
+  EndTaskKeepalive(String, String)
+  // System Files of the current workspace's Group: a directory's page (cursor "" the first), a file read, written under
+  // the hash read ("" none), deleted under it.
+  ListSystemFiles(String, String)
+  ReadSystemFile(String)
+  WriteSystemFile(String, String, String)
+  DeleteSystemFile(String, String)
+}
+
+#derive(Eq)
+enum TeamReq {
+  // (link key, publish | reset | revoke | read)
+  TaskShare(String, String)
+  DocShare(String, String)
+  DocList(String, Bool)
+  Slug(String)
+  Create(String)
+  Invitations
+  Invitation(String, String)
+  Overview(String)
+  Members(String)
+  // (workspace, change key)
+  AdminWrite(String, String)
+  Leave(String)
+  // (workspace/task, read | set | end)
+  Keepalive(String, String)
+  // (group, directory, a next page)
+  SysList(String, String, Bool)
+  // (group, path)
+  SysRead(String, String)
+  // (path, the text written)
+  SysWrite(String, String)
+  SysDelete(String)
+}
+
+///|
+/// A link as the dialog shows it: being read, none, or the link the server confirmed.
+pub enum ShareLink[T] {
+  LinkReading
+  NoLink
+  Linked(T)
+  LinkFailed(String)
+}
+
+struct TeamState {
+  mut epoch : Int
+  task_shares : Map[String, ShareLink[comma_protocol::TaskShare]]
+  doc_shares : Map[String, ShareLink[comma_protocol::DocumentShare]]
+  mut doc_list : Option[Array[comma_protocol::DocumentShareRow]]
+  mut doc_cursor : Option[String]
+  mut doc_group : String
+  slugs : Map[String, comma_protocol::SlugAvailability]
+  // The last create that did not succeed: (name, slug, key), sent again as it was.
+  mut last_create : Option[(String, String, String)]
+  mut created : Option[(comma_protocol::Workspace, comma_protocol::TeamOrg)]
+  mut invitations : Option[Array[comma_protocol::TeamInvitation]]
+  mut invitations_degraded : Bool
+  overviews : Map[String, comma_protocol::TeamOverview]
+  members : Map[String, comma_protocol::TeamMemberPage]
+  pages : Map[String, (Int, Int, String)]
+  keepalives : Map[String, comma_protocol::TaskKeepalive]
+  mut sys_dir : String
+  mut sys_files : Option[Array[comma_protocol::SystemFile]]
+  mut sys_cursor : Option[String]
+  // A file read: path, content, hash.
+  sys_reads : Map[String, (String, Option[String])]
+  // Each change by its key, and how it went.
+  changes : Map[String, SendState]
+  mut ver : Int
+}
+
+fn new_team_state() -> TeamState {
+  TeamState::{
+    epoch: 0,
+    task_shares: Map::new(),
+    doc_shares: Map::new(),
+    doc_list: None,
+    doc_cursor: None,
+    doc_group: "",
+    slugs: Map::new(),
+    last_create: None,
+    created: None,
+    invitations: None,
+    invitations_degraded: false,
+    overviews: Map::new(),
+    members: Map::new(),
+    pages: Map::new(),
+    keepalives: Map::new(),
+    sys_dir: "",
+    sys_files: None,
+    sys_cursor: None,
+    sys_reads: Map::new(),
+    changes: Map::new(),
+    ver: 0,
+  }
+}
+
+pub fn Core::version_team(self : Core) -> Int {
+  self.team.ver
+}
+
+fn Core::bump_team(self : Core) -> Unit {
+  self.team.ver = self.team.ver + 1
+}
+
+fn Core::forget_team(self : Core) -> Unit {
+  let e = self.team.epoch
+  let v = self.team.ver
+  self.team = new_team_state()
+  self.team.epoch = e + 1
+  self.team.ver = v + 1
+}
+
+// Whether `group` is the current workspace's (an answer for another's is dropped).
+fn Core::group_current(self : Core, group : String) -> Bool {
+  match self.current_ws() {
+    Some(w) => w.group_id == group
+    None => false
+  }
+}
+
+// Another workspace worked in: its Group's System Files are not this one's.
+fn Core::forget_team_files(self : Core) -> Unit {
+  let t = self.team
+  t.sys_dir = ""
+  t.sys_files = None
+  t.sys_cursor = None
+  t.sys_reads.clear()
+  self.bump_team()
+}
+
+fn Core::close_team(self : Core) -> Unit {
+  self.team.epoch = self.team.epoch + 1
+  for k in self.team.changes.keys() {
+    match self.team.changes.get(k) {
+      Some(SendState::Sending) => self.team.changes.set(k, SendState::SendFailed("signed_out"))
+      _ => ()
+    }
+  }
+  self.bump_team()
+}
+
+// --- What the pages show ---------------------------------------------------------------------------------------------------
+
+pub fn Core::task_share(self : Core, group : String, conv : String) -> Option[ShareLink[comma_protocol::TaskShare]] {
+  self.team.task_shares.get(group + "/" + conv)
+}
+
+pub fn Core::document_share(self : Core, group : String, conv : String, file : String) -> Option[ShareLink[comma_protocol::DocumentShare]] {
+  self.team.doc_shares.get(group + "/" + conv + "/" + file)
+}
+
+pub fn Core::document_shares(self : Core) -> (Option[Array[comma_protocol::DocumentShareRow]], Bool) {
+  (self.team.doc_list, self.team.doc_cursor.is_some())
+}
+
+pub fn Core::slug_availability(self : Core, slug : String) -> Option[comma_protocol::SlugAvailability] {
+  self.team.slugs.get(slug)
+}
+
+pub fn Core::created_team(self : Core) -> Option[(comma_protocol::Workspace, comma_protocol::TeamOrg)] {
+  self.team.created
+}
+
+pub fn Core::team_invitations(self : Core) -> (Option[Array[comma_protocol::TeamInvitation]], Bool) {
+  (self.team.invitations, self.team.invitations_degraded)
+}
+
+pub fn Core::team_overview(self : Core, ws : String) -> Option[comma_protocol::TeamOverview] {
+  self.team.overviews.get(ws)
+}
+
+pub fn Core::team_members(self : Core, ws : String) -> Option[comma_protocol::TeamMemberPage] {
+  self.team.members.get(ws)
+}
+
+pub fn Core::task_keepalive(self : Core, ws : String, task : String) -> Option[comma_protocol::TaskKeepalive] {
+  self.team.keepalives.get(ws + "/" + task)
+}
+
+pub fn Core::system_files(self : Core) -> (String, Option[Array[comma_protocol::SystemFile]], Bool) {
+  (self.team.sys_dir, self.team.sys_files, self.team.sys_cursor.is_some())
+}
+
+pub fn Core::system_file(self : Core, path : String) -> Option[(String, Option[String])] {
+  self.team.sys_reads.get(path)
+}
+
+///|
+/// A change by its key: `task-share:<g>/<c>`, `doc-share:<g>/<c>/<file>`, `create-team`, `invitation:<binding>`,
+/// `admin:<ws>:<what>`, `leave:<ws>`, `keepalive:<ws>/<task>`, `system-file:<path>`.
+pub fn Core::team_change(self : Core, key : String) -> Option[SendState] {
+  self.team.changes.get(key)
+}
+
+// --- Commands ----------------------------------------------------------------------------------------------------------------
+
+fn Core::team_request(self : Core, method : String, path : String, body : Option[json::Json], req : TeamReq) -> Bool {
+  let gen = self.lease_gen()
+  self.api_request(method, path, body, Pending::Team(gen, self.team.epoch, req)).is_some()
+}
+
+// A change under `key` unless that one is under way.
+fn Core::team_change_go(self : Core, key : String, method : String, path : String, body : Option[json::Json], req : TeamReq) -> Unit {
+  match self.team.changes.get(key) {
+    Some(SendState::Sending) => return
+    _ => ()
+  }
+  if self.team_request(method, path, body, req) {
+    self.team.changes.set(key, SendState::Sending)
+  } else {
+    self.team.changes.set(key, SendState::SendFailed("signed_out"))
+  }
+  self.bump_team()
+}
+
+fn Core::team_refuse(self : Core, key : String, why : String) -> Unit {
+  self.team.changes.set(key, SendState::SendFailed(why))
+  self.bump_team()
+}
+
+fn Core::admin_write(self : Core, ws : String, what : String, method : String, path : String, body : Result[json::Json, String]) -> Unit {
+  let key = "admin:" + ws + ":" + what
+  match body {
+    Ok(b) => self.team_change_go(key, method, path, Some(b), TeamReq::AdminWrite(ws, key))
+    Err(_) => self.team_refuse(key, "invalid")
+  }
+}
+
+fn parse_json_or(s : String) -> Option[json::Json] {
+  if s == "" {
+    return None
+  }
+  match json::parse(s) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+fn Core::read_team_admin(self : Core, ws : String) -> Unit {
+  let _ = self.team_request("GET", comma_protocol::team_admin_path(ws) + "/overview", None, TeamReq::Overview(ws))
+  let (limit, offset, query) = self.team.pages.get(ws).unwrap_or((50, 0, ""))
+  let _ = self.team_request("GET", comma_protocol::team_members_path(ws, limit, offset, query), None, TeamReq::Members(ws))
+}
+
+fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
+  let t = self.team
+  match cmd {
+    TeamCmd::ReadTaskShare(g, c) => {
+      let k = g + "/" + c
+      if self.team_request("GET", comma_protocol::task_share_link_path(g, c), None, TeamReq::TaskShare(k, "read")) {
+        t.task_shares.set(k, ShareLink::LinkReading)
+      }
+      self.bump_team()
+    }
+    TeamCmd::PublishTaskShare(g, c) => self.team_change_go("task-share:" + g + "/" + c, "PUT", comma_protocol::task_share_link_path(g, c), None, TeamReq::TaskShare(g + "/" + c, "publish"))
+    TeamCmd::ResetTaskShare(g, c) => self.team_change_go("task-share:" + g + "/" + c, "POST", comma_protocol::task_share_link_path(g, c) + "/reset", None, TeamReq::TaskShare(g + "/" + c, "reset"))
+    TeamCmd::RevokeTaskShare(g, c) => self.team_change_go("task-share:" + g + "/" + c, "DELETE", comma_protocol::task_share_link_path(g, c), None, TeamReq::TaskShare(g + "/" + c, "revoke"))
+    TeamCmd::ReadDocumentShare(g, c, f) => {
+      let k = g + "/" + c + "/" + f
+      if self.team_request("GET", comma_protocol::document_share_named_path(g, c, f, ""), None, TeamReq::DocShare(k, "read")) {
+        t.doc_shares.set(k, ShareLink::LinkReading)
+      }
+      self.bump_team()
+    }
+    TeamCmd::PublishDocumentShare(g, c, f, m, i) => {
+      if i < 0 || m == "" {
+        return self.team_refuse("doc-share:" + g + "/" + c + "/" + f, "invalid")
+      }
+      self.team_change_go("doc-share:" + g + "/" + c + "/" + f, "PUT", comma_protocol::document_share_path(g, c), Some(comma_protocol::document_publish_body(m, i)), TeamReq::DocShare(g + "/" + c + "/" + f, "publish"))
+    }
+    TeamCmd::ResetDocumentShare(g, c, f) =>
+      self.team_change_go("doc-share:" + g + "/" + c + "/" + f, "POST", comma_protocol::document_share_named_path(g, c, f, "/reset"), None, TeamReq::DocShare(g + "/" + c + "/" + f, "reset"))
+    TeamCmd::RevokeDocumentShare(g, c, f) =>
+      self.team_change_go("doc-share:" + g + "/" + c + "/" + f, "DELETE", comma_protocol::document_share_named_path(g, c, f, ""), None, TeamReq::DocShare(g + "/" + c + "/" + f, "revoke"))
+    TeamCmd::ListDocumentShares(group, more) => {
+      if !more || group != t.doc_group {
+        t.doc_group = group
+        t.doc_list = None
+        t.doc_cursor = None
+      }
+      let cursor = if more { t.doc_cursor } else { None }
+      if more && cursor.is_none() {
+        return
+      }
+      let _ = self.team_request("GET", comma_protocol::document_shares_path(group, cursor), None, TeamReq::DocList(group, more))
+    }
+    TeamCmd::CheckTeamSlug(raw) => {
+      let slug = comma_protocol::ascii_lower(raw.trim())
+      if !comma_protocol::team_slug_valid(slug) {
+        t.slugs.set(slug, comma_protocol::SlugAvailability::{ slug, available: false, reason: Some("invalid_format") })
+        return self.bump_team()
+      }
+      let _ = self.team_request("GET", comma_protocol::slug_availability_path(slug), None, TeamReq::Slug(slug))
+    }
+    TeamCmd::CreateTeam(name, slug) => {
+      let n = name.trim()
+      let s = comma_protocol::ascii_lower(slug.trim())
+      let key = match t.last_create {
+        Some((ln, ls, k)) => if ln == n && ls == s { k } else { self.random_id("tw") }
+        None => self.random_id("tw")
+      }
+      match comma_protocol::create_team_body(n, s, key) {
+        Ok(body) => {
+          t.last_create = Some((n, s, key))
+          t.created = None
+          self.team_change_go("create-team", "POST", comma_protocol::TEAM_WORKSPACES_PATH, Some(body), TeamReq::Create(key))
+        }
+        Err(_) => self.team_refuse("create-team", "invalid")
+      }
+    }
+    TeamCmd::ReadInvitations => {
+      let _ = self.team_request("GET", comma_protocol::TEAM_INVITATIONS_PATH, None, TeamReq::Invitations)
+    }
+    TeamCmd::AcceptInvitation(b) =>
+      self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "accept"), Some(comma_protocol::jobj([])), TeamReq::Invitation(b, "accept"))
+    TeamCmd::DeclineInvitation(b) =>
+      self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "decline"), Some(comma_protocol::jobj([])), TeamReq::Invitation(b, "decline"))
+    TeamCmd::OpenTeamAdmin(ws, limit, offset, query) => {
+      t.pages.set(ws, (limit, offset, query))
+      self.read_team_admin(ws)
+    }
+    TeamCmd::SaveTeamName(ws, name) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(Some(name), None, None))
+    TeamCmd::SaveTeamSlug(ws, slug) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, Some(slug), None))
+    TeamCmd::SaveTeamLocale(ws, l) => self.admin_write(ws, "general", "PATCH", comma_protocol::team_admin_path(ws) + "/general", comma_protocol::team_general_body(None, None, Some(l)))
+    TeamCmd::SaveTeamModels(ws, allowed, router, task) => {
+      let a = match parse_json_or(allowed) {
+        Some(json::Json::Array(xs)) => Some(xs)
+        Some(_) => return self.team_refuse("admin:" + ws + ":models", "invalid")
+        None => None
+      }
+      self.admin_write(ws, "models", "PATCH", comma_protocol::team_admin_path(ws) + "/models", comma_protocol::team_models_body(a, parse_json_or(router), parse_json_or(task)))
+    }
+    TeamCmd::InviteMember(ws, email, role, comma_email, cap) =>
+      self.admin_write(ws, "invite", "POST", comma_protocol::team_admin_path(ws) + "/members", comma_protocol::team_invite_body(email, if role == "" { None } else { Some(role) }, if comma_email == "" { None } else { Some(comma_email) }, if cap < 0L { None } else { Some(cap) }))
+    TeamCmd::SetMemberRole(ws, m, role) => self.admin_write(ws, "role:" + m, "PATCH", comma_protocol::team_member_path(ws, m) + "/role", comma_protocol::team_role_body(role))
+    TeamCmd::SetMemberCap(ws, m, cap) => self.admin_write(ws, "cap:" + m, "PATCH", comma_protocol::team_member_path(ws, m) + "/cap", comma_protocol::team_cap_body(if cap < 0L { None } else { Some(cap) }))
+    TeamCmd::UnbindMember(ws, m) => self.admin_write(ws, "unbind:" + m, "DELETE", comma_protocol::team_member_path(ws, m) + "/binding", Ok(comma_protocol::jobj([])))
+    TeamCmd::RemoveTeamMember(ws, m) => self.admin_write(ws, "remove:" + m, "DELETE", comma_protocol::team_member_path(ws, m), Ok(comma_protocol::jobj([])))
+    TeamCmd::LeaveTeam(ws) => self.team_change_go("leave:" + ws, "POST", comma_protocol::team_leave_path(ws), Some(comma_protocol::jobj([])), TeamReq::Leave(ws))
+    TeamCmd::ReadTaskKeepalive(ws, task) => {
+      let _ = self.team_request("GET", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws + "/" + task, "read"))
+    }
+    TeamCmd::SetTaskKeepalive(ws, task, days) =>
+      match comma_protocol::keepalive_body(if days == 0 { None } else { Some(days) }) {
+        Ok(body) => self.team_change_go("keepalive:" + ws + "/" + task, "PUT", comma_protocol::task_keepalive_path(ws, task), Some(body), TeamReq::Keepalive(ws + "/" + task, "set"))
+        Err(_) => self.team_refuse("keepalive:" + ws + "/" + task, "invalid")
+      }
+    TeamCmd::EndTaskKeepalive(ws, task) =>
+      self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws + "/" + task, "end"))
+    TeamCmd::ListSystemFiles(dir, cursor) =>
+      match self.current_ws() {
+        Some(w) => {
+          let more = cursor != ""
+          if !more || dir != t.sys_dir {
+            t.sys_dir = dir
+            t.sys_files = None
+            t.sys_cursor = None
+          }
+          let _ = self.team_request("GET", comma_protocol::system_files_list_path(w.group_id, dir, if more { Some(cursor) } else { None }), None, TeamReq::SysList(w.group_id, dir, more))
+        }
+        None => ()
+      }
+    TeamCmd::ReadSystemFile(p) =>
+      match self.current_ws() {
+        Some(w) => {
+          let _ = self.team_request("GET", comma_protocol::system_file_content_path(w.group_id, p, None), None, TeamReq::SysRead(w.group_id, p))
+        }
+        None => ()
+      }
+    TeamCmd::WriteSystemFile(p, content, hash) =>
+      match self.current_ws() {
+        Some(w) =>
+          self.team_change_go("system-file:" + p, "PUT", comma_protocol::system_files_path(w.group_id) + "/content", Some(comma_protocol::system_file_write_body(p, content, if hash == "" { None } else { Some(hash) })), TeamReq::SysWrite(p, content))
+        None => self.team_refuse("system-file:" + p, "no_workspace")
+      }
+    TeamCmd::DeleteSystemFile(p, hash) =>
+      match self.current_ws() {
+        Some(w) =>
+          self.team_change_go("system-file:" + p, "DELETE", comma_protocol::system_file_content_path(w.group_id, p, if hash == "" { None } else { Some(hash) }), None, TeamReq::SysDelete(p))
+        None => self.team_refuse("system-file:" + p, "no_workspace")
+      }
+  }
+}
+
+// --- Answers -------------------------------------------------------------------------------------------------------------------
+
+fn Core::on_team_http(self : Core, gen : Int, epoch : Int, req : TeamReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if epoch != self.team.epoch {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_team_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
+    self.on_team_answer(req, Err((e.code, e.status.unwrap_or(0))))
+  })
+  self.bump_team()
+}
+
+fn Core::team_done(self : Core, key : String, r : Result[json::Json, (String, Int)]) -> Unit {
+  self.team.changes.set(key, match r { Ok(_) => SendState::Sent; Err((c, _)) => SendState::SendFailed(c) })
+}
+
+fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (String, Int)]) -> Unit {
+  let t = self.team
+  match req {
+    TeamReq::TaskShare(k, what) => {
+      let link = match r {
+        Ok(v) =>
+          if what == "revoke" {
+            ShareLink::NoLink
+          } else {
+            match comma_protocol::decode_task_share(v, "$") {
+              Ok(s) => ShareLink::Linked(s)
+              Err(_) => ShareLink::LinkFailed("bad_response")
+            }
+          }
+        // (no link: the Task is not shared)
+        Err((_, 404)) => if what == "read" { ShareLink::NoLink } else { ShareLink::LinkFailed("not_found") }
+        Err((c, _)) => ShareLink::LinkFailed(c)
+      }
+      if what == "read" {
+        t.task_shares.set(k, link)
+      } else {
+        match link {
+          ShareLink::LinkFailed(c) => t.changes.set("task-share:" + k, SendState::SendFailed(c))
+          _ => {
+            t.task_shares.set(k, link)
+            t.changes.set("task-share:" + k, SendState::Sent)
+          }
+        }
+      }
+    }
+    TeamReq::DocShare(k, what) => {
+      let link = match r {
+        Ok(v) =>
+          if what == "revoke" {
+            ShareLink::NoLink
+          } else {
+            match comma_protocol::decode_document_share(v, "$") {
+              Ok(s) => ShareLink::Linked(s)
+              Err(_) => ShareLink::LinkFailed("bad_response")
+            }
+          }
+        Err((_, 404)) => if what == "read" { ShareLink::NoLink } else { ShareLink::LinkFailed("not_found") }
+        Err((c, _)) => ShareLink::LinkFailed(c)
+      }
+      if what == "read" {
+        t.doc_shares.set(k, link)
+      } else {
+        match link {
+          ShareLink::LinkFailed(c) => t.changes.set("doc-share:" + k, SendState::SendFailed(c))
+          _ => {
+            t.doc_shares.set(k, link)
+            t.changes.set("doc-share:" + k, SendState::Sent)
+            // (a link gone leaves the Group's list at once)
+            match link {
+              ShareLink::NoLink =>
+                match t.doc_list {
+                  Some(rows) => {
+                    let keep : Array[comma_protocol::DocumentShareRow] = []
+                    for row in rows {
+                      if t.doc_group + "/" + row.conversation + "/" + row.file_name != k {
+                        keep.push(row)
+                      }
+                    }
+                    t.doc_list = Some(keep)
+                  }
+                  None => ()
+                }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+    TeamReq::DocList(group, more) => {
+      if group != t.doc_group {
+        return
+      }
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_document_shares(v, "$") {
+            Ok((rows, next)) => {
+              let all : Array[comma_protocol::DocumentShareRow] = if more { t.doc_list.unwrap_or([]).copy() } else { [] }
+              for x in rows {
+                all.push(x)
+              }
+              t.doc_list = Some(all)
+              t.doc_cursor = next
+            }
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    }
+    TeamReq::Slug(slug) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_slug_availability(v, "$") {
+            Ok(a) => t.slugs.set(slug, a)
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    TeamReq::Create(key) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_created_team(v, "$") {
+            Ok(created) => {
+              match t.last_create {
+                Some((_, _, k)) => if k == key { t.last_create = None }
+                None => ()
+              }
+              t.created = Some(created)
+              t.changes.set("create-team", SendState::Sent)
+              // The new workspace is in the list before it is selected (its Tasks are read and followed at once); the
+              // list is read again, and a failed read still leaves it selected.
+              if self.workspace(created.0.id).is_none() {
+                self.workspaces.push(created.0)
+              }
+              self.ws_meta.set(created.0.id, ("team", created.1.name))
+              self.request_workspaces()
+              self.select_workspace(created.0.id)
+            }
+            Err(_) => t.changes.set("create-team", SendState::SendFailed("bad_response"))
+          }
+        Err((c, _)) => t.changes.set("create-team", SendState::SendFailed(c))
+      }
+    TeamReq::Invitations =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_team_invitations(v, "$") {
+            Ok((list, degraded)) => {
+              t.invitations = Some(list)
+              t.invitations_degraded = degraded
+            }
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    TeamReq::Invitation(binding, answer) => {
+      self.team_done("invitation:" + binding, r)
+      match r {
+        Ok(_) => {
+          match t.invitations {
+            Some(list) => {
+              let keep : Array[comma_protocol::TeamInvitation] = []
+              for i in list {
+                if i.binding_id != binding {
+                  keep.push(i)
+                }
+              }
+              t.invitations = Some(keep)
+            }
+            None => ()
+          }
+          if answer == "accept" {
+            self.request_workspaces()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    TeamReq::Overview(ws) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_team_overview(v, "$") {
+            Ok(o) => t.overviews.set(ws, o)
+            Err(_) => ()
+          }
+        // (what was read stays shown)
+        Err(_) => ()
+      }
+    TeamReq::Members(ws) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_team_members(v, "$") {
+            Ok(p) => t.members.set(ws, p)
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    TeamReq::AdminWrite(ws, key) => {
+      self.team_done(key, r)
+      // (each write is then read once: the server shapes the answer by the viewer's role)
+      self.read_team_admin(ws)
+    }
+    TeamReq::Leave(ws) => {
+      self.team_done("leave:" + ws, r)
+      match r {
+        Ok(_) => {
+          t.overviews.remove(ws)
+          t.members.remove(ws)
+          self.request_workspaces()
+        }
+        Err(_) => ()
+      }
+    }
+    TeamReq::Keepalive(k, what) =>
+      if what == "read" {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_task_keepalive(v, "$") {
+              Ok(ka) => t.keepalives.set(k, ka)
+              Err(_) => ()
+            }
+          Err(_) => ()
+        }
+      } else {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_keepalive_set(v, "$") {
+              Ok((until, quota)) => {
+                t.changes.set("keepalive:" + k, SendState::Sent)
+                let was = t.keepalives.get(k)
+                let base = match was {
+                  Some(w) => w
+                  None => comma_protocol::TaskKeepalive::{ active: false, until: None, sandbox_kind: None, eligible: true, quota: None, member_cap_credits: None, member_remaining_credits: None }
+                }
+                t.keepalives.set(k, comma_protocol::TaskKeepalive::{ ..base, active: until.is_some(), until, quota: if quota.is_some() { quota } else { base.quota } })
+              }
+              Err(_) => t.changes.set("keepalive:" + k, SendState::SendFailed("bad_response"))
+            }
+          Err((c, _)) => t.changes.set("keepalive:" + k, SendState::SendFailed(c))
+        }
+      }
+    TeamReq::SysList(group, dir, more) => {
+      if dir != t.sys_dir || !self.group_current(group) {
+        return
+      }
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_system_files(v, "$") {
+            Ok((files, next)) => {
+              let all : Array[comma_protocol::SystemFile] = if more { t.sys_files.unwrap_or([]).copy() } else { [] }
+              for f in files {
+                all.push(f)
+              }
+              t.sys_files = Some(all)
+              t.sys_cursor = next
+            }
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    }
+    TeamReq::SysRead(group, p) =>
+      if !self.group_current(group) {
+        ()
+      } else {
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_system_file(v, "$") {
+            Ok((_, content, hash)) => t.sys_reads.set(p, (content, hash))
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+      }
+    TeamReq::SysWrite(p, content) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_system_file_written(v, "$") {
+            Ok(w) => {
+              t.changes.set("system-file:" + p, SendState::Sent)
+              // (what was written is the file now, under the hash the server gave it)
+              t.sys_reads.set(p, (content, w.hash))
+              match t.sys_files {
+                Some(fs) => {
+                  let next : Array[comma_protocol::SystemFile] = []
+                  for f in fs {
+                    next.push(if f.path == p { comma_protocol::SystemFile::{ ..f, size: w.size, hash: w.hash } } else { f })
+                  }
+                  t.sys_files = Some(next)
+                }
+                None => ()
+              }
+            }
+            Err(_) => t.changes.set("system-file:" + p, SendState::SendFailed("bad_response"))
+          }
+        Err((c, _)) => t.changes.set("system-file:" + p, SendState::SendFailed(c))
+      }
+    TeamReq::SysDelete(p) => {
+      self.team_done("system-file:" + p, r)
+      match r {
+        Ok(_) => {
+          t.sys_reads.remove(p)
+          match t.sys_files {
+            Some(fs) => {
+              let keep : Array[comma_protocol::SystemFile] = []
+              for f in fs {
+                if f.path != p {
+                  keep.push(f)
+                }
+              }
+              t.sys_files = Some(keep)
+            }
+            None => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+}

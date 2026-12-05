@@ -60,6 +60,9 @@ defmodule Comma.Admin.AuditEvent do
     cmft_create_workspace_connect_line
     grant_org_monthly_pool
     void_org_monthly_pool
+    set_org_always_on_limit
+    set_org_max_sandboxes
+    release_org_always_on_sandbox
   )
 
   @primary_key {:id, :binary_id, autogenerate: true}

@@ -1555,6 +1555,7 @@
     "call": "chatView.send",
     "params": {
      "text": "创建任务",
+     "clientRequestId": "a8a30a09-50c2-456d-9767-70310392a2d6",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1632,7 +1633,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b"
+      "set": "a8a30a09-50c2-456d-9767-70310392a2d6"
      },
      {
       "path": [
@@ -1657,11 +1658,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b",
+       "clientRequestId": "a8a30a09-50c2-456d-9767-70310392a2d6",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:fda8e502-92a9-43eb-a769-ccf07ebd7b5b",
+       "messageId": "pending:a8a30a09-50c2-456d-9767-70310392a2d6",
        "display": {
         "body": "创建任务",
         "quotes": [],
@@ -1690,7 +1691,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b",
+       "clientRequestId": "a8a30a09-50c2-456d-9767-70310392a2d6",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "创建任务"
@@ -1778,7 +1779,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建任务\"}]",
-        "clientRequestId": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b",
+        "clientRequestId": "a8a30a09-50c2-456d-9767-70310392a2d6",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -2316,7 +2317,7 @@
       "key": [
        "clientRequestId"
       ],
-      "drop": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b"
+      "drop": "a8a30a09-50c2-456d-9767-70310392a2d6"
      },
      {
       "path": [
@@ -2344,7 +2345,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建任务\"}]",
-        "clientRequestId": "fda8e502-92a9-43eb-a769-ccf07ebd7b5b",
+        "clientRequestId": "a8a30a09-50c2-456d-9767-70310392a2d6",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -3282,6 +3283,7 @@
     "call": "chatView.send",
     "params": {
      "text": "继续",
+     "clientRequestId": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -3349,7 +3351,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7"
+      "set": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e"
      },
      {
       "path": [
@@ -3374,11 +3376,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7",
+       "clientRequestId": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
        "attachments": [],
        "createdAt": 1768478401488,
        "delivery": "sending",
-       "messageId": "pending:8c5d7180-0b8c-48f6-bd0a-6622d651e1b7",
+       "messageId": "pending:04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
        "display": {
         "body": "继续",
         "quotes": [],
@@ -3407,7 +3409,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7",
+       "clientRequestId": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
        "createdAt": 1768478401488,
        "status": "sending",
        "text": "继续"
@@ -3493,7 +3495,7 @@
       "key": [
        "messageId"
       ],
-      "drop": "pending:8c5d7180-0b8c-48f6-bd0a-6622d651e1b7"
+      "drop": "pending:04534cfc-3c59-469d-9e95-5ddb0ab9f67e"
      },
      {
       "path": [
@@ -3547,7 +3549,7 @@
        "actorType": "user",
        "attachments": [],
        "blocksKey": "[{\"type\":\"text\",\"text\":\"继续\"}]",
-       "clientRequestId": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7",
+       "clientRequestId": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
        "createdAt": 1720000100,
        "delivery": "sent",
        "display": {
@@ -3591,7 +3593,7 @@
       "key": [
        "clientRequestId"
       ],
-      "drop": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7"
+      "drop": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e"
      },
      {
       "path": [
@@ -3661,7 +3663,7 @@
        "actorType": "user",
        "attachments": [],
        "blocksKey": "[{\"type\":\"text\",\"text\":\"继续\"}]",
-       "clientRequestId": "8c5d7180-0b8c-48f6-bd0a-6622d651e1b7",
+       "clientRequestId": "04534cfc-3c59-469d-9e95-5ddb0ab9f67e",
        "createdAt": 1720000100,
        "delivery": "sent",
        "display": {

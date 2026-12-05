@@ -1,80 +1,159 @@
-// A new Task on the phone (iOS NewTaskSheet): its sheet over the page (the page's ground, 20 in, under the status
-// bar): "New task" `.title3` semibold with Cancel, the first message in a filled field of up to six lines, Create
-// (the model's New task panel: `chat.startTask`, its key made once), why it was refused under it. Made, the sheet goes
-// and the Task opens in its own sheet.
+// A new Task on the phone (iOS Tasks/Coding/PhoneCodingView.swift `PhoneNewTaskView`, presented by Home in
+// `commaSheet([.medium, .large])`): a sheet at the medium detent (half the screen) on cardPrimary, its grabber; its
+// header 24 under the sheet's top and 12 over the editor, 16 in: the close cross (20) in a 44 glass circle, where the
+// Task runs in a glass capsule in the middle (`.subheadline` medium, 14 in, at most 240 wide: Comma's cloud, the
+// desktop New task panel's), and Create, the up arrow (20) in a 44 brand circle (`.glassProminent`, its tint the
+// brand; textPlaceholder while there is nothing to make); then the editor: the first message in `.body`, 16 in (its
+// placeholder 5 further, 12 down), filling the sheet; why a Create was refused under it (`.footnote` errorPrimary).
+// Made (the model's New task panel: `chat.startTask`, its key made once), the sheet goes and the Task opens in its own
+// sheet.
 
 import "comma_app"
 import "comma_app_state"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "lg"
 import "signals"
 import "ui"
 import "view"
 
+// (PhoneNewTaskView.headerTopPadding)
+let new_task_header_top : Double = 24.0
+
+// (the medium detent as iOS 27 presents it on an iPhone 17 Pro (874 high): its top 415 down, measured on the
+// Simulator; the sheet floats 8 in from the screen's sides and foot, its top corners `sheet_radius`, its foot's
+// concentric with the screen's corners)
+let medium_top_share : Double = 0.4748
+
+// (how far a floating sheet stands in from the screen's sides and foot, measured on the iOS 27 Simulator)
+let sheet_float_inset : Double = 8.0
+
+// (the floating sheet's foot corners, concentric with the display's, measured on the iOS 27 Simulator)
+let sheet_foot_radius : Double = 52.0
+
+// (UIKit's dimming under a sheet at the medium detent, measured on the iOS 27 Simulator: black 20% light, 50% dark)
+fn sheet_scrim() -> Int64 {
+  if comma_ui::is_dark() { comma_tokens::palette_alpha_black50 } else { comma_tokens::palette_alpha_black20 }
+}
+
 ///|
-/// The New task sheet in `parent` while the model's New task panel is open; the Task made opens in `nav`.
-pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
-  // (made: the route the model went to names the Task asked for here; it opens in its sheet)
-  let asked = signals::signal(false)
-  parent.reacts(fn() { m.route.get() }, fn(r : comma_app_state::Route) {
-    match r {
-      comma_app_state::Route::Tasks(_, _, Some(id)) =>
-        if signals::untracked(fn() { asked.get() }) {
-          asked.set(false)
-          nav.open_task(id)
-        }
-      _ => ()
-    }
-  }, at_start=false)
-  parent.show(fn() { m.new_task.get() != None }, fn(s : view::View) -> Unit {
-    let _ = s.over(view::Live::Is(true)).ground(view::Live::By(page)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::en_zh("New task", "新任务")))))
-    let _ = s.box(fn(top : view::View) -> Unit { let _ = top.height(view::Live::By(fn() { Some(safe_top()) })).shrink(view::Live::Is(0.0)) })
-    let _ = s.box(fn(body : view::View) -> Unit {
-      let _ = body.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((page_margin, comma_tokens::space_md, page_margin, comma_tokens::space_xl)))
-      let _ = body.box(fn(h : view::View) -> Unit {
-        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(touch)))
-        let _ = h.box(fn(t : view::View) -> Unit {
-          let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          let _ = comma_app::words_node(t, fn() { comma_app::en_zh("New task", "新任务") }, type_title3, ink_primary, weight=weight_semibold)
+/// The New task sheet in `parent` while the model's New task panel is open.
+pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav, up~ : signals::Signal[Bool] = signals::signal(false), shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
+  let starting = fn() { match m.new_task.get() { Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskStarting; None => false } }
+  let can_start = fn() { match m.new_task.get() { Some(d) => d.text.trim(" ").to_string() != "" && d.stage != comma_app_state::NewTaskStage::NewTaskStarting; None => false } }
+  let refused = fn() { match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }; None => "" } }
+  let close = fn() {
+    nav.new_task_requested.set(false)
+    m.act(comma_app_state::AppAction::CloseNewTask)
+  }
+  // (a page sheet the system presents: up from the foot on the drawer curve over the page dimmed, down the same way)
+  sheet_node(parent, fn() { m.new_task.get() != None }, up, fn() { m.window.get().1 }, dim=sheet_scrim, shown~, fn(s : view::View) {
+    let _ = s.over(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+    // (a press over the dimmed page above the sheet shuts it, as the system's sheet does)
+    let _ = comma_app::plain_button(s, fn() { comma_app::en_zh("Close", "关闭") }, close, fn(b : view::View) {
+      let _ = b.fill()
+    })
+    let _ = s.box(fn(sh : view::View) -> Unit {
+      let _ = sh
+      .height(view::Live::By(fn() { Some(m.window.get().1 * (1.0 - medium_top_share) - sheet_float_inset) }))
+      .shrink(view::Live::Is(0.0))
+      .margin(view::Live::Is((sheet_float_inset, 0.0, sheet_float_inset, sheet_float_inset)))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(card))
+      .corners(view::Live::Is(Some((sheet_radius, sheet_radius, sheet_foot_radius, sheet_foot_radius))))
+      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::en_zh("New task", "新任务")))))
+      sheet_grabber(sh)
+      let _ = sh.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((grouped_margin, new_task_header_top, grouped_margin, comma_tokens::space_lg)))
+        let _ = sheet_circle(h, comma_icons::outlined_cross_medium, comma_app::en_zh("Close", "关闭"), close)
+        let _ = h.box(fn(mid : view::View) -> Unit {
+          let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = lg::liquid_bar_pill_group_node(mid, fn(cap : view::View) -> Unit {
+            let _ = cap.max_width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+            let _ = comma_app::words_node(cap, fn() { comma_app::en_zh("Comma cloud", "Comma 云端") }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+            let _ = comma_ui::icon_node(cap, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+          }, height=touch, pad=0.0, gap=comma_tokens::space_sm, label=fn() { comma_app::en_zh("Run in", "运行于") })
         })
-        let _ = comma_app::plain_button(h, fn() { comma_app::en_zh("Cancel", "取消") }, fn() { m.act(comma_app_state::AppAction::CloseNewTask) }, fn(b : view::View) {
-          let _ = b.min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = comma_app::words_node(b, fn() { comma_app::en_zh("Cancel", "取消") }, type_body, brand)
+        // (Create: `.glassProminent` in the brand, the arrow white; textPlaceholder while there is nothing to make)
+        let _ = comma_app::plain_button(h, fn() { comma_app::en_zh("Create task", "创建任务") }, fn() {
+          if can_start() {
+            nav.new_task_requested.set(true)
+            m.act(comma_app_state::AppAction::NewTaskSubmit)
+          }
+        }, fn(b : view::View) {
+          let _ = b.width(view::Live::Is(Some(touch))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(touch / 2.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          .ground(view::Live::By(fn() { if can_start() || starting() { brand() } else { ink_placeholder() } }))
+          .shadow(view::Live::By(fn() { if comma_ui::is_dark() { (6.0, 2.0, 0x00000038L) } else { (10.0, 3.0, 0x0000000FL) } }))
+          comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+          let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up, new_task_glyph, fn() { 0xFFFFFFFFL })
         })
       })
-      let _ = body.box(fn(cap : view::View) -> Unit {
-        let _ = cap.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).min_height(view::Live::Is(Some(touch * 3.0)))
-        comma_ui::face(cap, fn() { comma_tokens::radius_2xl }, surface)
+      // (the editor: the first message filling the sheet; its placeholder 5 further in and 12 down)
+      let _ = sh.box(fn(ed : view::View) -> Unit {
+        let _ = ed.fill().padding(view::Live::Is((grouped_margin + 5.0, comma_tokens::space_lg, grouped_margin, comma_tokens::space_lg)))
         let field = ui::Field::new()
         let t = ui::field(
-          cap,
+          ed,
           field,
-          placeholder=comma_app::en_zh("What should the Task do?", "这个任务要做什么？"),
-          label=comma_app::en_zh("New task", "新任务"),
-          min_lines=3,
-          max_lines=6,
+          placeholder=comma_app::en_zh("What would you like it to do?", "你想让它做什么？"),
+          label=comma_app::en_zh("Task instructions", "任务说明"),
+          min_lines=1,
+          max_lines=12,
           edited=fn(s : String) { m.act(comma_app_state::AppAction::NewTaskType(s)) },
           size_by=fn() { type_body.size },
           line=type_body.line,
           colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
         )
-        let _ = t.fill()
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = t.ask_focus()
       })
-      body.show(fn() { match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(_) => true; _ => false }; None => false } }, fn(e : view::View) -> Unit {
-        let why = match m.new_task.get() { Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }; None => "" }
-        let _ = comma_app::words_node(e, fn() { why }, type_subheadline, error, wrap=true)
+      sh.show(fn() { refused() != "" }, fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((grouped_margin, 0.0, grouped_margin, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
+        let _ = comma_app::words_node(e, refused, type_footnote, error, wrap=true)
       })
-      let _ = capsule_button(body, fn() {
-        match m.new_task.get() { Some(d) => if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { comma_app::en_zh("Creating…", "创建中…") } else { comma_app::en_zh("Create", "创建") }; None => "" }
-      }, fn() {
-        asked.set(true)
-        m.act(comma_app_state::AppAction::NewTaskSubmit)
-      }, disabled=fn() {
-        match m.new_task.get() { Some(d) => d.text.trim(" ").to_string() == "" || d.stage == comma_app_state::NewTaskStage::NewTaskStarting; None => true }
+      // (the properties under the editor, 16 in and 12 over and under: the model's chip, a glass capsule 44 high, 12
+      // in, its glyph 16, its name in `.subheadline` medium and the small chevron 12, 6 apart)
+      let _ = sh.box(fn(pr : view::View) -> Unit {
+        let _ = pr.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((grouped_margin, comma_tokens::space_lg, grouped_margin, comma_tokens::space_lg)))
+        let _ = lg::liquid_bar_pill_group_node(pr, fn(chip : view::View) -> Unit {
+          let _ = chip.max_width(view::Live::Is(Some(220.0))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+          // (`central-brain` is not among the glyphs comma_icons carries: the nearest, the sparkles, stands in)
+          let _ = comma_ui::icon_node(chip, comma_icons::outlined_sparkles_two, chip_glyph, ink_primary)
+          let _ = comma_app::words_node(chip, fn() { comma_app::en_zh("Model", "模型") }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+          let _ = comma_ui::icon_node(chip, comma_icons::outlined_chevron_down_small, chip_chevron, ink_primary)
+        }, height=touch, pad=0.0, gap=comma_tokens::space_sm, label=fn() { comma_app::en_zh("Model and account", "模型与账号") })
       })
+      // (the home indicator's room, less what the sheet already stands off the screen's foot)
+      let _ = sh.box(fn(sb : view::View) -> Unit { let _ = sb.height(view::Live::By(fn() { let r = safe_bottom() - sheet_float_inset; Some(if r < 0.0 { 0.0 } else { r }) })).shrink(view::Live::Is(0.0)) })
     })
   })
+}
+
+// (PhoneNewTaskView: the glyphs in its large controls)
+let new_task_glyph : Double = 20.0
+
+// (PhoneNewTaskView `chip`: its glyph, and the chevron after a chip's or the environment menu's name)
+let chip_glyph : Double = 16.0
+
+let chip_chevron : Double = 12.0
+
+// (a sheet's round glass button, `.glass` `.circle` `.large`: 44, its glyph 20 in textPrimary)
+fn sheet_circle(parent : view::View, icon : comma_icons::Icon, label : String, press : () -> Unit) -> view::View {
+  lg::liquid_icon_button_node(
+    parent,
+    fn() { label },
+    fn(c : view::View, _ink : () -> Int64) {
+      let _ = comma_ui::icon_node(c, icon, new_task_glyph, ink_primary)
+    },
+    press,
+    size=lg::LiquidButtonSize::Large,
+    side=touch,
+    sharing=true,
+  )
 }
 
 ///|
@@ -105,3 +184,22 @@ fn fold_case(s : String) -> String {
   }
   sb.to_string()
 }
+
+///|
+/// A presented sheet's grabber in `sh` (UISheetPresentationController `prefersGrabberVisible`, as iOS 27 draws it,
+/// measured on the Simulator: 57 by 4, 6 under the sheet's top, black 23% light, white 30% dark).
+pub fn sheet_grabber(sh : view::View) -> Unit {
+  let _ = sh.box(fn(g : view::View) -> Unit {
+    let _ = g.over(view::Live::Is(true), edges=(Some(0.0), Some(grabber_top), Some(0.0), None)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let _ = g.box(fn(k : view::View) -> Unit {
+      let _ = k.width(view::Live::Is(Some(grabber_width))).height(view::Live::Is(Some(grabber_height))).radius(view::Live::Is(grabber_height / 2.0))
+      .ground(view::Live::By(fn() { if comma_ui::is_dark() { 0xFFFFFF4DL } else { 0x0000003BL } }))
+    })
+  })
+}
+
+let grabber_top : Double = 6.0
+
+let grabber_width : Double = 57.0
+
+let grabber_height : Double = 4.0

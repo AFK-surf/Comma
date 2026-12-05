@@ -1173,8 +1173,9 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 				"template": map[string]any{
 					"metadata": map[string]any{"labels": map[string]string{"app.kubernetes.io/name": "comma-release"}},
 					"spec": map[string]any{
-						"restartPolicy": "Never",
-						"containers":    []any{map[string]any{"name": "release", "image": "busybox:1.36", "command": []string{"sleep", "300"}}},
+						"terminationGracePeriodSeconds": 1,
+						"restartPolicy":                 "Never",
+						"containers":                    []any{map[string]any{"name": "release", "image": "busybox:1.36", "command": []string{"sleep", "300"}}},
 					},
 				},
 			},
@@ -1452,7 +1453,11 @@ func TestDisposableNamespaceRecoveryMatrix(t *testing.T) {
 					"backoffLimit": 0,
 					"template": map[string]any{
 						"metadata": map[string]any{"labels": map[string]string{"app.kubernetes.io/name": "comma-release"}},
-						"spec":     map[string]any{"restartPolicy": "Never", "containers": []any{map[string]any{"name": "release", "image": "busybox:1.36", "command": []string{"sleep", "300"}}}},
+						"spec": map[string]any{
+							"terminationGracePeriodSeconds": 1,
+							"restartPolicy":                 "Never",
+							"containers":                    []any{map[string]any{"name": "release", "image": "busybox:1.36", "command": []string{"sleep", "300"}}},
+						},
 					},
 				},
 			})
@@ -1953,6 +1958,7 @@ spec:
   template:
     metadata: {labels: {app.kubernetes.io/name: comma}}
     spec:
+      terminationGracePeriodSeconds: 1
       containers:
         - name: pause
           image: busybox:1.36
@@ -2046,6 +2052,7 @@ spec:
   template:
     metadata: {labels: {app.kubernetes.io/name: comma}}
     spec:
+      terminationGracePeriodSeconds: 1
       containers:
         - {name: pause, image: registry.k8s.io/pause:3.9}
         - name: cloud-sql-proxy

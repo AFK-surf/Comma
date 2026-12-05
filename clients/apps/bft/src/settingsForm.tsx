@@ -431,6 +431,7 @@ export function FormDialog({
   title,
   description,
   submitLabel = t.save,
+  submitDisabled = false,
   wide = false,
   write,
   onSubmit,
@@ -440,6 +441,7 @@ export function FormDialog({
   title: string;
   description: string;
   submitLabel?: string;
+  submitDisabled?: boolean;
   wide?: boolean;
   write: WriteState;
   onSubmit: () => void;
@@ -460,7 +462,7 @@ export function FormDialog({
           label: write.busy ? t.saving : submitLabel,
           hierarchy: "primary",
           onPress: onSubmit,
-          disabled: write.busy,
+          disabled: write.busy || submitDisabled,
         },
       ]}
       description={description}

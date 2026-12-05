@@ -90,6 +90,8 @@ pub enum Effect {
   StopRun(String)
   // A new Task (the New task panel's Create): its key (made once under it) and its first message.
   StartTask(String, String)
+  // A new Collaborative Task: its key, workspace ("" = current), invited people user ids, and first message.
+  StartCollaboration(String, String, Array[String], String)
   SignOut
   // A card's answer: the card and the choice or option picked ("" skipped).
   AnswerCard(String, String)
@@ -119,6 +121,27 @@ pub enum Effect {
   Surface(SurfaceFx)
   // Settings' and People's command for the host (settings_state.pion).
   Settings(SettingsCmd)
+  // --- The follow-ups (followups.pion) ---
+  // A message sent as the reply to another: the thread, its words, the message it quotes.
+  SendReply(String, String, String)
+  // Home's Routines read again from their sources now.
+  RefreshRecommendations
+  // A Routines row handled or dismissed: its source id and URL.
+  HandleRecommendation(String, String)
+  DismissRecommendation(String, String)
+  // Tasks narrowed to these facets; Tasks' next page.
+  SetTaskFacets(TaskFacetChoice)
+  LoadMoreTasks
+  // A new Task somewhere other than Comma's cloud: its key, its first message and where it runs.
+  StartTaskAt(String, String, NewTaskTarget)
+  // The still.fail devices a new Task can run on, listed again (the New task panel opened).
+  ListTaskDevices
+  // The OAuth consent flow resumed on the API's origin for this handle (a UUID, lower case).
+  OauthResume(String)
+  // Home's Routines read again if the last read is a minute old (the window came back).
+  RevisitRecommendations
+  // The channels' bindings read again (a channel's connect flow came back).
+  RefreshChannels
 }
 
 ///|
@@ -154,6 +177,7 @@ pub enum AppAction {
   UseDifferentEmail
   SignedIn
   SignedOut
+  WorkspaceSwitched
   TasksLoaded(Array[TaskItem])
   Send(String)
   SignOut
@@ -219,6 +243,8 @@ pub enum AppAction {
   // The New task panel (NewStationTaskDialog: a Task in Comma's cloud, its first message): opened, closed, typed in,
   // Create pressed; what the host says of the Task it asked for (its key): made (its conversation), or refused (why).
   OpenNewTask
+  // Start a Collaborative Task with a selected person in `workspace`: (workspace, person_id, person_name).
+  OpenCollaborationTask(String, String, String)
   CloseNewTask
   NewTaskType(String)
   NewTaskSubmit
@@ -228,6 +254,39 @@ pub enum AppAction {
   Surface(SurfaceAct)
   // Settings' categories and People (settings_state.pion).
   Settings(SettingsAction)
+  // --- The follow-ups (followups.pion) ---
+  // The settled turn's follow-ups for a thread: the thread, the turn ("" none settled) and its suggestions.
+  SuggestionsLoaded(String, String, Array[ChatSuggestion])
+  // Tab or Right-Arrow in an empty composer: a suggestion's words ("" the first's) put in the composer.
+  AcceptSuggestion(String)
+  // A suggestion's chip chosen: its words sent.
+  ChooseSuggestion(String)
+  // The message the next send of its thread replies to, or none.
+  SetReplyTarget(ReplyTarget)
+  ClearReplyTarget
+  // Home's Routines as the core reads them; refreshed; a row (its id) handled or dismissed.
+  RecommendationsLoaded(RoutinesFeed)
+  RefreshRecommendations
+  // The window came back to the front: Routines read again when a minute old.
+  RevisitRecommendations
+  HandleRecommendation(String)
+  DismissRecommendation(String)
+  // Tasks' facets chosen; the ids of the tasks they let through (None: no facet); its paging; its next page asked.
+  SetTaskFacets(TaskFacetChoice)
+  TaskFacetHits(Option[Array[String]])
+  TasksPaging(TaskPaging)
+  LoadMoreTasks
+  // The open thread's history is being read (a task switched to: loading, not an empty thread), or known.
+  ChatLoading(Bool)
+  // The facets the Tasks filter offers (each label, origin and client platform of the workspace's Tasks).
+  TaskFacetOptionsLoaded(TaskFacetOptions)
+  // The workspace's MCP servers as the host lists them (Plugins' MCPs tab).
+  McpServersLoaded(Array[McpServerItem])
+  // Where the New task panel's Task runs; the devices it can run on.
+  NewTaskSetTarget(NewTaskTarget)
+  NewTaskDevicesLoaded(Array[NewTaskDevice])
+  // An OAuth resume handle the app was opened with (resumed once signed in; anything not a UUID dropped).
+  OauthHandleCaptured(String)
 }
 
 ///|
@@ -247,6 +306,11 @@ pub struct NewTaskDraft {
   text : String
   key : String
   stage : NewTaskStage
+  collaborator_workspace : String
+  collaborator_id : String
+  collaborator_name : String
+  // Where the Task runs (followups.pion).
+  target : NewTaskTarget
 }
 
 ///|
@@ -298,7 +362,7 @@ pub struct AppModel {
   // tasks were loaded once (the first load notifies nothing).
   desktop : signals::Signal[DesktopPrefs]
   update : signals::Signal[UpdateView]
-  version : String
+  pub mut version : String
   mut link_held : Option[AppLink]
   mut tasks_known : Bool
   // Signed in and still where it landed: the default Home view this device keeps is gone to once known
@@ -325,6 +389,26 @@ pub struct AppModel {
   rev : signals::Signal[Int]
   // The surfaces' own state (desk.pion).
   ui : SurfaceState
+  // The follow-ups (followups.pion): the settled turn's suggestions, the thread they are for, the turn and the turn
+  // whose were chosen or accepted (hidden until another), what a composer is to hold (serial, thread, words).
+  suggestions : signals::Signal[Array[ChatSuggestion]]
+  suggestions_for : signals::Signal[String]
+  mut suggestions_turn : String
+  mut suggestions_hidden : String
+  composer_fill : signals::Signal[(Int, String, String)]
+  reply_target : signals::Signal[Option[ReplyTarget]]
+  recommendations : signals::Signal[RoutinesFeed]
+  routines_hidden : Array[String]
+  task_facets : signals::Signal[TaskFacetChoice]
+  task_facet_hits : signals::Signal[Option[Array[String]]]
+  task_facet_options : signals::Signal[TaskFacetOptions]
+  mcp_servers : signals::Signal[Array[McpServerItem]]
+  task_paging : signals::Signal[TaskPaging]
+  chat_loading : signals::Signal[Bool]
+  new_task_devices : signals::Signal[Array[NewTaskDevice]]
+  // The station chosen per device (device, station), the least recently chosen first.
+  station_choices : Array[(String, String)]
+  mut oauth_held : Option[String]
 }
 
 ///|
@@ -411,6 +495,23 @@ pub fn AppModel::new(
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
     rev: signals::signal(0),
     ui: SurfaceState::new(),
+    suggestions: signals::signal([]),
+    suggestions_for: signals::signal(""),
+    suggestions_turn: "",
+    suggestions_hidden: "",
+    composer_fill: signals::signal((0, "", "")),
+    reply_target: signals::signal(None),
+    recommendations: signals::signal(routines_none),
+    routines_hidden: [],
+    task_facets: signals::signal(task_facets_none),
+    task_facet_hits: signals::signal(None),
+    task_facet_options: signals::signal(task_facet_options_none),
+    mcp_servers: signals::signal([]),
+    task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
+    chat_loading: signals::signal(false),
+    new_task_devices: signals::signal([]),
+    station_choices: [],
+    oauth_held: None,
   }
   m.refold()
   m
@@ -490,9 +591,11 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
     Shortcut::Escape =>
-      // (Escape closes what is open: the palette, Settings, then a task open beside the board)
+      // (Escape closes what is open: the palette, the New task dialog, Settings, then a task open beside the board)
       if signals::untracked(fn() { self.palette.get() }) != None {
         self.dispatch(AppAction::ClosePalette)
+      } else if signals::untracked(fn() { self.new_task.get() }) != None {
+        self.dispatch(AppAction::CloseNewTask)
       } else if signals::untracked(fn() { self.settings.get() }) != None {
         self.dispatch(AppAction::CloseSettings)
       } else {
@@ -545,6 +648,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         None => none
       }
     AppAction::OpenSettings(t) => {
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+        return none
+      }
       self.settings.set(Some(t))
       none
     }
@@ -555,13 +661,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::Settings(sa) => self.apply_settings(sa)
     AppAction::Key(press, at, typing) => {
-      // (in the Inbox, M and K step through its rows while no field takes the keys: TaskSequenceNavigator)
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+        return none
+      }
+      let modal = signals::untracked(fn() { self.palette.get() }) != None || signals::untracked(fn() { self.settings.get() }) != None || signals::untracked(fn() { self.new_task.get() }) != None
+      // (in the Inbox, M and K step through its rows while no field or modal takes the keys: TaskSequenceNavigator)
       let plain = !press.meta && !press.control && !press.alt && !press.shift
       let in_inbox = match signals::untracked(fn() { self.route.get() }) { Route::Place(Nav::Inbox) | Route::InboxOpen(_) => true; _ => false }
-      if in_inbox && plain && !typing && signals::untracked(fn() { self.keys.get() }) == keys_idle && signals::untracked(fn() { self.palette.get() }) == None && (press.code == "KeyM" || press.code == "KeyK") {
+      if in_inbox && plain && !typing && !modal && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
         return self.dispatch(AppAction::InboxStep(if press.code == "KeyM" { 1 } else { -1 }))
       }
-      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~)
+      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing=typing || modal)
       self.keys.set(next)
       match hit {
         Some(s) => shortcut_effect(self, s)
@@ -645,7 +755,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::SubmitEmail => {
-      let e = signals::untracked(fn() { self.email.get() }).trim(" ").to_string()
+      let e = signals::untracked(fn() { self.email.get() }).trim(" \t\r\n").to_string()
       if e == "" {
         none
       } else if !email_shaped(e) {
@@ -711,23 +821,126 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.route.set(home_view_route(self.pref("defaultHomeView", "home"), signals::untracked(fn() { self.tasks_view.get() })))
       self.landing = true
       self.refold()
-      // (a link that came while signed out opens now)
-      match self.link_held {
+      // (a link that came while signed out opens now; an OAuth consent held resumes)
+      let fx = match self.link_held {
         Some(l) => {
           self.link_held = None
           self.open_link(l)
         }
-        None => none
+        None => []
       }
+      for e in self.take_oauth() {
+        fx.push(e)
+      }
+      fx
     }
     AppAction::SignedOut => {
       self.tasks_known = false
+      self.router_known = false
+      self.landing = false
+      self.link_held = None
       self.login.set(LoginStage::Email)
+      self.email.set("")
+      self.trouble.set(LoginTrouble::NoTrouble)
       self.settings.set(None)
+      self.settings_dialog.set(SettingsDialog::NoDialog)
+      self.settings_query.set("")
+      self.settings_feed.set(settings_feed_empty)
+      self.palette.set(None)
+      self.new_task.set(None)
       self.back_stack.clear()
       self.forward_stack.clear()
       self.route.set(Route::Login)
-      self.new_task.set(None)
+      self.tasks.set([])
+      self.chat.set([])
+      self.threads.set([])
+      self.account.set(Account::{ name: "", email: "", workspace: "" })
+      self.inbox_feed.set(None)
+      self.inbox_unread.set([])
+      self.router_unread.set(0L)
+      self.cards.set([])
+      self.spaces.clear()
+      self.drive_spaces.set([])
+      self.files.set([])
+      self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
+      self.plugins.set([])
+      self.plugin_open.set(None)
+      self.plugin_query.set("")
+      self.apps.set([])
+      self.apps_query.set("")
+      self.app_running.set(None)
+      self.person_open.set(None)
+      self.ui.attachments.set([])
+      self.ui.transfers.set([])
+      self.ui.transfers_open.set(false)
+      self.ui.review_done.set([])
+      self.ui.review_snoozed.set([])
+      self.ui.recent.set([])
+      self.ui.draft.set((0, ""))
+      self.ui.workspaces.set([])
+      self.ui.workspace_id.set("")
+      self.ui.browser_tabs.set([])
+      self.ui.browser_at.set(0)
+      self.ui.notice.set(None)
+      self.ui.voice.set(VoiceState::VoiceIdle)
+      self.keys.set(keys_idle)
+      self.inbox_filter.set(None)
+      self.inbox_unread_only.set(false)
+      self.ui.drive_filter.set(DriveFilter::FilterAll)
+      self.ui.plugins_manage.set(false)
+      self.ui.outline.set(false)
+      self.forget_followups()
+      // (another account chooses its own stations)
+      self.station_choices.clear()
+      none
+    }
+    AppAction::WorkspaceSwitched => {
+      self.tasks_known = false
+      self.router_known = false
+      self.tasks.set([])
+      self.chat.set([])
+      self.threads.set([])
+      self.inbox_feed.set(None)
+      self.inbox_unread.set([])
+      self.router_unread.set(0L)
+      self.cards.set([])
+      self.spaces.clear()
+      self.drive_spaces.set([])
+      self.files.set([])
+      self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
+      self.plugins.set([])
+      self.plugin_open.set(None)
+      self.plugin_query.set("")
+      self.apps.set([])
+      self.apps_query.set("")
+      self.app_running.set(None)
+      self.person_open.set(None)
+      self.settings_feed.set(settings_feed_empty)
+      self.ui.attachments.set([])
+      self.ui.transfers.set([])
+      self.ui.transfers_open.set(false)
+      self.ui.review_done.set([])
+      self.ui.review_snoozed.set([])
+      self.ui.recent.set([])
+      self.ui.draft.set((0, ""))
+      self.ui.browser_tabs.set([])
+      self.ui.browser_at.set(0)
+      self.forget_followups()
+      self.back_stack.clear()
+      self.forward_stack.clear()
+      let next = match signals::untracked(fn() { self.route.get() }) {
+        Route::Tasks(v, f, Some(_)) => Some(Route::Tasks(v, f, None))
+        Route::Chat(_) => Some(Route::Home)
+        Route::InboxOpen(_) => Some(Route::Place(Nav::Inbox))
+        _ => None
+      }
+      match next {
+        Some(r) => {
+          self.route.set(r)
+          self.refold()
+        }
+        None => ()
+      }
       none
     }
     AppAction::TasksLoaded(ts) => {
@@ -754,7 +967,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         return none
       }
       match self.words_with_attachments(thread, w) {
-        Some(all) => [Effect::SendMessage(thread, all)]
+        Some(all) =>
+          // (a reply target set for this thread: the message goes as its reply, once)
+          match signals::untracked(fn() { self.reply_target.get() }) {
+            Some(t) =>
+              if t.thread == thread {
+                self.reply_target.set(None)
+                [Effect::SendReply(thread, all, t.message_id)]
+              } else {
+                [Effect::SendMessage(thread, all)]
+              }
+            None => [Effect::SendMessage(thread, all)]
+          }
         None => none
       }
     }
@@ -822,6 +1046,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::OpenPalette => {
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+        return none
+      }
       self.palette.set(Some(Palette::{ query: "", active: 0 }))
       none
     }
@@ -882,6 +1109,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::CardType(id, field, value) => {
       self.edit_card(id, fn(s : CardState) {
+        if s.answer != CardAnswer::Open {
+          return s
+        }
         let vs : Array[(String, String)] = []
         for v in s.values {
           if v.0 != field {
@@ -918,7 +1148,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     }
     AppAction::CardSkip(id) => {
-      self.edit_card(id, fn(x : CardState) { if x.answer == CardAnswer::Open { CardState::{ ..x, answer: CardAnswer::Skipped } } else { x } })
+      if self.card_answer(id) != CardAnswer::Open {
+        return none
+      }
+      self.edit_card(id, fn(x : CardState) { CardState::{ ..x, answer: CardAnswer::Skipped } })
       [Effect::AnswerCard(id, "")]
     }
     AppAction::OpenDriveSpace(id) => {
@@ -1123,7 +1356,32 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.new_tasks = self.new_tasks + 1
       let key = "new-task-" + signals::untracked(fn() { self.clock.get() }).to_string() + "-" + self.new_tasks.to_string()
-      self.new_task.set(Some(NewTaskDraft::{ text: "", key, stage: NewTaskStage::NewTaskEditing }))
+      self.new_task.set(Some(NewTaskDraft::{
+        text: "",
+        key,
+        stage: NewTaskStage::NewTaskEditing,
+        collaborator_workspace: "",
+        collaborator_id: "",
+        collaborator_name: "",
+        target: NewTaskTarget::TargetCloud,
+      }))
+      none
+    }
+    AppAction::OpenCollaborationTask(workspace, person_id, person_name) => {
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn || signals::untracked(fn() { self.new_task.get() }) != None || person_id == "" {
+        return none
+      }
+      self.new_tasks = self.new_tasks + 1
+      let key = "new-collab-" + signals::untracked(fn() { self.clock.get() }).to_string() + "-" + self.new_tasks.to_string()
+      self.new_task.set(Some(NewTaskDraft::{
+        text: "",
+        key,
+        stage: NewTaskStage::NewTaskEditing,
+        collaborator_workspace: workspace,
+        collaborator_id: person_id,
+        collaborator_name: person_name,
+        target: NewTaskTarget::TargetCloud,
+      }))
       none
     }
     AppAction::CloseNewTask => {
@@ -1148,7 +1406,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             return none
           }
           self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
-          [Effect::StartTask(d.key, words)]
+          if d.collaborator_id != "" {
+            [Effect::StartCollaboration(d.key, d.collaborator_workspace, [d.collaborator_id], words)]
+          } else {
+            match d.target {
+              NewTaskTarget::TargetCloud => [Effect::StartTask(d.key, words)]
+              t => [Effect::StartTaskAt(d.key, words, t)]
+            }
+          }
         }
         None => none
       }
@@ -1173,6 +1438,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::Surface(sa) => self.surface(sa)
+    AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_) | AppAction::ChooseSuggestion(_) |
+    AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
+    AppAction::RefreshRecommendations | AppAction::RevisitRecommendations | AppAction::HandleRecommendation(_) | AppAction::DismissRecommendation(_) |
+    AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
+    AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) |
+    AppAction::OauthHandleCaptured(_) => self.followups(a)
   }
 }
 
@@ -1197,6 +1468,23 @@ fn AppModel::card_answer(self : AppModel, id : String) -> CardAnswer {
 
 // (a link's place, Settings closed over it; a Mini App link's token to the host to resolve)
 fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
+  // (a flow that returns to the app: Settings' category over the page shown, or only the window brought up)
+  match l {
+    AppLink::LinkChannelReturn(_) => {
+      // (Settings reads the canonical binding when the category opens; already open, it is read again now)
+      let there = signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::Channels)
+      self.settings.set(Some(SettingsTab::Channels))
+      return if there { [Effect::RefreshChannels] } else { [] }
+    }
+    AppLink::LinkBillingReturn(_) => {
+      // (already on Usage & billing, nothing else reads it again: read it now)
+      let there = signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::UsageBilling)
+      self.settings.set(Some(SettingsTab::UsageBilling))
+      return if there { [Effect::Settings(SettingsCmd::OpenArea("usage"))] } else { [] }
+    }
+    AppLink::LinkAuthorizationReturn => return []
+    _ => ()
+  }
   self.settings.set(None)
   self.go(l.route(view=signals::untracked(fn() { self.tasks_view.get() })))
   match l {
@@ -1209,12 +1497,25 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
 /// Hands every effect of `a` to the sink `on_effect` set: the host's one way to act on the model's effects. A sink is
 /// called only here, after `dispatch` returns, never inside it (a shortcut dispatches again inside it).
 pub fn AppModel::act(self : AppModel, a : AppAction) -> Unit {
-  let fx = self.dispatch(a)
-  for e in fx {
-    for f in self.sinks {
-      f(e)
+  (act_within.v)(fn() {
+    let fx = self.dispatch(a)
+    for e in fx {
+      for f in self.sinks {
+        f(e)
+      }
     }
-  }
+  })
+}
+
+// (how what `act` does is told to the window: as a person's act, a cause what it opens or closes makes its way for
+// (comma_app says `view::transition`); with no window, as it is)
+let act_within : signals::Ref[(() -> Unit) -> Unit] = signals::ref_new(fn(f : () -> Unit) { f() })
+
+///|
+/// How a person's act (`AppModel::act`) is told to the window from now on: the app's view says it is a transition's
+/// cause (`view::transition`), so what it opens or closes in a tree that moves only for a cause makes its way there.
+pub fn set_act_within(f : (() -> Unit) -> Unit) -> Unit {
+  act_within.v = f
 }
 
 ///|
@@ -1325,7 +1626,7 @@ pub fn email_shaped(e : String) -> Bool {
   let mut i = 0
   while i < e.length() {
     let ch = e.code_unit_at(i)
-    if ch == 0x20 || ch == 0x09 || ch == 0x0A {
+    if ch <= 0x20 || ch == 0x7F {
       return false
     }
     if ch == 0x40 {

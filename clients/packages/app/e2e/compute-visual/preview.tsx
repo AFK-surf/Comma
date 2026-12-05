@@ -111,8 +111,8 @@ if (scene === "setup")
     },
     facets: { ...state.facets, connection: "connecting" },
   };
-// The person uninstalled Agent VMM and kept its data. Main keeps the node's saved setup.
-if (scene === "host-uninstalled")
+// The person uninstalled Agent VMM (preserving or clearing data). Main keeps the node's saved setup.
+if (scene === "host-uninstalled" || scene === "maintenance-data-cleared")
   state = {
     ...state,
     status: "action_required",
@@ -474,7 +474,9 @@ let rows: CommaComputeWorkload[] = [
         ? "A very long Shell name 工作负载名称需要完整可读 with useful identifying details"
         : "Default Shell",
     environment_id: "environment-visual",
-    kind: "shell",
+    kind: ["maintenance-active", "observation-paused", "long-names"].includes(scene)
+      ? "external_worker"
+      : "shell",
     observed_state: "ready",
     desired_state: "ready",
     phase:
@@ -482,7 +484,13 @@ let rows: CommaComputeWorkload[] = [
       scene === "missing-policy" ||
       scene === "observation-paused"
         ? "starting"
-        : scene === "shell-failed"
+        : [
+              "shell-failed",
+              "recovery",
+              "readonly",
+              "delete-refused",
+              "unknown-location",
+            ].includes(scene)
           ? "action_required"
           : scene === "offline"
             ? "waiting_connection"
@@ -511,7 +519,7 @@ let rows: CommaComputeWorkload[] = [
     environment_id: "environment-visual",
     kind: "service",
     observed_state: "ready",
-    phase: "ready",
+    phase: scene === "recovery" ? "action_required" : "ready",
     revision: 1,
     generation: 1,
     location: {
@@ -523,6 +531,14 @@ let rows: CommaComputeWorkload[] = [
     runtime_policy: policy,
   },
 ];
+if (scene === "cloud-retired")
+  rows[0] = {
+    ...rows[0]!,
+    deletion: {
+      phase: "waiting_connection",
+      request_id: "retired-original",
+    },
+  };
 if (scene === "deletion-offline")
   rows[0] = {
     ...rows[0]!,

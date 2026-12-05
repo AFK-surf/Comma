@@ -704,6 +704,21 @@ export class ConversationChannel {
       }
       this.wake("now");
     });
+    // Transition out of `idle` synchronously before forking `connect()`: under
+    // the live Effect scheduler, `ChatViews` reads the initial snapshot before
+    // the forked fiber reaches `pollOnce()`, and must not publish `idle`.
+    if (
+      !this.state.conversation &&
+      this.state.status === "idle" &&
+      this.env.visibility?.isVisible() !== false
+    ) {
+      this.state = {
+        ...this.state,
+        connection: this.state.lastBackoffMs > 0 ? "reconnecting" : "connecting",
+        status: "loading",
+      };
+      this.rebuildState({ emit: false });
+    }
     runner.fork(this.connect(inputs), scoped);
   }
 
@@ -2557,12 +2572,12 @@ export class ConversationChannel {
       }
     );
     if (reduction.presentation !== this.visibleReplyPresentation) {
+      const previousDraft = this.state.assistantDraft;
+      const hadLocalWait = this.locallyAwaitedClientRequestId !== undefined;
       this.visibleReplyPresentation = reduction.presentation;
       this.settleLocallyAwaitedReplyForSources(sourceMessageIds);
-      if (
-        reduction.presentation.activeDraft &&
-        !this.draftFirstObservedSequences.has(draftId)
-      ) {
+      const nextDraft = this.visibleReplyPresentation.activeDraft;
+      if (nextDraft && !this.draftFirstObservedSequences.has(draftId)) {
         setBoundedObservation(
           this.draftFirstObservedSequences,
           draftId,
@@ -2570,9 +2585,28 @@ export class ConversationChannel {
         );
       }
 
-      this.setState({
-        assistantDraft: this.visibleReplyPresentation.activeDraft,
-      });
+      // Fast path for steady-state streaming deltas: once the draft is active
+      // and local reply wait is settled, only `assistantDraft` changes.
+      const awaitingTimeoutReached =
+        this.state.awaitingReply &&
+        !this.state.awaitingTimedOut &&
+        this.state.awaitingSince !== undefined &&
+        this.env.now() - this.state.awaitingSince >= AWAITING_TIMEOUT_MS;
+      if (
+        !hadLocalWait &&
+        this.locallyAwaitedClientRequestId === undefined &&
+        !awaitingTimeoutReached &&
+        previousDraft?.status === "streaming" &&
+        nextDraft?.status === "streaming" &&
+        previousDraft.draftId === nextDraft.draftId
+      ) {
+        this.state = { ...this.state, assistantDraft: nextDraft };
+        this.emit();
+      } else {
+        this.setState({
+          assistantDraft: nextDraft,
+        });
+      }
     }
 
     if (reduction.restartStream) {
@@ -3810,6 +3844,7 @@ export function normalizeServerMessages(
         ? { routerRequest: true as const }
         : {}),
       ...(endsTurn(message) ? { endsTurn: true as const } : {}),
+      ...(continuesTurn(message, messageType) ? { continuesTurn: true as const } : {}),
       ...normalizedReplyFields(message, hiddenWatchReplies),
       parts,
       refs: blockViews.refs,
@@ -3866,15 +3901,15 @@ const DEVICE_SETUP_OFFER_UPDATED = "device_setup_offer.updated";
  * setup offer's later state, and `mail.*` changes to a Home mail interaction.
  */
 /**
- * Internal runtime notes written by `SalixIM.TaskWorkerWatch` / `SalixIM.StationTaskWatch`
- * (reminding a stopped Worker, alerting the Task's Router, or prompting it to settle status);
- * a person never reads them.
+ * Internal runtime notes written for a Task's Router or Worker (watch nudges/alerts,
+ * manual status changes, and cancellation notices); a person never reads them.
  */
 const HIDDEN_TASK_WATCH_TYPES = new Set([
   "task_status_pending",
   "task_worker_nudge",
   "task_worker_stopped",
   "task_cancelled",
+  "task_manual_status",
 ]);
 
 function isHiddenTaskWatchMessage(messageType: unknown): boolean {
@@ -4048,6 +4083,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     a.brief === b.brief &&
     a.routerRequest === b.routerRequest &&
     a.endsTurn === b.endsTurn &&
+    a.continuesTurn === b.continuesTurn &&
     a.clientRequestId === b.clientRequestId &&
     a.clientSource === b.clientSource &&
     a.blocksKey === b.blocksKey &&
@@ -4182,6 +4218,18 @@ function endsTurn(message: SalixMessage) {
   return (
     message.metadata?.kind === "station_task" &&
     (declared === "all_done" || declared === "need_help")
+  );
+}
+
+/**
+ * A station's Worker's mid-turn message (progress update or `waiting`), while its Session's turn continues.
+ * Blocked runs (`task_run_blocked`) and turn-ending posts (`all_done`, `need_help`) do not continue the turn.
+ */
+function continuesTurn(message: SalixMessage, messageType: string | undefined) {
+  return (
+    message.metadata?.kind === "station_task" &&
+    !endsTurn(message) &&
+    messageType !== TASK_RUN_BLOCKED
   );
 }
 

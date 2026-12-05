@@ -202,7 +202,10 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
     return false
   }
   self.pages.push(MiniPage::{ app: id, view: page, waiting: [], calls: 0, dark: comma_ui::is_dark() })
-  let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl, comma_tokens::radius_xl) }).fill()
+  // (across its slot as well as along it: a slot that lines what it holds up in its middle would leave the web view
+  // no width; on the phone the run sheet's whole page, square, on the desktop the slot's `rounded-xl`)
+  let r = if is_phone_platform() { 0.0 } else { comma_tokens::radius_xl }
+  let _ = ui::native(slot, page, corners=fn() { (r, r, r, r) }).fill().fills_across(view::Live::Is(true))
   true
 }
 
@@ -363,6 +366,8 @@ fn MiniAppHost::said(self : MiniAppHost, app : String, text : String) -> Unit {
       }
       (self.log)("mini app " + app + ": call " + call + " " + op)
       self.bridge.mini_app_invoke(key, call, op, args)
+      // (a frame asked for now, so the answer goes back within one, not only when a timer wakes the window)
+      hostapi::request_frame()
       ui::wake_after(16.0)
     }
     Some("ready") => {
@@ -498,4 +503,12 @@ fn MiniAppHost::host_op(self : MiniAppHost, app : String, op : String, args : js
   } else {
     comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("unsupported", op + " is not available in this app here."))
   }
+}
+
+///|
+/// Whether this build runs on a phone, where a Mini App fills its run sheet: Invar's `ui::platform` numbers the
+/// systems 0 macOS, 1 iOS, 2 Android, 3 Windows, 4 a browser, 5 Linux.
+fn is_phone_platform() -> Bool {
+  let p = ui::platform()
+  p == 1 || p == 2
 }

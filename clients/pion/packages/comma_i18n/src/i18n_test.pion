@@ -25,3 +25,81 @@ test "plural forms follow the locale's rule" {
   debug_assert(plural_category(Locale::ZhCn, 1) == "other", "zh has no one")
   debug_assert(locale_of("zh-Hans-CN") == Locale::ZhCn && locale_of("en-US") == Locale::En, "locale tags")
 }
+
+test "locale_of and resolve_locale match BCP 47 Simplified Chinese and fallback rules" {
+  // Simplified Chinese tags map to ZhCn (case-, underscore-, and whitespace-insensitive).
+  for tag in ["zh", "zh-CN", "ZH-CN", " zh_cn ", "zh-CN-u-nu-hanidec", "zh-SG", "zh-SG-x-test", "zh-Hans", "zh-Hans-CN", "zh_Hans_SG"] {
+    debug_assert(locale_of(tag) == Locale::ZhCn, "locale_of(\{tag}) should be ZhCn")
+  }
+  // Traditional Chinese and other languages fall back to En.
+  for tag in ["zh-TW", "zh-HK", "zh-Hant", "zh-Hant-TW", "fr-FR", "ja-JP", "en", "en-US", "", "z", "zhx"] {
+    debug_assert(locale_of(tag) == Locale::En, "locale_of(\{tag}) should be En")
+  }
+  // resolve_locale follows browser preference order and skips unsupported Chinese variants.
+  for tag in ["zh-CN", "zh-CN-u-nu-hanidec", "zh-SG", "zh-SG-x-test", "zh-Hans", "zh-Hans-CN"] {
+    debug_assert(resolve_locale([tag]) == Locale::ZhCn, "resolve_locale([\{tag}])")
+  }
+  for tag in ["zh-TW", "zh-HK", "zh-Hant", "fr-FR", "ja-JP", "zh"] {
+    debug_assert(resolve_locale([tag]) == Locale::En, "resolve_locale([\{tag}]) fallback")
+  }
+  debug_assert(resolve_locale(["fr-FR", "zh-SG", "en-US"]) == Locale::ZhCn, "first supported preference")
+  debug_assert(resolve_locale(["zh-TW", "zh-CN", "en-US"]) == Locale::ZhCn, "continues after unsupported zh-TW")
+  debug_assert(resolve_locale(["zh-TW", "en-US", "zh-CN"]) == Locale::En, "en-US wins before later zh-CN")
+  debug_assert(resolve_locale([]) == Locale::En, "empty list falls back to En")
+}
+
+test "catalog shape invariants and count-sensitive messages in both locales" {
+  debug_assert(ids.length() == message_count, "ids length matches message_count")
+  debug_assert(texts_en.length() == message_count, "en length matches")
+  debug_assert(texts_zh_cn.length() == message_count, "zh-CN length matches")
+  debug_assert(params_table.length() == message_count, "params length matches")
+  // Ids must be strictly sorted (binary search invariant for key_named).
+  let mut i = 1
+  while i < ids.length() {
+    debug_assert(ids[i - 1] < ids[i], "ids strictly sorted at \{i}")
+    i += 1
+  }
+  // Boundary lookup round-trip.
+  debug_assert(key_named(ids[0]) == Some(Key::{ id: 0 }), "first key")
+  debug_assert(key_named(ids[message_count - 1]) == Some(Key::{ id: message_count - 1 }), "last key")
+  debug_assert(key_named("") == None, "empty key name")
+  // Every plural `one` entry refers to a valid message id.
+  for p in ones_en {
+    debug_assert(p.0 >= 0 && p.0 < message_count, "ones_en id in bounds")
+  }
+  for p in ones_zh_cn {
+    debug_assert(p.0 >= 0 && p.0 < message_count, "ones_zh_cn id in bounds")
+  }
+  // Core navigation and count-sensitive task messages (locale.test.tsx).
+  debug_assert(text(Locale::En, m_nav_inbox) == "Inbox", "en nav_inbox")
+  debug_assert(text(Locale::ZhCn, m_nav_inbox) == "收件箱", "zh nav_inbox")
+  debug_assert(text(Locale::En, m_nav_settings) == "Settings", "en nav_settings")
+  debug_assert(text(Locale::ZhCn, m_nav_settings) == "设置", "zh nav_settings")
+  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 1, [("formattedCount", "1")]) == "1 task", "en 1 task")
+  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 2, [("formattedCount", "2")]) == "2 tasks", "en 2 tasks")
+  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 0, [("formattedCount", "0")]) == "0 tasks", "en 0 tasks")
+  debug_assert(plural(Locale::En, m_tasks_filter_task_count, 10000, [("formattedCount", "10,000")]) == "10,000 tasks", "en 10,000 tasks")
+  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 1, [("formattedCount", "1")]) == "1 个任务", "zh 1 task")
+  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 2, [("formattedCount", "2")]) == "2 个任务", "zh 2 tasks")
+  debug_assert(plural(Locale::ZhCn, m_tasks_filter_task_count, 10000, [("formattedCount", "10,000")]) == "10,000 个任务", "zh 10,000 tasks")
+}
+
+test "fill and plural edge cases: no double-interpolation, nested braces, negative one, count override" {
+  // Replacement value containing `{b}` must not be re-interpolated.
+  debug_assert(fill("{a} and {b}", [("a", "{b}"), ("b", "X")]) == "{b} and X", "single-pass fill")
+  // Repeated placeholders and first-match precedence.
+  debug_assert(fill("{x}-{x}", [("x", "1"), ("x", "2")]) == "1-1", "repeated and first-match")
+  // Nested and malformed braces.
+  debug_assert(fill("{outer{inner}} {a-b} { } {_ok1}", [("inner", "V"), ("_ok1", "Z")]) == "{outerV} {a-b} { } Z", "braces")
+  // Empty string and empty args.
+  debug_assert(fill("", [("a", "1")]) == "", "empty template")
+  debug_assert(fill("plain 中文 text", []) == "plain 中文 text", "no placeholders")
+  // CLDR Intl.PluralRules("en"): -1 selects "one", 0 selects "other"; zh-CN always "other".
+  debug_assert(plural_category(Locale::En, 1) == "one" && plural_category(Locale::En, -1) == "one", "en one")
+  debug_assert(plural_category(Locale::En, 0) == "other" && plural_category(Locale::En, 2) == "other", "en other")
+  debug_assert(plural_category(Locale::ZhCn, -1) == "other" && plural_category(Locale::ZhCn, 0) == "other", "zh other")
+  // Non-plural message passed to plural falls back to format and still injects count.
+  debug_assert(plural(Locale::En, m_nav_inbox, 5, []) == "Inbox", "non-plural via plural")
+  // Explicit count in args overrides automatic count string.
+  debug_assert(fill("{count}", [("count", "1,000"), ("count", "1000")]) == "1,000", "explicit count wins")
+}

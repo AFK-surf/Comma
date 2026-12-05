@@ -89,8 +89,25 @@ fn Bridge::forget_mini(self : Bridge) -> Unit {
   r.extra.clear()
   r.held.clear()
   r.reloads.clear()
+  r.calls.clear()
+  r.windowed.set([])
   r.prompt.set(None)
   r.rev.set(r.rev.untracked() + 1)
+}
+
+// The workspace switched while still signed in: close every active Mini App session in core, then forget state.
+fn Bridge::close_and_forget_mini(self : Bridge) -> Unit {
+  let keys : Array[String] = []
+  for id in self.mini.runs.keys() {
+    match self.mini.runs.get(id) {
+      Some(key) => keys.push(key)
+      None => ()
+    }
+  }
+  for key in keys {
+    send_mini(self, comma_core::MiniAppCmd::CloseSession(key))
+  }
+  self.forget_mini()
 }
 
 ///|
@@ -290,6 +307,16 @@ fn Bridge::mini_close(self : Bridge, id : String) -> Unit {
     Some(key) => {
       send_mini(self, comma_core::MiniAppCmd::CloseSession(key))
       r.runs.remove(id)
+      let prefix = key + "\u{0}"
+      let stale : Array[String] = []
+      for k in r.calls.keys() {
+        if k.starts_with(prefix) {
+          stale.push(k)
+        }
+      }
+      for k in stale {
+        r.calls.remove(k)
+      }
       match r.prompt.untracked() {
         Some(p) => if p.key == key { r.prompt.set(None) }
         None => ()
@@ -403,8 +430,14 @@ pub fn Bridge::mini_app_take(self : Bridge, key : String) -> Array[(String, json
     }
     match answer {
       comma_protocol::MiniAppAnswer::NeedsGrant(capability) => self.mini_ask(key, call, "grant", capability, "", "")
-      comma_protocol::MiniAppAnswer::NeedsConfirm(capability, op, args) => self.mini_ask(key, call, "confirm", capability, op, comma_protocol::encode(args))
-      _ => out.push((call, comma_protocol::mini_app_answer_json(answer)))
+      comma_protocol::MiniAppAnswer::NeedsConfirm(capability, op, args) => {
+        r.calls.remove(key + "\u{0}" + call)
+        self.mini_ask(key, call, "confirm", capability, op, comma_protocol::encode(args))
+      }
+      _ => {
+        r.calls.remove(key + "\u{0}" + call)
+        out.push((call, comma_protocol::mini_app_answer_json(answer)))
+      }
     }
   }
   out
@@ -425,7 +458,10 @@ fn Bridge::mini_app_name(self : Bridge, key : String) -> String {
 fn Bridge::mini_ask(self : Bridge, key : String, call : String, kind : String, capability : String, op : String, args : String) -> Unit {
   let r = self.mini
   match r.prompt.untracked() {
-    Some(_) => r.held.push((key, call, comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("denied", "Another request is waiting."))))
+    Some(_) => {
+      r.calls.remove(key + "\u{0}" + call)
+      r.held.push((key, call, comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("denied", "Another request is waiting."))))
+    }
     None => r.prompt.set(Some(MiniPrompt::{ key, call, kind, capability, op, args, app: self.mini_app_name(key) }))
   }
 }
@@ -440,6 +476,7 @@ pub fn Bridge::mini_app_answer_prompt(self : Bridge, allow : Bool) -> Unit {
     Some(p) => {
       r.prompt.set(None)
       if !allow {
+        r.calls.remove(p.key + "\u{0}" + p.call)
         r.held.push((p.key, p.call, comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("denied", "The viewer said no."))))
       } else if p.kind == "grant" {
         // (the call that asked made again once granted: its op and args were the frame's)
@@ -472,8 +509,25 @@ fn Bridge::pending_call(self : Bridge, key : String, call : String) -> Option[(S
 ///|
 /// As `mini_app_call`, keeping the call so a grant can make it again.
 pub fn Bridge::mini_app_invoke(self : Bridge, key : String, call : String, op : String, args : String) -> Unit {
+  if call == "" || call.length() > 64 || args.length() > 2097152 {
+    return
+  }
   if self.mini.calls.length() > 256 {
+    let keep = match self.mini.prompt.untracked() {
+      Some(p) => {
+        let pk = p.key + "\u{0}" + p.call
+        match self.mini.calls.get(pk) {
+          Some(v) => Some((pk, v))
+          None => None
+        }
+      }
+      None => None
+    }
     self.mini.calls.clear()
+    match keep {
+      Some((pk, v)) => self.mini.calls.set(pk, v)
+      None => ()
+    }
   }
   self.mini.calls.set(key + "\u{0}" + call, (op, args))
   self.mini_app_call(key, call, op, args)

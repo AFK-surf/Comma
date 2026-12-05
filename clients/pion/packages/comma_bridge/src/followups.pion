@@ -1,0 +1,395 @@
+// The follow-ups between comma_core and comma_app_state's model, the same on the desktop, in the browser and on the
+// phone (no platform here):
+//
+// - the open task's settled turn shown its follow-up suggestions (`ShowSuggestions` for the turn's reply, in the
+//   app's locale; `useChatSuggestions.ts` `settledReplyId`), the core's list as the model's `suggestions`;
+// - the reply target a send carries (`SendReply` → `SetReplyTo` then the send);
+// - Home's Routines opened while Home is shown (on this device's time zone), the core's view as the model's
+//   `recommendations`, its refresh and its rows handled or dismissed;
+// - Tasks' facets and next page, and the open thread's loading (a task switched to says loading at once, in the same
+//   sync as the switch, until the core knows its history: #6541);
+// - a new Task's place (`StartTaskAt`) and the still.fail devices it can run on, listed when the panel opens;
+// - an OAuth consent resumed on the configured API's origin only (`Bridge::capture_oauth`, `Effect::OauthResume`).
+
+import "comma_app_state"
+import "comma_app"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+
+// The plugin whose still.fail devices a new Task can run on.
+pub let TASK_DEVICES_PLUGIN : String = "stillfail"
+
+// (`NON_REPLY_MESSAGE_TYPES`, useChatSuggestions.ts: no follow-ups under these)
+let NON_REPLY_TYPES : Array[String] = ["task_run_blocked", "sandbox_notice", "cloud_vm_notice"]
+
+struct FollowLink {
+  // The turn whose suggestions the core is asked for: group, conversation, message, locale ("" none).
+  mut sug_group : String
+  mut sug_conv : String
+  mut sug_turn : String
+  mut sug_seen : Array[comma_app_state::ChatSuggestion]
+  mut sug_for : String
+  mut recs_open : Bool
+  mut recs_seen : Option[comma_app_state::RoutinesFeed]
+  mut paging_seen : comma_app_state::TaskPaging
+  mut hits_seen : Option[Array[String]]
+  mut options_seen : comma_app_state::TaskFacetOptions
+  mut loading_seen : Bool
+  mut new_task_open : Bool
+  mut devices_seen : Array[comma_app_state::NewTaskDevice]
+}
+
+fn FollowLink::new() -> FollowLink {
+  FollowLink::{
+    sug_group: "",
+    sug_conv: "",
+    sug_turn: "",
+    sug_seen: [],
+    sug_for: "",
+    recs_open: false,
+    recs_seen: None,
+    paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
+    hits_seen: None,
+    options_seen: comma_app_state::task_facet_options_none,
+    loading_seen: false,
+    new_task_open: false,
+    devices_seen: [],
+  }
+}
+
+fn FollowLink::forget(self : FollowLink) -> Unit {
+  self.sug_group = ""
+  self.sug_conv = ""
+  self.sug_turn = ""
+  self.sug_seen = []
+  self.sug_for = ""
+  self.recs_open = false
+  self.recs_seen = None
+  self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
+  self.hits_seen = None
+  self.options_seen = comma_app_state::task_facet_options_none
+  self.loading_seen = false
+  self.new_task_open = false
+  self.devices_seen = []
+}
+
+// The suggestions' locale tag for the app's language.
+fn suggestions_locale() -> String {
+  match comma_app::locale() {
+    comma_i18n::Locale::ZhCn => "zh-CN"
+    _ => "en"
+  }
+}
+
+// The reply that ended the newest turn, when the newest row is one (`settledReplyId`): an assistant's message, not a
+// system note, a notice or a blocked run; nothing while a send waits or a reply streams.
+pub fn settled_reply(v : comma_core::ChatView, cards : comma_core::ChatCards) -> Option[String] {
+  if v.rows.length() == 0 {
+    return None
+  }
+  match v.rows[v.rows.length() - 1] {
+    comma_core::ChatRow::Message(m) => {
+      if m.is_user() || m.actor_type == "system" {
+        return None
+      }
+      // (a request the Router brought into the Task: an instruction, no reply)
+      let task_request = match m.raw.get("metadata") {
+        Some(meta) => meta.get_bool("task_request") == Some(true)
+        None => false
+      }
+      if m.role_label == Some("delegator") && task_request {
+        return None
+      }
+      // (a question still waiting for its answer: the reply is the answer)
+      for q in cards.questions {
+        if q.card.message_id == m.message_id {
+          match q.state {
+            comma_core::CardState::Answered(_) => ()
+            _ => return None
+          }
+        }
+      }
+      match comma_protocol::message_type(m) {
+        Some(t) => if NON_REPLY_TYPES.contains(t) { return None }
+        None => ()
+      }
+      Some(m.message_id)
+    }
+    _ => None
+  }
+}
+
+fn Bridge::followups_from_core(self : Bridge) -> Unit {
+  let s = self.ports.signals
+  let core = self.ports.core
+  let f = self.follow
+  let send = self.ports.dispatch
+  // The open task's settled turn and its follow-ups.
+  let _ = s.chats_version.get()
+  let _ = s.suggestions_version.get()
+  let _ = s.cards_version.get()
+  let view = if self.open_conv == "" { None } else { core.chat_view(self.open_conv) }
+  let (group, turn) = match view {
+    Some(v) =>
+    match settled_reply(v, core.chat_cards(self.open_conv)) {
+      Some(m) => (v.group_id, m)
+      None => (v.group_id, "")
+    }
+    None => ("", "")
+  }
+  let locale = suggestions_locale()
+  let key = if turn == "" { "" } else { self.open_conv + " " + turn + " " + locale }
+  if key != f.sug_turn {
+    if f.sug_conv != "" && (f.sug_conv != self.open_conv || key == "") {
+      send(comma_core::CoreCmd::HideSuggestions(f.sug_group, f.sug_conv))
+    }
+    f.sug_turn = key
+    f.sug_group = if key == "" { "" } else { group }
+    f.sug_conv = if key == "" { "" } else { self.open_conv }
+    if key != "" {
+      send(comma_core::CoreCmd::ShowSuggestions(group, self.open_conv, turn, locale))
+    }
+  }
+  let items : Array[comma_app_state::ChatSuggestion] = []
+  if key != "" {
+    match core.chat_suggestions(f.sug_group, f.sug_conv) {
+      Some(xs) => {
+        for x in xs {
+          items.push(comma_app_state::ChatSuggestion::{ id: x.id, label: x.label, prompt: x.prompt })
+        }
+      }
+      None => ()
+    }
+  }
+  if items != f.sug_seen || self.open_conv != f.sug_for {
+    f.sug_seen = items
+    f.sug_for = self.open_conv
+    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(self.open_conv, if key == "" { "" } else { self.open_conv + " " + turn }, items))
+  }
+  // The open thread loading (not empty) until its history is known.
+  // (a failed read is the error shown, not loading)
+  let loading = match view {
+    Some(v) => !v.history_known && v.error.is_none()
+    None => self.open_conv != ""
+  }
+  if loading != f.loading_seen {
+    f.loading_seen = loading
+    self.model_do(comma_app_state::AppAction::ChatLoading(loading))
+  }
+  // Tasks' paging and the tasks the facets let through.
+  let tv = s.tasks.get()
+  let paging = comma_app_state::TaskPaging::{ has_more: tv.has_more, loading_more: tv.loading_more }
+  if paging != f.paging_seen {
+    f.paging_seen = paging
+    self.model_do(comma_app_state::AppAction::TasksPaging(paging))
+  }
+  let hits = if tv.facets.is_empty() {
+    None
+  } else {
+    let ids : Array[String] = []
+    for t in core.tasks_matching(None) {
+      ids.push(t.id)
+    }
+    Some(ids)
+  }
+  if hits != f.hits_seen {
+    f.hits_seen = hits
+    self.model_do(comma_app_state::AppAction::TaskFacetHits(hits))
+  }
+  // (what the filter offers: each label, origin and client platform of the Tasks there are)
+  let o = core.task_facet_options()
+  let options = comma_app_state::TaskFacetOptions::{ labels: o.labels, origins: o.origins, client_platforms: o.client_platforms }
+  if options != f.options_seen {
+    f.options_seen = options
+    self.model_do(comma_app_state::AppAction::TaskFacetOptionsLoaded(options))
+  }
+  // Home's Routines.
+  if f.recs_open {
+    let feed = routines_feed(s.recommendations.get())
+    if Some(feed) != f.recs_seen {
+      f.recs_seen = Some(feed)
+      self.model_do(comma_app_state::AppAction::RecommendationsLoaded(feed))
+    }
+  }
+  // The devices a new Task can run on.
+  let devices = task_devices(s.task_devices.get())
+  if devices != f.devices_seen {
+    f.devices_seen = devices
+    self.model_do(comma_app_state::AppAction::NewTaskDevicesLoaded(devices))
+  }
+}
+
+fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
+  let f = self.follow
+  let send = self.ports.dispatch
+  // (Routines read while Home is shown, on this device's time zone)
+  let home = route == comma_app_state::Route::Home && self.workspace_seen != ""
+  if home && !f.recs_open {
+    f.recs_open = true
+    f.recs_seen = None
+    send(comma_core::CoreCmd::OpenRecommendations("", ""))
+  } else if !home && f.recs_open {
+    f.recs_open = false
+    send(comma_core::CoreCmd::CloseRecommendations)
+  }
+  // (the New task panel opened: its devices listed again)
+  let open = self.model.new_task.get().is_some()
+  if open && !f.new_task_open {
+    send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
+  }
+  f.new_task_open = open
+}
+
+// A task switched to: loading at once, in the sync of the switch, so no frame shows it empty.
+fn Bridge::thread_switched(self : Bridge, conv : String) -> Unit {
+  let loading = conv != "" &&
+    (match self.ports.core.chat_view(conv) {
+      Some(v) => !v.history_known && v.error.is_none()
+      None => true
+    })
+  if loading != self.follow.loading_seen {
+    self.follow.loading_seen = loading
+    self.model_do(comma_app_state::AppAction::ChatLoading(loading))
+  }
+}
+
+// The follow-ups' effects of the model.
+fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
+  let send = self.ports.dispatch
+  match e {
+    comma_app_state::Effect::SendReply(thread, words, reply_to) =>
+    if thread == "home" {
+      send(comma_core::CoreCmd::SendHomeMessage(words))
+    } else {
+      send(comma_core::CoreCmd::SetReplyTo(thread, Some(reply_to)))
+      send(comma_core::CoreCmd::SetComposer(thread, words))
+      send(comma_core::CoreCmd::Send(thread))
+    }
+    // (the model showed these at once: the core's view is given again after, even when it ends where it was)
+    comma_app_state::Effect::RefreshRecommendations => {
+      self.follow.recs_seen = None
+      send(comma_core::CoreCmd::RefreshRecommendations)
+    }
+    comma_app_state::Effect::HandleRecommendation(src, url) => {
+      self.follow.recs_seen = None
+      send(comma_core::CoreCmd::HandleRecommendation(src, url))
+    }
+    comma_app_state::Effect::DismissRecommendation(src, url) => {
+      self.follow.recs_seen = None
+      send(comma_core::CoreCmd::DismissRecommendation(src, url))
+    }
+    comma_app_state::Effect::SetTaskFacets(f) =>
+    send(comma_core::CoreCmd::SetTaskFacets(f.labels.to_imm(), f.origins.to_imm(), f.client_platforms.to_imm()))
+    comma_app_state::Effect::RevisitRecommendations => send(comma_core::CoreCmd::RevisitRecommendations)
+    // (the channels' bindings are Plugins' reads: WeChat, Signal and the rest)
+    comma_app_state::Effect::RefreshChannels => {
+      // (what comes back is taken: `plugins_from_core` follows only an opened Plugins)
+      self.plugins_opened = true
+      send(comma_core::CoreCmd::OpenPlugins)
+    }
+    comma_app_state::Effect::LoadMoreTasks => {
+      self.follow.paging_seen = comma_app_state::TaskPaging::{ has_more: true, loading_more: true }
+      send(comma_core::CoreCmd::LoadMoreTasks)
+    }
+    comma_app_state::Effect::StartTaskAt(key, words, target) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, task_place(target)))
+    comma_app_state::Effect::ListTaskDevices => send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
+    comma_app_state::Effect::OauthResume(handle) =>
+    // (only a UUID, only to the configured API's origin: the URL the handle came in never names where to go)
+    if comma_protocol::is_oauth_handle(handle) {
+      (self.ports.open_url)(comma_protocol::oauth_resume_url(self.ports.core.config().api_base_url, handle))
+    }
+    _ => ()
+  }
+}
+
+// A URL the app was opened at (the browser's address, a link the system passed): an `oauth_handle` in it is taken
+// for the model (resumed once signed in) and the URL given back without it, for the host to put in place of the one
+// it has (`history.replaceState`); None when it carried none.
+pub fn Bridge::capture_oauth(self : Bridge, url : String) -> Option[String] {
+  match comma_protocol::capture_oauth_handle(url) {
+    Some(c) => {
+      match c.handle {
+        Some(h) => self.act(comma_app_state::AppAction::OauthHandleCaptured(h))
+        None => ()
+      }
+      Some(c.url)
+    }
+    None => None
+  }
+}
+
+fn task_place(t : comma_app_state::NewTaskTarget) -> comma_protocol::TaskPlace {
+  match t {
+    comma_app_state::NewTaskTarget::TargetCloud => comma_protocol::TaskPlace::CloudPlace
+    comma_app_state::NewTaskTarget::TargetStation(d, s) => comma_protocol::TaskPlace::StationPlace(d, s)
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => comma_protocol::TaskPlace::RepoPlace(o, n, b)
+  }
+}
+
+fn task_devices(v : comma_core::TaskDevicesView) -> Array[comma_app_state::NewTaskDevice] {
+  let out : Array[comma_app_state::NewTaskDevice] = []
+  for d in v.devices {
+    if !d.connected {
+      continue
+    }
+    let stations : Array[(String, String)] = []
+    for s in d.stations {
+      stations.push((s.id, s.name))
+    }
+    out.push(comma_app_state::NewTaskDevice::{
+      id: d.id,
+      name: match d.workspace_name {
+        Some(n) => n
+        None => d.name.unwrap_or(d.id)
+      },
+      own_station: d.own_station,
+      stations,
+    })
+  }
+  out
+}
+
+pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::RoutinesFeed {
+  let cards : Array[comma_app_state::RoutineCard] = []
+  let (state, last_error, summary) = match v.envelope {
+    Some(e) => {
+      match e.snapshot {
+        Some(s) => {
+        for c in s.cards {
+          let items : Array[comma_app_state::RoutineItem] = []
+          for it in c.items {
+            let (src, url) = it.dismiss_source().unwrap_or(("", ""))
+            items.push(comma_app_state::RoutineItem::{
+              id: it.id,
+              title: it.title,
+              text: it.text,
+              action: match it.action {
+                Some(a) => Some(comma_app_state::RoutineAction::{ kind: a.kind, label: a.label, prompt: a.prompt, href: a.href.unwrap_or("") })
+                None => None
+              },
+              source_id: src,
+              source_url: url,
+              image_url: it.image_url.unwrap_or(""),
+            })
+          }
+          cards.push(comma_app_state::RoutineCard::{ id: c.id, title: c.title, template: c.template, fallback_text: c.fallback_text, items })
+        }
+        }
+        None => ()
+      }
+      (e.state, e.last_error.unwrap_or(""), match e.snapshot { Some(s) => s.summary; None => "" })
+    }
+    None => ("", "", "")
+  }
+  comma_app_state::RoutinesFeed::{
+    workspace: v.workspace,
+    state,
+    last_error,
+    summary,
+    cards,
+    failure: v.failure.unwrap_or(""),
+    discovering: v.discovering,
+    refreshing: v.refreshing,
+  }
+}

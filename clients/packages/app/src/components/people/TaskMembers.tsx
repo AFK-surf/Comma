@@ -274,10 +274,10 @@ export function TaskMembers({
   const pending = m.collab_guest_member_placeholder_invited();
   // Room left in a Task that takes people: the server counts its invited and active people besides the host.
   const spotsLeft = openRoom ? Math.max(0, openRoom.limit - openRoom.count) : 0;
-  // People of the host's People not invited to or in it yet.
+  // People of the host's People not invited to or in it yet (excluding blocked colleagues).
   const seated = new Set(sameTeam);
   const candidates = (contacts ?? []).filter(
-    (person) => person.id !== self && !seated.has(person.id)
+    (person) => person.id !== self && !person.blocked && !seated.has(person.id)
   );
 
   const remove = (row: Row) => {
@@ -310,17 +310,20 @@ export function TaskMembers({
     );
   };
   const add = (people: readonly string[]) => {
-    if (!workspaceId || !openRoom || people.length === 0) return;
+    const allowed = new Set(candidates.map((person) => person.id));
+    const cap = Math.min(spotsLeft, COLLABORATION_MAX_ADDED_PEOPLE);
+    const valid = people.filter((id) => allowed.has(id)).slice(0, cap);
+    if (!workspaceId || !openRoom || valid.length === 0) return;
     setAddPending(true);
     call("collaborations.add", {
       workspace: workspaceId,
       task: conversationId,
-      people: [...people],
+      people: valid,
     }).then(
       () => {
         setAddPending(false);
         setAdding(false);
-        toast.success(m.people_member_added_toast({ count: people.length }));
+        toast.success(m.people_member_added_toast({ count: valid.length }));
       },
       (failure: unknown) => {
         setAddPending(false);
@@ -384,6 +387,7 @@ export function TaskMembers({
                 candidates={candidates}
                 left={spotsLeft}
                 limit={openRoom.limit}
+                loading={contacts === undefined}
                 onAdd={add}
                 onCancel={() => setAdding(false)}
                 pending={addPending}
@@ -607,6 +611,7 @@ function AddMembers({
   candidates,
   left,
   limit,
+  loading,
   onAdd,
   onCancel,
   pending,
@@ -615,6 +620,7 @@ function AddMembers({
   /** Room left in the Task. */
   left: number;
   limit: number;
+  loading: boolean;
   onAdd: (people: readonly string[]) => void;
   onCancel: () => void;
   pending: boolean;
@@ -622,7 +628,9 @@ function AddMembers({
   const m = useCommaMessages();
   const [picked, setPicked] = useState<readonly string[]>([]);
   const cap = Math.min(left, COLLABORATION_MAX_ADDED_PEOPLE);
-  const full = picked.length >= cap;
+  const candidateIds = new Set(candidates.map((person) => person.id));
+  const validPicked = picked.filter((id) => candidateIds.has(id)).slice(0, cap);
+  const full = validPicked.length >= cap;
   return (
     <>
       <div className="flex flex-col gap-xxs px-md pt-md pb-sm">
@@ -646,7 +654,14 @@ function AddMembers({
           {m.people_together_billing_host()}
         </span>
       </div>
-      {candidates.length === 0 ? (
+      {loading ? (
+        <p
+          className="m-0 px-md pb-sm text-xs text-balance text-tertiary"
+          data-testid="task-members-add-loading"
+        >
+          {m.people_loading()}
+        </p>
+      ) : candidates.length === 0 ? (
         <p
           className="m-0 px-md pb-sm text-xs text-balance text-tertiary"
           data-testid="task-members-add-nobody"
@@ -665,14 +680,19 @@ function AddMembers({
             aria-label={m.people_member_add()}
             disabledKeys={
               full || pending
-                ? candidates.filter((p) => !picked.includes(p.id)).map((p) => p.id)
+                ? candidates.filter((p) => !validPicked.includes(p.id)).map((p) => p.id)
                 : []
             }
             onSelectionChange={(keys) => {
               if (keys === "all") return;
-              setPicked([...keys].map(String).slice(0, cap));
+              setPicked(
+                [...keys]
+                  .map(String)
+                  .filter((id) => candidateIds.has(id))
+                  .slice(0, cap)
+              );
             }}
-            selectedKeys={picked}
+            selectedKeys={validPicked}
             selectionMode="multiple"
             variant="embedded"
           >
@@ -702,12 +722,12 @@ function AddMembers({
         <Button
           data-testid="task-members-add-confirm"
           hierarchy="primary"
-          isDisabled={picked.length === 0 || pending}
-          onPress={() => onAdd(picked)}
+          isDisabled={validPicked.length === 0 || pending}
+          onPress={() => onAdd(validPicked)}
           size="xs"
         >
-          {picked.length > 0
-            ? m.people_member_add_confirm({ count: picked.length })
+          {validPicked.length > 0
+            ? m.people_member_add_confirm({ count: validPicked.length })
             : m.people_member_add()}
         </Button>
       </div>

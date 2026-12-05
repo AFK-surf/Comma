@@ -1,11 +1,14 @@
-import { useRef } from "react";
+import { useContext, useRef, useSyncExternalStore } from "react";
 import type { ChatMessage } from "@comma/core/chat";
 import { useScreenDevicesEnabled } from "../../../../remote-screen/useScreenListing";
+import { ChatTaskCardsContext } from "../../../tasks/chatTaskCards";
 import {
   messageMarkdownElements,
   sameMessageParts,
   type CompiledMessageMarkdown,
 } from "../../inline/MessageInlineElements";
+
+const noSubscription = () => () => undefined;
 
 /**
  * A committed message's Markdown as the core parsed it (`ChatMessage.markdown`),
@@ -21,41 +24,66 @@ export function useCompiledMessageMarkdown(
   workspaceId: string
 ) {
   const screenCards = useScreenDevicesEnabled();
+  const taskCards = useContext(ChatTaskCardsContext);
+  const taskPresentation = useSyncExternalStore(
+    taskCards?.subscribe ?? noSubscription,
+    () => taskCards?.presentationOf(message?.messageId)
+  );
+  const listedTaskKey =
+    taskPresentation && taskPresentation.tasks.length > 0
+      ? taskPresentation.tasks.map((task) => task.conversationId).join(",")
+      : "";
   const cacheRef = useRef<{
     compiled: CompiledMessageMarkdown | undefined;
+    listedTaskKey: string;
     screenCards: boolean;
     live: boolean;
     groupId: string;
-    markdown: string;
+    rawMarkdown: ChatMessage["markdown"];
+    markdownJson: string | undefined;
     parts: ChatMessage["parts"];
     workspaceId: string;
   } | null>(null);
   if (!message?.markdown) return undefined;
-  const markdown = JSON.stringify(message.markdown);
   const cache = cacheRef.current;
   if (
     cache &&
+    cache.listedTaskKey === listedTaskKey &&
     cache.screenCards === screenCards &&
     cache.live === live &&
     cache.groupId === groupId &&
     cache.workspaceId === workspaceId &&
-    cache.markdown === markdown &&
     sameMessageParts(cache.parts ?? [], message.parts ?? [])
   ) {
-    return cache.compiled;
+    if (cache.rawMarkdown === message.markdown) {
+      return cache.compiled;
+    }
+    const markdownJson = JSON.stringify(message.markdown);
+    cache.markdownJson ??= JSON.stringify(cache.rawMarkdown);
+    if (cache.markdownJson === markdownJson) {
+      cache.rawMarkdown = message.markdown;
+      return cache.compiled;
+    }
   }
+  const listedTaskIds =
+    taskPresentation && taskPresentation.tasks.length > 0
+      ? new Set(taskPresentation.tasks.map((task) => task.conversationId))
+      : undefined;
   const compiled = messageMarkdownElements(message, {
     live,
     groupId,
     workspaceId,
     screenCards,
+    ...(listedTaskIds ? { listedTaskIds } : {}),
   });
   cacheRef.current = {
     compiled,
     groupId,
+    listedTaskKey,
     live,
     screenCards,
-    markdown,
+    rawMarkdown: message.markdown,
+    markdownJson: undefined,
     parts: message.parts,
     workspaceId,
   };

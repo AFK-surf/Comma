@@ -106,7 +106,7 @@ mkdir -p "$OUT/shots"
 for look in light dark; do
   xcrun simctl ui "$DEV" appearance "$look"
   dark=0; [ "$look" = dark ] && dark=1
-  for page in login home tasks chat task inbox settings; do
+  for page in ${COMMA_SHOT_PAGES:-login home tasks chat task inbox settings}; do
     SIMCTL_CHILD_COMMA_MOBILE_PAGE="$page" SIMCTL_CHILD_COMMA_MOBILE_DARK="$dark" \
       xcrun simctl launch --terminate-running-process "$DEV" "$BUNDLE_ID" >/dev/null
     sleep "${COMMA_SHOT_WAIT:-4}"

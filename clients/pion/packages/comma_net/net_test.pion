@@ -211,3 +211,61 @@ test "secret: the file store keeps others out (0600, or sealed) and reads back" 
   debug_assert(fs.delete(key).is_ok(), "deleting what is gone")
   ignore(json::Json::Null)
 }
+
+test "wire: credential filtering ignores header name casing" {
+  let origin = Origin::{ scheme: "https", host: "example.com", port: 443 }
+  match encode_request(origin, "GET", "/v1/comma/workspaces", [
+    ("Authorization", "Bearer untrusted"),
+    ("COOKIE", "session=untrusted"),
+    ("Accept", "application/json"),
+  ], Some("Bearer from-vault"), None) {
+    Ok(request) => {
+      let wire = request.to_string()
+      debug_assert(!wire.contains("untrusted"), "caller credentials must be stripped")
+      debug_assert(wire.contains("authorization: Bearer from-vault\r\n"), "vault credential must be sent")
+      debug_assert(wire.contains("application/json"), "ordinary headers must survive")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "wire: a truncated response never completes successfully" {
+  let reader = ResponseReader::new()
+  debug_assert(reader.feed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc".to_bytes()).is_ok(), "partial body")
+  debug_assert(reader.close().is_err(), "truncated content-length body")
+  let chunked = ResponseReader::new()
+  debug_assert(chunked.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n".to_bytes()).is_ok(), "one complete chunk")
+  debug_assert(chunked.close().is_err(), "chunked body without a terminating chunk")
+}
+
+test "vault: switching accounts admits only the new account's product lease" {
+  let vault = CredentialVault::open(MemorySecretStore::new())
+  let first = "{\"expires_at\":2000000000,\"session_id\":\"first\",\"token\":\"token-first\",\"user\":{\"id\":\"user-first\",\"email\":\"first@example.com\"}}"
+  let second = "{\"expires_at\":2000000000,\"session_id\":\"second\",\"token\":\"token-second\",\"user\":{\"id\":\"user-second\",\"email\":\"second@example.com\"}}"
+  let old = lease(1, "first")
+  let next = lease(2, "second")
+  let _ = vault.strip_issued(old.audience, first.to_bytes())
+  let _ = vault.change(comma_core::VaultChange::Commit("cred_1"))
+  vault.set_gate(Some(old))
+  debug_assert(vault.authorization(product(old)) == Ok(Some("Bearer token-first")), "first account is active")
+
+  vault.set_gate(None)
+  let _ = vault.strip_issued(next.audience, second.to_bytes())
+  let _ = vault.change(comma_core::VaultChange::Commit("cred_2"))
+  debug_assert(vault.authorization(product(old)).is_err(), "the old lease is closed during the switch")
+  vault.set_gate(Some(next))
+  debug_assert(vault.authorization(product(old)).is_err(), "the old account cannot use the new credential")
+  debug_assert(vault.authorization(product(next)) == Ok(Some("Bearer token-second")), "only the second account is active")
+}
+
+test "wire: an oversized unfinished response head is rejected" {
+  let reader = ResponseReader::new()
+  let partial = "HTTP/1.1 200 OK\r\nX-Fixture: ".to_bytes()
+  debug_assert(reader.feed(partial).is_ok(), "an incomplete head waits for more bytes")
+  let header_value = StringBuilder::new()
+  for _ in 0..<65536 {
+    header_value.write_string("a")
+  }
+  let result = reader.feed(header_value.to_string().to_bytes())
+  debug_assert(result is Err("response head too large"), "the response head limit rejects otherwise valid header bytes")
+}

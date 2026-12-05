@@ -1,4 +1,4 @@
-import type { ChatRuntimeSession } from "@comma/chat-contract";
+import type { ChatRuntimeSession, ConversationProjection } from "@comma/chat-contract";
 
 /**
  * A validated runtime session with only its draft replaced. The transcript
@@ -19,6 +19,35 @@ export function withSessionDraft(
             ...projection,
             state: { ...projection.state, draft },
           })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * A validated runtime session with only its streaming `assistantDraft` updated.
+ * All other projection fields keep their exact identity so streaming deltas skip
+ * full-transcript projection and diffing.
+ */
+export function withSessionAssistantDraft(
+  session: ChatRuntimeSession,
+  assistantDraft: NonNullable<ConversationProjection["assistantDraft"]>,
+  revision: number
+): ChatRuntimeSession {
+  return {
+    ...session,
+    revision,
+    state: { ...session.state, assistantDraft },
+    ...(session.surfaceProjections
+      ? {
+          surfaceProjections: session.surfaceProjections.map((projection) =>
+            projection.state.assistantDraft
+              ? {
+                  ...projection,
+                  state: { ...projection.state, assistantDraft },
+                }
+              : projection
+          ),
         }
       : {}),
   };

@@ -6,6 +6,7 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
+comma_tokens = { workspace = true }
 comma_ui = { workspace = true }
 comma_app = { workspace = true }
 comma_app_state = { workspace = true }

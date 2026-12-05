@@ -90,15 +90,34 @@ function diffNode(
     return;
   if (isObject(old) && isObject(next)) {
     // As in delta.ts: a field whose value is undefined is not there.
-    for (const key of Object.keys(next).toSorted(compareKeys)) {
-      if (next[key] === undefined) continue;
-      if (old[key] !== undefined)
-        diffAt([...path, key], old[key], next[key], fieldSpec(spec, key), ops, work);
-      else ops.push({ path: [...path, key], set: next[key] });
+    const nextKeys = Object.keys(next);
+    if (nextKeys.length > 1) nextKeys.sort(compareKeys);
+    let matchedOld = 0;
+    for (let i = 0; i < nextKeys.length; i++) {
+      const key = nextKeys[i]!;
+      const nextVal = next[key];
+      if (nextVal === undefined) continue;
+      const oldVal = old[key];
+      if (oldVal !== undefined) {
+        matchedOld++;
+        if (oldVal !== nextVal) {
+          path.push(key);
+          diffAt(path, oldVal, nextVal, fieldSpec(spec, key), ops, work);
+          path.pop();
+        }
+      } else {
+        ops.push({ path: [...path, key], set: nextVal });
+      }
     }
-    for (const key of Object.keys(old).toSorted(compareKeys)) {
-      if (old[key] !== undefined && next[key] === undefined)
-        ops.push({ path: [...path, key], remove: true });
+    // Only scan & sort old keys when old might have keys not present in next.
+    const oldKeys = Object.keys(old);
+    if (oldKeys.length > matchedOld) {
+      if (oldKeys.length > 1) oldKeys.sort(compareKeys);
+      for (let i = 0; i < oldKeys.length; i++) {
+        const key = oldKeys[i]!;
+        if (old[key] !== undefined && next[key] === undefined)
+          ops.push({ path: [...path, key], remove: true });
+      }
     }
     return;
   }
@@ -107,21 +126,40 @@ function diffNode(
       work.unkeyed.push(placed(path, work));
     if (old.length === next.length) {
       for (let i = 0; i < old.length; i++) {
+        const oi = old[i];
+        const ni = next[i];
+        if (oi === ni) continue;
         const before = ops.length;
-        diffAt([...path, i], old[i], next[i], spec?.item ?? null, ops, work);
-        if (
-          work &&
-          ops.length === before &&
-          old[i] !== next[i] &&
-          typeof next[i] === "object"
-        )
-          remade(work, path);
+        path.push(i);
+        diffAt(path, oi, ni, spec?.item ?? null, ops, work);
+        path.pop();
+        if (work && ops.length === before && typeof ni === "object") remade(work, path);
       }
       return;
     }
-    if (old.length < next.length && old.every((v, i) => same(v, next[i], path, work))) {
-      ops.push({ path: [...path], append: next.slice(old.length) });
-      return;
+    if (old.length < next.length) {
+      if (spec?.byIndex && old.length > 0) {
+        const subOps: AnyOp[] = [];
+        for (let i = 0; i < old.length; i++) {
+          const oi = old[i];
+          const ni = next[i];
+          if (oi === ni) continue;
+          const before = subOps.length;
+          path.push(i);
+          diffAt(path, oi, ni, spec.item ?? null, subOps, work);
+          path.pop();
+          if (work && subOps.length === before && typeof ni === "object")
+            remade(work, path);
+        }
+        subOps.push({ path: [...path], append: next.slice(old.length) });
+        if (subOps.length === 1 || !weighsMore(subOps, next, work)) {
+          ops.push(...subOps);
+          return;
+        }
+      } else if (old.every((v, i) => same(v, next[i], path, work))) {
+        ops.push({ path: [...path], append: next.slice(old.length) });
+        return;
+      }
     }
   }
   if (equal(old, next)) return;

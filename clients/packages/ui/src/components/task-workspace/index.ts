@@ -22,6 +22,8 @@ export type {
   TaskFeedTriggerKind,
   TaskFeedViewProps,
 } from "../task-feed";
+export { TaskCompactList, TaskCompactListRow } from "./TaskCompactList";
+export type { TaskCompactListProps, TaskCompactListRowProps } from "./TaskCompactList";
 export {
   TASK_STATUS_COLUMNS,
   TaskSummaryCard,

@@ -125,6 +125,7 @@ defmodule SalixIM.TaskWorkerWatch do
   @billing_denial_issues ~w(insufficient_credits account_inactive missing_account)
   @blocking_failure_issues ~w(
     authentication_required
+    subscription_authentication_required
     model_unavailable
     quota_exhausted
     provider_quota_exhausted
@@ -549,7 +550,15 @@ defmodule SalixIM.TaskWorkerWatch do
 
       state = retry_unsubscribed_workers(state)
 
-      case decide(messages, ids, kind, issue, version) do
+      {effective_kind, effective_issue} =
+        if kind == :error and issue == "subscription_authentication_required" and
+             SessionActivity.subscription_auth_recovered?(agent_id, activity) do
+          {:stopped, nil}
+        else
+          {kind, issue}
+        end
+
+      case decide(messages, ids, effective_kind, effective_issue, version) do
         {:review, epoch, result_seq, result_at} ->
           if router_decides_status?(conversation) and not loop_runs? do
             case workers_idle_status(state) do
@@ -590,7 +599,7 @@ defmodule SalixIM.TaskWorkerWatch do
           end
 
         decision ->
-          case act(state, ref, worker, decision, version, issue, activity, loop_result) do
+          case act(state, ref, worker, decision, version, effective_issue, activity, loop_result) do
             :error ->
               retry_later(state, ref, version, kind, issue)
 
@@ -1429,6 +1438,16 @@ defmodule SalixIM.TaskWorkerWatch do
 
   @doc false
   def notify_content(reason, activity, opts \\ [])
+
+  def notify_content("subscription_authentication_required", _activity, opts) do
+    loop_state = Keyword.get(opts, :loop_state)
+
+    "#{notify_subject(loop_state)} is blocked (subscription_authentication_required): the " <>
+      "workspace model subscription it uses needs reauthorization in Settings > Model & API. " <>
+      "Tell the requester to reauthorize that subscription in Settings > Model & API. " <>
+      "Do not wait_for it again or retry it until that changes. " <>
+      blocked_notify_tail(loop_state, :fail_only)
+  end
 
   def notify_content("provider_quota_exhausted", _activity, opts) do
     loop_state = Keyword.get(opts, :loop_state)

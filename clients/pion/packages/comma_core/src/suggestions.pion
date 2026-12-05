@@ -1,0 +1,598 @@
+// Follow-up suggestions for a settled chat turn, 1:1 with `clients/packages/core/src/chat-suggestions.ts`: asked once
+// per turn and locale while a chat shows them (`ShowSuggestions`); a settled (`ready`) answer, an empty list included,
+// is kept for this account and the conversation's tail, so showing it again costs no second model call. While the
+// conversation is busy (a reply streaming, a send not yet answered) kept suggestions are hidden, not dropped. When the
+// tail moves (a new message, a bookkeeping event), what is kept is hidden at once and checked again once idle with
+// `known_target_message_id`: `unchanged` keeps the items with no model call; another answer replaces them. A
+// `deferred` answer is not kept and is asked again once per idle transition (also when idle comes while the ask is
+// under way); a `failed` answer or a transport error shows `[]` while shown and is asked again the next time.
+//
+// The conversation's tail and busy state are the core's own chat (`observe_suggestions`, after every step): no
+// timer, no poll.
+//
+// Bounds: one read in flight per turn; at most 32 turns kept (the least recently shown go first, never one shown now);
+// signals kept only for conversations shown or kept.
+
+import "comma_protocol"
+import "json"
+
+pub let SUGGESTIONS_KEPT_MAX : Int = 32
+
+// A turn whose suggestions a chat shows: its conversation, the message they follow ("" none named) and the locale.
+struct SugTopic {
+  group : String
+  conv : String
+  message : String
+  locale : String
+}
+
+fn SugTopic::key(self : SugTopic) -> String {
+  self.group + " " + self.conv + " " + self.message + " " + self.locale
+}
+
+fn SugTopic::conv_key(self : SugTopic) -> String {
+  self.group + " " + self.conv
+}
+
+struct SugKept {
+  conv_key : String
+  items : Array[comma_protocol::ChatSuggestion]
+  mut validated_tail : Option[String]
+  target : Option[String]
+}
+
+struct SugSignal {
+  mut tail : Option[String]
+  mut busy : Bool
+  mut idle_epoch : Int
+}
+
+// A read under way: its token, and the tail and idle epoch it went out under.
+struct SugRead {
+  token : Int
+  tail : Option[String]
+  idle_epoch : Int
+}
+
+struct SugState {
+  shown : Map[String, SugTopic]
+  kept : Map[String, SugKept]
+  // Kept keys, least recently shown first.
+  mut order : Array[String]
+  recheck : Map[String, Bool]
+  failed : Map[String, Bool]
+  signals : Map[String, SugSignal]
+  in_flight : Map[String, SugRead]
+  deferred_epoch : Map[String, Int]
+  mut token : Int
+  mut ver : Int
+}
+
+fn new_sug_state() -> SugState {
+  SugState::{
+    shown: Map::new(),
+    kept: Map::new(),
+    order: [],
+    recheck: Map::new(),
+    failed: Map::new(),
+    signals: Map::new(),
+    in_flight: Map::new(),
+    deferred_epoch: Map::new(),
+    token: 0,
+    ver: 0,
+  }
+}
+
+fn SugState::touch(self : SugState, key : String) -> Unit {
+  let next : Array[String] = []
+  for k in self.order {
+    if k != key {
+      next.push(k)
+    }
+  }
+  next.push(key)
+  self.order = next
+}
+
+fn SugState::drop_kept(self : SugState, key : String) -> Unit {
+  self.kept.remove(key)
+  let next : Array[String] = []
+  for k in self.order {
+    if k != key {
+      next.push(k)
+    }
+  }
+  self.order = next
+}
+
+fn SugState::keep(self : SugState, key : String, entry : SugKept) -> Unit {
+  self.kept.set(key, entry)
+  self.touch(key)
+  self.evict()
+}
+
+// Drops the least recently shown beyond 32 (never one shown now) and the signals nothing refers to.
+fn SugState::evict(self : SugState) -> Unit {
+  if self.kept.keys().length() > SUGGESTIONS_KEPT_MAX {
+    let order = self.order.copy()
+    for k in order {
+      if self.kept.keys().length() <= SUGGESTIONS_KEPT_MAX {
+        break
+      }
+      if self.shown.get(k).is_none() {
+        self.drop_kept(k)
+      }
+    }
+  }
+  self.prune_signals("")
+}
+
+fn SugState::prune_signals(self : SugState, keep : String) -> Unit {
+  let referenced : Map[String, Bool] = Map::new()
+  if keep != "" {
+    referenced.set(keep, true)
+  }
+  for k in self.shown.keys() {
+    match self.shown.get(k) {
+      Some(t) => referenced.set(t.conv_key(), true)
+      None => ()
+    }
+  }
+  for k in self.kept.keys() {
+    match self.kept.get(k) {
+      Some(e) => referenced.set(e.conv_key, true)
+      None => ()
+    }
+  }
+  for c in self.signals.keys() {
+    if referenced.get(c).is_none() {
+      self.signals.remove(c)
+    }
+  }
+}
+
+fn Core::bump_suggestions(self : Core) -> Unit {
+  self.sug.ver = self.sug.ver + 1
+}
+
+pub fn Core::version_suggestions(self : Core) -> Int {
+  self.sug.ver
+}
+
+// The suggestions a chat shows for (group, conversation): None while hidden or not known yet (no chips), Some([]) for
+// none, else the list.
+pub fn Core::chat_suggestions(self : Core, group : String, conv : String) -> Option[Array[comma_protocol::ChatSuggestion]] {
+  let ck = group + " " + conv
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(t) => if t.conv_key() == ck { return self.suggestions_value(t) }
+      None => ()
+    }
+  }
+  None
+}
+
+fn Core::suggestions_value(self : Core, t : SugTopic) -> Option[Array[comma_protocol::ChatSuggestion]] {
+  let key = t.key()
+  if self.sug.failed.get(key).is_some() {
+    return Some([])
+  }
+  let signal = self.sug.signals.get(t.conv_key())
+  let kept = self.sug.kept.get(key)
+  let busy = match signal {
+    Some(s) => s.busy
+    None => false
+  }
+  if busy {
+    // (an empty list stays shown: nothing to hide)
+    return match kept {
+      Some(e) => if e.items.length() == 0 { Some([]) } else { None }
+      None => None
+    }
+  }
+  match kept {
+    Some(e) => {
+      let tail = match signal {
+        Some(s) => s.tail
+        None => None
+      }
+      if tail.is_none() || e.validated_tail == tail {
+        Some(e.items)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+// The chat shows the suggestions of (group, conversation) after `message` ("" none) in `locale`.
+fn Core::show_suggestions(self : Core, group : String, conv : String, message : String, locale : String) -> Unit {
+  if group == "" || conv == "" || locale == "" {
+    return
+  }
+  let t = SugTopic::{ group, conv, message, locale }
+  let key = t.key()
+  // (a chat shows one turn's suggestions at a time: another turn of the same conversation is no longer shown)
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(o) => if o.conv_key() == t.conv_key() && k != key { self.stop_suggestions(o) }
+      None => ()
+    }
+  }
+  if self.sug.shown.get(key).is_some() {
+    return
+  }
+  self.sug.shown.set(key, t)
+  self.observe_suggestions()
+  self.sug.failed.remove(key)
+  self.sug.deferred_epoch.remove(key)
+  let signal = self.sug.signals.get(t.conv_key())
+  let tail = match signal {
+    Some(s) => s.tail
+    None => None
+  }
+  match self.sug.kept.get(key) {
+    Some(e) =>
+    if tail.is_none() || e.validated_tail == tail {
+      // (shown again with an unchanged tail: it goes to the back of the line)
+      self.sug.touch(key)
+      self.sug.recheck.remove(key)
+      self.bump_suggestions()
+      return
+    }
+    None => ()
+  }
+  let busy = match signal {
+    Some(s) => s.busy
+    None => false
+  }
+  if busy {
+    self.sug.recheck.set(key, true)
+  } else {
+    self.sug.recheck.remove(key)
+    self.start_suggestions_read(t)
+  }
+  self.bump_suggestions()
+}
+
+fn Core::hide_suggestions(self : Core, group : String, conv : String) -> Unit {
+  let ck = group + " " + conv
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(t) => if t.conv_key() == ck { self.stop_suggestions(t) }
+      None => ()
+    }
+  }
+  self.bump_suggestions()
+}
+
+fn Core::stop_suggestions(self : Core, t : SugTopic) -> Unit {
+  let key = t.key()
+  self.sug.shown.remove(key)
+  self.sug.in_flight.remove(key)
+  self.sug.recheck.remove(key)
+  self.sug.failed.remove(key)
+  self.sug.deferred_epoch.remove(key)
+  self.sug.evict()
+}
+
+fn Core::start_suggestions_read(self : Core, t : SugTopic) -> Unit {
+  let key = t.key()
+  let signal = self.sug.signals.get(t.conv_key())
+  let (tail, epoch) = match signal {
+    Some(s) => (s.tail, s.idle_epoch)
+    None => (None, 0)
+  }
+  let message = if t.message == "" { None } else { Some(t.message) }
+  // (`known_target_message_id`: only for the same turn the kept list is for)
+  let known = match self.sug.kept.get(key) {
+    Some(e) =>
+    match (e.target, message) {
+      (Some(a), Some(b)) => if a == b { Some(a) } else { None }
+      _ => None
+    }
+    None => None
+  }
+  self.sug.token = self.sug.token + 1
+  let token = self.sug.token
+  let path = comma_protocol::chat_suggestions_path(t.group, t.conv, t.locale, message, known)
+  if self.live_request("POST", path, Some(comma_protocol::jobj([])), LiveReq::Suggestions(key, token)) {
+    self.sug.in_flight.set(key, SugRead::{ token, tail, idle_epoch: epoch })
+  } else {
+    // (no session: asked again when one opens)
+    self.sug.in_flight.remove(key)
+    self.sug.recheck.set(key, true)
+  }
+}
+
+// The tail and busy state of each shown conversation, from the core's chat: what moved is acted on.
+fn Core::observe_suggestions(self : Core) -> Unit {
+  if self.sug.shown.keys().length() == 0 {
+    return
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for k in self.sug.shown.keys() {
+    let t = match self.sug.shown.get(k) {
+      Some(t) => t
+      None => continue
+    }
+    if seen.get(t.conv_key()).is_some() {
+      continue
+    }
+    seen.set(t.conv_key(), true)
+    match self.chats.get(t.conv) {
+      Some(c) => if c.group_id == t.group && c.history_known { self.observe_conversation(t.conv_key(), Some(chat_tail(c)), chat_busy(c)) }
+      None => ()
+    }
+  }
+}
+
+// `observeSnapshot`'s tail: the newest seq, the last canonical message's id.
+fn chat_tail(c : ChatState) -> String {
+  let mut high = 0L
+  for m in c.messages {
+    match m.seq {
+      Some(s) => if s > high { high = s }
+      None => ()
+    }
+  }
+  let last = if c.messages.length() > 0 { c.messages[c.messages.length() - 1].message_id } else { "" }
+  high.to_string() + ":" + last
+}
+
+// `observeSnapshot`'s busy: a reply streaming, or a send not yet answered by one.
+fn chat_busy(c : ChatState) -> Bool {
+  if c.presentation.active.is_some() {
+    return true
+  }
+  for s in c.sends {
+    match s.status {
+      SendStatus::Failed(_) => ()
+      _ => return true
+    }
+  }
+  false
+}
+
+fn Core::observe_conversation(self : Core, conv_key : String, tail : Option[String], busy : Bool) -> Unit {
+  let prev = self.sug.signals.get(conv_key)
+  let (prev_tail, prev_busy, prev_epoch, had) = match prev {
+    Some(p) => (p.tail, p.busy, p.idle_epoch, true)
+    None => (None, false, 0, false)
+  }
+  let next_tail = match tail {
+    Some(_) => tail
+    None => prev_tail
+  }
+  let had_tail = had && prev_tail.is_some()
+  let tail_changed = had_tail && next_tail.is_some() && prev_tail != next_tail
+  let busy_changed = if had { prev_busy != busy } else { busy }
+  let became_idle = !busy && (!had || prev_busy)
+  let next_epoch = if became_idle { prev_epoch + 1 } else { prev_epoch }
+  self.sug.signals.set(conv_key, SugSignal::{ tail: next_tail, busy, idle_epoch: next_epoch })
+  if !had_tail && next_tail.is_some() {
+    for k in self.sug.kept.keys() {
+      match self.sug.kept.get(k) {
+        Some(e) => if e.conv_key == conv_key && e.validated_tail.is_none() { e.validated_tail = next_tail }
+        None => ()
+      }
+    }
+  }
+  if !tail_changed && !busy_changed && !became_idle {
+    return
+  }
+  let shown : Array[SugTopic] = []
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(t) => if t.conv_key() == conv_key { shown.push(t) }
+      None => ()
+    }
+  }
+  for t in shown {
+    let key = t.key()
+    if self.sug.failed.get(key).is_some() {
+      continue
+    }
+    let kept_stale = match self.sug.kept.get(key) {
+      Some(e) => next_tail.is_some() && e.validated_tail != next_tail
+      None => false
+    }
+    let in_flight = self.sug.in_flight.get(key).is_some()
+    if tail_changed {
+      self.sug.deferred_epoch.remove(key)
+      if in_flight {
+        // (the read under way finishes: its target drives one check against the latest tail, no model call)
+        if busy {
+          self.sug.recheck.set(key, true)
+        }
+      } else if busy {
+        self.sug.recheck.set(key, true)
+      } else {
+        self.sug.recheck.remove(key)
+        self.start_suggestions_read(t)
+      }
+      continue
+    }
+    if !busy && became_idle && !in_flight && (self.sug.recheck.get(key).is_some() || kept_stale) {
+      self.sug.recheck.remove(key)
+      self.sug.failed.remove(key)
+      self.start_suggestions_read(t)
+    }
+  }
+  self.bump_suggestions()
+  if self.sug.signals.keys().length() > SUGGESTIONS_KEPT_MAX * 4 {
+    self.sug.prune_signals(conv_key)
+  }
+}
+
+fn Core::on_suggestions_http(self : Core, gen : Int, key : String, token : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let read = match self.sug.in_flight.get(key) {
+    Some(x) => if x.token == token { x } else { return }
+    None => return
+  }
+  if gen != self.lease_gen() {
+    // (the session this was asked under is gone: asked again when one opens)
+    self.sug.in_flight.remove(key)
+    self.sug.recheck.set(key, true)
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_suggestions(v, "$") {
+      Ok(a) => self.on_suggestions(key, read, Some(a))
+      Err(_) => self.on_suggestions(key, read, None)
+    }
+  }, fn(_e : comma_protocol::ApiError) { self.on_suggestions(key, read, None) })
+}
+
+// `#read`'s answer (None: a transport error or a refusal).
+fn Core::on_suggestions(self : Core, key : String, read : SugRead, answer : Option[comma_protocol::SuggestionsAnswer]) -> Unit {
+  self.sug.in_flight.remove(key)
+  let t = match self.sug.shown.get(key) {
+    Some(t) => t
+    // (no longer shown: nothing of it is applied)
+    None => return
+  }
+  let signal = self.sug.signals.get(t.conv_key())
+  let (current_tail, current_busy, current_epoch) = match signal {
+    Some(s) => (s.tail, s.busy, s.idle_epoch)
+    None => (None, false, 0)
+  }
+  let message = if t.message == "" { None } else { Some(t.message) }
+  let tail_stale = read.tail.is_some() && current_tail.is_some() && current_tail != read.tail
+  self.bump_suggestions()
+  if tail_stale {
+    // The tail moved while this was asked: a settled list is kept under the tail it was read for (hidden), so the
+    // check against the new tail costs no model call.
+    match answer {
+      Some(a) =>
+      if a.status == comma_protocol::SuggestionsStatus::SuggestionsReady {
+        let target = match a.target_message_id {
+          Some(x) => Some(x)
+          None => message
+        }
+        if target.is_some() {
+          self.sug.keep(key, SugKept::{ conv_key: t.conv_key(), items: a.items, validated_tail: read.tail, target })
+        }
+      }
+      None => ()
+    }
+    self.sug.failed.remove(key)
+    self.sug.deferred_epoch.remove(key)
+    if current_busy {
+      self.sug.recheck.set(key, true)
+    } else {
+      self.sug.recheck.remove(key)
+      self.start_suggestions_read(t)
+    }
+    return
+  }
+  let a = match answer {
+    Some(a) => a
+    None => {
+      self.sug.recheck.remove(key)
+      self.sug.failed.set(key, true)
+      return
+    }
+  }
+  match a.status {
+    comma_protocol::SuggestionsStatus::SuggestionsFailed => {
+      self.sug.recheck.remove(key)
+      self.sug.failed.set(key, true)
+    }
+    comma_protocol::SuggestionsStatus::SuggestionsDeferred => {
+      self.sug.failed.remove(key)
+      let retried = match self.sug.deferred_epoch.get(key) {
+        Some(e) => e == current_epoch
+        None => false
+      }
+      if signal.is_some() && !current_busy && current_epoch > read.idle_epoch && !retried {
+        // (idle came while it was asked: asked once more now)
+        self.sug.deferred_epoch.set(key, current_epoch)
+        self.sug.recheck.remove(key)
+        self.start_suggestions_read(t)
+        return
+      }
+      self.sug.recheck.set(key, true)
+    }
+    comma_protocol::SuggestionsStatus::SuggestionsUnchanged => {
+      let target = match a.target_message_id {
+        Some(x) => Some(x)
+        None => message
+      }
+      match self.sug.kept.get(key) {
+        Some(e) =>
+        if e.target.is_some() && e.target == target {
+          self.sug.recheck.remove(key)
+          self.sug.failed.remove(key)
+          self.sug.deferred_epoch.remove(key)
+          e.validated_tail = current_tail
+          self.sug.touch(key)
+          self.sug.evict()
+          return
+        }
+        None => ()
+      }
+      // (what was kept went meanwhile: asked once without `known_target_message_id`)
+      self.sug.drop_kept(key)
+      self.sug.recheck.remove(key)
+      self.sug.failed.remove(key)
+      self.start_suggestions_read(t)
+    }
+    comma_protocol::SuggestionsStatus::SuggestionsReady => {
+      let target = match a.target_message_id {
+        Some(x) => Some(x)
+        None => message
+      }
+      self.sug.recheck.remove(key)
+      self.sug.failed.remove(key)
+      self.sug.deferred_epoch.remove(key)
+      self.sug.keep(key, SugKept::{ conv_key: t.conv_key(), items: a.items, validated_tail: current_tail, target })
+    }
+  }
+}
+
+// The lease closed: reads under way are dropped and asked again when one opens.
+fn Core::close_suggestions(self : Core) -> Unit {
+  for k in self.sug.in_flight.keys() {
+    self.sug.recheck.set(k, true)
+  }
+  self.sug.in_flight.clear()
+}
+
+// A lease opened: what is shown and not settled is read again.
+fn Core::reopen_suggestions(self : Core) -> Unit {
+  let shown : Array[SugTopic] = []
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(t) => shown.push(t)
+      None => ()
+    }
+  }
+  for t in shown {
+    let key = t.key()
+    let valid = match self.sug.kept.get(key) {
+      Some(e) =>
+      match self.sug.signals.get(t.conv_key()) {
+        Some(s) => s.tail.is_none() || e.validated_tail == s.tail
+        None => true
+      }
+      None => false
+    }
+    let busy = match self.sug.signals.get(t.conv_key()) {
+      Some(s) => s.busy
+      None => false
+    }
+    if !valid && !busy && self.sug.in_flight.get(key).is_none() {
+      self.sug.recheck.remove(key)
+      self.start_suggestions_read(t)
+    }
+  }
+}
+
+// Another account (or none): nothing one account was suggested is shown to another.
+fn Core::forget_suggestions(self : Core) -> Unit {
+  let ver = self.sug.ver
+  self.sug = new_sug_state()
+  self.sug.ver = ver + 1
+}

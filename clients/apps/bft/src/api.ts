@@ -1343,6 +1343,39 @@ export const swarmTaskSchema = z.object({
   has_older: z.boolean().catch(false),
 });
 
+const keepaliveLeaseSchema = z.object({ keepalive_until: z.string().nullable() });
+
+const alwaysOnQuotaSchema = z.object({
+  limit: z.number().int().nonnegative(),
+  occupied: z.number().int().nonnegative(),
+});
+
+const taskKeepaliveSchema = keepaliveLeaseSchema.extend({
+  has_sandbox: z.boolean(),
+  eligible: z.boolean(),
+  can_manage: z.boolean(),
+  quota: alwaysOnQuotaSchema,
+});
+
+const alwaysOnWorkloadSchema = keepaliveLeaseSchema.extend({
+  can_release: z.boolean(),
+  workload_id: z.string(),
+  source_kind: z.enum(["agent_swarm", "team_workspace"]),
+  label: z.string(),
+  state: z.enum(["starting", "ready"]),
+  started_at: z.string().nullable(),
+  task_count: z.number().int().nonnegative(),
+});
+
+const alwaysOnSandboxesSchema = alwaysOnQuotaSchema.extend({
+  workloads: z.array(alwaysOnWorkloadSchema),
+});
+
+const releasedWorkloadSchema = z.object({ released: z.number().int().nonnegative() });
+
+export type BftTaskKeepalive = z.infer<typeof taskKeepaliveSchema>;
+export type BftAlwaysOnSandboxes = z.infer<typeof alwaysOnSandboxesSchema>;
+
 /** A page of messages: newer than `after`, or older than `before`. */
 export const taskMessagesSchema = z.object({
   task: taskHeaderSchema,
@@ -3582,6 +3615,28 @@ export interface BftApi {
     task: string,
     signal?: AbortSignal
   ): Promise<BftSwarmTaskDetail>;
+  taskKeepalive(
+    org: string,
+    project: string,
+    task: string,
+    signal?: AbortSignal
+  ): Promise<BftTaskKeepalive>;
+  setTaskKeepalive(
+    org: string,
+    project: string,
+    task: string,
+    days: number
+  ): Promise<z.infer<typeof keepaliveLeaseSchema>>;
+  releaseTaskKeepalive(
+    org: string,
+    project: string,
+    task: string
+  ): Promise<z.infer<typeof keepaliveLeaseSchema>>;
+  alwaysOnSandboxes(org: string, signal?: AbortSignal): Promise<BftAlwaysOnSandboxes>;
+  releaseAlwaysOnWorkload(
+    org: string,
+    workload: string
+  ): Promise<z.infer<typeof releasedWorkloadSchema>>;
   /**
    * Messages after (newer) or before (older) a message id; neither reads the
    * latest page.
@@ -4857,6 +4912,22 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     swarmTask: (org, project, task, signal) =>
       getJson(taskPath(org, project, task), swarmTaskSchema, signal),
+    taskKeepalive: (org, project, task, signal) =>
+      getJson(taskPath(org, project, task, "/keepalive"), taskKeepaliveSchema, signal),
+    setTaskKeepalive: (org, project, task, days) =>
+      send("PUT", taskPath(org, project, task, "/keepalive"), keepaliveLeaseSchema, {
+        days,
+      }),
+    releaseTaskKeepalive: (org, project, task) =>
+      send("DELETE", taskPath(org, project, task, "/keepalive"), keepaliveLeaseSchema),
+    alwaysOnSandboxes: (org, signal) =>
+      getJson(`${orgPath(org)}/sandboxes/always-on`, alwaysOnSandboxesSchema, signal),
+    releaseAlwaysOnWorkload: (org, workload) =>
+      send(
+        "POST",
+        `${orgPath(org)}/sandboxes/always-on/${encodeURIComponent(workload)}/release`,
+        releasedWorkloadSchema
+      ),
     taskMessages: (org, project, task, cursor, signal) => {
       const search = cursor
         ? `?${new URLSearchParams(cursor as Record<string, string>).toString()}`

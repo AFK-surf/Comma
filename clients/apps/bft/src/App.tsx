@@ -70,6 +70,7 @@ import { SwarmStillfailPage } from "./SwarmStillfailPage";
 import { SwarmSkillsPage } from "./SwarmSkillsPage";
 import { SwarmsPage } from "./SwarmsPage";
 import { scheduledView, SwarmTasksPage } from "./SwarmTasksPage";
+import { AlwaysOnSandboxesPage } from "./AlwaysOnSandboxesPage";
 import { TaskDetailPage, taskTitle } from "./TaskDetailPage";
 import { TriagePage } from "./TriagePage";
 import {
@@ -805,9 +806,14 @@ function TaskRoute({
 }) {
   const api = useApi();
   const { context } = useOrgShell();
+  const [detailRead, setDetailRead] = useState(0);
   const [data, retry, refresh] = useResource(
     `swarm-task:${org}:${project}:${task}`,
-    (signal) => api.swarmTask(org, project, task, signal)
+    async (signal) => {
+      const detail = await api.swarmTask(org, project, task, signal);
+      if (!signal.aborted) setDetailRead((read) => read + 1);
+      return detail;
+    }
   );
   usePageTitle(
     data.state === "ready"
@@ -837,6 +843,7 @@ function TaskRoute({
         <ProjectNotFound org={org} />
       ) : (
         <TaskDetailPage
+          detailRead={detailRead}
           first={unauthenticated ? { state: "loading" } : data}
           onRefresh={refresh}
           onRetry={retry}
@@ -979,6 +986,16 @@ function OrgSettings({
 
   const t = messages.settings;
   switch (page) {
+    case "always-on":
+      return (
+        <OrgRoute title={messages.alwaysOn.title}>
+          {(context) =>
+            adminPage(context, "settings", org, () => (
+              <AlwaysOnSandboxesPage org={org} />
+            ))
+          }
+        </OrgRoute>
+      );
     case "billing":
       return (
         <OrgRoute title={messages.billing.title}>

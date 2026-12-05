@@ -1556,4 +1556,252 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     {:ok, _} = Store.update(tenant, Map.put(stored, "disabled", false), stored["version"])
     assert {:error, :divergent_import} = SalixAgent.SubscriptionImport.run(dir, tenant, key)
   end
+
+  test "reauthorizing a subscription clears cooldown/expiry, resets quota poll backoff, wakes failed runtime bindings, and broadcasts profiles_changed",
+       %{tenant: tenant} do
+    server(&reply/1)
+    a = account(tenant)
+    {:ok, current} = Store.get(tenant, a["id"])
+
+    {:ok, expired} =
+      Store.update(
+        tenant,
+        Map.merge(current, %{
+          "status" => "login",
+          "cooldown_until" => SystemsClock.system_time(:millisecond) + 600_000,
+          "expires_at" => SystemsClock.system_time(:second) - 60,
+          "refresh_deadline" => SystemsClock.system_time(:second) + 60
+        }),
+        current["version"]
+      )
+
+    {:ok, _} =
+      Store.query(
+        "UPDATE subscription_accounts SET poll_delay_seconds=3600,next_poll_at=now()+interval '1 hour' WHERE tenant_id=$1 AND id=$2",
+        [tenant, a["id"]]
+      )
+
+    {:ok, _} =
+      Store.query(
+        """
+        INSERT INTO runtime_subscription_bindings
+          (tenant_id,group_id,device_id,device_runtime_id,identity_material,account_id,enabled,status,failures,next_delivery_at)
+        VALUES
+          ($1,'grp_reauth','dev_reauth_failed','rt_reauth_failed','id_mat_reauth_1',$2,true,'delivery_failed',3,now()+interval '1 hour'),
+          ($1,'grp_reauth','dev_reauth_ready','rt_reauth_ready','id_mat_reauth_2',$2,true,'ready',0,now()+interval '1 hour')
+        """,
+        [tenant, a["id"]]
+      )
+
+    {:ok, %{rows: [[old_ready_rev]]}} =
+      Store.query(
+        "SELECT revision FROM runtime_subscription_bindings WHERE tenant_id=$1 AND device_id='dev_reauth_ready'",
+        [tenant]
+      )
+
+    :ok = SalixStore.Stations.Events.subscribe_profiles(tenant)
+
+    assert {:ok, reauthorized} =
+             AccountPool.update(tenant, a["id"], %{
+               "version" => expired["version"],
+               "credentials" => %{
+                 "access_token" => "fresh-token",
+                 "refresh_token" => "fresh-refresh"
+               }
+             })
+
+    assert reauthorized["status"] == "active"
+    settle_receive({:comma_station_profiles, :changed})
+
+    {:ok, stored} = Store.get(tenant, a["id"])
+    assert stored["status"] == "ok"
+    refute Map.has_key?(stored, "cooldown_until")
+    refute Map.has_key?(stored, "expires_at")
+    refute Map.has_key?(stored, "refresh_deadline")
+
+    {:ok, %{rows: [[delay, due_now?]]}} =
+      Store.query(
+        "SELECT poll_delay_seconds, next_poll_at <= now() FROM subscription_accounts WHERE tenant_id=$1 AND id=$2",
+        [tenant, a["id"]]
+      )
+
+    assert delay == 0
+    assert due_now? == true
+
+    {:ok, %{rows: binding_rows}} =
+      Store.query(
+        "SELECT device_id, status, failures, next_delivery_at <= now(), revision FROM runtime_subscription_bindings WHERE tenant_id=$1 AND account_id=$2 ORDER BY device_id",
+        [tenant, a["id"]]
+      )
+
+    assert [
+             ["dev_reauth_failed", "pending", 0, true, _],
+             ["dev_reauth_ready", "pending", 0, true, new_ready_rev]
+           ] = binding_rows
+
+    assert new_ready_rev > old_ready_rev
+
+    # A stale pre-reauth delivery ack carrying `old_ready_rev` must not overwrite the woken pending row.
+    {:ok, %{num_rows: stale_ack_rows}} =
+      Store.query(
+        """
+        UPDATE runtime_subscription_bindings SET
+          failures=0, status='ready', next_delivery_at=now()+interval '30 seconds'
+        WHERE tenant_id=$1 AND group_id='grp_reauth' AND device_id='dev_reauth_ready'
+          AND device_runtime_id='rt_reauth_ready' AND revision=$2
+        """,
+        [tenant, old_ready_rev]
+      )
+
+    assert stale_ack_rows == 0
+
+    # A stale quota poll failure from the pre-reauth edition must not overwrite the reset backoff.
+    old_edition = Store.edition(expired["version"])
+
+    {:ok, _} =
+      Store.query(
+        "UPDATE subscription_accounts SET poll_delay_seconds=LEAST(7200,GREATEST(900,poll_delay_seconds*2)), next_poll_at=now()+LEAST(7200,GREATEST(900,poll_delay_seconds*2))*interval '1 second' WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
+        [tenant, a["id"], old_edition]
+      )
+
+    {:ok, %{rows: [[delay_after_stale, due_after_stale?]]}} =
+      Store.query(
+        "SELECT poll_delay_seconds, next_poll_at <= now() FROM subscription_accounts WHERE tenant_id=$1 AND id=$2",
+        [tenant, a["id"]]
+      )
+
+    assert delay_after_stale == 0
+    assert due_after_stale? == true
+  end
+
+  test "subscription_auth_recovered? handles unpinned pool recovery, pinned isolation, and active refresh claims",
+       %{tenant: tenant} do
+    server(&reply/1)
+    a = account(tenant, %{"name" => "Codex A"})
+    b = account(tenant, %{"name" => "Codex B"})
+
+    for acc <- [a, b] do
+      {:ok, cur} = Store.get(tenant, acc["id"])
+      {:ok, _} = Store.update(tenant, Map.put(cur, "status", "login"), cur["version"])
+    end
+
+    # Unpinned dispatch fails naming one of the two signed-out accounts with pinned: false.
+    assert {:error,
+            %{"reason" => "subscription_authentication_required", "funding" => unpinned_funding}} =
+             AccountPool.dispatch(config(tenant), &model_request/1)
+
+    assert unpinned_funding["pinned"] == false
+    named_id = unpinned_funding["profile_id"]
+    assert named_id in [a["id"], b["id"]]
+    sibling = if named_id == a["id"], do: b, else: a
+    refute AccountPool.subscription_auth_recovered?(tenant, unpinned_funding)
+
+    # Pinned dispatch to `named_id` fails naming it with pinned: true.
+    assert {:error,
+            %{"reason" => "subscription_authentication_required", "funding" => pinned_funding}} =
+             AccountPool.dispatch(
+               Map.put(config(tenant), "account_pin", named_id),
+               &model_request/1
+             )
+
+    assert pinned_funding["pinned"] == true
+    assert pinned_funding["profile_id"] == named_id
+    refute AccountPool.subscription_auth_recovered?(tenant, pinned_funding)
+
+    # Reauthorizing only the sibling recovers the unpinned route while keeping pinned-to-named blocked.
+    {:ok, cur_sib} = Store.get(tenant, sibling["id"])
+    {:ok, ok_sib} = Store.update(tenant, Map.put(cur_sib, "status", "ok"), cur_sib["version"])
+    assert AccountPool.subscription_auth_recovered?(tenant, unpinned_funding)
+    refute AccountPool.subscription_auth_recovered?(tenant, pinned_funding)
+
+    # Active in-flight refresh on sibling (status: "login" + future refresh_deadline) stays recovered.
+    {:ok, refreshing_sib} =
+      Store.update_background(
+        tenant,
+        Map.merge(ok_sib, %{
+          "status" => "login",
+          "refresh_deadline" => SystemsClock.system_time(:second) + 60
+        }),
+        ok_sib["version"]
+      )
+
+    assert Store.effective_ok?(refreshing_sib)
+    assert AccountPool.subscription_auth_recovered?(tenant, unpinned_funding)
+
+    # Expired/failed refresh (refresh_deadline: nil) is no longer recovered.
+    {:ok, _failed_sib} =
+      Store.update_background(
+        tenant,
+        Map.merge(refreshing_sib, %{"status" => "login", "refresh_deadline" => nil}),
+        refreshing_sib["version"]
+      )
+
+    refute AccountPool.subscription_auth_recovered?(tenant, unpinned_funding)
+  end
+
+  test "subscription_auth_recovered? detects cross-provider catalog fallback when GitHub Copilot recovers after Claude stop",
+       %{tenant: tenant} do
+    server(fn
+      %{"path" => "/v1/models"} ->
+        {200, %{"data" => [%{"id" => "claude-haiku-4-5"}]}}
+
+      %{"path" => "/chat/completions"} ->
+        {200, %{"choices" => [%{"message" => %{"content" => "ok"}}]}}
+
+      req ->
+        reply(req)
+    end)
+
+    claude = account(tenant, %{"source" => "claude", "name" => "Claude A"})
+
+    {:ok, copilot} =
+      Store.create(tenant, %{
+        "id" => Store.id(),
+        "credential" => "subscription",
+        "source" => "github-copilot",
+        "name" => "Copilot B",
+        "email" => "sam@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    {:ok, cur_claude} = Store.get(tenant, claude["id"])
+    {:ok, _} = Store.update(tenant, Map.put(cur_claude, "status", "login"), cur_claude["version"])
+
+    {:ok, catalog_opts} =
+      AccountPool.resolve_config(
+        %{"catalog_model" => "claude-haiku-4-5", "allow_paid" => false},
+        tenant
+      )
+
+    assert {:error, %{"reason" => "subscription_authentication_required", "funding" => funding}} =
+             AccountPool.dispatch(catalog_opts, fn _ -> {:error, :unexpected} end)
+
+    assert funding["source"] == "claude"
+    assert funding["pinned"] == false
+    assert funding["catalog_model"] == "claude-haiku-4-5"
+    refute AccountPool.subscription_auth_recovered?(tenant, funding)
+
+    # Reauthorizing only GitHub Copilot (while Claude stays signed out) recovers the catalog route.
+    {:ok, cur_cop} = Store.get(tenant, copilot["id"])
+    {:ok, _} = Store.update(tenant, Map.put(cur_cop, "status", "ok"), cur_cop["version"])
+    assert AccountPool.subscription_auth_recovered?(tenant, funding)
+
+    # Pinned to Claude A must remain unrecovered.
+    {:ok, pinned_opts} =
+      AccountPool.resolve_config(
+        %{
+          "catalog_model" => "claude-haiku-4-5",
+          "allow_paid" => false,
+          "profile_id" => claude["id"]
+        },
+        tenant
+      )
+
+    assert {:error, %{"reason" => "subscription_authentication_required", "funding" => pinned}} =
+             AccountPool.dispatch(pinned_opts, fn _ -> {:error, :unexpected} end)
+
+    assert pinned["pinned"] == true
+    refute AccountPool.subscription_auth_recovered?(tenant, pinned)
+  end
 end

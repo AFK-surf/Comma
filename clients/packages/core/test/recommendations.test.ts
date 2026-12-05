@@ -304,6 +304,20 @@ describe("dismissing a briefing item", () => {
     expect(await dismissed).toBeNull();
     expect(t.api.seen("POST", `${path}/dismissals`).map((r) => r.body)).toEqual([item]);
     expect(shown().envelope?.state).toBe("stale");
+
+    const handled = t.client.call("recommendations.dismiss", {
+      workspace: "wsp_1",
+      sourceId: "slack-account",
+      sourceUrl: "https://team.slack.com/archives/C1/p1",
+      reason: "handled",
+    });
+    await t.time.pass(100);
+    expect(await handled).toBeNull();
+    expect(t.api.seen("POST", `${path}/dismissals`).at(-1)?.body).toEqual({
+      sourceId: "slack-account",
+      sourceUrl: "https://team.slack.com/archives/C1/p1",
+      reason: "handled",
+    });
   });
 });
 

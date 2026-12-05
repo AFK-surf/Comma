@@ -225,7 +225,7 @@ object IconSources {
                 if (key in MONOCHROME_PROVIDERS) "; monochrome, so it is tinted with the text colour" else "",
         )
     } + listOf("amap", "baidumaps", "blender", "didi", "fastmail", "flomo", "gitee", "google", "googlecolab", "luckin", "pixso", "qcc",
-        "stillfail", "tencentdocs", "tencentmaps", "x", "zhipusearch").map { key ->
+        "stillfail", "tencentdocs", "tencentmaps", "wecom", "x", "zhipusearch").map { key ->
         BrandMark(
             "provider_$key", "Home and routines: the mark of a connected app",
             source = "the desktop's provider logo resolver (`@comma/ui` provider brand logos), exported with " +

@@ -320,7 +320,12 @@ defmodule SalixWeb.StationTasksTest do
       group_id: context.view.group_id,
       conversation_id: "cnv_task",
       device_id: context.view.device_id,
-      start: %{"requester" => "ann", "runtime" => "codex", "model" => "gpt-5.4-mini"}
+      start: %{
+        "requester" => "ann",
+        "runtime" => "codex",
+        "model" => "gpt-5.4-mini",
+        "station" => "st_linux"
+      }
     }
 
     assert {:error, :device_offline} = StationTasks.invite(invitation)
@@ -333,6 +338,8 @@ defmodule SalixWeb.StationTasksTest do
                      %{"task" => "cnv_task", "start" => wire_start}}
 
     assert wire_start["model"] == "gpt-5.4-mini"
+    # A Monoid workspace's station goes to its relay station as named.
+    assert wire_start["station"] == "st_linux"
     refute Map.has_key?(wire_start, "memory")
 
     Station.answer(:refuse)

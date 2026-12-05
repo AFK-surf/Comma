@@ -55,6 +55,11 @@ export class Accounts {
     this.health = health;
   }
 
+  /// Forgets a profile's temporary allowance block (for example after it was reauthorized).
+  clearSpent(id: string) {
+    this.spent.delete(id);
+  }
+
   healthOf(id: string): ProfileHealth {
     const health: ProfileHealth = { ...this.health(id) };
     const at = this.spent.get(id);

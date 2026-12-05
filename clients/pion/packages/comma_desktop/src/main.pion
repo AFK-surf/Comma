@@ -84,18 +84,48 @@ fn parent_of(p : String) -> String {
   if i < 0 { "." } else if i == 0 { "/" } else { p.slice(0, i) }
 }
 
-// Comma's faces: Inter for the app's words, Geist Mono for code (clients/packages/ui/src/fonts, made TrueType by
-// scripts/package.sh), carried in the package: `Comma.app/Contents/Resources/fonts` on macOS, `resources/fonts` beside
-// the executable in the Linux tarball and the Windows install (scripts/package-win.ps1). `COMMA_FONT` / `COMMA_MONO` (a
-// font file) take their place; with neither the system's faces stand in. Answers where they came from.
-pub fn use_fonts(w : World) -> String {
+// The package's resources: the app bundle's `Contents/Resources` on macOS, `resources` beside the executable in the
+// Linux tarball and the Windows install; "" where the program is not packed (run where it was built).
+fn resources_dir(w : World) -> String {
   let dir = exe_dir(w)
-  let mut found = ""
-  for d in [dir + "/../Resources/fonts", dir + "/resources/fonts"] {
-    if found == "" && fs_exists(w, d + "/InterVariable.ttf") {
-      found = d
+  for d in [dir + "/../Resources", dir + "/resources"] {
+    if fs_exists(w, d + "/fonts/InterVariable.ttf") || fs_exists(w, d + "/build.json") {
+      return d
     }
   }
+  ""
+}
+
+// This build as it was packed (release.pion): the package's build.json, else a dev build. One that cannot be read is
+// said on stderr and taken as a dev build (no feed, the staging API).
+fn build_info(w : World) -> BuildInfo {
+  let res = resources_dir(w)
+  if res == "" || !fs_exists(w, res + "/build.json") {
+    return dev_build()
+  }
+  match fs_read(w, res + "/build.json") {
+    Ok(text) =>
+    match parse_build_info(text) {
+      Ok(info) => info
+      Err(e) => {
+        io_eprintln("comma_desktop: " + e + " (" + res + "/build.json): run as a dev build")
+        dev_build()
+      }
+    }
+    Err(e) => {
+      io_eprintln("comma_desktop: " + res + "/build.json unreadable (" + e + "): run as a dev build")
+      dev_build()
+    }
+  }
+}
+
+// Comma's faces: Inter for the app's words, Geist Mono for code (clients/packages/ui/src/fonts, made TrueType by
+// scripts/package.sh), carried in the package: the app bundle's `Contents/Resources/fonts` on macOS, `resources/fonts`
+// beside the executable in the Linux tarball and the Windows install (scripts/package-win.ps1). `COMMA_FONT` / `COMMA_MONO` (a
+// font file) take their place; with neither the system's faces stand in. Answers where they came from.
+pub fn use_fonts(w : World) -> String {
+  let res = resources_dir(w)
+  let found = if res != "" && fs_exists(w, res + "/fonts/InterVariable.ttf") { res + "/fonts" } else { "" }
   let pick = fn(env : String, file : String) -> String {
     let o = ui::env(env)
     if o != "" { o } else if found != "" { found + "/" + file } else { "" }
@@ -107,7 +137,7 @@ pub fn use_fonts(w : World) -> String {
   (if ok_ui { inter } else { "system" }) + " | " + (if ok_code { mono } else { "system" })
 }
 
-fn window(w : World, opts : Opts) -> Int {
+fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
   let place = comma_host::Place::{
@@ -116,20 +146,21 @@ fn window(w : World, opts : Opts) -> Int {
     keychain_service: comma_net::KEYCHAIN_SERVICE + "." + opts.channel.name(),
   }
   let app = comma_host::NetApp::new(
-    host_info(opts.channel, comma_net::os_random_i64()),
+    host_info(opts.channel, comma_net::os_random_i64(), version=info.version),
     calls,
     opts.api_base,
     fn(u : String) { let _ = hostapi::open_url(u) },
     comma_bridge::apply_settings,
   )
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
+  show_build(bridge.model, info)
   app.on_step(fn() { bridge.sync() })
   // The worker's results reach the core before each frame, all of one frame's in one batch.
   let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
   // The shell (links, the tray, the global shortcut, notifications, login items, updates: shell.pion), its update
   // checks on a thread of their own.
   let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
-  let feed = if opts.update_feed != "" { opts.update_feed } else { env_get(w, "COMMA_UPDATE_FEED").unwrap_or("") }
+  let feed = resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   let shell = install_shell(bridge, opts.channel, feed, updates, mini)
   hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
@@ -151,6 +182,9 @@ fn window(w : World, opts : Opts) -> Int {
         if !said_up {
           said_up = true
           window_up.send(true)
+          // (the window is up: a build the host's updater just put in place is healthy and kept, where a watchdog
+          // waits for that)
+          hostapi::update_mark_ready()
         }
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
@@ -240,8 +274,32 @@ pub fn main(world : World) -> Int {
       rest.push(a)
     }
   }
-  let opts = parse_opts(rest)
+  let info = build_info(world)
+  let opts = parse_opts(rest, default_channel=info.channel)
   match opts.mode {
+    Mode::Version => {
+      io_println(info.version + " (" + info.version_code.to_string() + ", " + info.channel.name() + ")")
+      0
+    }
+    Mode::CheckFeed(file, from) => {
+      let text = match fs_read(world, file) {
+        Ok(t) => t
+        Err(e) => {
+          io_eprintln("comma_desktop: " + file + ": " + e)
+          return 1
+        }
+      }
+      match check_feed(text, if from >= 0 { from } else { info.version_code }) {
+        Ok(said) => {
+          io_println(said)
+          0
+        }
+        Err(e) => {
+          io_eprintln("comma_desktop: " + file + " would be refused: " + e)
+          1
+        }
+      }
+    }
     Mode::Help => {
       io_println(USAGE)
       0
@@ -265,7 +323,7 @@ pub fn main(world : World) -> Int {
     Mode::Window => {
       host::install()
       let _ = use_fonts(world)
-      window(world, opts)
+      window(world, opts, info)
     }
   }
 }

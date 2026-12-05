@@ -57,7 +57,7 @@ export interface PluginSkillCategory {
   name: string;
 }
 
-export type PluginCatalogTab = "plugins" | "skills";
+export type PluginCatalogTab = "plugins" | "skills" | "mcps";
 
 export interface PluginCategory {
   id: string;
@@ -71,6 +71,8 @@ export interface PluginCatalogCopy {
   searchPlaceholder: string;
   installedLabel: string;
   manageLabel: string;
+  viewAllLabel: string;
+  viewAllInstalledAriaLabel: string;
   addLabel: string;
   showAllLabel: string;
   emptyLabel: string;
@@ -83,6 +85,9 @@ export interface PluginCatalogCopy {
   skillsEmptyLabel: string;
   skillCategoriesAriaLabel: string;
   openSkillAriaLabel: (name: string) => string;
+  mcpsTitle: string;
+  mcpsSearchAriaLabel: string;
+  mcpsSearchPlaceholder: string;
 }
 
 type CommaMessages = ReturnType<typeof useCommaMessages>;
@@ -93,12 +98,17 @@ const defaultPluginCatalogCopy = (messages: CommaMessages): PluginCatalogCopy =>
   emptyLabel: messages.plugins_no_results(),
   installedLabel: messages.plugins_installed(),
   manageLabel: messages.plugins_manage(),
+  mcpsSearchAriaLabel: messages.plugins_mcp_search(),
+  mcpsSearchPlaceholder: messages.plugins_mcp_search_placeholder(),
+  mcpsTitle: messages.plugins_mcps(),
   openPluginAriaLabel: (name) => messages.plugins_view_details({ name }),
   searchAriaLabel: messages.plugins_search(),
   searchPlaceholder: messages.plugins_search_placeholder(),
   showAllCategoryAriaLabel: (category) =>
     messages.plugins_show_all_category({ category }),
   showAllLabel: messages.plugins_show_all(),
+  viewAllInstalledAriaLabel: messages.plugins_view_all_installed(),
+  viewAllLabel: messages.plugins_view_all(),
   openSkillAriaLabel: (name) => messages.plugins_skills_view_details({ name }),
   skillCategoriesAriaLabel: messages.plugins_skills_categories(),
   skillsEmptyLabel: messages.plugins_skills_no_results(),
@@ -896,12 +906,15 @@ export interface PluginCatalogProps {
   defaultExpandedCategoryIds?: readonly string[];
   onExpandedCategoryIdsChange?: (categoryIds: readonly string[]) => void;
   onManageInstalled?: () => void;
+  onViewAllInstalled?: () => void;
   onPluginInstall?: (plugin: PluginDefinition) => void;
   onPluginOpen?: PluginListItemProps["onOpen"];
   onSearchQueryChange?: (query: string) => void;
   pendingPluginIds?: ReadonlySet<string>;
   /** Shown on the Plugins tab after what is installed; a search finds it by its keywords. */
   section?: { content: ReactNode; keywords: readonly string[] };
+  /** MCP servers tab content. Supplying it adds the MCPs tab beside the title. */
+  mcps?: ReactNode;
   /** Workspace skills. Supplying them adds the Skills tab beside the title. */
   skills?: readonly PluginSkillDefinition[];
   /** Loading/error content replaces the Skills results, never the Plugins tab. */
@@ -952,8 +965,6 @@ const SkillCatalogItem = memo(function SkillCatalogItem({
   );
 });
 
-const pluginCatalogTabs = ["plugins", "skills"] as const;
-
 export const PluginCatalog = ({
   categories,
   copy,
@@ -965,11 +976,13 @@ export const PluginCatalog = ({
   defaultExpandedCategoryIds = [],
   onExpandedCategoryIdsChange,
   onManageInstalled,
+  onViewAllInstalled,
   onPluginInstall,
   onPluginOpen,
   onSearchQueryChange,
   pendingPluginIds = new Set(),
   section,
+  mcps,
   skills,
   skillsStatus,
   skillCategories = [],
@@ -985,8 +998,18 @@ export const PluginCatalog = ({
   const resolvedCopy = { ...defaultPluginCatalogCopy(messages), ...copy };
   const tabsId = useId();
   const [internalTab, setInternalTab] = useState(defaultTab);
-  const activeTab = skills ? (tab ?? internalTab) : "plugins";
+  const visibleTabs: PluginCatalogTab[] = [
+    "plugins",
+    ...(skills ? (["skills"] as const) : []),
+    ...(mcps !== undefined ? (["mcps"] as const) : []),
+  ];
+  const hasTabs = visibleTabs.length > 1;
+  const requestedTab = tab ?? internalTab;
+  const activeTab: PluginCatalogTab = visibleTabs.includes(requestedTab)
+    ? requestedTab
+    : "plugins";
   const showsSkills = activeTab === "skills";
+  const showsMcps = activeTab === "mcps";
   const [internalQuery, setInternalQuery] = useState(defaultSearchQuery);
   const [internalExpandedCategoryIds, setInternalExpandedCategoryIds] = useState<
     readonly string[]
@@ -1049,14 +1072,17 @@ export const PluginCatalog = ({
   );
   const showsSection =
     !showsSkills &&
+    !showsMcps &&
     section !== undefined &&
     (normalizedQuery.length === 0 ||
       section.keywords.some((keyword) =>
         keyword.toLocaleLowerCase().includes(normalizedQuery)
       ));
-  const hasResults = showsSkills
-    ? filteredSkills.length > 0
-    : filteredInstalledPlugins.length > 0 || filteredCategories.length > 0;
+  const hasResults = showsMcps
+    ? true
+    : showsSkills
+      ? filteredSkills.length > 0
+      : filteredInstalledPlugins.length > 0 || filteredCategories.length > 0;
 
   const updateQuery = (nextQuery: string) => {
     if (searchQuery === undefined) {
@@ -1112,17 +1138,21 @@ export const PluginCatalog = ({
       >
         <div className="mx-auto flex w-full max-w-[700px] flex-col gap-2xl pb-3xl pt-7xl">
           <header className="flex flex-col px-md">
-            {skills ? (
+            {hasTabs ? (
               <>
                 <h1 className="sr-only">
-                  {showsSkills ? resolvedCopy.skillsTitle : resolvedCopy.title}
+                  {showsMcps
+                    ? resolvedCopy.mcpsTitle
+                    : showsSkills
+                      ? resolvedCopy.skillsTitle
+                      : resolvedCopy.title}
                 </h1>
                 <div
                   aria-label={resolvedCopy.title}
                   className="flex items-center gap-xl"
                   role="tablist"
                 >
-                  {pluginCatalogTabs.map((tabId) => {
+                  {visibleTabs.map((tabId) => {
                     const selected = tabId === activeTab;
                     return (
                       <button
@@ -1143,9 +1173,13 @@ export const PluginCatalog = ({
                             return;
                           }
                           event.preventDefault();
-                          const nextTab = selected
-                            ? pluginCatalogTabs[tabId === "plugins" ? 1 : 0]
-                            : tabId;
+                          const currentIndex = visibleTabs.indexOf(tabId);
+                          const delta = event.key === "ArrowRight" ? 1 : -1;
+                          const nextTab =
+                            visibleTabs[
+                              (currentIndex + delta + visibleTabs.length) %
+                                visibleTabs.length
+                            ]!;
                           selectTab(nextTab);
                           document.getElementById(`${tabsId}-${nextTab}`)?.focus();
                         }}
@@ -1153,9 +1187,11 @@ export const PluginCatalog = ({
                         tabIndex={selected ? 0 : -1}
                         type="button"
                       >
-                        {tabId === "skills"
-                          ? resolvedCopy.skillsTitle
-                          : resolvedCopy.title}
+                        {tabId === "mcps"
+                          ? resolvedCopy.mcpsTitle
+                          : tabId === "skills"
+                            ? resolvedCopy.skillsTitle
+                            : resolvedCopy.title}
                       </button>
                     );
                   })}
@@ -1169,18 +1205,22 @@ export const PluginCatalog = ({
           </header>
           <InputField
             aria-label={
-              showsSkills
-                ? resolvedCopy.skillsSearchAriaLabel
-                : resolvedCopy.searchAriaLabel
+              showsMcps
+                ? resolvedCopy.mcpsSearchAriaLabel
+                : showsSkills
+                  ? resolvedCopy.skillsSearchAriaLabel
+                  : resolvedCopy.searchAriaLabel
             }
             className="w-full"
             fieldSize="sm"
             leadingIcon={<SearchIcon className="size-5" />}
             onChange={(event) => updateQuery(event.target.value)}
             placeholder={
-              showsSkills
-                ? resolvedCopy.skillsSearchPlaceholder
-                : resolvedCopy.searchPlaceholder
+              showsMcps
+                ? resolvedCopy.mcpsSearchPlaceholder
+                : showsSkills
+                  ? resolvedCopy.skillsSearchPlaceholder
+                  : resolvedCopy.searchPlaceholder
             }
             // A click leaves the field quiet; keyboard focus keeps its ring.
             suppressFocusRing
@@ -1189,7 +1229,7 @@ export const PluginCatalog = ({
           />
           <div
             className="flex w-full flex-col gap-2xl"
-            {...(skills
+            {...(hasTabs
               ? {
                   "aria-labelledby": `${tabsId}-${activeTab}`,
                   id: `${tabsId}-panel`,
@@ -1197,6 +1237,7 @@ export const PluginCatalog = ({
                 }
               : {})}
           >
+            {showsMcps ? mcps : null}
             {showsSkills ? skillsStatus : null}
             {showsSkills && !skillsStatus && activeSkillCategoryId !== undefined ? (
               <fieldset
@@ -1241,13 +1282,23 @@ export const PluginCatalog = ({
                 ))}
               </ul>
             ) : null}
-            {!showsSkills && filteredInstalledPlugins.length > 0 ? (
+            {!showsSkills && !showsMcps && filteredInstalledPlugins.length > 0 ? (
               <section className="flex w-full flex-col gap-md">
-                <div className="flex items-center justify-between pl-md">
+                <div className="flex items-center justify-between px-md">
                   <h2 className="m-0 text-sm font-medium text-quaternary">
                     {resolvedCopy.installedLabel}
                   </h2>
-                  {onManageInstalled ? (
+                  {onViewAllInstalled ? (
+                    <Button
+                      aria-label={resolvedCopy.viewAllInstalledAriaLabel}
+                      className="h-7 px-lg py-xs text-sidebar-text-highlight"
+                      hierarchy="tertiary-gray"
+                      onPress={onViewAllInstalled}
+                      size="sm"
+                    >
+                      {resolvedCopy.viewAllLabel}
+                    </Button>
+                  ) : onManageInstalled ? (
                     <Button
                       className="h-7 px-lg py-xs text-sidebar-text-highlight"
                       hierarchy="tertiary-gray"
@@ -1258,25 +1309,38 @@ export const PluginCatalog = ({
                     </Button>
                   ) : null}
                 </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(145px,1fr))] gap-lg">
-                  {filteredInstalledPlugins.map((plugin) => (
-                    <PluginInstalledCard
-                      installedLabel={resolvedCopy.installedLabel}
-                      key={plugin.id}
-                      plugin={plugin}
-                      {...definedProps({
-                        onOpen: onPluginOpen,
-                        openAriaLabel: onPluginOpen
-                          ? resolvedCopy.openPluginAriaLabel(plugin.name)
-                          : undefined,
-                      })}
-                    />
-                  ))}
-                </div>
+                <ScrollArea
+                  className="w-full"
+                  contentClassName="w-max min-w-full"
+                  edgeEffect="mask"
+                  edgeMask={{ startSize: 16, endSize: 24 }}
+                  orientation="horizontal"
+                  scrollbarVisibility="scroll"
+                >
+                  <div
+                    className="flex flex-nowrap gap-lg py-xxs"
+                    data-slot="plugin-installed-strip"
+                  >
+                    {filteredInstalledPlugins.map((plugin) => (
+                      <PluginInstalledCard
+                        className="w-[156px] shrink-0"
+                        installedLabel={resolvedCopy.installedLabel}
+                        key={plugin.id}
+                        plugin={plugin}
+                        {...definedProps({
+                          onOpen: onPluginOpen,
+                          openAriaLabel: onPluginOpen
+                            ? resolvedCopy.openPluginAriaLabel(plugin.name)
+                            : undefined,
+                        })}
+                      />
+                    ))}
+                  </div>
+                </ScrollArea>
               </section>
             ) : null}
             {showsSection ? section.content : null}
-            {(showsSkills ? [] : filteredCategories).map((category) => (
+            {(showsSkills || showsMcps ? [] : filteredCategories).map((category) => (
               <PluginCategorySection
                 category={category}
                 claimExpansionFocus={claimExpansionFocus}
@@ -1579,6 +1643,112 @@ export const PluginDetail = ({
             </PluginDetailSection>
           ) : null}
           {children}
+        </div>
+      </ScrollArea>
+    </div>
+  );
+};
+
+export interface PluginInstalledListProps {
+  plugins: readonly PluginDefinition[];
+  backLabel?: string;
+  title?: string;
+  searchAriaLabel?: string;
+  searchPlaceholder?: string;
+  emptyLabel?: string;
+  openPluginAriaLabel?: (name: string) => string;
+  onBack: () => void;
+  onPluginOpen?: PluginListItemProps["onOpen"];
+  className?: string;
+}
+
+export const PluginInstalledList = ({
+  plugins,
+  backLabel,
+  title,
+  searchAriaLabel,
+  searchPlaceholder,
+  emptyLabel,
+  openPluginAriaLabel,
+  onBack,
+  onPluginOpen,
+  className,
+}: PluginInstalledListProps) => {
+  const messages = useCommaMessages();
+  const [query, setQuery] = useState("");
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const filteredPlugins = useMemo(
+    () => plugins.filter((plugin) => matchesPlugin(plugin, normalizedQuery)),
+    [plugins, normalizedQuery]
+  );
+
+  return (
+    <div
+      className={cx(
+        "relative flex size-full min-h-0 min-w-0 justify-center bg-primary",
+        className
+      )}
+      data-slot="plugin-installed-list"
+    >
+      <ScrollArea
+        className="size-full"
+        contentClassName="min-h-full"
+        edgeEffect="mask"
+        edgeMask={{ startSize: 0, endSize: 24 }}
+        orientation="vertical"
+        scrollbarVisibility="scroll"
+      >
+        <div className="mx-auto flex w-full max-w-[700px] flex-col gap-2xl pb-3xl pt-7xl">
+          <div className="px-md">
+            <Button
+              // Offsets the button's own inline padding so the arrow sits on the content edge.
+              className="-ml-3"
+              hierarchy="tertiary-gray"
+              iconLeading={<ArrowLeftIcon />}
+              onPress={onBack}
+              size="sm"
+            >
+              {backLabel ?? messages.plugins_back()}
+            </Button>
+          </div>
+          <header className="flex flex-col px-md">
+            <h1 className="m-0 text-balance text-xl font-medium text-primary">
+              {title ?? messages.plugins_installed()}
+            </h1>
+          </header>
+          <InputField
+            aria-label={searchAriaLabel ?? messages.plugins_search()}
+            className="w-full"
+            fieldSize="sm"
+            leadingIcon={<SearchIcon className="size-5" />}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={searchPlaceholder ?? messages.plugins_search_placeholder()}
+            suppressFocusRing
+            wrapperClassName="data-[focus-visible]:ring-2 data-[focus-visible]:ring-border-brand data-[focus-visible]:shadow-focus-brand-shadow-xs"
+            value={query}
+          />
+          {filteredPlugins.length > 0 ? (
+            <ul className="m-0 flex list-none flex-col gap-xxs p-0">
+              {filteredPlugins.map((plugin) => (
+                <li key={plugin.id}>
+                  <PluginListItem
+                    plugin={plugin}
+                    {...definedProps({
+                      onOpen: onPluginOpen,
+                      openAriaLabel: onPluginOpen
+                        ? (openPluginAriaLabel?.(plugin.name) ??
+                          messages.plugins_view_details({ name: plugin.name }))
+                        : undefined,
+                    })}
+                  />
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <output className="block px-md py-3xl text-center text-sm text-quaternary">
+              {emptyLabel ?? messages.plugins_no_results()}
+            </output>
+          )}
         </div>
       </ScrollArea>
     </div>

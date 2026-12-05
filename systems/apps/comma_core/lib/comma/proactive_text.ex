@@ -4,8 +4,8 @@ defmodule Comma.ProactiveText do
   portrait matching, research, and evidence collection.
   """
 
-  @https_url_re ~r/https:\/\/[^\s<>\]\)"'）】，。；、|]+/u
-  @trailing_url_punct ~r/[.,;:!?)\]\}'"]+$/
+  @https_url_re ~r/https:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+/u
+  @trailing_url_punct ~r/[.,;:!?\]\}'"]+$/
   @latin_term_re ~r/^[A-Za-z0-9._ -]+$/
 
   @doc "Returns trimmed binary or `nil` when empty or non-binary."
@@ -84,8 +84,21 @@ defmodule Comma.ProactiveText do
 
   def scan_https_urls(_other), do: []
 
-  @doc "Strips trailing prose punctuation from a scanned URL."
+  @doc "Strips trailing prose punctuation (including unmatched closing parens) from a scanned URL."
   @spec strip_trailing_url_punct(String.t()) :: String.t()
-  def strip_trailing_url_punct(url) when is_binary(url),
-    do: Regex.replace(@trailing_url_punct, url, "")
+  def strip_trailing_url_punct(url) when is_binary(url) do
+    stripped = Regex.replace(@trailing_url_punct, url, "")
+
+    if String.ends_with?(stripped, ")") and unbalanced_closing_parens?(stripped) do
+      stripped |> String.slice(0, String.length(stripped) - 1) |> strip_trailing_url_punct()
+    else
+      stripped
+    end
+  end
+
+  defp unbalanced_closing_parens?(text) do
+    opens = text |> String.graphemes() |> Enum.count(&(&1 == "("))
+    closes = text |> String.graphemes() |> Enum.count(&(&1 == ")"))
+    closes > opens
+  end
 end

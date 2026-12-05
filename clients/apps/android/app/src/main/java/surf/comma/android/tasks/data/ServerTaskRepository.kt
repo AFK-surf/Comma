@@ -31,6 +31,7 @@ import surf.comma.android.core.CoreError
 import surf.comma.android.core.TopicValue
 import surf.comma.android.tasks.TaskHost
 import surf.comma.android.tasks.TaskLabel
+import surf.comma.android.tasks.TaskModelSummary
 import surf.comma.android.tasks.TaskRepository
 import surf.comma.android.tasks.TaskSection
 import surf.comma.android.tasks.TaskSnapshot
@@ -260,6 +261,7 @@ class ServerTaskRepository internal constructor(
                 (together.isNotEmpty() && resolvedWorkspaceId.isNotEmpty() && item.optString("workspaceId") == resolvedWorkspaceId)
             if (!inWorkspace) continue
             val id = item.optString("conversationId").takeIf { it.isNotEmpty() } ?: continue
+            val requestedBy = item.optJSONObject("requestedBy")
             tasks += TaskSummary(id, item.optString("title"), TaskStatusBucket.of(item.optString("statusBucket")),
                 failed = item.optBoolean("statusFailed"),
                 labelIds = wireStrings(item.optJSONArray("labels")),
@@ -277,7 +279,10 @@ class ServerTaskRepository internal constructor(
                 unsupported = wireStrings(item.optJSONArray("unsupported")).toSet(),
                 together = together,
                 togetherCount = item.optInt("togetherCount"),
-                groupId = itemGroup.takeIf(String::isNotEmpty))
+                groupId = itemGroup.takeIf(String::isNotEmpty),
+                model = readTaskModel(item.optJSONObject("model")),
+                requestedByName = requestedBy?.optString("name")?.takeIf(String::isNotEmpty),
+                requestedByAvatar = readRequesterAvatar(requestedBy?.optJSONObject("avatar")))
         }
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
             json.optString("errorCode").takeIf { it.isNotEmpty() })
@@ -490,5 +495,33 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         changedAt = wireMillis(row.optLong("updated_at")),
         together = wireStrings(row.optJSONArray("together")),
         togetherCount = row.optInt("together_count"),
-        groupId = row.optString("group_id").takeIf(String::isNotEmpty))
+        groupId = row.optString("group_id").takeIf(String::isNotEmpty),
+        model = readTaskModel(row.optJSONObject("model")),
+        requestedByName = row.optString("requested_by").takeIf(String::isNotEmpty),
+        requestedByAvatar = readRequesterAvatar(row.optJSONObject("requested_by_avatar")))
+}
+
+internal fun readRequesterAvatar(json: JSONObject?): String? {
+    if (json == null) return null
+    val workspace = json.optString("workspace").takeIf(String::isNotEmpty) ?: return null
+    val request = json.optString("request").takeIf(String::isNotEmpty) ?: return null
+    val revision = json.optString("revision").takeIf(String::isNotEmpty) ?: return null
+    return JSONObject()
+        .put("source", "sender-avatar")
+        .put("workspace", workspace)
+        .put("request", request)
+        .put("revision", revision)
+        .toString()
+}
+
+internal fun readTaskModel(json: JSONObject?): TaskModelSummary? {
+    if (json == null) return null
+    val kind = json.optString("kind").takeIf(String::isNotEmpty) ?: return null
+    if (kind != "platform" && kind != "catalog" && kind != "runtime") return null
+    return TaskModelSummary(
+        kind = kind,
+        name = json.optString("name").takeIf(String::isNotEmpty),
+        provider = json.optString("provider").takeIf(String::isNotEmpty),
+        vendor = json.optString("vendor").takeIf(String::isNotEmpty),
+    )
 }

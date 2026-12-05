@@ -187,8 +187,11 @@ defmodule CommaWeb.ProactiveWatch do
 
   defp bounded(content) do
     case Jason.decode(content) do
-      {:ok, %{} = evidence} -> evidence |> shrink() |> encode()
-      _ -> cut_text(content, @wake_bytes - byte_size(@cut) - 1) <> "\n" <> @cut
+      {:ok, %{} = evidence} ->
+        evidence |> shrink() |> encode()
+
+      _ ->
+        Comma.ProactiveText.slice_utf8(content, @wake_bytes - byte_size(@cut) - 1) <> "\n" <> @cut
     end
   end
 
@@ -202,7 +205,10 @@ defmodule CommaWeb.ProactiveWatch do
 
         {field, encoded} ->
           room = max(byte_size(encoded) - (byte_size(encode(evidence)) - @wake_bytes) - 64, 0)
-          shrink(Map.put(evidence, field, cut_text(encoded, room) <> " " <> @cut))
+
+          shrink(
+            Map.put(evidence, field, Comma.ProactiveText.slice_utf8(encoded, room) <> " " <> @cut)
+          )
       end
     end
   end
@@ -227,14 +233,6 @@ defmodule CommaWeb.ProactiveWatch do
     |> Kernel.++(Enum.sort(rest))
     |> Jason.OrderedObject.new()
     |> Jason.encode!()
-  end
-
-  defp cut_text(text, limit) do
-    text
-    |> String.graphemes()
-    |> Enum.reduce_while("", fn g, acc ->
-      if byte_size(acc) + byte_size(g) > limit, do: {:halt, acc}, else: {:cont, acc <> g}
-    end)
   end
 
   def status(ctx) do

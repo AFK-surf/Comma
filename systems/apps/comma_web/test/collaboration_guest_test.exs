@@ -778,6 +778,44 @@ defmodule CommaWeb.CollaborationGuestTest do
     assert %DateTime{} = session.revoked_at
   end
 
+  test "seat claiming ignores expired unanswered invites" do
+    host = person("expired-claim-host", workspace: true)
+    start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
+
+    %{"task" => %{"id" => expired_task_id}} =
+      req(host, :post, start,
+        json: %{
+          "emails" => ["expired-claimer-collaboration@example.com"],
+          "content" => "Expired invite task",
+          "client_request_id" => "exp-cl-1"
+        }
+      )
+      |> expect_status(201)
+
+    past = DateTime.add(SystemsClock.utc_now(), -3600, :second)
+
+    Repo.update_all(
+      from(c in TaskCollaborator,
+        where:
+          c.conversation_id == ^expired_task_id and
+            c.invited_email == "expired-claimer-collaboration@example.com"
+      ),
+      set: [invite_expires_at: past]
+    )
+
+    claimer = person("expired-claimer")
+    %{"data" => items} = req(claimer, :get, "/v1/comma/collaborations") |> expect_status(200)
+    refute Enum.any?(items, &(&1["task"]["id"] == expired_task_id))
+
+    row =
+      Repo.get_by!(TaskCollaborator,
+        conversation_id: expired_task_id,
+        invited_email: "expired-claimer-collaboration@example.com"
+      )
+
+    assert is_nil(row.user_id)
+  end
+
   defp grant_credits!(workspace) do
     :ok =
       BillingCore.Accounts.ensure_account(%{

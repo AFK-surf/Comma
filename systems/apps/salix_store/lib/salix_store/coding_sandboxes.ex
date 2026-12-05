@@ -751,6 +751,7 @@ defmodule SalixStore.CodingSandboxes do
 
   @always_on_config "always_on_sandboxes"
   @always_on_max 1000
+  @command_receipt "admin_sandbox_cmd:"
   @always_on_lock "always-on"
 
   def always_on_max, do: @always_on_max
@@ -788,38 +789,99 @@ defmodule SalixStore.CodingSandboxes do
   under the seats' lock, and advances the revision by one. With
   `expected_revision:` the write applies only at that revision, else
   `{:error, {:revision_conflict, current}}`. Answers `{:ok, %{"limit",
-  "revision"}}`. A lower limit stops no sandbox: grants and renewals are
-  refused until the seats in use fall within it.
+  "revision", "previous_limit"}}`, `previous_limit` read under the lock. A
+  lower limit stops no sandbox: grants and renewals are refused until the
+  seats in use fall within it.
+
+  `command_id:` makes it a Comma Admin command's write: the first answer is
+  kept as the command's receipt in the same transaction
+  (`command_receipt/2`), and the same `command_id` answers that receipt
+  again and writes nothing, whatever `expected_revision` says and whatever
+  changed since. A command whose answer was lost after this commit converges
+  on retry, and never undoes a later write.
   """
   def put_always_on_limit(quota_tenant, limit, opts \\ [])
 
   def put_always_on_limit(quota_tenant, limit, opts)
       when is_binary(quota_tenant) and is_integer(limit) and limit >= 0 and
              limit <= @always_on_max do
+    command_id = Keyword.get(opts, :command_id)
+
     Repo.transaction(fn ->
       lock_scope(quota_tenant, @always_on_lock)
-      current = always_on_limit(quota_tenant)
 
-      expected = Keyword.get(opts, :expected_revision)
+      case command_receipt(quota_tenant, command_id) do
+        %{} = answer ->
+          answer
 
-      if not is_nil(expected) and expected != current["revision"],
-        do: Repo.rollback({:revision_conflict, current})
+        nil ->
+          current = always_on_limit(quota_tenant)
+          expected = Keyword.get(opts, :expected_revision)
 
-      next = %{"limit" => limit, "revision" => current["revision"] + 1}
+          if not is_nil(expected) and expected != current["revision"],
+            do: Repo.rollback({:revision_conflict, current})
 
-      {:ok, _} =
-        TenantConfigs.put(%{
-          "tenant_id" => quota_tenant,
-          "name" => @always_on_config,
-          "value" => next,
-          "updated_at" => SystemsClock.system_time(:second)
-        })
+          next = %{"limit" => limit, "revision" => current["revision"] + 1}
 
-      next
+          {:ok, _} =
+            TenantConfigs.put(%{
+              "tenant_id" => quota_tenant,
+              "name" => @always_on_config,
+              "value" => next,
+              "updated_at" => SystemsClock.system_time(:second)
+            })
+
+          answer = Map.put(next, "previous_limit", current["limit"])
+          :ok = put_command_receipt(quota_tenant, command_id, answer)
+          answer
+      end
     end)
   end
 
   def put_always_on_limit(_quota_tenant, _limit, _opts), do: {:error, :invalid_limit}
+
+  @doc """
+  The receipt of Comma Admin command `command_id` on `tenant`: the answer its
+  first write kept (`put_command_receipt/3`), or nil. Read it in the write's
+  transaction, under a lock that orders the command's writes.
+  """
+  def command_receipt(_tenant, nil), do: nil
+
+  def command_receipt(tenant, command_id) when is_binary(tenant) and is_binary(command_id) do
+    case TenantConfigs.get(tenant, @command_receipt <> command_id) do
+      {:ok, %{"value" => %{} = answer}} -> answer
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Keeps `answer` as the receipt of Comma Admin command `command_id` on
+  `tenant`, in the caller's transaction with the write it answers. No
+  command id keeps nothing.
+  """
+  def put_command_receipt(_tenant, nil, _answer), do: :ok
+
+  def put_command_receipt(tenant, command_id, %{} = answer)
+      when is_binary(tenant) and is_binary(command_id) do
+    {:ok, _} =
+      TenantConfigs.put(%{
+        "tenant_id" => tenant,
+        "name" => @command_receipt <> command_id,
+        "value" => answer,
+        "updated_at" => SystemsClock.system_time(:second)
+      })
+
+    :ok
+  end
+
+  @doc """
+  In a transaction: Workload `id` of a managed sandbox under its row lock,
+  or nil when there is none. Unlike `update/2` it never rolls back, so a
+  caller can decide in the same transaction.
+  """
+  def lock_workload(id) when is_binary(id) do
+    Repo.one(from(w in Workload, where: w.id == ^id and w.kind in @kinds, lock: "FOR UPDATE"))
+  end
 
   @doc """
   Grants a keepalive lease that takes a seat of `quota_tenant`, in one

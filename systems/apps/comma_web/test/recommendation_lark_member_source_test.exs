@@ -115,4 +115,78 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
     assert msg["channel"] == "桌面端发版群"
     assert msg["permalink"] == "https://applink.feishu.cn/client/chat/open?openChatId=oc_release"
   end
+
+  test "read drops p2p chats where the member sent the newest message while keeping unanswered chats" do
+    RecommendationLarkMemberSource.clear_cache()
+    now = ~U[2026-12-04 12:00:00Z]
+
+    request = fn
+      :get, "/authen/v1/user_info", _opts ->
+        {:ok, %{"open_id" => "ou_me"}}
+
+      :post, "/im/v1/messages/search", opts ->
+        case get_in(Keyword.fetch!(opts, :json), ["filter"]) do
+          %{"chat_type" => "p2p"} ->
+            {:ok,
+             %{
+               "items" => [
+                 %{"meta_data" => %{"message_id" => "om_done_me"}},
+                 %{"meta_data" => %{"message_id" => "om_done_peer"}},
+                 %{"meta_data" => %{"message_id" => "om_open_peer"}}
+               ]
+             }}
+
+          _ ->
+            {:ok, %{"items" => []}}
+        end
+
+      :get, "/im/v1/messages/mget", _opts ->
+        {:ok,
+         %{
+           "items" => [
+             %{
+               "message_id" => "om_done_peer",
+               "chat_id" => "oc_done",
+               "msg_type" => "text",
+               "create_time" => "1796212000000",
+               "sender" => %{"id" => "ou_peer"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "Can you confirm?"})}
+             },
+             %{
+               "message_id" => "om_done_me",
+               "chat_id" => "oc_done",
+               "msg_type" => "text",
+               "create_time" => "1796213000000",
+               "sender" => %{"id" => "ou_me"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "Confirmed!"})}
+             },
+             %{
+               "message_id" => "om_open_peer",
+               "chat_id" => "oc_open",
+               "msg_type" => "text",
+               "create_time" => "1796214000000",
+               "sender" => %{"id" => "ou_peer_2"},
+               "body" => %{"content" => Jason.encode!(%{"text" => "Need your review"})}
+             }
+           ]
+         }}
+
+      :post, "/im/v1/chats/batch_query", _opts ->
+        {:ok, %{"items" => [%{"chat_id" => "oc_open", "name" => "Alex"}]}}
+
+      :get, "/calendar/v4/calendars/primary/events/instance_view", _opts ->
+        {:ok, %{"items" => []}}
+    end
+
+    assert {:ok, %{"messages" => %{"matches" => [match]}}} =
+             RecommendationLarkMemberSource.read(
+               "feishu",
+               request,
+               now,
+               %{"provider_user_id" => "ou_me"}
+             )
+
+    assert match["text"] == "Need your review"
+    assert match["permalink"] =~ "openChatId=oc_open"
+  end
 end

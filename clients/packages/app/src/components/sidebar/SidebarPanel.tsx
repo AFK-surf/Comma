@@ -61,8 +61,9 @@ export function CommaSidebarPanel({ children }: { children: ReactNode }) {
     span: () => {
       const slot = slotRef.current;
       collapsedWidth.current = slot
-        ? Number.parseFloat(getComputedStyle(slot).getPropertyValue("--spacing-md")) ||
-          0
+        ? Number.parseFloat(
+            getComputedStyle(slot).getPropertyValue("--comma-window-gutter")
+          ) || 0
         : 0;
       return commaSidebarRailWidth - collapsedWidth.current;
     },
@@ -71,7 +72,7 @@ export function CommaSidebarPanel({ children }: { children: ReactNode }) {
     // Collapsed, the slot keeps the window's own gutter so the content panel
     // is inset from the left edge the same way it is from the right.
     "--comma-sidebar-layout-width": collapsed
-      ? "var(--spacing-md)"
+      ? "var(--comma-window-gutter)"
       : `${commaSidebarRailWidth}px`,
     "--comma-sidebar-rail-width": `${commaSidebarRailWidth}px`,
   } as CSSProperties;
@@ -165,7 +166,8 @@ function SidebarEdgeToggle() {
         aria-label={label}
         // The strip stays inside the rail: past its border the content panel
         // owns the gutter, where Home's own rail handles take their clicks.
-        className="comma-sidebar-edge-toggle absolute inset-y-0 right-0 z-[3] w-2 cursor-col-resize border-0 bg-transparent p-0"
+        // Collapsed, it fills the slot's gutter and no more.
+        className="comma-sidebar-edge-toggle absolute inset-y-0 right-0 z-[3] w-2 max-w-full cursor-col-resize border-0 bg-transparent p-0"
         // The border keeps the sidebar-edge cursor whatever the pointer-cursors
         // appearance setting does to ordinary buttons.
         data-comma-functional-cursor=""

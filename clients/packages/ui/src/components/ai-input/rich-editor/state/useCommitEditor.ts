@@ -98,6 +98,7 @@ export function useCommitEditor(
       internalPlainTextRef.current = next.plainText;
       lastAcceptedValueRef.current = next;
       editor.dataset.empty = String(next.plainText.length === 0);
+      setActiveTokenId(null);
       onEditorChange(next, editor);
       revealTrailingCaret(editor, tokenMapRef.current);
       setEditorRevision((current) => current + 1);

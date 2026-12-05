@@ -1,0 +1,119 @@
+// Mini App host security, capability/grant filtering, invoke bounds, prompt serialization,
+// cleanup on close and sign-out, reload guards, and failure status words.
+// Ported from mini-app-runtime.chromium.test.ts, miniAppRunLink.chromium.test.tsx,
+// and SitePermissionMenuApp.test.tsx permission contracts.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "json"
+
+test "mini apps security: init filters capabilities & grants by host_runs, injects theme & locale, zero bearer" {
+  let r = signed_in()
+  let key = mini_run_standup(r)
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let restricted = r.b.mini_app_init(key, false, fn(c : String) { c == "storage.app" })
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(restricted.contains("\"theme\":\"light\"") && restricted.contains("\"locale\":\"zh-CN\""), "light theme and zh-CN locale")
+  debug_assert(!restricted.contains("demo-bearer"), "bearer never reaches init payload")
+  match json::parse(restricted) {
+    Ok(v) => {
+      let caps = v.get("capabilities").unwrap_or(json::Json::Null).as_array().unwrap_or([])
+      let grants = v.get("grants").unwrap_or(json::Json::Null).as_array().unwrap_or([])
+      for c in caps {
+        match c {
+          json::Json::Str(s) => debug_assert(s == "storage.app", "only host-supported capability exposed")
+          _ => debug_assert(false, "expected capability string")
+        }
+      }
+      for g in grants {
+        match g {
+          json::Json::Str(s) => debug_assert(s == "storage.app", "only host-supported grant exposed")
+          _ => debug_assert(false, "expected grant string")
+        }
+      }
+    }
+    Err(_) => debug_assert(false, "init JSON must parse")
+  }
+  // Unknown session key returns empty string.
+  debug_assert(r.b.mini_app_init("unknown-key", true, fn(_c : String) { true }) == "", "unknown key empty")
+}
+
+test "mini apps bounds: invalid/oversized invoke rejected before storing; concurrent prompts serialized" {
+  let r = signed_in()
+  let key = mini_run_standup(r)
+
+  // Boundary rejections must NOT pollute b.mini.calls (regression).
+  r.b.mini_app_invoke(key, "", "viewer", "{}")
+  let mut id65 = ""
+  for _ in 0..<65 {
+    id65 = id65 + "x"
+  }
+  r.b.mini_app_invoke(key, id65, "viewer", "{}")
+  let sb = StringBuilder::new()
+  for _ in 0..<2097153 {
+    sb.write_string("a")
+  }
+  r.b.mini_app_invoke(key, "big", "viewer", sb.to_string())
+  debug_assert(r.b.mini.calls.length() == 0, "rejected calls never stored in calls map")
+
+  // Normal completed call is cleaned out of calls on take.
+  let _ = mini_call(r, key, "ok-1", "viewer", "{}")
+  debug_assert(r.b.mini.calls.length() == 0, "answered call removed from calls map")
+
+  // Prompt serialization: while a grant prompt awaits, a second NeedsGrant prompt is immediately refused `denied`
+  // and purged from r.calls (P1-2); answering the first prompt still succeeds and leaves r.calls empty.
+  r.b.mini_app_invoke(key, "p1", "notify", "{\"title\":\"First\"}")
+  let a1 = r.b.mini_app_take(key)
+  debug_assert(a1.length() == 0 && r.b.mini_app_prompt().is_some() && r.b.mini.calls.length() == 1, "first prompt waiting")
+  r.b.mini_app_invoke(key, "p2", "notify", "{\"title\":\"Second\"}")
+  let _ = r.b.mini_app_take(key)
+  let held = r.b.mini_app_take(key)
+  debug_assert(held.length() == 1 && held[0].0 == "p2" && held[0].1.get_str("code") == Some("denied"), "second concurrent NeedsGrant prompt immediately refused")
+  debug_assert(r.b.mini.calls.length() == 1, "concurrently refused NeedsGrant removed from r.calls")
+  r.b.mini_app_answer_prompt(true)
+  let done1 = r.b.mini_app_take(key)
+  debug_assert(done1.length() == 1 && done1[0].0 == "p1" && done1[0].1.get_str("status") == Some("host"), "first grant prompt completed cleanly")
+  debug_assert(r.b.mini.calls.length() == 0, "r.calls empty after answering first grant")
+
+  // Denying a NeedsGrant prompt via mini_app_answer_prompt(false) also purges r.calls (P1-2).
+  let r2 = signed_in()
+  let key2 = mini_run_standup(r2)
+  r2.b.mini_app_invoke(key2, "d1", "notify", "{\"title\":\"Deny me\"}")
+  let _ = r2.b.mini_app_take(key2)
+  debug_assert(r2.b.mini_app_prompt().is_some() && r2.b.mini.calls.length() == 1, "grant prompt pending")
+  r2.b.mini_app_answer_prompt(false)
+  let denied = r2.b.mini_app_take(key2)
+  debug_assert(denied.length() == 1 && denied[0].0 == "d1" && denied[0].1.get_str("code") == Some("denied"), "denied answer emitted")
+  debug_assert(r2.b.mini.calls.length() == 0, "denied NeedsGrant removed from r.calls")
+}
+
+test "mini apps lifecycle: close cleans calls & prompt, sign-out clears calls & windowed, reload guard, status words" {
+  let r = signed_in()
+  // Reloading an app that is not running is a safe no-op.
+  r.b.mini_app_reload("a-standup")
+  debug_assert(r.b.mini_app_key("a-standup").is_none() && !r.b.mini_app_reloaded("a-standup"), "idle reload is no-op")
+
+  // Pending prompt & calls are cleaned when the running app closes.
+  let key = mini_run_standup(r)
+  r.b.mini_app_invoke(key, "g1", "notify", "{\"title\":\"Close me\"}")
+  let _ = r.b.mini_app_take(key)
+  debug_assert(r.b.mini_app_prompt().is_some() && r.b.mini.calls.length() == 1, "grant prompt and call pending")
+  r.b.act(comma_app_state::AppAction::RunApp(None))
+  debug_assert(r.b.mini_app_prompt().is_none() && r.b.mini.calls.length() == 0, "close clears prompt and calls")
+
+  // Windowed state and pending calls are cleared on sign-out (regression).
+  let key2 = mini_run_standup(r)
+  r.b.set_app_windowed("a-standup", true)
+  debug_assert(r.b.mini.windowed.untracked() == ["a-standup"], "marked windowed")
+  r.b.mini_app_invoke(key2, "g2", "notify", "{\"title\":\"Sign out\"}")
+  let _ = r.b.mini_app_take(key2)
+  r.b.act(comma_app_state::AppAction::SignOut)
+  debug_assert(r.b.mini.calls.length() == 0 && r.b.mini.windowed.untracked().length() == 0 && r.b.mini_app_prompt().is_none(), "sign-out clears calls, windowed, prompt")
+
+  // Status failure words map paused, not_found, and generic errors distinctly.
+  let paused = failed_words("app_paused")
+  let unavail = failed_words("not_found")
+  let generic = failed_words("server_500")
+  debug_assert(paused != "" && unavail != "" && generic != "" && paused != generic && unavail != generic, "distinct failure words")
+}

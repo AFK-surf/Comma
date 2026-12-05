@@ -255,7 +255,14 @@ defmodule SalixAgent.SubscriptionStore do
              {:ok, ciphertext} <- seal(tenant, record["id"], credentials),
              value =
                record
-               |> Map.drop(["version", "quota", "expires_at", "cooldown_until", "reset_attempt"])
+               |> Map.drop([
+                 "version",
+                 "quota",
+                 "expires_at",
+                 "cooldown_until",
+                 "refresh_deadline",
+                 "reset_attempt"
+               ])
                |> Map.merge(%{
                  "credential" => "subscription",
                  "email" => email,
@@ -283,13 +290,36 @@ defmodule SalixAgent.SubscriptionStore do
 
   defp save_connection(tenant, value, version) do
     with {:ok, saved} <- update(tenant, value, version),
+         {:ok, _} <- reset_quota_poll(tenant, value["id"]),
          {:ok, _} <-
-           query(
-             "UPDATE subscription_accounts SET poll_delay_seconds=0,next_poll_at=now() WHERE tenant_id=$1 AND id=$2",
-             [tenant, value["id"]]
+           if(saved["disabled"] == false,
+             do: wake_runtime_bindings(tenant, value["id"]),
+             else: {:ok, :unchanged}
            ) do
       {:ok, saved}
     end
+  end
+
+  @doc "Reset quota backoff so the quota worker polls a reauthorized subscription promptly."
+  def reset_quota_poll(tenant, id) do
+    query(
+      "UPDATE subscription_accounts SET poll_delay_seconds=0,next_poll_at=now() WHERE tenant_id=$1 AND id=$2",
+      [tenant, id]
+    )
+  end
+
+  @doc "Wake bound device runtimes so reauthorized/re-enabled credentials are delivered and probed promptly."
+  def wake_runtime_bindings(tenant, id) do
+    query(
+      """
+      UPDATE runtime_subscription_bindings
+      SET status='pending',failures=0,next_delivery_at=now(),
+          revision=nextval('runtime_subscription_delivery_revision')
+      WHERE tenant_id=$1 AND account_id=$2 AND enabled=true AND workload_id IS NULL
+        AND status IN ('delivery_failed','account_unavailable','pending','ready')
+      """,
+      [tenant, id]
+    )
   end
 
   # A version is `EDITION` or `EDITION.WRITE`. A write that a user asks for
@@ -858,6 +888,67 @@ defmodule SalixAgent.SubscriptionStore do
   # A tenant's accounts of one provider are few: all are read, and the
   # Profiles' pool (SalixAgent.Profiles, the one a station runs) orders them.
   @candidate_scan 200
+
+  @doc "Whether a subscription account is enabled and effectively signed in (including an active refresh claim)."
+  def effective_ok?(%{"credential" => "subscription", "disabled" => false, "status" => "ok"}),
+    do: true
+
+  def effective_ok?(%{
+        "credential" => "subscription",
+        "disabled" => false,
+        "status" => "login",
+        "refresh_deadline" => deadline
+      })
+      when is_integer(deadline),
+      do: deadline > SystemsClock.system_time(:second)
+
+  def effective_ok?(_record), do: false
+
+  @doc """
+  Whether any enabled, effectively signed-in subscription account of `provider`
+  (optionally restricted to `only`) serves `model` / `catalog_model`.
+  """
+  def effective_candidates?(tenant, provider, model \\ nil, only \\ nil, catalog_model \\ nil)
+
+  def effective_candidates?(tenant, provider, model, only, catalog_model)
+      when is_binary(tenant) and tenant != "" and is_binary(provider) and provider != "" do
+    now = SystemsClock.system_time(:second)
+
+    sql = """
+    SELECT value,version FROM subscription_accounts a
+    WHERE tenant_id=$1 AND value->>'source'=$2
+      AND value->>'credential'='subscription' AND value->>'disabled'='false'
+      AND (value->>'status'='ok'
+        OR (value->>'status'='login'
+          AND NULLIF(value->>'refresh_deadline', '') IS NOT NULL
+          AND (value->>'refresh_deadline')::bigint > $4))
+      AND ($3::text IS NULL OR a.id=$3)
+    ORDER BY a.id LIMIT #{@candidate_scan}
+    """
+
+    case query(sql, [tenant, provider, only, now]) do
+      {:ok, %{rows: rows}} ->
+        records =
+          Enum.map(rows, fn [v, version] ->
+            v |> Map.put("version", version) |> Map.put("status", "ok")
+          end)
+
+        if is_nil(model) and is_nil(catalog_model) do
+          records != []
+        else
+          SalixAgent.Profiles.rank(records,
+            model: catalog_model,
+            provider_model: model,
+            keep_unusable: true
+          ) != []
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  def effective_candidates?(_tenant, _provider, _model, _only, _catalog_model), do: false
 
   def candidates(tenant, provider, model, only \\ nil, exclude \\ [], catalog_model \\ nil) do
     with {:ok, records} <- serving_accounts(tenant, provider, only, exclude) do

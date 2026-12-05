@@ -11,6 +11,7 @@ import { type SettingsPanelItem } from "@comma/ui/components/settings-panel";
 import { useCall, useTopic } from "@comma/core-client";
 import type { CommaCondensedWorkspaceOperation } from "@comma/core/api-schemas";
 import { useWorkspacePreference } from "../activeWorkspace";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 type Editor = { id?: string; text: string };
 
@@ -196,6 +197,15 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
         ),
       }
     : undefined;
+
+  // The editor is a page of its own: a step back and forward go through.
+  useSettingsSubpage(
+    "condensed-workspace",
+    "condensed-workspace.editor",
+    editor ? (editor.id ?? "new") : undefined,
+    editor,
+    setEditor
+  );
 
   return detail ? { ...category, detail } : category;
 }

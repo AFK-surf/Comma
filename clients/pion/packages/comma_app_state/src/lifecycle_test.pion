@@ -1,0 +1,233 @@
+// The app's lifecycles and flows (lifecycle.pion), ported from clients/packages/app/src/test: AppSettingsRoute.test.tsx's
+// back and forward through Settings (Cue #6546), imClaimLink.test.ts, miniAppLink.test.ts, FilePreviewTabs.test.tsx,
+// LostWorkspaceDialog.test.tsx, router-identity/test/onboardingAssistantName.test.ts, onboarding/test/onboardingSetup.test.ts,
+// ComposerDictation.test.tsx's dictation state, DesktopCall.test.tsx's call state, MeetingRecorderHost.test.tsx and
+// MeetingRecordingRecovery.test.tsx's recorder state, and the composer's paste and drop attachments.
+
+test "settings trail: back and forward step through categories and second-level pages, then leave Settings" {
+  let t0 = SettingsTrail::new("general")
+  debug_assert(!t0.can_back() && !t0.can_forward(), "one page")
+  let t1 = t0.open_category("models", false)
+  // (a second-level page inside Model & API, a half-filled form)
+  let t2 = t1.report("models", "models", "add-profile", "{\"name\":\"Ope\"}")
+  debug_assert(t2.shown().page == "add-profile" && t2.entries.length() == 3, "three pages")
+  let t3 = t2.report("models", "models", "add-profile", "{\"name\":\"OpenAI\"}")
+  debug_assert(t3.entries.length() == 3 && t3.shown().state == "{\"name\":\"OpenAI\"}", "edits on the page shown kept, no step")
+  let b1 = t3.step(-1).unwrap_or(t3)
+  debug_assert(b1.shown().category == "models" && b1.shown().page == "", "back to the category")
+  let b2 = b1.step(-1).unwrap_or(b1)
+  debug_assert(b2.shown().category == "general" && b2.step(-1).is_none(), "at the start: the route's history goes on")
+  let f1 = b2.step(1).unwrap_or(b2).step(1).unwrap_or(b2)
+  debug_assert(f1.shown().page == "add-profile" && f1.shown().state == "{\"name\":\"OpenAI\"}", "forward gives the form back as it was left")
+  debug_assert(f1.steps == 4, "each step counted")
+  // (a page opened drops the pages ahead)
+  let o = b1.open_category("labels", false)
+  debug_assert(o.entries.length() == 3 && !o.can_forward() && o.shown().category == "labels", "ahead dropped")
+  // (the page's own Back is a step back; the page left stays ahead)
+  let pb = t3.report("models", "models", "", "")
+  debug_assert(pb.at == 1 && pb.can_forward(), "its own Back")
+  // (a category settling while another shows is no navigation; the same category again is no step)
+  debug_assert(t3.report("labels", "labels", "x", "").entries.length() == 3, "not shown: ignored")
+  debug_assert(t1.open_category("models", false).entries.length() == 2, "same category: no step")
+  debug_assert(t1.open_category("voice", true).entries.length() == 2 && t1.open_category("voice", true).shown().category == "voice", "replaced in place")
+}
+
+test "links: an IM claim and an app link from their path or hash, moved to the hash route at boot; others untouched" {
+  let token = "cimc_abc12345_XYZ"
+  debug_assert(im_claim_token("/im-claim/" + token, "") == Some(token), "path")
+  debug_assert(im_claim_token("/im-claim/" + token + "/", "") == Some(token), "trailing slash")
+  debug_assert(im_claim_token("/", "#/im-claim/" + token + "?ref=tg") == Some(token), "hash with a query")
+  debug_assert(im_claim_token("/im-claim/short", "") == None, "too short")
+  debug_assert(im_claim_token("/settings", "#/inbox") == None, "none")
+  debug_assert(adopt_link_location("/im-claim/" + token) == Some("/#/im-claim/" + token), "rewritten")
+  debug_assert(adopt_link_location("/") == None, "untouched")
+  debug_assert(app_link_token("/a/Tok_en-123456", "") == Some("Tok_en-123456"), "app link path")
+  debug_assert(app_link_token("/", "#/apps/link/Tok_en-123456") == Some("Tok_en-123456"), "app link hash")
+  debug_assert(app_link_token("/", "#/apps") == None && app_link_token("/a/../x", "") == None, "not a link")
+  debug_assert(adopt_link_location("/a/Tok_en-123456") == Some("/#/apps/link/Tok_en-123456"), "moved")
+}
+
+test "routes: the claim previews signed out, an app link, a Task together's app and a document's own window" {
+  debug_assert(parse_web_route("/im-claim/cimc_abc12345") == Some(WebRoute::ImClaim("cimc_abc12345")), "claim")
+  debug_assert(omo(parse_web_route("/im-claim/cimc_abc12345"), false, fn(r : WebRoute) { r.open_signed_out() }), "previewed signed out")
+  debug_assert(parse_web_route("/apps/link/Tok_en-123456") == Some(WebRoute::AppLink("Tok_en-123456")), "app link")
+  debug_assert(parse_web_route("/collaborations/g1/t1/apps/a1") == Some(WebRoute::CollaborationApp("g1", "t1", "a1")), "a Task together's app")
+  debug_assert(!WebRoute::CollaborationApp("g1", "t1", "a1").open_signed_out(), "needs the session")
+  debug_assert(parse_web_route("/documents/window?w=ws&g=g1&c=c1&n=plan.md") == Some(WebRoute::DocumentWindow("ws", "g1", "c1", "plan.md")), "a document window")
+  debug_assert(parse_web_route("/documents/window?w=ws&g=g1&c=c1") == None, "a part missing")
+  debug_assert(parse_web_route("/documents/window?w=ws&g=g1&c=c1&n=Q3%20plan%E8%AE%A1%E5%88%92.docx") == Some(WebRoute::DocumentWindow("ws", "g1", "c1", "Q3 plan计划.docx")), "a name with a space and Chinese, decoded")
+  debug_assert(parse_web_route("/documents/window?w=ws&g=..&c=c1&n=a.md") == None && parse_web_route("/documents/window?w=ws&g=g1&c=c1&n=..%2Fsecret") == None, "no traversal once decoded")
+  debug_assert(parse_web_route("/collaborations/g1/t%2F..%2Fx/apps/a1") == None, "a decoded separator in an id")
+  debug_assert(document_window_version(3, Some((1, 3))) == 1 && document_window_version(4, Some((1, 3))) == 3, "the chosen version until a newer one comes")
+}
+
+test "preview tabs: one per file, at most 32 (the oldest dropped), closing moves to the tab before" {
+  let mut t = PreviewTabs::new().open("f")
+  t = t.open("f")
+  debug_assert(t.tabs == ["f"], "deduplicated")
+  for i in 0..<32 {
+    t = t.open("m" + i.to_string())
+  }
+  debug_assert(t.tabs.length() == 32 && t.tabs[0] == "m0" && t.active == Some("m31"), "32 kept, the oldest gone")
+  t = t.close("m31")
+  debug_assert(t.active == Some("m30"), "the one before")
+  for k in t.tabs.copy() {
+    t = t.close(k)
+  }
+  debug_assert(t.tabs.length() == 0 && t.active.is_none(), "none left: nothing shows")
+}
+
+fn ws(id : String, own : Bool) -> WorkspaceChoice {
+  WorkspaceChoice::{ id, name: id, org_name: if own { "" } else { "Org " + id }, own }
+}
+
+test "lost workspace: the team workspace gone offers the person's own; switching ends it, a failure keeps it; nothing left closes" {
+  let team = ws("ws_team", false)
+  let mine = ws("ws_mine", true)
+  let other = ws("ws_other", false)
+  let s0 = lost_workspace_after_read(LostWorkspace::Clear, Some(team), [team, mine])
+  debug_assert(s0 == LostWorkspace::Clear, "still there")
+  let s1 = lost_workspace_after_read(s0, Some(team), [other, mine])
+  match s1 {
+    LostWorkspace::Lost(l, r, busy) => debug_assert(l.id == "ws_team" && omo(r, "", fn(x : WorkspaceChoice) { x.id }) == "ws_mine" && !busy, "the person's own offered")
+    _ => debug_assert(false, "lost")
+  }
+  debug_assert(lost_workspace_action(s1) == Some(("workspace_lost_switch_personal", "")), "its label")
+  let (s2, select) = lost_workspace_act(s1)
+  debug_assert(select == Some("ws_mine"), "selects it")
+  debug_assert(lost_workspace_act(s2).1 == None, "pressed again while switching: nothing")
+  debug_assert(lost_workspace_switched(s2, false) == s1, "a failed switch keeps the notice")
+  debug_assert(lost_workspace_switched(s2, true) == LostWorkspace::Clear, "switched: gone")
+  // (only another organization's workspace left: named by its organization)
+  let s3 = lost_workspace_after_read(LostWorkspace::Clear, Some(team), [other])
+  debug_assert(lost_workspace_action(s3) == Some(("workspace_switch_to", "Org ws_other")), "by its organization's name")
+  // (none left: the notice can be closed, and stays closed)
+  let s4 = lost_workspace_after_read(LostWorkspace::Clear, Some(team), [])
+  let (s5, none) = lost_workspace_act(s4)
+  debug_assert(none == None && s5 == LostWorkspace::Dismissed("ws_team"), "closed")
+  debug_assert(lost_workspace_after_read(s5, Some(team), [other]) == s5, "stays closed")
+}
+
+test "app reset: asked, confirmed, the core stopped, the data cleared, restarted; a host without a reset says unavailable" {
+  let (a, _) = app_reset_step(AppReset::Idle, ResetEvent::Ask, true)
+  debug_assert(a == AppReset::Confirming, "asked")
+  debug_assert(app_reset_step(a, ResetEvent::Cancel, true).0 == AppReset::Idle, "cancelled")
+  let (b, do1) = app_reset_step(a, ResetEvent::Confirm, true)
+  debug_assert(b == AppReset::Stopping && do1 == "stop", "stop first")
+  let (c, do2) = app_reset_step(b, ResetEvent::Stopped, true)
+  debug_assert(c == AppReset::Clearing && do2 == "clear", "then clear")
+  let (d, do3) = app_reset_step(c, ResetEvent::Cleared, true)
+  debug_assert(d == AppReset::Restarting && do3 == "restart", "then restart")
+  debug_assert(app_reset_step(c, ResetEvent::Failed("disk"), true).0 == AppReset::ResetFailed("disk"), "a host error")
+  debug_assert(app_reset_step(a, ResetEvent::Confirm, false) == (AppReset::ResetFailed("unavailable"), ""), "no reset here")
+  debug_assert(app_reset_step(AppReset::Idle, ResetEvent::Stopped, true) == (AppReset::Idle, ""), "out of order: nothing")
+}
+
+test "assistant name: an unnamed assistant is Comma, never its Router role; a given name as written" {
+  debug_assert(onboarding_assistant_name("") == "Comma" && onboarding_assistant_name("  ") == "Comma", "unnamed")
+  debug_assert(onboarding_assistant_name("Default workspace Router") == "Comma", "the provisioned name")
+  debug_assert(onboarding_assistant_name(" Atlas ") == "Atlas" && onboarding_assistant_name("小逗") == "小逗", "as written")
+  debug_assert(onboarding_assistant_name("default workspace Atlas") == "Atlas", "the generated prefix dropped")
+}
+
+test "onboarding: the intro, one card per item in turn, the name renames the speaker, the shortcut, then the welcome; what was left off" {
+  let o0 = Onboarding::new(true, true, "")
+  debug_assert(o0.phase == OnboardingPhase::Intro && o0.card.is_none(), "the intro")
+  debug_assert(o0.answer(OnboardingResult::Apps([], true)) .results.length() == 0, "nothing answered during the intro")
+  let o1 = o0.begin()
+  debug_assert(o1.card == Some("apps") && o1.progress() == (0, 3), "the first card")
+  let o2 = o1.answer(OnboardingResult::Named("Atlas", true))
+  debug_assert(o2.results.length() == 0, "only the card up answers")
+  let o3 = o1.answer(OnboardingResult::Apps([], true))
+  debug_assert(o3.card == Some("name") && !OnboardingResult::Apps([], true).done(), "skipped apps; the name next")
+  let o4 = o3.answer(OnboardingResult::Named(" Atlas ", true))
+  debug_assert(o4.speaker == "Atlas" && o4.card == Some("permissions"), "renamed")
+  let o5 = o4.answer(OnboardingResult::Permissions(1, 3, false, ["screenRecording", "notifications"]))
+  debug_assert(o5.phase == OnboardingPhase::Shortcut && o5.progress() == (3, 3), "the shortcut")
+  debug_assert(o5.missing() == ["apps", "screenRecording", "notifications"], "left off, in the order offered")
+  debug_assert(o5.shortcut_pressed().phase == OnboardingPhase::Welcome && o5.shortcut_pressed().finish().phase == OnboardingPhase::Exit, "welcome, exit")
+  let web = Onboarding::new(false, false, "Default workspace Router").begin()
+  debug_assert(web.items == ["apps", "name"] && web.speaker == "Comma", "off macOS: two items")
+  let done = web.answer(OnboardingResult::Apps(["Slack"], true)).answer(OnboardingResult::Named("Comma", false))
+  debug_assert(done.phase == OnboardingPhase::Welcome && done.missing().length() == 0, "no shortcut: the welcome")
+}
+
+test "quick chat: a draft sent once; a failure keeps it to send again; closing while sending waits" {
+  let q = QuickChat::new().open().edit("  ")
+  debug_assert(q.send().1 == None, "nothing to send")
+  let (q2, words) = q.edit(" hi ").send()
+  debug_assert(words == Some("hi") && q2.phase == QuickChatPhase::Sending, "sending")
+  debug_assert(q2.send().1 == None && q2.close().phase == QuickChatPhase::Sending, "one at a time; stays open")
+  let q3 = q2.sent(Some("network"))
+  debug_assert(q3.phase == QuickChatPhase::SendFailed("network") && q3.draft == " hi ", "kept")
+  let (q4, again) = q3.send()
+  debug_assert(again == Some("hi"), "sent again")
+  debug_assert(q4.sent(None) == QuickChat::{ phase: QuickChatPhase::Sent, draft: "" }, "taken: cleared")
+}
+
+test "dictation: a ticket, words heard (final and changing), stopped, its text given to the composer once; an error said" {
+  let (a, _) = dictation_step(Dictation::DictationIdle, DictationEvent::Start)
+  let (b, _) = dictation_step(a, DictationEvent::Ticket)
+  let (c, _) = dictation_step(b, DictationEvent::Heard("hello", true))
+  let (d, _) = dictation_step(c, DictationEvent::Heard("wor", false))
+  debug_assert(d == Dictation::Listening("hello", "wor"), "listening")
+  let (e, _) = dictation_step(d, DictationEvent::Stop)
+  debug_assert(e == Dictation::Finishing("hello wor"), "finishing with the words so far")
+  let (f, text) = dictation_step(e, DictationEvent::Ended("world"))
+  debug_assert(f == Dictation::DictationIdle && text == Some("hello wor world"), "given once")
+  debug_assert(dictation_step(f, DictationEvent::Ended("x")).1 == None, "not again")
+  let (g, _) = dictation_step(b, DictationEvent::Error("mic_denied"))
+  debug_assert(g == Dictation::DictationFailed("mic_denied") && dictation_step(g, DictationEvent::Dismiss).0 == Dictation::DictationIdle, "said, then dismissed")
+}
+
+test "call: connecting, in the call (muted), its length, hung up or dropped" {
+  let a = voice_call_step(VoiceCall::NoCall, CallEvent::Dial(1000L))
+  let b = voice_call_step(a, CallEvent::Connected(2000L))
+  let c = voice_call_step(b, CallEvent::Mute(true))
+  debug_assert(c == VoiceCall::InCall(2000L, true) && voice_call_elapsed(c, 62000L) == 60000L, "muted, a minute in")
+  debug_assert(voice_call_step(voice_call_step(c, CallEvent::HangUp), CallEvent::Closed("normal")) == VoiceCall::CallEnded("hung_up"), "hung up")
+  debug_assert(voice_call_step(c, CallEvent::Closed("net")) == VoiceCall::CallEnded("dropped"), "dropped")
+  debug_assert(voice_call_step(a, CallEvent::Closed("forbidden")) == VoiceCall::CallEnded("failed:forbidden"), "failed to connect")
+}
+
+test "meeting recorder: detected, recorded, the microphone dropping warned of, uploaded; a failed upload kept to retry or discard" {
+  let a = meeting_step(MeetingRecorder::NotRecording, MeetingEvent::MeetingFound("Zoom"))
+  let b = meeting_step(a, MeetingEvent::Record(1000L))
+  let c = meeting_step(b, MeetingEvent::MicDropped)
+  debug_assert(c == MeetingRecorder::Recording(1000L, true), "warned, still recording")
+  let d = meeting_step(meeting_step(c, MeetingEvent::MicBack), MeetingEvent::StopRecording(61000L))
+  debug_assert(d == MeetingRecorder::Uploading(60000L), "uploading a minute")
+  let e = meeting_step(d, MeetingEvent::UploadError("network"))
+  debug_assert(e == MeetingRecorder::UploadFailed("network", 60000L), "kept")
+  debug_assert(meeting_step(e, MeetingEvent::Retry) == MeetingRecorder::Uploading(60000L), "retried")
+  debug_assert(meeting_step(e, MeetingEvent::Discard) == MeetingRecorder::NotRecording, "discarded")
+  debug_assert(meeting_step(meeting_step(d, MeetingEvent::Uploaded("t9")), MeetingEvent::Acknowledge) == MeetingRecorder::NotRecording, "saved, acknowledged")
+}
+
+test "attachments: a paste and a drop each sent once within 10 files of 10 MB; the message waits for every upload" {
+  let (a, start) = Attachments::new().add([("k1", "shot.png", 2000L), ("k2", "big.mov", 20000000L), ("k3", "empty.txt", 0L)], true)
+  debug_assert(start == ["k1"] && a.items.length() == 1, "only what the bounds let in")
+  debug_assert(a.refused == Some("empty") || a.refused == Some("too_large"), "the refusal said")
+  let (b, again) = a.add([("k1", "shot.png", 2000L)], true)
+  debug_assert(again.length() == 0 && b.items.length() == 1, "the same paste once")
+  debug_assert(!b.ready(), "waits for the upload")
+  let c = b.uploaded("k1", Ok("/uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png"))
+  debug_assert(c.ready() && c.paths() == ["/uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png"], "ready to send")
+  let files : Array[(String, String, Int64)] = []
+  for i in 0..<12 {
+    files.push(("d" + i.to_string(), "f.txt", 10L))
+  }
+  let (d, started) = c.add(files, false)
+  debug_assert(d.items.length() == 10 && started.length() == 9 && d.refused == Some("too_many"), "at most 10")
+  let e = d.uploaded("d0", Err("network"))
+  let (f, go) = e.retry("d0")
+  debug_assert(go && !f.ready(), "a failed one sent again")
+  debug_assert(f.remove("d0").items.length() == 9, "removed")
+}
+
+fn omo[T, U](o : Option[T], d : U, f : (T) -> U) -> U {
+  match o {
+    Some(x) => f(x)
+    None => d
+  }
+}

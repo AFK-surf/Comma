@@ -232,7 +232,7 @@ const apis: [string | RegExp, WebAppStubOptions["api"]][] = [
     "unreachable",
   ],
   [
-    "the 500px minimum window yields the rail to usable full-height primary content",
+    "the 500px minimum window keeps the rail beside usable full-height primary content",
     "unreachable",
   ],
   [
@@ -863,13 +863,10 @@ test("app shell supports routed content and sidebar interactions", async ({ page
     const style = getComputedStyle(element);
     const shadowProbe = document.createElement("span");
     shadowProbe.style.cssText =
-      "position:fixed;visibility:hidden;box-shadow:inset 0 0 0 var(--border-width-0-5) var(--color-border-primary)";
+      "position:fixed;visibility:hidden;box-shadow:0 0 0 var(--border-width-0-5) var(--color-border-primary),0 1px 2px 0 #1018280d";
     element.append(shadowProbe);
-    const expectedOutline = getComputedStyle(shadowProbe).boxShadow;
-    shadowProbe.style.boxShadow = "0 1px 2px 0 #1018280f,0 1px 3px 0 #1018281a";
     const expectedOuterShadow = getComputedStyle(shadowProbe).boxShadow;
     shadowProbe.remove();
-    const overlayStyle = getComputedStyle(element, "::after");
 
     return {
       borderWidths: [
@@ -879,31 +876,13 @@ test("app shell supports routed content and sidebar interactions", async ({ page
         style.borderLeftWidth,
       ],
       outerShadow: style.boxShadow,
-      overlay: {
-        bottom: overlayStyle.bottom,
-        boxShadow: overlayStyle.boxShadow,
-        left: overlayStyle.left,
-        pointerEvents: overlayStyle.pointerEvents,
-        position: overlayStyle.position,
-        right: overlayStyle.right,
-        top: overlayStyle.top,
-      },
-      expectedOutline,
       expectedOuterShadow,
     };
   });
-  expect(contentSurface.expectedOutline).not.toBe("none");
+  // The hairline is the panel's own outer ring over its shadow: it takes no
+  // layout space and is not an overlay inside the panel's rounded clip.
   expect(contentSurface.borderWidths).toEqual(["0px", "0px", "0px", "0px"]);
   expect(contentSurface.outerShadow).toBe(contentSurface.expectedOuterShadow);
-  expect(contentSurface.overlay).toEqual({
-    bottom: "0px",
-    boxShadow: contentSurface.expectedOutline,
-    left: "0px",
-    pointerEvents: "none",
-    position: "absolute",
-    right: "0px",
-    top: "0px",
-  });
   const windowEdgeGeometry = await windowFrame.evaluate((element) => {
     const frameStyle = getComputedStyle(element);
     const contentStyle = getComputedStyle(element.querySelector(".comma-content")!);
@@ -1015,7 +994,7 @@ test("app shell supports routed content and sidebar interactions", async ({ page
   await expect(slot).toHaveAttribute("data-collapsed", "true");
   await expect(content).toHaveAttribute("data-sidebar-collapsed", "true");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(8);
+  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(4);
   // The rail keeps its width and slides under the panel. Collapsed, the slot
   // still holds the window's own gutter, so the panel starts one gutter in and
   // runs to the frame's right edge; the rail's border toggle rides the gutter.
@@ -1035,7 +1014,7 @@ test("app shell supports routed content and sidebar interactions", async ({ page
         );
         return {
           contentKeepsGutter:
-            contentRect.left - frameRect.left === 8 &&
+            contentRect.left - frameRect.left === 4 &&
             contentRect.right === frameRect.right,
           railBodyHidden:
             bodyStyle.visibility === "hidden" && bodyStyle.pointerEvents === "none",
@@ -1075,11 +1054,11 @@ test("app shell supports routed content and sidebar interactions", async ({ page
 
   await toggle.click();
   await expect(slot).toHaveAttribute("data-collapsed", "true");
-  await expect.poll(async () => (await slot.boundingBox())?.width ?? 0).toBe(8);
+  await expect.poll(async () => (await slot.boundingBox())?.width ?? 0).toBe(4);
   const collapsedContentBox = await content.boundingBox();
   expect(collapsedContentBox?.x ?? 0).toBeLessThan(expandedContentBox?.x ?? 0);
   // Collapsing frees the rail's width less the window gutter the slot keeps.
-  expect((collapsedContentBox?.width ?? 0) - (expandedContentBox?.width ?? 0)).toBe(60);
+  expect((collapsedContentBox?.width ?? 0) - (expandedContentBox?.width ?? 0)).toBe(64);
 
   await toggle.click();
   await expect(slot).toHaveAttribute("data-collapsed", "false");
@@ -1242,7 +1221,7 @@ test("global chat sidebar animates, resizes, and keeps themed shell hover tokens
   await sendButton.click();
 
   const taskReference = content.getByTestId(
-    `chat-ref-card-${chatSmokeTaskConversation.id}`
+    `chat-task-card-${chatSmokeTaskConversation.id}`
   );
   await expect(taskReference).toBeVisible();
   const chatColumn = content.locator(".comma-chat-column");
@@ -1672,7 +1651,7 @@ test("global chat sidebar animates, resizes, and keeps themed shell hover tokens
   // The minimum window keeps the icon rail; the Chat Sidebar yields to the
   // route's minimum instead.
   // With the Chat Sidebar open, 500px holds neither the rail nor Home's
-  // minimum beside it: the rail yields its column, keeping the 8px gutter.
+  // minimum beside it: the rail yields its column, keeping the 4px gutter.
   await page.setViewportSize({ width: 500, height: 800 });
   await expect(page.getByTestId("comma-sidebar-slot")).toHaveAttribute(
     "data-collapsed",
@@ -1682,7 +1661,7 @@ test("global chat sidebar animates, resizes, and keeps themed shell hover tokens
     .poll(
       async () => (await page.getByTestId("comma-sidebar-slot").boundingBox())?.width
     )
-    .toBe(8);
+    .toBe(4);
   await expect(sidebar).toHaveAttribute("data-open", "true");
   await expect
     .poll(() =>
@@ -3475,7 +3454,7 @@ test("task header remains visible after the sidebar collapses", async ({ page })
 
   await page.locator(".comma-sidebar-edge-toggle").click();
   await expect(slot).toHaveAttribute("data-collapsed", "true");
-  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(8);
+  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(4);
   await expect(title).toBeVisible();
 });
 
@@ -4004,7 +3983,7 @@ test("the macOS frosted window ground is tinted once and opaque when Comma's the
   });
 });
 
-test("the 500px minimum window yields the rail to usable full-height primary content", async ({
+test("the 500px minimum window keeps the rail beside usable full-height primary content", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 500, height: 700 });
@@ -4013,11 +3992,10 @@ test("the 500px minimum window yields the rail to usable full-height primary con
   const content = page.locator(".comma-content");
   const slot = page.getByTestId("comma-sidebar-slot");
   const prompt = page.getByRole("textbox", { name: "AI prompt" });
-  // 500px cannot hold the rail beside Home's 425px minimum, so the rail
-  // yields: its slot keeps only the window's 8px gutter and the panel gets the
-  // rest of the frame (500 - 8 - 8), minus the 42px window bar (700 - 8 - 42),
-  // full height to the frame's bottom edge.
-  await expect(slot).toHaveAttribute("data-collapsed", "true");
+  // 500px holds the rail beside Home's 425px minimum with the 4px gutter
+  // (68 + 425 + 4): the panel gets the rest of the frame (500 - 68 - 4), minus
+  // the 42px window bar (700 - 4 - 42), full height to the frame's bottom edge.
+  await expect(slot).toHaveAttribute("data-collapsed", "false");
   await expect(page.getByRole("complementary", { name: "Chat" })).toHaveCount(0);
   await expect
     .poll(() =>
@@ -4045,12 +4023,12 @@ test("the 500px minimum window yields the rail to usable full-height primary con
     )
     .toEqual({
       barHeight: 42,
-      contentHeight: 650,
-      contentWidth: 484,
-      expectedHeight: 650,
-      expectedWidth: 484,
+      contentHeight: 654,
+      contentWidth: 428,
+      expectedHeight: 654,
+      expectedWidth: 428,
       reachesFrameBottom: true,
-      slotWidth: 8,
+      slotWidth: 68,
     });
   await expect
     .poll(async () => (await prompt.boundingBox())?.width ?? 0)
@@ -4516,9 +4494,12 @@ test("Home rails collapse by container width and fold in place", async ({ page }
       return box ? { height: box.height, width: box.width } : null;
     })
     .toEqual({ height: 20, width: 20 });
+  // Rest the pointer off the Copy button: where it stood is the window's last
+  // pixel column at one of the widths below, and hover there does not settle.
+  await page.mouse.move(1, 1);
 
   // At both 300px preferred widths and the 393px chat floor, all columns fit.
-  await page.setViewportSize({ width: 1133, height: 800 });
+  await page.setViewportSize({ width: 1129, height: 800 });
   await expect(greetRail).toBeVisible();
   const readRailTracks = () =>
     homeLayout.evaluate((layout) => {
@@ -4580,7 +4561,7 @@ test("Home rails collapse by container width and fold in place", async ({ page }
   await expect(tasksTrigger).toHaveCount(0);
 
   // Below the combined floor, Tasks folds and chat takes its track.
-  await page.setViewportSize({ width: 958, height: 800 });
+  await page.setViewportSize({ width: 954, height: 800 });
   await expect(tasksRail).toBeHidden();
   await expect(tasksRail).toHaveAttribute("data-folded", "true");
   await expect(greetRail).toHaveAttribute("data-folded", "false");
@@ -4601,7 +4582,7 @@ test("Home rails collapse by container width and fold in place", async ({ page }
 
   // Narrower still (a 574px route): Greet folds the same way and the chat
   // column keeps the whole route.
-  await page.setViewportSize({ width: 658, height: 800 });
+  await page.setViewportSize({ width: 654, height: 800 });
   await expect(greetRail).toBeHidden();
   await expect(greetRail).toHaveAttribute("data-folded", "true");
   await expect.poll(readRailTracks).toMatchObject({
@@ -4612,12 +4593,12 @@ test("Home rails collapse by container width and fold in place", async ({ page }
     tasksOpacity: 0,
     tasksWidth: 0,
   });
-  // The minimum window cannot hold the rail beside Home, so the rail yields;
-  // even with its column, both Home rails stay folded.
+  // The minimum window still holds the rail beside Home's minimum; both Home
+  // rails stay folded.
   await page.setViewportSize({ width: 500, height: 800 });
   await expect(page.getByTestId("comma-sidebar-slot")).toHaveAttribute(
     "data-collapsed",
-    "true"
+    "false"
   );
   await expect(greetRail).toBeHidden();
   await expect(tasksRail).toBeHidden();
@@ -4645,7 +4626,7 @@ test("sidebar collapse honors reduced motion", async ({ page }) => {
 
   await toggle.click();
   await expect(slot).toHaveAttribute("data-collapsed", "true");
-  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(8);
+  await expect.poll(async () => (await slot.boundingBox())?.width ?? -1).toBe(4);
   expect(await slot.evaluate((element) => element.getAnimations().length)).toBe(0);
   await toggle.click();
   await expect(slot).toHaveAttribute("data-collapsed", "false");

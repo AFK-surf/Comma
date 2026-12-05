@@ -262,4 +262,196 @@ defmodule CommaWeb.RecommendationCardAuthorTest do
       assert item["options"] == briefs["s1r1"]["options"]
     end
   end
+
+  describe "settled_by_linked?/2" do
+    test "does not deterministically drop cross-source Slack mentions referencing a merged PR" do
+      pre_merge_review = %{
+        "toolkit" => "slack",
+        "relationship" => "mentioned_you",
+        "url" =>
+          "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000",
+        "excerpt" =>
+          "<@UMEMBER> Please review screenshots for PR #42 (https://github.com/Acme/App/pull/42)",
+        "facts" => %{"ts" => "1796407680.000100"}
+      }
+
+      pre_merge_release_followup = %{
+        "toolkit" => "slack",
+        "relationship" => "mentioned_you",
+        "url" => "https://acme.slack.com/archives/C1/p1796407680000200",
+        "excerpt" =>
+          "<@UMEMBER> Once https://github.com/acme/app/pull/42 merges, decide whether to release today",
+        "facts" => %{"ts" => "1796407680.000200"}
+      }
+
+      linked = [
+        %{
+          "kind" => "github_pull_request",
+          "url" => "https://github.com/acme/app/pull/42",
+          "title" => "Simplify settings UI",
+          "state" => "closed",
+          "merged" => true,
+          "merged_at" => "2026-12-04T19:42:18Z",
+          "closed_at" => "2026-12-04T19:42:18Z"
+        }
+      ]
+
+      refute RecommendationCardAuthor.settled_by_linked?(pre_merge_review, linked)
+      refute RecommendationCardAuthor.settled_by_linked?(pre_merge_release_followup, linked)
+    end
+
+    test "suppresses direct GitHub open-work PRs once merged/closed and passing CI reruns" do
+      pr_candidate = %{
+        "toolkit" => "github",
+        "relationship" => "review_requested_from_you",
+        "url" => "https://github.com/acme/app/pull/42",
+        "excerpt" => "Simplify settings UI"
+      }
+
+      assert RecommendationCardAuthor.settled_by_linked?(pr_candidate, [
+               %{
+                 "kind" => "github_pull_request",
+                 "url" => "https://github.com/acme/app/pull/42",
+                 "state" => "closed",
+                 "merged" => true
+               }
+             ])
+
+      refute RecommendationCardAuthor.settled_by_linked?(
+               Map.put(pr_candidate, "relationship", "notified_you"),
+               [
+                 %{
+                   "kind" => "github_pull_request",
+                   "url" => "https://github.com/acme/app/pull/42",
+                   "state" => "closed",
+                   "merged" => true
+                 }
+               ]
+             )
+
+      run_candidate = %{
+        "toolkit" => "github",
+        "relationship" => "failed_in_your_repo",
+        "url" => "https://github.com/acme/app/actions/runs/99",
+        "excerpt" => "Client Checks failed on feat/x"
+      }
+
+      assert RecommendationCardAuthor.settled_by_linked?(run_candidate, [
+               %{
+                 "kind" => "github_actions_run",
+                 "url" => "https://github.com/acme/app/actions/runs/99",
+                 "status" => "completed",
+                 "conclusion" => "success",
+                 "attempt" => 2
+               }
+             ])
+
+      refute RecommendationCardAuthor.settled_by_linked?(run_candidate, [
+               %{
+                 "kind" => "github_actions_run",
+                 "url" => "https://github.com/acme/app/actions/runs/99",
+                 "status" => "completed",
+                 "conclusion" => "failure",
+                 "attempt" => 1
+               }
+             ])
+    end
+  end
+
+  describe "live_evidence_sources/2" do
+    test "restricts live link reads to enabled managed GitHub/Slack sources recorded in run.member_subjects" do
+      slack = %{
+        "appId" => "slack",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => "slack-1"
+      }
+
+      github_recorded = %{
+        "appId" => "github",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => "gh-1"
+      }
+
+      github_failed_collection = %{
+        "appId" => "github",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => "gh-unrecorded"
+      }
+
+      disabled_slack = %{
+        "appId" => "slack",
+        "kind" => "managed_oauth",
+        "enabled" => false,
+        "connectionId" => "slack-disabled"
+      }
+
+      linear = %{
+        "appId" => "linear",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => "lin-1"
+      }
+
+      profile = %{
+        sources: [slack, github_recorded, github_failed_collection, disabled_slack, linear]
+      }
+
+      run = %{
+        member_subjects: %{
+          "slack-1" => %{"provider_user_id" => "U1", "provider_workspace_id" => "T1"},
+          "gh-1" => %{"provider_user_id" => "42"},
+          "slack-disabled" => %{"provider_user_id" => "U2", "provider_workspace_id" => "T2"},
+          "lin-1" => %{"provider_user_id" => "V1"}
+        }
+      }
+
+      assert RecommendationCardAuthor.live_evidence_sources(profile, run) == [
+               slack,
+               github_recorded
+             ]
+    end
+  end
+
+  describe "format_linked_for_model/1" do
+    test "retains live status and truncation flags while stripping raw cross-source URLs" do
+      formatted =
+        RecommendationCardAuthor.format_linked_for_model([
+          %{
+            "kind" => "github_pull_request",
+            "url" => "https://github.com/acme/app/pull/42",
+            "title" => "Simplify UI",
+            "state" => "closed",
+            "merged" => true,
+            "merged_at" => "2026-12-04T19:42:18Z"
+          },
+          %{
+            "kind" => "slack_thread",
+            "channel" => "#app",
+            "replies" => 50,
+            "owner_replied" => false,
+            "truncated" => true,
+            "latest" => [%{"from" => "Lin", "ts" => "1796408000.000100", "text" => "Merged!"}]
+          },
+          %{
+            "kind" => "slack_channel_after",
+            "channel" => "#app",
+            "messages" => 100,
+            "owner_replied" => false,
+            "truncated" => true,
+            "first" => [%{"from" => "Alex", "ts" => "1796408100.000100", "text" => "Update"}]
+          }
+        ])
+
+      assert [pr, thread, channel_after] = formatted
+      assert pr["ref"] == "acme/app#42"
+      assert pr["merged"] == true
+      refute Map.has_key?(pr, "url")
+      assert thread["truncated"] == true
+      assert thread["channel"] == "#app"
+      assert channel_after["truncated"] == true
+    end
+  end
 end

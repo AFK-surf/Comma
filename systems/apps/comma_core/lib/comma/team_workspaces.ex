@@ -36,6 +36,7 @@ defmodule Comma.TeamWorkspaces do
 
   alias Comma.Data.{
     TaskCollaborator,
+    TaskRequest,
     TaskRequestGrant,
     TeamBindingWatermark,
     Workspace,
@@ -44,7 +45,7 @@ defmodule Comma.TeamWorkspaces do
 
   alias Comma.Ports.CftBridge
   alias Comma.TeamWorkspaces.Availability
-  alias Comma.{Operations, Repo, Workspaces}
+  alias Comma.{Collaborations, Operations, Repo, TaskRequests, Workspaces}
   alias Comma.Workers.TeamWorkspaceSuspension
   alias Ecto.Multi
   alias SalixStore.Ids
@@ -65,11 +66,12 @@ defmodule Comma.TeamWorkspaces do
   @spec provision_for_member(map()) :: {:ok, map()} | {:error, :stale_binding_version | term()}
   def provision_for_member(params) when is_map(params) do
     with {:ok, req} <- validate_provision_params(params),
-         {:ok, %{workspace: workspace, guest_collaborator_ids: guest_ids}} <-
+         {:ok, %{workspace: workspace, guest_collaborator_ids: guest_ids, notices: notices}} <-
            provision_in_comma(req) do
       # Broadcast collaborator revocations immediately after commit so a
       # transient BillingCore failure never drops disconnect notifications.
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
+      broadcast_suspend_notices(req.org_id, notices)
       # A reactivated Workspace is active at once; a new one when its convergence ends.
       if workspace.status == "active", do: colleagues_changed(req.org_id)
 
@@ -88,9 +90,16 @@ defmodule Comma.TeamWorkspaces do
   @spec suspend_for_member(map()) :: :ok | {:error, :stale_binding_version | term()}
   def suspend_for_member(params) when is_map(params) do
     with {:ok, req} <- validate_suspend_params(params),
-         {:ok, %{workspace_id: ws_id, guest_collaborator_ids: guest_ids, stale_reclaim?: stale?}} <-
+         {:ok,
+          %{
+            workspace_id: ws_id,
+            guest_collaborator_ids: guest_ids,
+            stale_reclaim?: stale?,
+            notices: notices
+          }} <-
            suspend_in_comma(req) do
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
+      broadcast_suspend_notices(req.org_id, notices)
       unless stale?, do: colleagues_changed(req.org_id)
 
       if stale? do
@@ -796,8 +805,11 @@ defmodule Comma.TeamWorkspaces do
       case check_watermark(wm, :provision, req) do
         {:replay, ws_id} when is_binary(ws_id) ->
           case Repo.get(Workspace, ws_id) do
-            %Workspace{} = ws -> %{workspace: ws, guest_collaborator_ids: []}
-            nil -> Repo.rollback(:workspace_not_found)
+            %Workspace{} = ws ->
+              %{workspace: ws, guest_collaborator_ids: [], notices: empty_suspend_notices()}
+
+            nil ->
+              Repo.rollback(:workspace_not_found)
           end
 
         :stale ->
@@ -821,8 +833,8 @@ defmodule Comma.TeamWorkspaces do
               )
             )
 
-          guest_ids =
-            Enum.flat_map(old_workspaces, fn old_ws ->
+          suspended_results =
+            Enum.map(old_workspaces, fn old_ws ->
               suspend_workspace_records!(
                 old_ws,
                 req.org_id,
@@ -831,6 +843,23 @@ defmodule Comma.TeamWorkspaces do
                 now
               )
             end)
+
+          guest_ids = Enum.flat_map(suspended_results, &elem(&1, 0))
+
+          notices = %{
+            incoming_ws_ids:
+              suspended_results
+              |> Enum.flat_map(&elem(&1, 1).incoming_ws_ids)
+              |> Enum.uniq(),
+            sent_user_ids:
+              suspended_results
+              |> Enum.flat_map(&elem(&1, 1).sent_user_ids)
+              |> Enum.uniq(),
+            collab_user_ids:
+              suspended_results
+              |> Enum.flat_map(&elem(&1, 1).collab_user_ids)
+              |> Enum.uniq()
+          }
 
           upsert_watermark!(%{
             org_id: req.org_id,
@@ -843,7 +872,7 @@ defmodule Comma.TeamWorkspaces do
             updated_at: now
           })
 
-          %{workspace: ws, guest_collaborator_ids: guest_ids}
+          %{workspace: ws, guest_collaborator_ids: guest_ids, notices: notices}
       end
     end)
   end
@@ -1085,7 +1114,8 @@ defmodule Comma.TeamWorkspaces do
           %{
             workspace_id: ws_id || req.workspace_id,
             guest_collaborator_ids: [],
-            stale_reclaim?: false
+            stale_reclaim?: false,
+            notices: empty_suspend_notices()
           }
 
         :stale ->
@@ -1107,14 +1137,19 @@ defmodule Comma.TeamWorkspaces do
             updated_at: now
           })
 
-          guest_ids =
+          {guest_ids, notices} =
             if ws do
               suspend_workspace_records!(ws, req.org_id, req.binding_id, req.binding_version, now)
             else
-              []
+              {[], empty_suspend_notices()}
             end
 
-          %{workspace_id: ws_id, guest_collaborator_ids: guest_ids, stale_reclaim?: false}
+          %{
+            workspace_id: ws_id,
+            guest_collaborator_ids: guest_ids,
+            stale_reclaim?: false,
+            notices: notices
+          }
       end
     end)
   end
@@ -1140,10 +1175,15 @@ defmodule Comma.TeamWorkspaces do
              )
            ) do
         %Workspace{status: "suspended"} = old_ws ->
-          %{workspace_id: old_ws.id, guest_collaborator_ids: [], stale_reclaim?: true}
+          %{
+            workspace_id: old_ws.id,
+            guest_collaborator_ids: [],
+            stale_reclaim?: true,
+            notices: empty_suspend_notices()
+          }
 
         %Workspace{} = old_ws ->
-          guest_ids =
+          {guest_ids, notices} =
             suspend_workspace_records!(
               old_ws,
               req.org_id,
@@ -1152,7 +1192,12 @@ defmodule Comma.TeamWorkspaces do
               now
             )
 
-          %{workspace_id: old_ws.id, guest_collaborator_ids: guest_ids, stale_reclaim?: true}
+          %{
+            workspace_id: old_ws.id,
+            guest_collaborator_ids: guest_ids,
+            stale_reclaim?: true,
+            notices: notices
+          }
 
         nil ->
           Repo.rollback(:stale_binding_version)
@@ -1186,15 +1231,38 @@ defmodule Comma.TeamWorkspaces do
     )
     |> Repo.update_all(set: [status: "removed", updated_at: now])
 
-    # Revoke ONLY grants in this org involving this member (either outgoing from
-    # this workspace or granted to this member). Never touch B <-> C grants.
-    from(g in TaskRequestGrant,
-      where:
-        g.org_id == ^org_id and
-          (g.workspace_id == ^ws.id or g.grantee_user_id == ^owner_user_id) and
-          g.status != "revoked"
-    )
-    |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+    # Revoke ONLY invited/active grants in this org involving this member (never
+    # touch B <-> C grants, and preserve `blocked` rows across suspension/reactivation).
+    {_revoked_count, revoked_grantees} =
+      from(g in TaskRequestGrant,
+        where:
+          g.org_id == ^org_id and
+            (g.workspace_id == ^ws.id or g.grantee_user_id == ^owner_user_id) and
+            g.status in ["invited", "active"],
+        select: g.grantee_user_id
+      )
+      |> Repo.update_all(set: [status: "revoked", revoked_at: now, updated_at: now])
+
+    # Decline pending org Task Requests to or from this suspended workspace/member.
+    {_declined_count, declined_requests} =
+      from(r in TaskRequest,
+        where:
+          r.org_id == ^org_id and r.status == "pending" and
+            (r.workspace_id == ^ws.id or r.sender_user_id == ^owner_user_id),
+        select: {r.workspace_id, r.sender_user_id}
+      )
+      |> Repo.update_all(set: [status: "declined", decided_at: now, updated_at: now])
+
+    hosted_collab_user_ids =
+      Repo.all(
+        from(c in TaskCollaborator,
+          where:
+            c.workspace_id == ^ws.id and c.status in ["invited", "active"] and
+              not is_nil(c.user_id),
+          distinct: true,
+          select: c.user_id
+        )
+      )
 
     # Remove this member from all colleagues' collaborative tasks in the same org.
     collab_rows =
@@ -1252,7 +1320,31 @@ defmodule Comma.TeamWorkspaces do
       })
     )
 
-    collab_rows
+    notices = %{
+      incoming_ws_ids:
+        ([ws.id | Enum.map(declined_requests, &elem(&1, 0))]
+         |> Enum.filter(&is_binary/1)
+         |> Enum.uniq()),
+      sent_user_ids:
+        ((revoked_grantees ++ Enum.map(declined_requests, &elem(&1, 1)))
+         |> Enum.filter(&is_binary/1)
+         |> Enum.uniq()),
+      collab_user_ids:
+        ((removed_member_user_ids ++ hosted_collab_user_ids)
+         |> Enum.filter(&is_binary/1)
+         |> Enum.uniq())
+    }
+
+    {collab_rows, notices}
+  end
+
+  defp empty_suspend_notices,
+    do: %{incoming_ws_ids: [], sent_user_ids: [], collab_user_ids: []}
+
+  defp broadcast_suspend_notices(org_id, notices) do
+    Enum.each(notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
+    Enum.each(notices.sent_user_ids, &TaskRequests.broadcast_sent_changed(&1, org_id))
+    Enum.each(notices.collab_user_ids, &Collaborations.broadcast_changed/1)
   end
 
   defp find_target_workspace_locked(req, wm) do

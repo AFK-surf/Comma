@@ -58,12 +58,24 @@ export function compareKeys(a: string, b: string): number {
   if (a === b) return 0;
   const la = a.length;
   const lb = b.length;
-  for (let i = 0, j = 0; i < la && j < lb; ) {
-    const ca = a.codePointAt(i)!;
-    const cb = b.codePointAt(j)!;
-    if (ca !== cb) return ca < cb ? -1 : 1;
-    i += ca > 0xffff ? 2 : 1;
-    j += cb > 0xffff ? 2 : 1;
+  const min = la < lb ? la : lb;
+  for (let i = 0; i < min; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca === cb) {
+      if (ca < 0xd800 || ca > 0xdbff) continue;
+      const pa = a.codePointAt(i)!;
+      const pb = b.codePointAt(i)!;
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      if (pa > 0xffff) i++;
+      continue;
+    }
+    if ((ca < 0xd800 && cb < 0xd800) || (ca >= 0xe000 && cb >= 0xe000)) {
+      return ca < cb ? -1 : 1;
+    }
+    const pa = a.codePointAt(i)!;
+    const pb = b.codePointAt(i)!;
+    return pa < pb ? -1 : 1;
   }
   return la < lb ? -1 : la > lb ? 1 : 0;
 }
@@ -97,6 +109,39 @@ export function jsonBytes(v: unknown, limit = Infinity): number {
   return out.n;
 }
 
+function jsonStringBytes(text: string): number {
+  let n = 2;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20) {
+      // \b, \f, \n, \r, \t are 2 bytes; other control chars are \uXXXX (6 bytes).
+      n += c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d ? 2 : 6;
+    } else if (c === 0x22 || c === 0x5c) {
+      n += 2;
+    } else if (c < 0x80) {
+      n += 1;
+    } else if (c < 0x800) {
+      n += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          n += 4;
+          i++;
+          continue;
+        }
+      }
+      // Lone surrogate serialized as \uXXXX
+      n += 6;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      n += 6;
+    } else {
+      n += 3;
+    }
+  }
+  return n;
+}
+
 function bytesOf(v: unknown, limit: number, out: { n: number }): void {
   if (out.n > limit) return;
   if (typeof v === "string") {
@@ -105,16 +150,21 @@ function bytesOf(v: unknown, limit: number, out: { n: number }): void {
       out.n += v.length + 2;
       return;
     }
-    out.n += utf8Length(JSON.stringify(v));
+    out.n += jsonStringBytes(v);
     return;
   }
   if (v === null || typeof v !== "object") {
-    out.n += (JSON.stringify(v) ?? "null").length;
+    if (v === null) out.n += 4;
+    else if (v === true) out.n += 4;
+    else if (v === false) out.n += 5;
+    else if (typeof v === "number") out.n += Number.isFinite(v) ? String(v).length : 4;
+    else out.n += (JSON.stringify(v) ?? "null").length;
     return;
   }
   if (Array.isArray(v)) {
     out.n += 1 + Math.max(0, v.length - 1) + 1;
-    for (const item of v) {
+    for (let i = 0; i < v.length; i++) {
+      const item = v[i];
       bytesOf(item === undefined ? null : item, limit, out);
       if (out.n > limit) return;
     }
@@ -126,9 +176,12 @@ function bytesOf(v: unknown, limit: number, out: { n: number }): void {
   }
   let fields = 0;
   out.n += 2;
-  for (const [key, item] of Object.entries(v)) {
+  const obj = v as Record<string, unknown>;
+  for (const key in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const item = obj[key];
     if (item === undefined || typeof item === "function") continue;
-    out.n += (fields++ > 0 ? 1 : 0) + utf8Length(JSON.stringify(key)) + 1;
+    out.n += (fields++ > 0 ? 1 : 0) + jsonStringBytes(key) + 1;
     bytesOf(item, limit, out);
     if (out.n > limit) return;
   }

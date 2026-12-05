@@ -12,7 +12,10 @@ import {
   ChatPanelVideoPictureInPictureProvider,
   ChatPanelVideoSurfaceProvider,
 } from "@comma/ui/components/chat-panel";
-import { OverlayPortalProvider } from "@comma/ui/components/portal";
+import {
+  OverlayBoundaryProvider,
+  OverlayPortalProvider,
+} from "@comma/ui/components/portal";
 import { Toaster } from "@comma/ui/components/toast";
 import {
   Suspense,
@@ -346,7 +349,7 @@ function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
 
   return (
     <main
-      className="comma-app-shell flex h-screen min-h-0 w-full min-w-0 bg-window pb-md pr-md text-primary"
+      className="comma-app-shell flex h-screen min-h-0 w-full min-w-0 bg-window pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary"
       data-os={nativeInfo.os}
       data-platform={nativeInfo.platform}
       ref={shellRef}
@@ -452,6 +455,11 @@ function CommaProductFrame() {
 function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
   const messages = useCommaMessages();
   const [recorderArea, setRecorderArea] = useState<HTMLDivElement | null>(null);
+  const routeOutletRef = useRef<HTMLDivElement | null>(null);
+  const setRouteOutlet = useCallback((element: HTMLDivElement | null) => {
+    routeOutletRef.current = element;
+    setRecorderArea(element);
+  }, []);
   const { chatSidebarOpen, collapsed } = useCommaSidebar();
   const navigate = useNavigate();
   const handleConnectApps = useCallback(() => {
@@ -562,51 +570,53 @@ function CommaContent({ frameElement }: { frameElement: HTMLElement | null }) {
       <ChatPanelVideoPictureInPictureProvider containment={recorderArea}>
         <div
           className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1"
-          ref={setRecorderArea}
+          ref={setRouteOutlet}
           data-testid="comma-route-outlet"
         >
-          <ChatConsumerBoundary>
-            {homeMounted ? (
-              <div
-                aria-hidden={homeVisible ? undefined : true}
-                className="absolute inset-0 flex min-h-0 min-w-0"
-                data-comma-surface-paused={homeVisible ? undefined : "true"}
-                ref={homeSurfaceRef}
-                style={homeVisible ? undefined : { contentVisibility: "hidden" }}
-              >
-                <ChatPanelVideoSurfaceProvider
-                  reveal={revealHome}
-                  visible={homeVisible}
+          <OverlayBoundaryProvider boundaryRef={routeOutletRef}>
+            <ChatConsumerBoundary>
+              {homeMounted ? (
+                <div
+                  aria-hidden={homeVisible ? undefined : true}
+                  className="absolute inset-0 flex min-h-0 min-w-0"
+                  data-comma-surface-paused={homeVisible ? undefined : "true"}
+                  ref={homeSurfaceRef}
+                  style={homeVisible ? undefined : { contentVisibility: "hidden" }}
                 >
-                  <HomeRailFoldProvider state={railState}>
-                    <HomeRoute
-                      workspaceId={homeSurface.workspace}
-                      onConnectApps={handleConnectApps}
-                      onRequestedDraftTaken={takeRouteDraft}
-                      requestedDraft={homeVisible ? routeDraft : undefined}
-                      requestedDraftEntry={routeDraftEntry}
-                      surfaceActive={homeVisible}
-                    />
-                  </HomeRailFoldProvider>
-                </ChatPanelVideoSurfaceProvider>
-              </div>
-            ) : null}
-            {homeMounted ? (
-              <HomeRailFolds
-                active={homeVisible}
-                greetWidth={railWidths.greet}
-                greetCollapsed={railCollapsed.greet}
-                tasksCollapsed={railCollapsed.tasks}
-                onStateChange={setRailFolds}
-                routeRef={homeSurfaceRef}
-              />
-            ) : null}
-            {showProductRoute ? (
-              <div className="relative z-[1] flex min-h-0 min-w-0 flex-1">
-                <Outlet />
-              </div>
-            ) : null}
-          </ChatConsumerBoundary>
+                  <ChatPanelVideoSurfaceProvider
+                    reveal={revealHome}
+                    visible={homeVisible}
+                  >
+                    <HomeRailFoldProvider state={railState}>
+                      <HomeRoute
+                        workspaceId={homeSurface.workspace}
+                        onConnectApps={handleConnectApps}
+                        onRequestedDraftTaken={takeRouteDraft}
+                        requestedDraft={homeVisible ? routeDraft : undefined}
+                        requestedDraftEntry={routeDraftEntry}
+                        surfaceActive={homeVisible}
+                      />
+                    </HomeRailFoldProvider>
+                  </ChatPanelVideoSurfaceProvider>
+                </div>
+              ) : null}
+              {homeMounted ? (
+                <HomeRailFolds
+                  active={homeVisible}
+                  greetWidth={railWidths.greet}
+                  greetCollapsed={railCollapsed.greet}
+                  tasksCollapsed={railCollapsed.tasks}
+                  onStateChange={setRailFolds}
+                  routeRef={homeSurfaceRef}
+                />
+              ) : null}
+              {showProductRoute ? (
+                <div className="relative z-[1] flex min-h-0 min-w-0 flex-1">
+                  <Outlet />
+                </div>
+              ) : null}
+            </ChatConsumerBoundary>
+          </OverlayBoundaryProvider>
           {settingsOpen ? <CommaSettingsSurface /> : null}
         </div>
         {/* Native browser views paint above DOM. Keep client controls in the route

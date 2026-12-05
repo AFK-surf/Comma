@@ -213,6 +213,7 @@ const unitDependencies = {
           "react-aria-components",
           "react-aria/private/interactions/useFocusable",
           "react-aria/private/interactions/useFocusVisible",
+          "react-aria/private/utils/animation",
         ],
         exclude: ["react", "react-dom"],
       },
@@ -719,7 +720,15 @@ function browserProject(name: string, include: string[]) {
               servedMiniAppFrame(testTransform.resolve.alias as Record<string, string>),
               servedWebApp("/assets/"),
               servedWebApp("/brand/"),
-            ]
+            ],
+            {
+              origins: [appShellOrigin],
+              urlPatterns: [
+                "*/packages/i18n/src/paraglide/*",
+                "*.css*",
+                "*.tokens.json*",
+              ],
+            }
           ),
           browserPort
         ),

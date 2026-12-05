@@ -8,14 +8,16 @@ import "signals"
 import "ui"
 import "view"
 
+// (the parity baseline's sections, parity-gallery.chromium.test.tsx `Section`: `flex flex-col gap-md`, its title
+// `text-xs font-medium text-tertiary`, its row `flex flex-wrap items-center gap-lg`)
 fn section(parent : view::View, title : String, body : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(s : view::View) -> Unit {
-    let _ = s.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
     let _ = s.box(fn(w : view::View) -> Unit {
-      let _ = w.words(view::Live::Is(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      let _ = w.words(view::Live::Is(title), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_tertiary }))
     })
     let _ = s.box(fn(r : view::View) -> Unit {
-      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).wraps(view::Live::Is(Some(comma_tokens::space_xl)))
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_lg)))
       body(r)
     })
   })
@@ -47,8 +49,9 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
   let _ = root.box(fn(page : view::View) -> Unit {
     let _ = page
     .fill()
+    // (the baseline's page: `flex flex-col gap-2xl p-3xl`)
     .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
-    .gap(view::Live::Is(comma_tokens::space_3xl))
+    .gap(view::Live::Is(comma_tokens::space_2xl))
     .lines_up(view::Live::Is(Some(view::Along::Start)))
     .ground(view::Live::By(fn() { colors().bg_primary }))
     section(page, "Button · hierarchy (md)", fn(r : view::View) {
@@ -76,8 +79,6 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
         let _ = button_node(r, fn() { "Secondary " + name }, fn() { () }, size=sz, hierarchy=Hierarchy::SecondaryGray)
       }
       let _ = button_node(r, fn() { "Disabled" }, fn() { () }, disabled=fn() { true })
-      let _ = icon_button_node(r, comma_icons::outlined_settings_gear_2, fn() { "Settings" }, fn() { () })
-      let _ = button_node(r, fn() { "With icon" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, leading=comma_icons::outlined_plus_large, dot=false)
     })
     section(page, "Badge · type × tone", fn(r : view::View) {
       let _ = badge_node(r, fn() { "Pill color" }, kind=BadgeKind::PillColor)
@@ -88,7 +89,6 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
         let (name, tone) = t
         let _ = badge_node(r, fn() { name }, tone=tone, dot=true)
       }
-      let _ = badge_node(r, fn() { "Status" }, tone=Tone::Success, kind=BadgeKind::Status, dot=true)
     })
     section(page, "Tag · tone / removable", fn(r : view::View) {
       for t in [("gray", Tone::Gray), ("brand", Tone::Brand), ("success", Tone::Success), ("warning", Tone::Warning), ("error", Tone::Error)] {
@@ -98,12 +98,12 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       let _ = tag_node(r, fn() { "Removable" }, remove=fn() { () })
       let _ = tag_node(r, fn() { "Approved" }, tone=Tone::Success, remove=fn() { () })
     })
-    section(page, "Toggle · Checkbox · Indicator · Avatar · Status", fn(r : view::View) {
+    section(page, "Toggle · Checkbox · Indicator · Avatar", fn(r : view::View) {
       let on = signals::signal(true)
       let off = signals::signal(false)
       let _ = toggle_node(r, fn() { on.get() }, fn(v : Bool) { on.set(v) }, fn() { "Small toggle" }, show_label=true)
       let _ = toggle_node(r, fn() { off.get() }, fn(v : Bool) { off.set(v) }, fn() { "Medium toggle" }, size=ControlSize::ControlMd, show_label=true)
-      let _ = toggle_node(r, fn() { false }, fn(_v : Bool) { () }, fn() { "Disabled" }, show_label=true, disabled=fn() { true })
+      let _ = toggle_node(r, fn() { false }, fn(_v : Bool) { () }, fn() { "Disabled" }, size=ControlSize::ControlMd, show_label=true, disabled=fn() { true })
       let _ = check_node(r, fn() { true }, fn(_v : Bool) { () }, fn() { "Remember me" }, show_label=true, size=ControlSize::ControlMd)
       let _ = check_node(r, fn() { false }, fn(_v : Bool) { () }, fn() { "Select all" }, show_label=true, size=ControlSize::ControlMd, mixed=fn() { true })
       let _ = check_node(r, fn() { false }, fn(_v : Bool) { () }, fn() { "Disabled checkbox" }, show_label=true, size=ControlSize::ControlMd, disabled=fn() { true })
@@ -113,27 +113,29 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       let _ = avatar_node(r, fn() { "Lin Example" }, size=AvatarSize::AvatarSm)
       let _ = avatar_node(r, fn() { "Kai Example" }, size=AvatarSize::AvatarMd, online=fn() { Some(true) })
       let _ = avatar_node(r, fn() { "Mia" }, size=AvatarSize::AvatarLg)
-      let _ = avatar_node(r, fn() { "林" }, size=AvatarSize::AvatarMd)
-      let st = signals::signal(TaskStatus::NeedsReview)
-      let _ = status_node(r, st)
     })
-    section(page, "Input · Dropdown · Slider · Tooltip · Menu · Popup", fn(r : view::View) {
-      let _ = r.lines_up(view::Live::Is(Some(view::Along::Start)))
-      let _ = r.box(fn(c : view::View) -> Unit {
-        let _ = c.width(view::Live::Is(Some(280.0))).gap(view::Live::Is(comma_tokens::space_sm))
-        let _ = input_node(c, ui::Field::new(), placeholder="lin@example.com", label="Email", leading=comma_icons::outlined_magnifying_glass)
-        let _ = input_node(c, ui::Field::new(), placeholder="lin@example.com", label="Disabled email", disabled=fn() { true })
-        let _ = input_node(c, ui::Field::new(text="not an email"), label="Invalid email", invalid=fn() { true })
-      })
+    section(page, "Input · Dropdown · Slider · Tooltip", fn(r : view::View) {
+      let _ = input_field_node(r, ui::Field::new(), label="Email", hint="This is a hint text to help user.", placeholder="lin@example.com", width=280.0)
+      let _ = input_field_node(r, ui::Field::new(), label="Email", placeholder="lin@example.com", width=280.0, disabled=fn() { true })
       let chosen = signals::signal(0)
-      let dd = dropdown_node(r, layer, ["Auto detect", "English", "简体中文"], chosen, label="Language", width=180.0)
+      let dd = dropdown_node(r, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, size=ControlSize::ControlSm)
       if open == GalleryOpen::Dropdown {
         let _ = dd.ask_focus()
       }
       let v = signals::signal(40.0)
-      let _ = slider_node(r, v, fn() { "Volume" }, width=240.0)
+      let _ = slider_node(r, v, fn() { "Volume" }, width=200.0)
+      // (the baseline's tooltip is `defaultOpen`: shown in every picture)
       let tip_anchor = button_node(r, fn() { "With tooltip" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
-      tooltip_node(layer, tip_anchor, fn() { "Tooltip text" }, side=view::Side::Bottom, shown=fn() { open == GalleryOpen::Tooltip })
+      tooltip_node(layer, tip_anchor, fn() { "Tooltip text" }, side=view::Side::Bottom, shown=fn() { true })
+    })
+    // (past the baseline's sections: the parts it does not show)
+    section(page, "Icon button · Status · Menu · Popup · Dialog · Toast · Inputs", fn(r : view::View) {
+      let _ = icon_button_node(r, comma_icons::outlined_settings_gear_2, fn() { "Settings" }, fn() { () })
+      let _ = button_node(r, fn() { "With icon" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, leading=comma_icons::outlined_plus_large, dot=false)
+      let _ = badge_node(r, fn() { "Status" }, tone=Tone::Success, kind=BadgeKind::Status, dot=true)
+      let _ = avatar_node(r, fn() { "林" }, size=AvatarSize::AvatarMd)
+      let st = signals::signal(TaskStatus::NeedsReview)
+      let _ = status_node(r, st)
       let menu_anchor = button_node(r, fn() { "Menu" }, fn() { menu_open.set(true) }, hierarchy=Hierarchy::SecondaryGray, trailing=comma_icons::outlined_chevron_down_small)
       menu_node(layer, menu_anchor, menu_open, fn() {
         [
@@ -148,7 +150,9 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
         let _ = text_node(p, fn() { "A popup holds a short form or a preview." }, role=comma_tokens::type_small)
       }, width=PopupWidth::PopupSm)
       let _ = button_node(r, fn() { "Open dialog" }, fn() { dialog_open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
-      let _ = button_node(r, fn() { "Show toast" }, fn() { toaster.show("Saved", description="Your changes are saved.", intent=Intent::Success) }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = button_node(r, fn() { "Show toast" }, fn() { toaster.show("Title copied to clipboard", description="Keep it short and recognizable") }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = input_node(r, ui::Field::new(), placeholder="Search", label="Search", leading=comma_icons::outlined_magnifying_glass)
+      let _ = input_node(r, ui::Field::new(text="not an email"), label="Invalid email", invalid=fn() { true })
     })
     section(page, "Collapse · Radio group · Divider", fn(r : view::View) {
       let _ = r.lines_up(view::Live::Is(Some(view::Along::Start)))
@@ -164,9 +168,10 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       let _ = divider_node(r, vertical=true)
     })
   })
-  dialog_node(layer, dialog_open, fn() { "Delete this chat?" }, description=fn() { "The chat and its files go for everyone in it." }, actions=fn(f : view::View) {
+  // (the baseline's dialog)
+  dialog_node(layer, dialog_open, fn() { "Blog post published" }, description=fn() { "This blog post has been published. Team members will be able to edit this post and republish changes." }, actions=fn(f : view::View) {
     let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { dialog_open.set(false) })
-    let _ = dialog_action_node(f, fn() { "Delete" }, fn() { dialog_open.set(false) }, hierarchy=Hierarchy::Destructive)
+    let _ = dialog_action_node(f, fn() { "Confirm" }, fn() { dialog_open.set(false) }, hierarchy=Hierarchy::Primary)
   })
   toaster_node(layer, toaster)
 }

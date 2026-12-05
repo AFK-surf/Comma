@@ -11,6 +11,7 @@ import "comma_app_state"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "lg"
 import "signals"
 import "ui"
 import "view"
@@ -65,7 +66,8 @@ pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
   let query = signals::signal("")
   let _ = parent.box(fn(p : view::View) -> Unit {
     let _ = p.fill().ground(view::Live::By(page))
-    let _ = p.box(fn(s : view::View) -> Unit { let _ = s.height(view::Live::By(fn() { Some(safe_top()) })).shrink(view::Live::Is(0.0)) })
+    // (the list the page's whole height, from under the status bar: it scrolls under it, the top edge soft
+    // (`progressiveTopEdge`))
     let _ = scroller(p, fn(list : view::View) {
       home_header(list, m, platforms.length() > 0, fn() {
         searching.set(!signals::untracked(fn() { searching.get() }))
@@ -74,10 +76,15 @@ pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
       list.show(fn() { searching.get() }, fn(sb : view::View) -> Unit { search_bar(sb, query) })
       carousel(list, platforms, fn(pl : Platform) { ask_about(m, nav, pl) })
       task_header(list, m, nav)
-      list.switch_by(fn() { if searching.get() && query.get().trim(" ").to_string() != "" { search_rows(m.tasks.get(), query.get()) } else { home_rows(m.tasks.get(), nav.bucket.get()) } }, fn(rows : view::View, items : Array[comma_app_state::TaskItem]) -> Unit {
+      list.switch_by(fn() {
+        let q = query.get().trim(" ").to_string()
+        let matching = searching.get() && q != ""
+        (matching, if matching { search_rows(m.tasks.get(), q) } else { home_rows(m.tasks.get(), nav.bucket.get()) })
+      }, fn(rows : view::View, result : (Bool, Array[comma_app_state::TaskItem])) -> Unit {
+        let (matching, items) = result
         let _ = rows.padding(view::Live::Is((comma_tokens::space_lg - 2.0, 0.0, comma_tokens::space_lg - 2.0, 0.0)))
         if items.length() == 0 {
-          if signals::untracked(fn() { searching.get() && query.get().trim(" ").to_string() != "" }) {
+          if matching {
             let _ = rows.box(fn(e : view::View) -> Unit {
               let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((page_margin, comma_tokens::space_5xl, page_margin, comma_tokens::space_5xl)))
               let _ = comma_app::words_node(e, fn() { comma_app::msg("search_palette_no_results") }, type_body, ink_tertiary)
@@ -90,10 +97,20 @@ pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
           let _ = task_row(rows, t, fn() { nav.open_task(t.id) })
         }
       })
-    }, foot=home_foot, label=comma_app::msg("nav_home"))
-    // (the switcher floats over the page's foot, 12 over the bar, centred, at most 360 across with 16 at the sides)
+    }, foot=home_foot, label=comma_app::msg("nav_home"), top=safe_top)
+    top_edge(p, fn() { safe_top() + comma_tokens::space_lg })
+    // (the soft edge under the switcher and the bar: starts 48pt above the switcher and fades smoothly over 104pt so
+    // long task rows veil softly before reaching the status switcher and tab bar)
+    bottom_edge(p, fn() { home_foot() + 48.0 }, fade=Some(fn() { 104.0 }))
+    // (the switcher floats over the page's foot, 12 over the bar, centred, hidden while the bar's menu, Router chat,
+    // or any presented sheet covers it through its full exit animation)
+    let switcher_hidden = fn() { nav.router_open.get() || nav.menu_shown.get() || nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get() || nav.new_shown.get() }
     let _ = p.box(fn(f : view::View) -> Unit {
-      let _ = f.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl), None, Some(comma_tokens::space_xl), Some(tab_bar_room() + switcher_gap))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = f
+      .over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl), None, Some(comma_tokens::space_xl), Some(tab_bar_room() + switcher_gap)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .alpha(view::Live::By(fn() { if switcher_hidden() { 0.0 } else { 1.0 } }))
+      .points(view::Live::By(fn() { !switcher_hidden() }))
       let _ = status_switcher(f, nav)
     })
   })
@@ -145,20 +162,42 @@ fn first_name(a : comma_app_state::Account) -> String {
 
 // (PlatformCarousel: the cards in a row that scrolls across, 20 in, 12 apart, 12 over and 8 under; each PlatformCard
 // 160 wide, at least 140 high, cardPrimary in a 20 rounded 1px borderPrimary outline: its account at the top in
-// `.footnote` textQuaternary, its mark 28 then its name and count in `.body` at the foot, 12 in)
+// `.footnote` textQuaternary, its mark 28 then its name and count in `.body` at the foot, 12 in; under the row, 16
+// below it, its scroll indicator while the cards do not all fit)
 fn carousel(parent : view::View, platforms : Array[Platform], open : (Platform) -> Unit) -> Unit {
   // (no connected apps the host knows of: no carousel)
   if platforms.length() == 0 {
     return
   }
   let _ = parent.box(fn(c : view::View) -> Unit {
-    let _ = c.padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_md)))
+    let _ = c.padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_md))).gap(view::Live::Is(platform_indicator_gap))
+    let sc = view::Scroll::across()
     let _ = ui::scroll_row(c, fn(strip : view::View) {
       let _ = strip.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((page_margin, 0.0, page_margin, 0.0)))
       for pl in platforms {
         let _ = platform_card(strip, pl, open)
       }
-    }, fill=false, bar=false)
+    }, scroll=sc, fill=false, bar=false)
+    c.show(fn() { sc.goes() }, fn(row : view::View) -> Unit { platform_indicator(row, sc) })
+  })
+}
+
+// (PlatformScrollIndicator: a 44 by 4 capsule in borderSecondary, centred, its thumb 0.4 of it in textPrimary, at the
+// row's share of the way it can go)
+fn platform_indicator(parent : view::View, sc : view::Scroll) -> Unit {
+  let _ = parent.lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::Is(Some(view::said(view::Role::Image, label="Platforms"))))
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let _ = track.row(view::Live::Is(true)).width(view::Live::Is(Some(platform_indicator_width))).height(view::Live::Is(Some(platform_indicator_height))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(platform_indicator_height / 2.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    let full = platform_indicator_width * platform_indicator_thumb
+    let _ = track.box(fn(t : view::View) -> Unit {
+      let _ = t.width(view::Live::Is(Some(full))).height(view::Live::Is(Some(platform_indicator_height))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(platform_indicator_height / 2.0)).ground(view::Live::By(ink_primary))
+      .margin(view::Live::By(fn() {
+        let end = sc.reach()
+        let at = sc.drawn(t.tree)
+        let progress = if end <= 0.0 { 0.0 } else if at <= 0.0 { 0.0 } else if at >= end { 1.0 } else { at / end }
+        (progress * (platform_indicator_width - full), 0.0, 0.0, 0.0)
+      }))
+    })
   })
 }
 
@@ -213,10 +252,8 @@ fn task_header(parent : view::View, m : comma_app_state::AppModel, nav : MobileN
       .ink(view::Live::By(ink_quaternary))
       .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=bucket_label(nav.bucket.get()))) }))
     })
-    let _ = h.box(fn(cap : view::View) -> Unit {
-      let _ = cap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0))
-      floating_face(cap, fn() { touch / 2.0 })
-      // (New task opens its sheet; Filters steps to the next status; Archived shows the cancelled)
+    // (one glass capsule of three buttons: Invar's bar pill, 44 high, the buttons flush in it)
+    let _ = lg::liquid_bar_pill_group_node(h, fn(cap : view::View) {
       let next_status = fn() {
         let all = home_statuses()
         let now = signals::untracked(fn() { nav.bucket.get() })
@@ -231,17 +268,20 @@ fn task_header(parent : view::View, m : comma_app_state::AppModel, nav : MobileN
       let items : Array[(comma_icons::Icon, String, Double, Double, () -> Unit)] = [
         (comma_icons::outlined_plus_small, comma_app::en_zh("New task", "新任务"), comma_tokens::space_lg, comma_tokens::space_md, fn() { m.act(comma_app_state::AppAction::OpenNewTask) }),
         (comma_icons::outlined_filter_2, comma_app::en_zh("Filters", "筛选"), comma_tokens::space_lg, comma_tokens::space_md, next_status),
-        (comma_icons::outlined_archive_1, comma_app::msg("settings_archived_tasks"), comma_tokens::space_md, comma_tokens::space_lg, fn() { nav.choose_bucket(comma_app_state::TaskState::Cancelled) }),
+        (comma_icons::outlined_archive_1, comma_app::msg("settings_archived_tasks"), comma_tokens::space_md, comma_tokens::space_lg, fn() { comma_ui::cause(fn() { nav.archive_open.set(true) }) }),
       ]
       for e in items {
         let (icon, label, l, r, press) = e
         let _ = comma_app::plain_button(cap, fn() { label }, press, fn(b : view::View) {
           let _ = b.height(view::Live::Is(Some(touch))).min_width(view::Live::Is(Some(touch))).padding(view::Live::Is((l, 0.0, r, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
           comma_ui::press_scale(b, 0.92)
-          let _ = comma_ui::icon_node(b, icon, tab_glyph, ink_primary)
+          // (CentralIcon's default 20)
+          let _ = comma_ui::icon_node(b, icon, central_icon, ink_primary)
         })
       }
-    })
+    }, height=touch, pad=0.0, gap=0.0, label=fn() { comma_app::en_zh("Task actions", "任务操作") })
+    .alpha(view::Live::By(fn() { if nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !(nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get()) }))
   })
 }
 
@@ -270,12 +310,17 @@ pub fn task_row(
     let _ = r.box(fn(lead : view::View) -> Unit {
       let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
       // (UnreadSlot: the dot centred on the glyph's height, 8 before it; no room at all where the row has no read state)
-      lead.show(fn() { unread() == Some(true) }, fn(d : view::View) -> Unit {
-        let _ = d.width(view::Live::Is(Some(dot + comma_tokens::space_md))).height(view::Live::Is(Some(task_glyph))).lines_up(view::Live::Is(Some(view::Along::Start))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = d.box(fn(o : view::View) -> Unit { let _ = o.width(view::Live::Is(Some(dot))).height(view::Live::Is(Some(dot))).radius(view::Live::Is(dot / 2.0)).ground(view::Live::By(brand)) })
-      })
-      lead.show(fn() { unread() == Some(false) }, fn(d : view::View) -> Unit {
-        let _ = d.width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(task_glyph)))
+      lead.show(fn() { unread() != None }, fn(d : view::View) -> Unit {
+        let share = settled_by(d, fn() { if unread() == Some(true) { 1.0 } else { 0.0 } })
+        let _ = d.width(view::Live::By(fn() { Some((dot + comma_tokens::space_md) * share.shown(d)) }))
+          .height(view::Live::Is(Some(task_glyph))).clips(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Start))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = d.box(fn(o : view::View) -> Unit {
+          let _ = o.width(view::Live::Is(Some(dot))).height(view::Live::Is(Some(dot)))
+            .radius(view::Live::Is(dot / 2.0)).ground(view::Live::By(brand))
+            .scale(view::Live::By(fn() { share.shown(d) }))
+            .alpha(view::Live::By(fn() { comma_ui::seen_at(share.shown(d)) }))
+        })
       })
       let _ = comma_app::status_glyph_node(lead, t.state, task_glyph)
     })
@@ -290,6 +335,10 @@ pub fn task_row(
   })
 }
 
+///|
+/// CentralIcon's default side (Shared/Design/CentralIcon.swift: 20).
+pub let central_icon : Double = 20.0
+
 // (TaskRowLabel's glyph: 18 at `.body`)
 let task_glyph : Double = 18.0
 
@@ -301,43 +350,101 @@ fn empty_rows(parent : view::View, _nav : MobileNav) -> Unit {
   })
 }
 
-// (UIColor.secondarySystemFill: the switcher's chosen pill, rgba(120,120,128) at 16% light, 32% dark)
-fn switcher_pill() -> Int64 {
-  if comma_ui::is_dark() { 0x78788052L } else { 0x78788029L }
-}
-
 ///|
-/// The status switcher in `parent` (TaskStatusSwitcher): In progress, Needs review, Done and Cancelled in one glass
-/// capsule 48 high, 4 in; the chosen status shows its glyph 20 and name (`.subheadline` medium, 6 after it) on a grey
-/// pill 14 in at its sides, the others their glyph alone in 36. A press chooses the status under it. The node.
+/// The status switcher in `parent` (TaskStatusSwitcher over Invar's `lg::liquid_segmented_node`): In progress, Needs
+/// review, Done, Cancelled and Automated in one single-layer Liquid Glass capsule 48 high, 4 in; the chosen status
+/// expands to show its glyph 20 and name (`.subheadline` medium, 6 after it) inside the sliding pill, the others keep
+/// their 36pt glyph slot, with native DampedDrag scrubbing and lifted clear refractive loupe. The node.
 pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
-  parent.box(fn(cap : view::View) -> Unit {
-    let _ = cap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(switcher_height))).padding(view::Live::Is((switcher_inset, switcher_inset, switcher_inset, switcher_inset))).shrink(view::Live::Is(0.0))
-    .says(view::Live::Is(Some(view::said(view::Role::TabList, label=comma_app::en_zh("Status", "状态")))))
-    // (the bar's menu, glass, opens over it: the switcher steps back meanwhile, never glass under glass)
-    .alpha(view::Live::By(fn() { if nav.menu_open.get() { 0.0 } else { 1.0 } }))
-    floating_face(cap, fn() { switcher_height / 2.0 }, shown=fn() { !nav.menu_open.get() })
-    for s in home_statuses() {
-      let st = s
-      let _ = comma_app::plain_button(cap, fn() { bucket_label(st) }, fn() { nav.choose_bucket(st) }, fn(b : view::View) {
-        let on = fn() { nav.bucket.get() == st }
-        let _ = b
+  let all = home_statuses()
+  let labels = fn() -> Array[String] {
+    let out : Array[String] = []
+    for s in all {
+      out.push(bucket_label(s))
+    }
+    out
+  }
+  let selected = fn() -> Int {
+    let cur = nav.bucket.get()
+    let mut at = 0
+    for i, s in all {
+      if s == cur {
+        at = i
+      }
+    }
+    at
+  }
+  let name_look = look(type_subheadline, weight=weight_medium)
+  let side = comma_tokens::space_xl - 2.0
+  let full_w = fn(s : comma_app_state::TaskState) -> Double {
+    let nw = ui::host_words_measure(bucket_label(s), name_look, -1.0, 1.0).0.ceil()
+    side * 2.0 + comma_tokens::space_2xl + comma_tokens::space_sm + nw
+  }
+  let eases : Array[comma_ui::Eased] = []
+  for s in all {
+    let st = s
+    let e = comma_ui::Eased::new(if signals::untracked(fn() { nav.bucket.get() }) == st { 1.0 } else { 0.0 })
+    parent.reacts(fn() { if nav.bucket.get() == st { 1.0 } else { 0.0 } }, fn(to : Double) {
+      e.spring(parent, to, stiffness_of(0.44), 1.0, threshold=0.001)
+    })
+    eases.push(e)
+  }
+  let share_of = fn(n : view::View, idx : Int) -> Double {
+    let raw = eases[idx].shown(n)
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+  }
+  let widths = fn() -> Array[Double] {
+    let out : Array[Double] = []
+    for i, s in all {
+      let e = share_of(parent, i)
+      out.push(switcher_segment + (full_w(s) - switcher_segment) * e)
+    }
+    out
+  }
+  lg::liquid_segmented_node(
+    parent,
+    labels,
+    selected,
+    fn(i : Int) {
+      if i >= 0 && i < all.length() {
+        nav.choose_bucket(all[i])
+      }
+    },
+    height=switcher_height,
+    pad=switcher_inset,
+    glass_track=true,
+    widths~,
+    said=comma_app::en_zh("Status", "状态"),
+    shown=fn() { !(nav.router_open.get() || nav.menu_shown.get() || nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get() || nav.new_shown.get()) },
+    render_item=fn(seg : view::View, idx : Int, _on : () -> Bool) -> Unit {
+      let st = all[idx]
+      let name_w = fn() { ui::host_words_measure(bucket_label(st), name_look, -1.0, 1.0).0.ceil() }
+      let _ = seg.box(fn(row : view::View) -> Unit {
+        let _ = row
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .lies_along(view::Live::Is(view::Lies::Middle))
-        .height(view::Live::Is(Some(switcher_height - switcher_inset * 2.0)))
-        .min_width(view::Live::Is(Some(switcher_segment)))
-        .padding(view::Live::By(fn() { if on() { (comma_tokens::space_xl - 2.0, 0.0, comma_tokens::space_xl - 2.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
-        .gap(view::Live::By(fn() { if on() { comma_tokens::space_sm } else { 0.0 } }))
-        .radius(view::Live::Is((switcher_height - switcher_inset * 2.0) / 2.0))
-        .ground(view::Live::By(fn() { if on() { switcher_pill() } else { 0L } }))
-        let _ = comma_app::status_glyph_node(b, st, comma_tokens::space_2xl)
-        b.show(on, fn(n : view::View) -> Unit {
-          let _ = n.words(view::Live::Is(bucket_label(st)), look=look(type_subheadline, weight=weight_medium)).ink(view::Live::By(ink_primary))
+        let _ = comma_app::status_glyph_node(row, st, comma_tokens::space_2xl)
+        let _ = row.box(fn(n : view::View) -> Unit {
+          let _ = n
+          .shrink(view::Live::Is(0.0))
+          .clips(view::Live::Is(true))
+          .width(view::Live::By(fn() { Some((comma_tokens::space_sm + name_w()) * share_of(n, idx)) }))
+          .alpha(view::Live::By(fn() { share_of(n, idx) }))
+          .padding(view::Live::Is((comma_tokens::space_sm, 0.0, 0.0, 0.0)))
+          let _ = n.box(fn(w : view::View) -> Unit {
+            let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(bucket_label(st)), look=name_look).ink(view::Live::By(ink_primary))
+          })
         })
       })
+    },
+  ).lays_anew(view::Live::By(fn() {
+    let mut sum = 0.0
+    for w in widths() {
+      sum = sum + w
     }
-  })
+    sum
+  }))
 }
 
 // (the search field under the greeting: a filled capsule 44 high, 20 in, its magnifying glass and the words)
@@ -361,5 +468,30 @@ fn search_bar(parent : view::View, query : signals::Signal[String]) -> Unit {
     )
     let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     let _ = t.ask_focus()
+  })
+}
+
+
+fn archive_sheet(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let category = comma_app_state::SettingsTab::ArchivedTasks
+  let title = comma_app::settings_tab_label(category)
+  let open = fn() { nav.archive_open.get() }
+  let close = fn() { comma_ui::cause(fn() { nav.archive_open.set(false) }) }
+  parent.reacts(open, fn(shown : Bool) {
+    if shown {
+      m.act(comma_app_state::AppAction::OpenSettings(category))
+    } else {
+      m.act(comma_app_state::AppAction::CloseSettings)
+    }
+  }, at_start=false)
+  large_sheet(parent, m, open, title, close, shown=Some(nav.archive_shown), fn(panel : view::View) {
+    let layer = comma_app::own_layer(panel, None)
+    let _ = nav_bar(panel, fn() { title }, leading=fn(leading : view::View) {
+      let _ = bar_button(leading, comma_icons::outlined_cross_medium, comma_app::en_zh("Close archived tasks", "关闭归档任务"), close)
+    })
+    let _ = panel.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+      comma_app::settings_category(body, m, category, layer)
+    })
   })
 }

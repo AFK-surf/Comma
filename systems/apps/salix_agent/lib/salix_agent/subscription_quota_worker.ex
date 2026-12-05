@@ -21,25 +21,27 @@ defmodule SalixAgent.SubscriptionQuotaWorker do
           AND COALESCE(value->>'managed_by', '') != 'cmft_station'
         ORDER BY next_poll_at,tenant_id,id LIMIT 4 FOR UPDATE SKIP LOCKED
       ) UPDATE subscription_accounts a SET next_poll_at=now()+interval '5 minutes'
-        FROM due WHERE a.tenant_id=due.tenant_id AND a.id=due.id RETURNING a.tenant_id,a.id
+        FROM due WHERE a.tenant_id=due.tenant_id AND a.id=due.id RETURNING a.tenant_id,a.id,a.version
       """
 
       case SubscriptionStore.query(sql, []) do
         {:ok, %{rows: rows}} ->
           SystemsClock.async_stream(
             rows,
-            fn [tenant, id] ->
+            fn [tenant, id, version] ->
+              claimed_edition = SubscriptionStore.edition(version)
+
               case AccountPool.quota(tenant, id) do
                 {:ok, _} ->
                   SubscriptionStore.query(
-                    "UPDATE subscription_accounts SET poll_delay_seconds=0 WHERE tenant_id=$1 AND id=$2",
-                    [tenant, id]
+                    "UPDATE subscription_accounts SET poll_delay_seconds=0 WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
+                    [tenant, id, claimed_edition]
                   )
 
                 _ ->
                   SubscriptionStore.query(
-                    "UPDATE subscription_accounts SET poll_delay_seconds=LEAST(7200,GREATEST(900,poll_delay_seconds*2)), next_poll_at=now()+LEAST(7200,GREATEST(900,poll_delay_seconds*2))*interval '1 second' WHERE tenant_id=$1 AND id=$2",
-                    [tenant, id]
+                    "UPDATE subscription_accounts SET poll_delay_seconds=LEAST(7200,GREATEST(900,poll_delay_seconds*2)), next_poll_at=now()+LEAST(7200,GREATEST(900,poll_delay_seconds*2))*interval '1 second' WHERE tenant_id=$1 AND id=$2 AND split_part(version, '.', 1)=$3",
+                    [tenant, id, claimed_edition]
                   )
               end
             end,

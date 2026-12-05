@@ -290,6 +290,8 @@ defmodule SalixWeb.OAuthFlow do
   end
 
   defp persist_group_connection(auth, provider, tokens, account, connection_id, record) do
+    record = preserve_member_provenance(record, auth, provider)
+
     case Connections.put(connection_id, record) do
       :ok ->
         case OAuthBindings.put(
@@ -360,6 +362,41 @@ defmodule SalixWeb.OAuthFlow do
       "created_at" => now,
       "updated_at" => now
     })
+  end
+
+  defp preserve_member_provenance(
+         %{"comma_member" => nil} = record,
+         %{"tenant" => tenant, "group_id" => group_id, "alias" => alias_name} = auth,
+         provider
+       ) do
+    with requester when is_binary(requester) <- requester_principal(auth),
+         "comma_user|" <> user_id <- requester,
+         true <- user_id != "",
+         {:ok, %{"connection_id" => prev_id} = binding}
+         when is_binary(prev_id) and prev_id != "" <-
+           OAuthBindings.get_by_alias(group_id, provider, alias_name),
+         true <- binding["tenant_id"] in [nil, tenant],
+         {:ok,
+          %{
+            "tenant" => ^tenant,
+            "provider" => ^provider,
+            "comma_member" => %{"user_id" => ^user_id, "workspace_id" => workspace_id} = member
+          }}
+         when is_binary(workspace_id) and workspace_id != "" <-
+           Connections.get(prev_id) do
+      Map.put(record, "comma_member", member)
+    else
+      _ -> record
+    end
+  end
+
+  defp preserve_member_provenance(record, _auth, _provider), do: record
+
+  defp requester_principal(auth) do
+    case auth["owner"] do
+      value when is_binary(value) and value != "" -> value
+      _ -> auth["authorized_by"]
+    end
   end
 
   # ---- binding deletion (willow deleteGroupOAuthBinding) ----

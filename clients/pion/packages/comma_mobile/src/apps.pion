@@ -11,6 +11,7 @@ import "comma_app_state"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "lg"
 import "signals"
 import "view"
 
@@ -60,15 +61,22 @@ pub fn app_sheet_open(m : comma_app_state::AppModel) -> Bool {
 
 ///|
 /// The run sheet of the app `m` runs, in `parent` (over everything), while one runs.
-pub fn app_sheet(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.switch_by(fn() { match m.app_running.get() { Some(id) => comma_app_state::find_app(m.apps.get(), id); None => None } }, fn(v : view::View, running : Option[comma_app_state::MiniApp]) -> Unit {
-    match running {
-      None => ()
-      Some(a) => {
-        let _ = v.over(view::Live::Is(true))
-        run_sheet(v, m, a)
+pub fn app_sheet(parent : view::View, m : comma_app_state::AppModel, up~ : signals::Signal[Bool] = signals::signal(false), shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
+  // (MiniAppRunView's full-screen cover: up from the foot on the drawer curve over the page dimmed, down the same way,
+  // the app it runs kept as it goes)
+  let running = fn() { match m.app_running.get() { Some(id) => comma_app_state::find_app(m.apps.get(), id); None => None } }
+  let kept : signals::Signal[Option[comma_app_state::MiniApp]] = signals::signal(None)
+  parent.reacts(running, fn(r : Option[comma_app_state::MiniApp]) { if r != None { kept.set(r) } })
+  sheet_node(parent, fn() { running() != None }, up, fn() { m.window.get().1 }, shown~, fn(s : view::View) {
+    s.switch_by(fn() { kept.get() }, fn(v : view::View, shown : Option[comma_app_state::MiniApp]) -> Unit {
+      match shown {
+        None => ()
+        Some(a) => {
+          let _ = v.fill()
+          run_sheet(v, m, a)
+        }
       }
-    }
+    })
   })
 }
 
@@ -86,15 +94,13 @@ fn run_sheet(parent : view::View, m : comma_app_state::AppModel, a : comma_app_s
         let _ = comma_app::words_node(t, fn() { a.name }, type_body, ink_primary, weight=weight_semibold, max_lines=1)
         let _ = comma_app::words_node(t, fn() { app_state_line(a) }, type_caption, ink_secondary, max_lines=1)
       })
-      let _ = h.box(fn(c : view::View) -> Unit {
-        let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(touch))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-header"))))
-        floating_face(c, fn() { touch / 2.0 })
+      let _ = lg::liquid_bar_pill_group_node(h, fn(c : view::View) -> Unit {
         let _ = capsule_glyph(c, comma_icons::outlined_chevron_left_small, comma_app::en_zh("Back", "返回"), close)
         let _ = c.box(fn(d : view::View) -> Unit {
           let _ = d.width(view::Live::By(fn() { Some(1.0 / d.pixel_scale()) })).height(view::Live::Is(Some(comma_tokens::space_2xl - 4.0))).ground(view::Live::By(border))
         })
-        let _ = capsule_glyph(c, comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::en_zh("App menu", "应用菜单"), fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
-      })
+        let _ = capsule_glyph(c, comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::en_zh("App menu", "应用菜单"), fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) })
+      }, height=touch, pad=0.0, gap=0.0, label=fn() { "mini-app-header" })
     })
     prompt_card(p)
     // (the app's isolated web view, down to the home indicator)

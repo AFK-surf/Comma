@@ -94,13 +94,17 @@ describe("MailPreviewPanel", () => {
     expect(openExternalSpy).toHaveBeenCalledWith(outlookPreview.href);
   });
 
-  it("renders Gmail message details and opens Gmail externally", async () => {
+  it("renders Gmail message details, forwards sourceId, and opens Gmail externally", async () => {
+    const asked: Record<string, unknown>[] = [];
     const value: LinkPreviewValue = {
       status: "ready",
       preview: gmailPreview,
     };
     const core = createScriptedCore({
       values: (topic) => (topic.topic === "linkPreview" ? value : undefined),
+      onSubscribe: (topic) => {
+        if (topic.topic === "linkPreview") asked.push(topic);
+      },
     });
 
     render(
@@ -110,12 +114,22 @@ describe("MailPreviewPanel", () => {
           preview={{
             id: gmailPreview.href,
             href: gmailPreview.href,
+            sourceId: "ca-gmail-personal",
             workspaceId: "wsp-1",
           }}
         />
       )
     );
     await flush();
+
+    expect(
+      asked.some(
+        (t) =>
+          t.topic === "linkPreview" &&
+          t.href === gmailPreview.href &&
+          t.source === "ca-gmail-personal"
+      )
+    ).toBe(true);
 
     const panel = screen.getByTestId("mail-preview-panel");
     expect(panel).toHaveTextContent("Launch approval needed");

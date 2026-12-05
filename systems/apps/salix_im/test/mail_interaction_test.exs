@@ -190,12 +190,16 @@ defmodule SalixIM.MailInteractionTest do
     eligible? = &MailInteraction.reserve_eligible?(&1, now)
 
     assert eligible?.(due_in(now, 2 * 60 * @minute))
-    # Due at once, or overdue by less than a day.
+    assert eligible?.(due_in(now, 6 * 60 * @minute))
+    # Reversible costs qualify only for tight deadlines (within 6h ahead or 2h overdue).
     assert eligible?.(due_in(now, 0))
-    assert eligible?.(due_in(now, -day + @minute))
+    assert eligible?.(due_in(now, -2 * 60 * @minute + @minute))
+    refute eligible?.(due_in(now, -3 * 60 * @minute))
+    refute eligible?.(due_in(now, 8 * 60 * @minute))
     refute eligible?.(due_in(now, 2 * day))
-    # A cost that cannot be undone waits less: three days ahead, or no time at
-    # all, such as a sign-in the owner may not recognize.
+    # A cost that cannot be undone waits less: 24h overdue to three days ahead, or
+    # no time at all, such as a sign-in the owner may not recognize.
+    assert eligible?.(due_in(now, -day + @minute, false))
     assert eligible?.(due_in(now, 2 * day, false))
     assert eligible?.(%{due_in(now, 0, false) | "due" => nil})
     # A meeting a week ahead that cannot be repeated is not urgent yet.
@@ -1267,5 +1271,332 @@ defmodule SalixIM.MailInteractionTest do
              MailInteraction.reserve(conv2, @owner, cmd.("new-3"), now + 2, "t3",
                protected_keys: protected
              )
+  end
+
+  test "budget reopen timestamp always opens the exact pool even when stored spend history exceeds the current cap" do
+    day = 24 * 60 * @minute
+    now = 10 * day
+
+    cases = [
+      {"sent_at", 12, fn conv, t -> MailInteraction.automatic_budget(conv, @owner, t, false) end},
+      {"notified_at", 5,
+       fn conv, t -> MailInteraction.notification_budget(conv, @owner, t, false) end},
+      {"reserve_sent_at", 6,
+       fn conv, t -> MailInteraction.reserve_budget(conv, @owner, :handoff, t) end},
+      {"reserve_notified_at", 4,
+       fn conv, t -> MailInteraction.reserve_budget(conv, @owner, :notification, t) end},
+      {"code_sent_at", 6,
+       fn conv, t -> MailInteraction.code_budget(conv, @owner, :handoff, t) end},
+      {"code_notified_at", 6,
+       fn conv, t -> MailInteraction.code_budget(conv, @owner, :notification, t) end},
+      {"signal_sent_at", 4,
+       fn conv, t -> MailInteraction.signal_budget(conv, @owner, :handoff, t) end},
+      {"signal_notified_at", 2,
+       fn conv, t -> MailInteraction.signal_budget(conv, @owner, :notification, t) end}
+    ]
+
+    for {field, limit, check} <- cases, extra <- [0, 1, 3, 5] do
+      count = limit + extra
+      # Spread timestamps across the last 23 hours; oldest is earliest, newest is 5m ago.
+      spends =
+        for i <- 0..(count - 1) do
+          now - 5 * @minute - i * 40 * @minute
+        end
+
+      conv = %{"metadata" => %{"proactive" => %{@owner => %{field => spends}}}}
+
+      assert {:closed, reopen_at} = check.(conv, now)
+      assert reopen_at > now
+      assert {:open, remaining} = check.(conv, reopen_at)
+      assert remaining >= 1
+    end
+  end
+
+  test "plan reports stale generation and handled state before automatic budget exhaustion" do
+    now = 1_000_000_000
+    conversation = present(%{"metadata" => %{}}, "t1", "high", now)
+    key = MailInteraction.key("internal", "t1")
+
+    # Exhaust both ordinary handoff (12/day) and notification (5/day) pools.
+    exhausted =
+      put_in(conversation, ["metadata", "proactive", @owner], %{
+        "sent_at" => List.duplicate(now - @minute, 12),
+        "notified_at" => List.duplicate(now - @minute, 5)
+      })
+
+    # Stale generation on automatic present/notify reports :mail_source_changed, not budget exhausted.
+    assert {:error, :mail_source_changed} =
+             MailInteraction.plan(
+               exhausted,
+               @owner,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => key,
+                 "generation" => 999,
+                 "request_id" => "stale-present",
+                 "message_id" => "m2",
+                 "text" => "Stale"
+               },
+               now
+             )
+
+    assert {:error, :mail_source_changed} =
+             MailInteraction.plan(
+               exhausted,
+               @owner,
+               %{
+                 "action" => "notify",
+                 "key" => key,
+                 "generation" => 999,
+                 "request_id" => "stale-notify"
+               },
+               now
+             )
+
+    # Mark t1 handled, then re-present the same message_id under an exhausted budget -> :mail_source_handled.
+    handled = decide(exhausted, "t1", "handled", "h-1", now)
+    handled_gen = MailInteraction.entries(handled)[key]["generation"]
+
+    assert {:error, :mail_source_handled} =
+             MailInteraction.plan(
+               handled,
+               @owner,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => key,
+                 "generation" => handled_gen,
+                 "request_id" => "dup-present",
+                 "message_id" => "m1",
+                 "text" => "Duplicate"
+               },
+               now
+             )
+  end
+
+  test "eager compaction shrinks legacy finalized entries well below 256 KB while preserving active and reader contracts" do
+    day = 24 * 60 * @minute
+    now = 30 * day
+    long_prose = String.duplicate("Detailed explanation sentence. ", 20)
+
+    legacy_quiet_cmd = %{
+      "action" => "quiet",
+      "key" => MailInteraction.key("ca_gmail", "quiet-old"),
+      "generation" => 1,
+      "request_id" => "req-quiet-old",
+      "reason" => long_prose
+    }
+
+    legacy_entries =
+      for i <- 1..60, into: %{} do
+        k = MailInteraction.key("ca_gmail", "old-quiet-#{i}")
+
+        {k,
+         %{
+           "owner_id" => @owner,
+           "account_id" => "ca_gmail",
+           "thread_id" => "old-quiet-#{i}",
+           "message_id" => "m-#{i}",
+           "subject" => "Newsletter #{i}",
+           "source_url" => "https://mail.google.com/mail/u/0/#inbox/t#{i}",
+           "state" => "quiet",
+           "automatic" => true,
+           "generation" => 1,
+           "changed_at" => now - 10 * day,
+           "request_id" => "req-old-#{i}",
+           "last_command" => %{
+             "action" => "quiet",
+             "key" => k,
+             "generation" => 1,
+             "request_id" => "req-old-#{i}",
+             "reason" => long_prose
+           },
+           "decision" => %{
+             "decision" => "quiet",
+             "reason" => long_prose,
+             "decided_at" => now - 10 * day
+           },
+           "assessment" => %{
+             "role" => "reference",
+             "cost" => long_prose,
+             "due" => nil,
+             "reversible" => true,
+             "code" => rem(i, 10) == 0
+           },
+           "continues" => %{
+             "key" => "prev-#{i}",
+             "subject" => "Earlier launch thread #{i}",
+             "reason" => long_prose,
+             "decision" => "quiet",
+             "urgency" => "normal"
+           },
+           "followup_reason" => long_prose,
+           "read" => %{
+             "tool" => "composio.execute",
+             "arguments" => %{
+               "tool_slug" => "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
+               "connected_account_id" => "ca_gmail",
+               "arguments" => %{"thread_id" => "old-quiet-#{i}", "user_id" => "me"}
+             }
+           },
+           "error" => nil,
+           "run_at" => nil,
+           "schedule_id" => nil,
+           "task_id" => nil,
+           "loop_requests" => [],
+           "display_names" => %{"channels" => %{"C1" => "general"}}
+         }}
+      end
+      |> Map.put(
+        legacy_quiet_cmd["key"],
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ca_gmail",
+          "thread_id" => "quiet-old",
+          "state" => "quiet",
+          "automatic" => true,
+          "generation" => 1,
+          "changed_at" => now - 10 * day,
+          "request_id" => legacy_quiet_cmd["request_id"],
+          "last_command" => legacy_quiet_cmd,
+          "decision" => %{
+            "decision" => "quiet",
+            "reason" => long_prose,
+            "decided_at" => now - 10 * day
+          }
+        }
+      )
+      |> Map.put(
+        MailInteraction.key("ca_gmail", "recent-active"),
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ca_gmail",
+          "thread_id" => "recent-active",
+          "state" => "active",
+          "automatic" => true,
+          "pool" => "reserve",
+          "generation" => 1,
+          "changed_at" => now - day,
+          "assessment" => due_in(now, 2 * 60 * @minute),
+          "decision" => %{
+            "decision" => "notify",
+            "reason" => long_prose,
+            "decided_at" => now - day
+          },
+          "read" => %{
+            "tool" => "composio.execute",
+            "arguments" => %{
+              "tool_slug" => "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
+              "connected_account_id" => "ca_gmail",
+              "arguments" => %{"thread_id" => "recent-active"}
+            }
+          }
+        }
+      )
+      |> Map.put(
+        MailInteraction.key("ca_gmail", "recent-handled"),
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ca_gmail",
+          "thread_id" => "recent-handled",
+          "state" => "handled",
+          "automatic" => true,
+          "generation" => 2,
+          "changed_at" => now - day,
+          "assessment" => due_in(now, 2 * 60 * @minute),
+          "decision" => %{
+            "decision" => "notify",
+            "reason" => long_prose,
+            "decided_at" => now - day
+          }
+        }
+      )
+      |> Map.put(
+        MailInteraction.key("ca_gmail", "recent-snoozed"),
+        %{
+          "owner_id" => @owner,
+          "account_id" => "ca_gmail",
+          "thread_id" => "recent-snoozed",
+          "state" => "snoozed",
+          "automatic" => false,
+          "generation" => 1,
+          "changed_at" => now - day,
+          "schedule_id" => "sched-1",
+          "run_at" => now + day,
+          "followup_reason" => "Remind before Friday launch"
+        }
+      )
+
+    before_bytes = byte_size(Jason.encode!(legacy_entries))
+    assert before_bytes > 200_000 and before_bytes < 256_000
+
+    # A single normal write below 256 KB eagerly compacts all legacy entries without evicting any.
+    updated =
+      run(%{"metadata" => %{"mail_interactions" => legacy_entries}}, now, %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ca_gmail", "fresh-trigger"),
+        "request_id" => "req-fresh-trigger",
+        "account_id" => "ca_gmail",
+        "thread_id" => "fresh-trigger",
+        "message_id" => "m-fresh",
+        "subject" => "Fresh matter",
+        "text" => "Please review"
+      })
+
+    entries = MailInteraction.entries(updated)
+    after_bytes = byte_size(Jason.encode!(entries))
+
+    assert map_size(entries) == map_size(legacy_entries) + 1
+    assert after_bytes < 100_000
+
+    # Old quiet entries drop verbose prose, nil keys, display_names, and full read args
+    # while retaining continues.subject, provider skeleton, and code flag for MemberPortrait.
+    q10 = entries[MailInteraction.key("ca_gmail", "old-quiet-10")]
+    assert q10["continues"] == %{"subject" => "Earlier launch thread 10"}
+    assert q10["assessment"] == %{"code" => true}
+    assert q10["decision"] == %{"decision" => "quiet", "decided_at" => now - 10 * day}
+
+    assert q10["read"] == %{
+             "tool" => "composio.execute",
+             "arguments" => %{"tool_slug" => "GMAIL_FETCH_MESSAGE_BY_THREAD_ID"}
+           }
+
+    refute Map.has_key?(q10, "followup_reason")
+    refute Map.has_key?(q10, "display_names")
+    refute Map.has_key?(q10, "task_id")
+
+    q1 = entries[MailInteraction.key("ca_gmail", "old-quiet-1")]
+    refute Map.has_key?(q1, "assessment")
+
+    # Compacted legacy last_command still supports exact replay and conflict detection.
+    assert {:ok, :unchanged} = MailInteraction.plan(updated, @owner, legacy_quiet_cmd, now + 1)
+
+    assert {:error, :mail_request_conflict} =
+             MailInteraction.plan(
+               updated,
+               @owner,
+               Map.put(legacy_quiet_cmd, "reason", "different"),
+               now + 1
+             )
+
+    # Recent active entry preserves full reserve-eligible assessment and full read recipe,
+    # with decision reason bounded to 200 chars.
+    active = entries[MailInteraction.key("ca_gmail", "recent-active")]
+    assert MailInteraction.reserve_eligible?(active["assessment"], now)
+    assert get_in(active, ["read", "arguments", "arguments", "thread_id"]) == "recent-active"
+    assert String.length(active["decision"]["reason"]) <= 200
+
+    # Recent handled entry strips verbose cost prose while retaining `due` for
+    # ProactiveCheck's 7-day duplicate/escalation checks.
+    recent_handled = entries[MailInteraction.key("ca_gmail", "recent-handled")]
+    assert is_binary(get_in(recent_handled, ["assessment", "due"]))
+    refute Map.has_key?(recent_handled["assessment"], "cost")
+
+    # Snoozed entry keeps its followup_reason and schedule_id.
+    snoozed = entries[MailInteraction.key("ca_gmail", "recent-snoozed")]
+    assert snoozed["followup_reason"] == "Remind before Friday launch"
+    assert snoozed["schedule_id"] == "sched-1"
   end
 end

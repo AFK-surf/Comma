@@ -1,8 +1,13 @@
+import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
+import { OverlayBoundaryProvider } from "../../portal";
 import { HOVER_PANEL_ITEM, HoverPanel } from "../HoverPanel";
+
+const rect = (left: number, top: number, width: number, height: number) =>
+  DOMRect.fromRect({ height, width, x: left, y: top });
 
 function Panel({
   onItem = vi.fn(),
@@ -91,5 +96,46 @@ describe("HoverPanel", () => {
 
     expect(onTrigger).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("stays inside an OverlayBoundaryProvider boundary", async () => {
+    const user = userEvent.setup();
+    const boundary = createRef<HTMLDivElement>();
+    const measure = vi
+      .spyOn(Element.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: Element) {
+        if (this === boundary.current) return rect(0, 0, 480, 600);
+        if (this.textContent === "Working on 2 tasks") return rect(300, 300, 140, 28);
+        return rect(0, 0, 260, 120);
+      });
+    const offsetWidth = vi
+      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.dataset.slot === "hover-panel" ? 260 : 0;
+      });
+    const offsetHeight = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.dataset.slot === "hover-panel" ? 120 : 0;
+      });
+    try {
+      render(
+        <div ref={boundary}>
+          <OverlayBoundaryProvider boundaryRef={boundary}>
+            <Panel />
+          </OverlayBoundaryProvider>
+        </div>
+      );
+      setInteractionModality("pointer");
+      await user.hover(screen.getByRole("button", { name: "Working on 2 tasks" }));
+      const panel = await screen.findByRole("dialog", { name: "2 tasks" });
+      expect(panel.dataset.bounded).toBe("true");
+      // Clamped inside 480px boundary with 12px padding: 480 - 12 - 260 = 208.
+      expect(panel.style.left).toBe("208px");
+    } finally {
+      measure.mockRestore();
+      offsetWidth.mockRestore();
+      offsetHeight.mockRestore();
+    }
   });
 });

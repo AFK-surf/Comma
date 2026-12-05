@@ -185,6 +185,15 @@ fn code_cell(typed : String, at : Int) -> (String, Bool, Bool) {
 
 fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let field = ui::Field::new()
+  parent.reacts(fn() { code_of(m.login.get()).1 }, fn(code : String) {
+    if field.text() != code { field.set(code) }
+  })
+  let problem = fn() {
+    match m.trouble.get() {
+      comma_app_state::LoginTrouble::CodeRejected(words) => words
+      _ => ""
+    }
+  }
   let _ = parent.box(fn(st : view::View) -> Unit {
     let _ = st.gap(view::Live::Is(comma_tokens::space_xl)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
     let _ = st.box(fn(top : view::View) -> Unit {
@@ -199,6 +208,7 @@ fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
           let _ = h.over(view::Live::Is(true)).alpha(view::Live::Is(0.02))
           let t = ui::field(h, field, label=comma_app::en_zh("Verification code", "验证码"), min_lines=1, max_lines=1, edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeCode(s)) }, size_by=fn() { type_body.size }, line=type_body.line, colors_by=fn() { (0L, 0L, 0L) })
           let _ = t.fill()
+          let _ = t.ask_focus()
         })
         for i in 0..<6 {
           let at = i
@@ -213,7 +223,7 @@ fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
                 cell,
                 fn() { comma_tokens::radius_sm },
                 fn() { if filled && !active { disabled() } else { page() } },
-                edge=fn() { (comma_tokens::border_width_default, if active { ink_quaternary() } else { border() }) },
+                edge=fn() { (comma_tokens::border_width_default, if problem() != "" { error() } else if active { ink_quaternary() } else { border() }) },
                 shadow=fn() { if filled && !active { [] } else { [comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x0000000DL }] } },
               )
               if filled {
@@ -227,6 +237,14 @@ fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
             })
           })
         }
+      })
+    })
+    st.show(fn() { problem() != "" }, fn(notice : view::View) -> Unit {
+      let _ = notice.gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = comma_app::words_node(notice, problem, type_subheadline, error, wrap=true)
+      let _ = comma_app::plain_button(notice, fn() { comma_app::msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, fn(b : view::View) {
+        let _ = b.min_height(view::Live::Is(Some(touch))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_app::words_node(b, fn() { comma_app::msg("auth_try_again") }, type_subheadline, ink_primary)
       })
     })
     // (ResendCodeLine: `.subheadline`, textTertiary, the countdown in textQuaternary)

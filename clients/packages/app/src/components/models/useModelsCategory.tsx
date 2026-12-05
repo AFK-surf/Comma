@@ -52,6 +52,7 @@ import { ProviderMark, QuotaMeters } from "./ProviderMarks";
 import { useRouterRenamed } from "../router-identity/RouterIdentityProvider";
 import { useSubscriptionSignIn } from "./useSubscriptionSignIn";
 import { tokenDanceAvailable, useTokenDanceConnect } from "./useTokenDanceConnect";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 type ConnectMethod = "api_key" | "subscription";
 
@@ -80,6 +81,14 @@ type View =
       busy: boolean;
       error?: string | undefined;
     };
+
+/** Which page a view is, apart from what is typed into it. */
+const modelsPage = (view: View) =>
+  view.kind === "connect"
+    ? `connect:${view.preset}`
+    : view.kind === "profile" || view.kind === "replace-key"
+      ? `${view.kind}:${view.id}`
+      : view.kind;
 
 const protocolLabels: Record<ModelProtocol, string> = {
   chat_completions: "OpenAI Chat Completions",
@@ -1393,6 +1402,15 @@ export function useModelsCategory(enabled: boolean): {
     setModelsOpen(false);
     setView({ kind: "profile", id });
   };
+  // Adding a model, a Profile and a key's replacement are pages of their own:
+  // a step back and forward go through them.
+  useSettingsSubpage(
+    "models",
+    "models.view",
+    view ? modelsPage(view) : undefined,
+    view,
+    setView
+  );
   if (!view) return { category, openProfile };
   const detail = detailView(view);
   return {

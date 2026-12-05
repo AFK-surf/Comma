@@ -8,6 +8,7 @@
 // report), its files, the workers running, and a browser page (the host's web view goes in its slot).
 
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "mbt_compat"
@@ -233,12 +234,14 @@ pub fn worker_card(parent : view::View, t : comma_app_state::TaskItem, now : Int
 
 fn workers_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = comma_ui::scroll_area_node(parent, fn(s : view::View) {
-    let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
-    let running = comma_app_state::filter_tasks(m.tasks.get(), Some(comma_app_state::TaskState::InProgress))
-    section_head(s, msg("tasks_in_progress") + " · \{running.length()}")
-    for t in running {
-      let _ = worker_card(s, t, m.clock.get())
-    }
+    s.switch_by(fn() { (comma_app_state::filter_tasks(m.tasks.get(), Some(comma_app_state::TaskState::InProgress)), m.clock.get(), locale()) }, fn(lv : view::View, key : (Array[comma_app_state::TaskItem], Int64, comma_i18n::Locale)) -> Unit {
+      let (running, now, _loc) = key
+      let _ = lv.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+      section_head(lv, msg("tasks_in_progress") + " · \{running.length()}")
+      for t in running {
+        let _ = worker_card(lv, t, now)
+      }
+    })
   }, label=tab_label_of(comma_app_state::SidebarTab::Workers))
 }
 
@@ -309,15 +312,21 @@ fn browser_tab(parent : view::View, m : comma_app_state::AppModel) -> Unit {
     })
     p.switch_by(fn() { m.ui.browser_at.get() }, fn(page : view::View, at : Int) -> Unit {
       let _ = page.fill()
-      let url = { let mut u = ""; for t in signals::untracked(fn() { m.ui.browser_tabs.get() }) { if t.id == at { u = t.url } }; u }
+      let cur_url = fn() { let mut u = ""; for t in m.ui.browser_tabs.get() { if t.id == at { u = t.url } }; u }
+      let url = signals::untracked(cur_url)
       // (the address bar: Enter goes there, an address or words to search)
+      let field = ui::Field::new(text=url)
+      page.reacts(cur_url, fn(u : String) -> Unit {
+        if field.text() != u {
+          field.set(u)
+        }
+      }, at_start=false)
       let _ = page.box(fn(bar : view::View) -> Unit {
         let _ = bar.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_sm)))
-        let field = ui::Field::new(text=url)
         let input = comma_ui::input_node(bar, field, placeholder=en_zh("Search or enter an address", "搜索或输入网址"), label=msg("chat_browser_open"), size=comma_ui::ControlSize::ControlSm, leading=ic("GlobeIcon"), submitted=fn(typed : String) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::BrowseTo(at, typed))) })
         let _ = input.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       })
-      page.switch_by(fn() { let mut u = ""; for t in m.ui.browser_tabs.get() { if t.id == at { u = t.url } }; u }, fn(slot : view::View, now : String) -> Unit {
+      page.switch_by(cur_url, fn(slot : view::View, now : String) -> Unit {
         let _ = slot.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_browser_panel")))))
         if now == "" {
           let _ = slot.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))

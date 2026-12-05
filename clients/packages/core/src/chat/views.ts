@@ -188,13 +188,18 @@ type View = {
   shown?: { projection: ConversationProjection; state: ConversationChannelState };
 };
 
-/** Whether two projections differ in their draft alone (each other field the same object or value). */
-function sameButDraft(a: ConversationProjection, b: ConversationProjection): boolean {
+/** Whether two projections differ only in composer `draft` and/or streaming `assistantDraft`. */
+function sameButDraftOrAssistantDraft(
+  a: ConversationProjection,
+  b: ConversationProjection
+): boolean {
   if (a === b) return true;
   const keys = Object.keys(b) as (keyof ConversationProjection)[];
   return (
     keys.length === Object.keys(a).length &&
-    keys.every((key) => key === "draft" || a[key] === b[key])
+    keys.every(
+      (key) => key === "draft" || key === "assistantDraft" || a[key] === b[key]
+    )
   );
 }
 
@@ -387,10 +392,15 @@ export class ChatViews {
   #stateOf(view: View, projection: ConversationProjection): ConversationChannelState {
     const last = view.shown;
     const state =
-      last && sameButDraft(last.projection, projection)
-        ? last.state.draft === projection.draft
+      last && sameButDraftOrAssistantDraft(last.projection, projection)
+        ? last.state.draft === projection.draft &&
+          last.state.assistantDraft === projection.assistantDraft
           ? last.state
-          : { ...last.state, draft: projection.draft }
+          : {
+              ...last.state,
+              draft: projection.draft,
+              assistantDraft: projection.assistantDraft,
+            }
         : projectionToChannelState(projection, last);
     view.shown = { projection, state };
     return state;

@@ -132,7 +132,7 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
     CommaSheet(tab.activity, tab.activity.getString(R.string.people_collaborate), Detent.LARGE) {
     private val chosen = initial.toMutableList()
     private val emails = mutableListOf<String>()
-    private val key = UUID.randomUUID().toString().replace("-", "")
+    private var key = UUID.randomUUID().toString().replace("-", "")
     private var pending = false
     private val body = ComposeBody(activity)
     private val to = FlowLayout(activity, activity.dp(6))
@@ -161,7 +161,8 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
 
     override fun onShown() { body.focus(message) }
 
-    private val people get() = chosen.mapNotNull(model::person)
+    private val people get() = chosen.mapNotNull(model::person).filter { !it.blocked }
+    private val activeEmails get() = if (model.isTeamWorkspace) emptyList() else emails
 
     private fun renderRecipients() {
         to.removeAllViews()
@@ -169,39 +170,43 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
             val avatar = PersonAvatarView(activity, 24).apply { show(person.name, person.avatar, model.scope.core) }
             to.addView(activity.recipientChip(avatar, person.name) { chosen.remove(person.id); changed() })
         }
-        emails.forEach { email ->
+        activeEmails.forEach { email ->
             to.addView(activity.recipientChip(PersonAvatarView(activity, 24).apply { show(email) }, email) { emails.remove(email); changed() })
         }
     }
 
     private fun renderState() {
         // A Team Workspace's Task takes colleagues after it starts; a personal one keeps who it started with.
-        val team = (surf.comma.android.auth.AuthGraph.get(activity).state.value as? surf.comma.android.auth.AuthState.Connected)
-            ?.selection?.workspace?.kind == "team"
+        val team = model.isTeamWorkspace ||
+            (surf.comma.android.auth.AuthGraph.get(activity).state.value as? surf.comma.android.auth.AuthState.Connected)
+                ?.selection?.workspace?.kind == "team"
         body.note.text = listOfNotNull(activity.getString(if (team) R.string.people_together_note_team else R.string.people_together_note),
-            activity.getString(R.string.people_invite_email_note).takeIf { emails.isNotEmpty() }).joinToString("\n")
-        val ready = !pending && message.text.isNotBlank() && (chosen.isNotEmpty() || emails.isNotEmpty()) && model.scope.current
+            activity.getString(R.string.people_invite_email_note).takeIf { activeEmails.isNotEmpty() }).joinToString("\n")
+        val ready = !pending && message.text.isNotBlank() && (people.isNotEmpty() || activeEmails.isNotEmpty()) && model.scope.current
         start.isEnabled = ready
         start.alpha = if (ready) 1f else 0.4f
         message.isEnabled = !pending
     }
 
     private fun changed() {
+        key = UUID.randomUUID().toString().replace("-", "")
         body.failure.isVisible = false
         renderRecipients()
         renderState()
     }
 
-    /** More people from People, checked as they are in; or someone by email. */
+    /** More people from People, checked as they are in; or someone by email (personal workspaces only). */
     private fun pick(anchor: View) {
         val menu = ActionMenu(activity)
-        model.people.forEach { person ->
+        model.people.filter { !it.blocked }.forEach { person ->
             menu.item(person.name, checked = person.id in chosen) {
                 if (person.id in chosen) chosen.remove(person.id) else chosen.add(person.id)
                 changed()
             }
         }
-        menu.divider().item(activity.getString(R.string.people_invite_email), R.drawable.ic_plus_small) { inviteEmail() }
+        if (!model.isTeamWorkspace) {
+            menu.divider().item(activity.getString(R.string.people_invite_email), R.drawable.ic_plus_small) { inviteEmail() }
+        }
         menu.show(anchor, haptic = true)
     }
 
@@ -221,9 +226,9 @@ internal class CollaborateSheet(private val tab: PeopleTab, private val model: P
         pending = true
         body.failure.isVisible = false
         renderState()
-        val params = json("workspace" to model.scope.workspaceId, "people" to JSONArray(chosen),
+        val params = json("workspace" to model.scope.workspaceId, "people" to JSONArray(people.map { it.id }),
             "content" to message.text.toString().trim(), "key" to key)
-        if (emails.isNotEmpty()) params.put("emails", JSONArray(emails))
+        if (activeEmails.isNotEmpty()) params.put("emails", JSONArray(activeEmails))
         model.scope.work.launch {
             try {
                 val answer = model.scope.call("collaborations.start", params, workspaceParameter = false) as? JSONObject

@@ -1,0 +1,402 @@
+// The chat's files, search, skills, mentions and Tasks together end to end through `FakeHost` (ported from
+// clients/packages/core/test: files.test.ts, search.test.ts, skills.test.ts, mention-tasks.test.ts,
+// collaborations.test.ts, collaboration-forwards.test.ts; chat/persist.ts's kept client request ids (Cue #6543) and
+// `chat.peekKept` (Cue #6554)). The bearer stays in the host: the core names only the route and the `Range`.
+
+import "comma_protocol"
+
+fn mx(c : ChatMoreCmd) -> CoreCmd {
+  CoreCmd::ChatMore(c)
+}
+
+fn mx_header(h : FakeHost, method : String, prefix : String, name : String) -> String {
+  match h.find(method, prefix) {
+    Some(r) => comma_protocol::header_value(r.req.headers, name).unwrap_or("")
+    None => ""
+  }
+}
+
+fn omo[T, U](o : Option[T], d : U, f : (T) -> U) -> U {
+  match o {
+    Some(x) => f(x)
+    None => d
+  }
+}
+
+// The waiting request whose path is exactly `path` answered (a prefix would answer an older one).
+fn respond_exact(h : FakeHost, method : String, path : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn count_exact(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.method == method && s.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn wx_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// Signed in with a Team Workspace and a guest's beside the person's own.
+fn team_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "bootstrap asked")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+let MX_ATT : comma_protocol::FileSource = comma_protocol::FileSource::Attachment("g_1", "t1", "m1", 0)
+let MX_ATT_PATH : String = "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/0"
+
+fn mx_ready(r : MediaRead) -> Option[comma_protocol::FileSpan] {
+  match r {
+    MediaRead::MediaReady(s) => Some(s)
+    _ => None
+  }
+}
+
+test "files: a message's attachment is asked for no more than its bound and kept; a second ask is served from the cache" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(mx_header(h, "GET", MX_ATT_PATH, "range") == "bytes=0-10000000", "its bound plus one byte")
+  debug_assert(omo(h.find("GET", MX_ATT_PATH), false, fn(r : SentRequest) { r.req.lease.is_some() }), "under the session's lease, no bearer in the core")
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaLoading => ()
+    _ => debug_assert(false, "loading")
+  }
+  // (a second ask while it is read joins it)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 1, "single flight")
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "PNG!"), "answered")
+  match mx_ready(h.core.media(MX_ATT)) {
+    Some(s) => debug_assert(s.media_type == "image/png" && s.size == 4L, "the type the server gave and its size")
+    None => debug_assert(false, "ready")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 1, "served from the cache")
+  debug_assert(h.core.media_cache_size() == (1, 4), "one file kept")
+}
+
+test "files: over 10 MB fails from the size the answer names; a refusal keeps the server's code; a bad source asks nothing" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-10000000/50000000")], "x"), "a large file")
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaFailed(c) => debug_assert(c == "too_large", "too_large")
+    _ => debug_assert(false, "failed")
+  }
+  let img = comma_protocol::FileSource::GroupFile("g_1", "", "/uploads/AAAAAAAAAAAAAAAAAAAAAA-photo.png")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(img)))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/files?path=%2Fuploads%2FAAAAAAAAAAAAAAAAAAAAAA-photo.png"), "an uploaded image by its path")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/files?path=", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}"), "refused")
+  match h.core.media(img) {
+    MediaRead::MediaFailed(c) => debug_assert(c == "forbidden", "the server's code")
+    _ => debug_assert(false, "failed")
+  }
+  let bad = comma_protocol::FileSource::GroupFile("g_1", "", "/workspace/secret.png")
+  let before = h.sent.length()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(bad)))
+  debug_assert(h.sent.length() == before, "no request for a path that is no upload")
+  // (a Task together's file is read from the Task's own folder)
+  let tf = comma_protocol::FileSource::GroupFile("g_host", "", "/task/t9/uploads/abc-notes.txt")
+  h.cmd(mx(ChatMoreCmd::LoadMedia(tf)))
+  debug_assert(h.has_request("GET", "/v1/comma/collaborations/g_host/t9/files?path=%2Ftask%2Ft9%2Fuploads%2Fabc-notes.txt"), "the member route")
+}
+
+test "files: a span asks just its range and learns the whole size; a whole answer is cut; past the end is empty; media links" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 4L, 4L)))
+  debug_assert(mx_header(h, "GET", MX_ATT_PATH, "range") == "bytes=4-7", "the span")
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-type", "video/mp4"), ("content-range", "bytes 4-7/100")], "abcd"), "a span")
+  match h.core.media_span(MX_ATT, 4L) {
+    Some(s) => debug_assert(s.size == 100L && s.bytes.length() == 4, "the span and the whole size")
+    None => debug_assert(false, "span")
+  }
+  let up = comma_protocol::FileSource::GroupFile("g_1", "", "/uploads/BBBBBBBBBBBBBBBBBBBBBB-a.pdf")
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(up, 2L, 3L)))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/uploads/BBBBBBBBBBBBBBBBBBBBBB-a.pdf"), "an upload at its own path")
+  debug_assert(h.respond_with("GET", "/v1/comma/groups/g_1/uploads/", 200, [("content-type", "application/pdf")], "0123456789"), "the whole file")
+  match h.core.media_span(up, 2L) {
+    Some(s) => debug_assert(s.bytes.to_string() == "234" && s.size == 10L, "cut from the whole")
+    None => debug_assert(false, "cut")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(up, 50L, 3L)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/uploads/", 416, ""), "past the end")
+  match h.core.media_span(up, 50L) {
+    Some(s) => debug_assert(s.bytes.length() == 0 && s.size == 50L, "empty")
+    None => debug_assert(false, "empty span")
+  }
+  h.cmd(mx(ChatMoreCmd::MediaLink(MX_ATT)))
+  debug_assert(h.respond("POST", MX_ATT_PATH + "/media", 200, "{\"url\":\"https://blob.example.com/signed\",\"expires_at\":1700000900}"), "signed")
+  debug_assert(omo(h.core.media_link(MX_ATT), "", fn(l : comma_protocol::MediaLink) { l.url }) == "https://blob.example.com/signed", "its media URL")
+  h.cmd(mx(ChatMoreCmd::MediaLink(up)))
+  debug_assert(h.has_request("POST", "/v1/comma/groups/g_1/uploads/BBBBBBBBBBBBBBBBBBBBBB-a.pdf/media"), "an upload's media URL too")
+}
+
+test "files: the cache keeps at most 64 files, the least recently used going first" {
+  let h = wx_host()
+  for i in 0..<66 {
+    let src = comma_protocol::FileSource::Attachment("g_1", "t1", "m" + i.to_string(), 0)
+    h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+    debug_assert(h.respond_with("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m" + i.to_string() + "/", 200, [], "x"), "read")
+    if i == 62 {
+      // (the first file used again before the cache is full: it is no longer the oldest)
+      h.cmd(mx(ChatMoreCmd::LoadMedia(comma_protocol::FileSource::Attachment("g_1", "t1", "m0", 0))))
+    }
+  }
+  debug_assert(h.core.media_cache_size().0 == 64, "64 kept")
+  debug_assert(mx_ready(h.core.media(comma_protocol::FileSource::Attachment("g_1", "t1", "m0", 0))).is_some(), "the one used again stays")
+  debug_assert(mx_ready(h.core.media(comma_protocol::FileSource::Attachment("g_1", "t1", "m1", 0))).is_none(), "the least recently used went")
+  h.cmd(mx(ChatMoreCmd::ClearMedia))
+  debug_assert(h.core.media_cache_size() == (0, 0), "emptied")
+}
+
+test "search: a Task's matching Messages in the server's order, stepped through; a refused query is invalid" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "")))
+  match h.core.conversation_search("t1") {
+    Some(s) =>
+      match s.status {
+        SearchStatus::SearchInvalid => ()
+        _ => debug_assert(false, "an empty query stays local")
+      }
+    None => debug_assert(false, "shown")
+  }
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "猫")))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=%E7%8C%AB"), "a one-codepoint query")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=", 200, "{\"data\":[{\"message_id\":\"m2\"},{\"message_id\":\"m7\"},{\"message_id\":\"m9\"}]}"), "matches")
+  let s = h.core.conversation_search("t1").unwrap_or(ConversationSearch::{ query: "", status: SearchStatus::SearchError, ids: [], at: -1 })
+  debug_assert(s.ids == ["m2", "m7", "m9"] && s.at == 0, "the first shown")
+  h.cmd(mx(ChatMoreCmd::SearchStep("t1", -1)))
+  debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 2, "back wraps to the last")
+  h.cmd(mx(ChatMoreCmd::SearchStep("t1", 1)))
+  debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 0, "and forward again")
+  // (a newer query takes the answer; the older's is dropped)
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "a")))
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "ab")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=a", 200, "{\"data\":[{\"message_id\":\"old\"}]}"), "the older answered")
+  debug_assert(omo(h.core.conversation_search("t1"), 0, fn(x : ConversationSearch) { x.ids.length() }) == 0, "not shown")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=ab", 400, "{\"error\":{\"code\":\"invalid_query\",\"message\":\"no\"}}"), "refused")
+  match h.core.conversation_search("t1") {
+    Some(x) => match x.status { SearchStatus::SearchInvalid => (); _ => debug_assert(false, "invalid") }
+    None => debug_assert(false, "shown")
+  }
+}
+
+test "skills: read once for every surface, again only after 5 minutes; a failed read keeps nothing and reads again at once" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::OpenSkills("")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/skills", 500, "{}"), "failed")
+  debug_assert(h.core.skills().error && h.core.skills().skills.is_none(), "said, nothing kept")
+  h.cmd(mx(ChatMoreCmd::OpenSkills("")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/skills", 200, "{\"data\":[{\"skill_id\":\"standup\",\"name\":\"Standup\",\"description\":\"Daily notes\",\"location\":\"/skills/standup\"},{\"skill_id\":\"review\",\"name\":\"Code review\",\"location\":\"/skills/review\"}],\"has_more\":false,\"next_cursor\":null}"), "read")
+  h.cmd(mx(ChatMoreCmd::OpenSkills("ws_1")))
+  debug_assert(wx_count(h, "GET", "/v1/comma/workspaces/ws_1/skills") == 2, "fresh: not read again")
+  h.advance(300001L)
+  h.cmd(mx(ChatMoreCmd::OpenSkills("")))
+  debug_assert(wx_count(h, "GET", "/v1/comma/workspaces/ws_1/skills") == 3, "older than 5 minutes: read again")
+  // The `/` menu over them (mentions.ts).
+  let skills = h.core.skills().skills.unwrap_or([])
+  let text = "please /re"
+  match comma_protocol::detect_mention_trigger(text, text.length()) {
+    Some(t) => {
+      debug_assert(t.query == "re" && t.start == 7, "the trigger")
+      let menu = comma_protocol::filter_skills(t.query, skills, [])
+      debug_assert(menu.length() == 1 && menu[0].skill_id == "review", "the prefix match")
+      let (next, caret) = comma_protocol::insert_mention(text, t, text.length(), menu[0])
+      debug_assert(next == "please /review " && caret == 15, "inserted")
+      debug_assert(comma_protocol::derive_mentioned_skills(next + " and /STANDUP twice /standup", skills) == ["/skills/review", "/skills/standup"], "each skill once")
+    }
+    None => debug_assert(false, "a trigger")
+  }
+}
+
+test "mentions: a Group's Tasks newest first, kept a minute; a failed read shows none and asks again; the @ menu of Drive's files" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations", 200, "{\"data\":[" +
+    "{\"group_id\":\"g_1\",\"id\":\"a\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"Older\",\"updated_at\":10}," +
+    "{\"group_id\":\"g_1\",\"id\":\"b\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Newer\",\"updated_at\":20}," +
+    "{\"group_id\":\"g_1\",\"id\":\"c\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"Gone\",\"updated_at\":30}," +
+    "{\"group_id\":\"g_1\",\"id\":\"d\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Shared\",\"together\":[\"u2\"],\"updated_at\":40}," +
+    "{\"group_id\":\"g_1\",\"id\":\"e\",\"kind\":\"user_chat\",\"status\":\"active\",\"title\":\"Chat\",\"updated_at\":50}," +
+    "{\"group_id\":\"g_1\",\"id\":\"f\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"  \",\"updated_at\":60}]}"), "listed")
+  let ids : Array[String] = []
+  for t in h.core.mention_tasks("g_1").unwrap_or([]) {
+    ids.push(t.id)
+  }
+  debug_assert(ids == ["b", "a"], "agent Tasks with a title, not archived or shared, newest first")
+  h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
+  debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/conversations") == 1, "kept a minute")
+  h.advance(60001L)
+  h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations", 500, "{}"), "failed")
+  debug_assert(omo(h.core.mention_tasks("g_1"), 9, fn(x : Array[comma_protocol::MentionTask]) { x.length() }) == 0, "none shown")
+  h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
+  debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/conversations") == 3, "asked again at once")
+  // Drive's `@` menu: hosted files by name prefix, then contained, then by folder.
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"plans/roadmap.md\",\"name\":\"roadmap.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":1},{\"path\":\"notes/my-plan.txt\",\"name\":\"my-plan.txt\",\"kind\":\"file\",\"size\":5,\"modified_at\":1},{\"path\":\"plan-b/readme.md\",\"name\":\"readme.md\",\"kind\":\"file\",\"size\":5,\"modified_at\":1}]}"), "tree")
+  let (menu, more) = h.core.drive_mentions("PLAN", 2)
+  debug_assert(menu.length() == 2 && more, "two shown, more match")
+  debug_assert(menu[0].name == "my-plan.txt", "contained in the name before the folder's")
+}
+
+test "tasks together: people added (1 to 20), one removed and the roster read again, an invite resent, an invitation answered" {
+  let h = wx_host()
+  let nobody : Array[String] = []
+  h.cmd(mx(ChatMoreCmd::AddPeople("ws_1", "t1", nobody.to_imm())))
+  debug_assert(h.core.collaboration_change("add:ws_1/t1") == Some(SendState::SendFailed("invalid")), "none named: refused without a request")
+  h.cmd(mx(ChatMoreCmd::AddPeople("ws_1", "t1", ["u2", "u3"].to_imm())))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/collaborations/t1/members") == "{\"people\":[\"u2\",\"u3\"]}", "add body")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/collaborations/t1/members", 200, "{\"data\":[{\"id\":\"seat1\",\"person\":{\"id\":\"u2\",\"name\":\"Kai\",\"email\":\"kai@example.com\",\"avatar_id\":\"av1\"},\"status\":\"active\"},{\"id\":\"seat2\",\"person\":null,\"invited_email\":\"mia@example.com\",\"status\":\"invited\"}],\"membership\":{\"open\":true,\"limit\":20,\"count\":2}}"), "the roster at once")
+  match h.core.roster("ws_1", "t1") {
+    Some(r) => debug_assert(r.members.length() == 2 && r.limit == 20L && r.open, "roster")
+    None => debug_assert(false, "roster")
+  }
+  debug_assert(h.core.collaboration_change("add:ws_1/t1") == Some(SendState::Sent), "added")
+  h.cmd(mx(ChatMoreCmd::RemoveMember("ws_1", "t1", "u2")))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/collaborations/t1/members/u2", 200, "{}"), "removed")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/collaborations/t1/members", 200, "{\"data\":[]}"), "read again")
+  debug_assert(omo(h.core.roster("ws_1", "t1"), 9, fn(r : comma_protocol::Roster) { r.members.length() }) == 0, "as it is now")
+  h.cmd(mx(ChatMoreCmd::ResendInvite("ws_1", "t1", "seat2")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/collaborations/t1/members/seat2/resend", 429, "{\"error\":{\"code\":\"invite_limit\",\"message\":\"later\"}}"), "limited")
+  debug_assert(h.core.collaboration_change("resend:ws_1/t1/seat2") == Some(SendState::SendFailed("invite_limit")), "its code")
+  h.cmd(mx(ChatMoreCmd::AnswerCollaboration("col_1", "maybe")))
+  debug_assert(h.core.collaboration_change("answer:col_1") == Some(SendState::SendFailed("invalid")), "accept, decline or leave only")
+  h.cmd(mx(ChatMoreCmd::AnswerCollaboration("col_1", "accept")))
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/col_1/accept", 200, "{\"id\":\"col_1\",\"status\":\"active\"}"), "accepted")
+  debug_assert(h.core.collaboration_change("answer:col_1") == Some(SendState::Sent), "answered")
+}
+
+test "forward: from the person's own workspace, each Team Workspace's open Tasks together, newest first; sent once per key" {
+  // (the account has a Team Workspace and a guest's beside its own)
+  let h = team_host()
+  h.cmd(mx(ChatMoreCmd::ForwardTargets("ws_x")))
+  debug_assert(omo(h.core.forward_targets().0, 9, fn(t : Array[comma_protocol::ForwardTarget]) { t.length() }) == 0, "a guest's sends nowhere")
+  h.cmd(mx(ChatMoreCmd::ForwardTargets("ws_1")))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_t", 200, "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Joint launch\",\"task\":{\"id\":\"tj\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u9\",\"name\":\"Host\",\"avatar_id\":\"av9\"},\"members\":[{\"person\":{\"id\":\"u1\",\"name\":\"Lin\"},\"status\":\"active\"}],\"invited_at\":1700000000},{\"id\":\"c2\",\"status\":\"invited\",\"title\":\"Not yet\",\"task\":{\"id\":\"tn\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":null,\"members\":[],\"invited_at\":1700000500}]}"), "memberships")
+  debug_assert(h.core.forward_targets().0.is_none(), "waits for both lists")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_t/conversations?limit=50", 200, "{\"data\":[{\"id\":\"th\",\"group_id\":\"g_t\",\"title\":\"Hosted\",\"status\":\"active\",\"together\":[\"u5\"],\"updated_at\":1700000300},{\"id\":\"tc\",\"group_id\":\"g_t\",\"title\":\"Closed\",\"status\":\"cancelled\",\"together\":[\"u5\"],\"updated_at\":1700000400},{\"id\":\"ts\",\"group_id\":\"g_t\",\"title\":\"Solo\",\"status\":\"active\",\"updated_at\":1700000600}]}"), "hosted")
+  let targets = h.core.forward_targets().0.unwrap_or([])
+  let titles : Array[String] = []
+  for t in targets {
+    titles.push(t.title)
+  }
+  debug_assert(titles == ["Hosted", "Joint launch"], "open Tasks together only, newest first")
+  debug_assert(targets[1].member_count == 2L && targets[1].people.length() == 2 && targets[1].people[0].avatar.is_some(), "its people, the host first with a face")
+  h.cmd(mx(ChatMoreCmd::Forward("g_t", "th", "g_1", "t1", "m3", "fw-key-1", Some([0, 2].to_imm()))))
+  debug_assert(wx_body(h, "POST", "/v1/comma/collaborations/g_t/th/forwards") == "{\"source_group_id\":\"g_1\",\"source_conversation_id\":\"t1\",\"source_message_id\":\"m3\",\"client_request_id\":\"fw-key-1\",\"attachment_ids\":[0,2]}", "forward body")
+  h.cmd(mx(ChatMoreCmd::Forward("g_t", "th", "g_1", "t1", "m3", "fw-key-1", None)))
+  debug_assert(wx_count(h, "POST", "/v1/comma/collaborations/g_t/th/forwards") == 1, "once per key")
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/g_t/th/forwards", 413, "{\"error\":{\"code\":\"attachments_too_large\",\"message\":\"x\"}}"), "refused")
+  debug_assert(h.core.forward_state("fw-key-1") == Some(SendState::SendFailed("attachments_too_large")), "the server's code")
+  let no_files : Array[Int] = []
+  h.cmd(mx(ChatMoreCmd::Forward("g_t", "th", "g_1", "t1", "m3", "fw-key-2", Some(no_files.to_imm()))))
+  debug_assert(wx_body(h, "POST", "/v1/comma/collaborations/g_t/th/forwards").contains("\"include_attachments\":false"), "an empty list: no files")
+}
+
+test "chat: a send the server had not taken keeps its client request id across a restart of the core and is sent again" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.cmd(CoreCmd::SetComposer("t1", "ship it"))
+  h.cmd(CoreCmd::Send("t1"))
+  let first = match h.find("POST", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(first.contains("\"client_request_id\":\""), "sent with its id")
+  // (the core stops before the answer: a new one starts on what the device kept)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => h2.store.set(k, v)
+      None => ()
+    }
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  let _ = h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let again = match h2.find("POST", "/v1/comma/groups/g_1/conversations/t1/messages") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  let id_of = fn(b : String) -> String {
+    let i = b.index_of("\"client_request_id\":\"")
+    if i < 0 { "" } else { let rest = b.slice(i + 21, b.length()); rest.slice(0, rest.index_of("\"")) }
+  }
+  debug_assert(id_of(first) != "" && id_of(again) == id_of(first), "the same request id after the restart")
+  debug_assert(again.contains("ship it"), "the same words")
+  // (taken by the server, it is no longer kept)
+  let _ = h2.respond("POST", "/v1/comma/groups/g_1/conversations/t1/messages", 200, "{\"id\":\"t1\",\"group_id\":\"g_1\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m9\"}")
+  let mut kept = false
+  for k in h2.store.keys() {
+    if k.contains(":sends:t1") {
+      kept = true
+    }
+  }
+  debug_assert(!kept, "let go once accepted")
+}
+
+test "chat: the kept snapshots of up to six Tasks are peeked with no request, an empty one skipped, the list's title reused" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"created_at\":1}],\"has_more\":false}"), "history")
+  h.cmd(CoreCmd::CloseChat("t1"))
+  let before = h.sent.length()
+  let peeked = h.core.peek_kept([("g_1", "t1"), ("g_1", "t-empty"), ("g_1", "t3"), ("g_1", "t4"), ("g_1", "t5"), ("g_1", "t6"), ("g_1", "t7"), ("g_1", "t8")])
+  debug_assert(h.sent.length() == before, "no request")
+  debug_assert(peeked.length() == 1 && peeked[0].conversation_id == "t1" && peeked[0].count == 1, "the kept one only")
+}
+
+test "chat: a kept send keeps the message it replies to, and goes from the device once the thread shows it" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  h.cmd(CoreCmd::SetReplyTo("t1", Some("m0")))
+  h.cmd(CoreCmd::SetComposer("t1", "agreed"))
+  h.cmd(CoreCmd::Send("t1"))
+  let mut kept = ""
+  for k in h.store.keys() {
+    if k.contains(":sends:t1") {
+      kept = h.store.get(k).unwrap_or("")
+    }
+  }
+  debug_assert(kept.contains("\"agreed\"") && kept.contains("\"m0\""), "kept with its reply target")
+  let i = kept.index_of("[\"")
+  let crid = if i < 0 { "" } else { let rest = kept.slice(i + 2, kept.length()); rest.slice(0, rest.index_of("\"")) }
+  debug_assert(crid != "", "its request id")
+  // (the answer lost; the thread read again shows the message the send made)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, "{\"data\":[{\"message_id\":\"m9\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + crid + "\",\"content\":[{\"type\":\"text\",\"text\":\"agreed\"}],\"created_at\":2}],\"has_more\":false}"), "history")
+  let mut still = false
+  for k in h.store.keys() {
+    if k.contains(":sends:t1") {
+      still = true
+    }
+  }
+  debug_assert(!still, "gone from the device")
+}

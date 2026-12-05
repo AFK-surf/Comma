@@ -218,6 +218,11 @@ pub fn tab_bar_room() -> Double {
 pub let nav_bar_height : Double = 44.0
 
 ///|
+/// How much further down a page's content starts under a navigation bar with glass buttons (iOS 26's scroll edge
+/// inset over the 44 bar), measured on the iOS 27 Simulator: Settings' first card and the Inbox's first day header.
+pub let nav_content_gap : Double = 10.0
+
+///|
 /// GroupedSurface: a row's side inset, the page margin, a row's least height, the group's corner radius.
 pub let grouped_inset : Double = 14.0
 
@@ -285,3 +290,19 @@ pub let platform_card_radius : Double = 20.0
 /// PlatformCard's floor height at the standard text size: its `minHeight` (104, scaled with `.body`), capped by
 /// `tallestFloor` (140) only at larger sizes.
 pub let platform_card_floor : Double = 104.0
+
+///|
+/// PlatformScrollIndicator: its width and height, the thumb's share of it, and PlatformCarousel's spacing (16) over it.
+pub let platform_indicator_width : Double = 44.0
+
+///|
+/// PlatformScrollIndicator.height.
+pub let platform_indicator_height : Double = 4.0
+
+///|
+/// PlatformScrollIndicator.thumb.
+pub let platform_indicator_thumb : Double = 0.4
+
+///|
+/// PlatformCarousel's VStack spacing between the cards and the indicator.
+pub let platform_indicator_gap : Double = 16.0

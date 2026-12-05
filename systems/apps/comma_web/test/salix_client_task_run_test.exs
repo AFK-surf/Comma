@@ -74,6 +74,8 @@ defmodule CommaWeb.SalixClientTaskRunTest do
              "name" => nil,
              "vendor" => "openai"
            }
+
+    assert {:ok, %{^conversation => ^model}} = SalixClient.task_models(f.workspace, [conversation])
   end
 
   test "a sandbox lent no workspace Codex account reports the platform model it runs Codex on",
@@ -258,6 +260,8 @@ defmodule CommaWeb.SalixClientTaskRunTest do
              "name" => nil,
              "vendor" => "openai"
            }
+
+    assert {:ok, %{^conversation => ^model}} = SalixClient.task_models(f.workspace, [conversation])
   end
 
   test "task_activity_participants returns [router, primary] with real agent names on a multi-session task",
@@ -523,6 +527,11 @@ defmodule CommaWeb.SalixClientTaskRunTest do
     assert {:ok, %{"place" => %{"kind" => "sandbox"}, "model" => model}} =
              SalixClient.task_run(f.workspace, conversation)
 
+    assert {:ok, %{^conversation => summary_model}} =
+             SalixClient.task_models(f.workspace, [conversation])
+
+    assert summary_model == model
+
     model
   end
 
@@ -652,6 +661,53 @@ defmodule CommaWeb.SalixClientTaskRunTest do
              "device_id" => hist_device,
              "device_kind" => "stillfail"
            }
+  end
+
+  test "task_models deduplicates device_owner queries across tasks on the same managed station", f do
+    station_device = vmm_station!(f)
+
+    ids =
+      for _ <- 1..6 do
+        conv = task!(f)
+        join!(f, conv, station_device, %{"runtime" => "codex"})
+        conv
+      end
+
+    count_queries = fn batch ->
+      owner = self()
+      handler = {__MODULE__, make_ref()}
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:salix_store, :repo, :query],
+          fn _, _, metadata, _ ->
+            if self() == owner, do: send(owner, {:salix_query, metadata.query})
+          end,
+          nil
+        )
+
+      try do
+        {:ok, models} = SalixClient.task_models(f.workspace, batch)
+        for id <- batch, do: assert(models[id] == %{"kind" => "platform"})
+      after
+        :telemetry.detach(handler)
+      end
+
+      Stream.repeatedly(fn ->
+        receive do
+          {:salix_query, q} -> q
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(&(&1 != nil))
+      |> length()
+    end
+
+    queries_2 = count_queries.(Enum.take(ids, 2))
+    queries_6 = count_queries.(ids)
+    assert queries_2 == queries_6
   end
 
   defp join!(f, conversation, device, start) do

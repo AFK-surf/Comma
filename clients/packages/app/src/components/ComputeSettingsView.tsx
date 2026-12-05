@@ -202,8 +202,21 @@ export function ComputeSettingsView({
       ? m.compute_disk_read_at({ time })
       : m.compute_disk_old_at({ time })
     : m.compute_disk_unavailable();
-  // What support asks for, folded at the end of the page like a device's details.
-  const diagnostics = (
+  const needsRecovery =
+    h.unfinished ||
+    h.failed ||
+    Boolean(h.state?.recordUnreadable) ||
+    Boolean(h.state?.forceRecoveryRecommended) ||
+    s?.status === "action_required";
+  const showMaintenanceEntry = !h.needsInstall || needsRecovery;
+  const showDisconnect = Boolean(
+    c.binding && c.canManage && !card.actions.some((action) => action.id === "remove")
+  );
+  // What support asks for, shown only while something needs recovery or reports a problem.
+  const showDiagnostics =
+    needsRecovery ||
+    Boolean(s?.problemDetail || s?.preparation?.error || h.state?.operation?.problem);
+  const diagnostics = showDiagnostics ? (
     <div className="compute-section">
       <SettingsDisclosure title={m.compute_diagnostics()}>
         <Row
@@ -247,7 +260,7 @@ export function ComputeSettingsView({
         </div>
       </SettingsDisclosure>
     </div>
-  );
+  ) : null;
   // In the desktop app on a computer that cannot host one (Windows, an Intel Mac) there is nothing to show of it:
   // a person who never heard of compute environments is not told about one they cannot have.
   // On the computer's card the sandbox is one row like an agent's: its name, the card's reason while it is not
@@ -303,32 +316,23 @@ export function ComputeSettingsView({
             )}
           </div>
         </div>
-        {/* On a computer's card these are in its menu; on the page alone they follow the row. */}
-        {!unavailable && !renderHome && (
+        {/* On a computer's card these are in its footer; on the page alone they follow the row. */}
+        {!unavailable && !renderHome && (showDisconnect || showMaintenanceEntry) && (
           <div className="compute-summary-actions">
-            {c.binding &&
-              c.canManage &&
-              act(
-                m.compute_ui_stop(),
-                () => c.openConfirm("drain"),
-                false,
-                "link-gray"
-              )}
-            {c.binding &&
-              c.canManage &&
-              !card.actions.some((action) => action.id === "remove") &&
+            {showDisconnect &&
               act(
                 m.compute_ui_disconnect(),
                 () => c.openConfirm("remove"),
                 false,
                 "link-gray"
               )}
-            {act(
-              m.compute_sandbox_settings_title(),
-              () => go("settings"),
-              false,
-              "link-gray"
-            )}
+            {showMaintenanceEntry &&
+              act(
+                m.compute_sandbox_settings_title(),
+                () => go("settings"),
+                false,
+                "link-gray"
+              )}
           </div>
         )}
       </section>
@@ -356,29 +360,39 @@ export function ComputeSettingsView({
       hierarchy
     );
   };
-  // Each Shell as a row of the devices list: what it is and where it runs, how it stands, and its page.
-  const workloadRows: DeviceSettingsWorkload[] = w.rows.map((item) => {
-    const uncertain = w.deleteUncertainId === item.id;
-    return {
-      id: item.id,
-      name: w.workloadLabel(item),
-      detail: [kindLabel(item.kind), w.location(item)].filter(Boolean).join(" · "),
-      status: workloadStatus(item),
-      tone: uncertain ? "warning" : workTone(item),
-      pending:
-        !w.observationPaused &&
-        !uncertain &&
-        ["allocating", "starting"].includes(item.phase ?? ""),
-      attention: uncertain
-        ? undefined
-        : w.rowActionError?.id === item.id
-          ? w.rowActionError.message
-          : item.phase === "action_required"
-            ? (w.problemReason(item) ?? workloadStatus(item))
-            : undefined,
-      onOpen: () => w.openWorkload(item),
-    };
-  });
+  // Keep normal system-managed and default workloads (Shells, Services) out of the
+  // Devices list; surface only retired external workers or workloads that require
+  // user recovery/attention (action_required, retryable, or active/uncertain deletion).
+  const showWorkloadInList = (item: CommaComputeWorkload) =>
+    item.kind === "external_worker" ||
+    item.phase === "action_required" ||
+    w.needsRetry(item) ||
+    Boolean(item.deletion) ||
+    w.deleteUncertainId === item.id;
+  const workloadRows: DeviceSettingsWorkload[] = w.rows
+    .filter(showWorkloadInList)
+    .map((item) => {
+      const uncertain = w.deleteUncertainId === item.id;
+      return {
+        id: item.id,
+        name: w.workloadLabel(item),
+        detail: [kindLabel(item.kind), w.location(item)].filter(Boolean).join(" · "),
+        status: workloadStatus(item),
+        tone: uncertain ? "warning" : workTone(item),
+        pending:
+          !w.observationPaused &&
+          !uncertain &&
+          ["allocating", "starting"].includes(item.phase ?? ""),
+        attention: uncertain
+          ? undefined
+          : w.rowActionError?.id === item.id
+            ? w.rowActionError.message
+            : item.phase === "action_required"
+              ? (w.problemReason(item) ?? workloadStatus(item))
+              : undefined,
+        onOpen: () => w.openWorkload(item),
+      };
+    });
   const workloadsFooter = (
     <>
       {(w.creation || w.createError) && (
@@ -412,21 +426,9 @@ export function ComputeSettingsView({
       )}
     </>
   );
-  // On this Mac's device page: its sandbox's row, its storage, and what to do with it, a new Shell first.
+  // On this Mac's device page: its sandbox's row, its storage, and essential lifecycle controls only.
   const host = unavailable ? null : (
-    <Section
-      title={m.compute_capability_title()}
-      action={
-        w.canManage && available
-          ? act(
-              m.compute_new_shell(),
-              w.openCreate,
-              w.pending || !!w.creation,
-              "primary"
-            )
-          : undefined
-      }
-    >
+    <Section title={m.compute_capability_title()}>
       <div className="compute-panel">
         {localNode}
         {!h.needsInstall && (
@@ -435,30 +437,35 @@ export function ComputeSettingsView({
             description={time || disk ? `${diskSummary} · ${storageTime}` : diskSummary}
           />
         )}
-        <div className="compute-foot">
-          <div className="compute-actions">
-            {act(m.compute_sandbox_settings_title(), () => go("settings"))}
-            {c.binding &&
-              c.canManage &&
-              act(
-                m.compute_ui_stop(),
-                () => c.openConfirm("drain"),
-                false,
-                "tertiary-gray"
-              )}
-            {c.binding &&
-              c.canManage &&
-              !card.actions.some((action) => action.id === "remove") &&
-              act(
-                m.compute_ui_disconnect(),
-                () => c.openConfirm("remove"),
-                false,
-                "destructive"
-              )}
+        {(showMaintenanceEntry || showDisconnect) && (
+          <div className="compute-foot">
+            <div className="compute-actions">
+              {showMaintenanceEntry &&
+                act(m.compute_sandbox_settings_title(), () => go("settings"))}
+              {showDisconnect &&
+                act(
+                  m.compute_ui_disconnect(),
+                  () => c.openConfirm("remove"),
+                  false,
+                  "destructive"
+                )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </Section>
+  );
+  const uninstallRow = (
+    <Row
+      title={m.compute_sandbox_uninstall_title()}
+      description={m.compute_sandbox_uninstall_description()}
+      action={act(
+        m.compute_sandbox_uninstall_action(),
+        () => maintenance("uninstall_reset"),
+        h.uninstallBlocked,
+        "destructive"
+      )}
+    />
   );
   const resetAndUninstall = (
     <>
@@ -472,16 +479,7 @@ export function ComputeSettingsView({
           "destructive"
         )}
       />
-      <Row
-        title={m.compute_sandbox_uninstall_title()}
-        description={m.compute_sandbox_uninstall_description()}
-        action={act(
-          m.compute_sandbox_uninstall_action(),
-          () => maintenance("uninstall_reset"),
-          h.uninstallBlocked,
-          "destructive"
-        )}
-      />
+      {uninstallRow}
     </>
   );
   const forceRecommended = h.state?.forceRecoveryRecommended && h.state.operation;
@@ -584,7 +582,7 @@ export function ComputeSettingsView({
                   "primary"
                 )}
               />
-            ) : (
+            ) : needsRecovery ? (
               <>
                 <Row
                   title={m.compute_sandbox_repair_title()}
@@ -597,8 +595,10 @@ export function ComputeSettingsView({
                 />
                 {resetAndUninstall}
               </>
+            ) : (
+              uninstallRow
             )}
-            {forceRecovery}
+            {needsRecovery && forceRecovery}
           </div>
           {h.error && !h.state?.operation?.problem && (
             <p role="alert" className="compute-error">
@@ -746,9 +746,6 @@ export function ComputeSettingsView({
         <div className="compute-panel compute-empty">
           <p className="compute-muted">{w.createUnavailable()}</p>
           <p className="compute-muted compute-note">{m.compute_create_needs_host()}</p>
-          <div className="compute-actions compute-note">
-            {act(m.compute_workloads_refresh(), w.refresh)}
-          </div>
         </div>
       </Section>
     );
@@ -760,7 +757,6 @@ export function ComputeSettingsView({
       (w.rowActionError?.id === item.id && !uncertain && w.rowActionError.message);
     const canRename = !item.owner && !uncertain && item.actions?.rename;
     const canDelete = item.actions?.delete && !uncertain;
-    const checkedAt = item.phase_observed_at ?? item.updated_at;
     body = (
       <>
         {actionError && (
@@ -781,8 +777,6 @@ export function ComputeSettingsView({
                   ? m.compute_delete_original_device_help()
                   : m.compute_delete_cleanup_pending()}
               </p>
-              {item.deletion.error !== "original_device_offline" &&
-                act(m.compute_check_status(), w.refreshDetail)}
             </div>
           )}
         {item.owner || item.uses?.length ? (
@@ -843,56 +837,6 @@ export function ComputeSettingsView({
             </div>
           </Section>
         ) : null}
-        {/* What few readers need: when it was last confirmed, its limits, and what support asks for. */}
-        <div className="compute-section">
-          <SettingsDisclosure title={m.compute_advanced()}>
-            <div className="compute-inset">
-              <Facts
-                rows={[
-                  [
-                    m.compute_last_check(),
-                    checkedAt ? new Date(checkedAt).toLocaleString() : "—",
-                  ],
-                  [
-                    m.compute_ui_disk_limit(),
-                    item.runtime_policy?.resources.writable_quota_bytes === undefined
-                      ? "—"
-                      : formatComputeBytes(
-                          String(item.runtime_policy.resources.writable_quota_bytes)
-                        ),
-                  ],
-                  [
-                    m.compute_ui_pid_limit(),
-                    item.runtime_policy?.resources.pid_max ?? "—",
-                  ],
-                  [
-                    m.compute_ui_network(),
-                    // In words, with the mode as the Shell reports it where support needs to tell modes apart.
-                    item.runtime_policy?.egress_mode &&
-                    item.runtime_policy.egress_mode !== networkLabel(item)
-                      ? `${networkLabel(item)} (${item.runtime_policy.egress_mode})`
-                      : networkLabel(item),
-                  ],
-                  [m.compute_identifier(), item.id],
-                  [m.compute_runtime_image(), item.runtime_policy?.image || "—"],
-                  [
-                    m.compute_runtime_command(),
-                    // Each argument exactly: one that is empty or holds a space, a quote, a backslash or
-                    // a `$` is quoted and escaped, so no two commands read the same.
-                    [
-                      ...(item.runtime_policy?.entrypoint ?? []),
-                      ...(item.runtime_policy?.command ?? []),
-                    ]
-                      .map((arg) =>
-                        arg === "" || /[\s"'\\$`]/.test(arg) ? JSON.stringify(arg) : arg
-                      )
-                      .join(" ") || "—",
-                  ],
-                ]}
-              />
-            </div>
-          </SettingsDisclosure>
-        </div>
       </>
     );
   } else body = null;
@@ -932,10 +876,10 @@ export function ComputeSettingsView({
       {...(shown
         ? {
             icon: shown.kind === "shell" ? <CodeIcon /> : <CubeIcon />,
-            // Reading it again is the page's one action on the Shell as a whole, as Check now is a profile's.
+            // Only surface a header action when recovery is needed (uncertain deletion or a failed detail read).
             titleAction: shownUncertain ? (
               deletionAction(shown, "secondary-gray")
-            ) : (
+            ) : w.detailError ? (
               <Button
                 className={deviceSettingsButtonClassName}
                 hierarchy="secondary-gray"
@@ -952,7 +896,7 @@ export function ComputeSettingsView({
               >
                 {m.compute_check_status()}
               </Button>
-            ),
+            ) : undefined,
             // How it stands beside its name; what needs the person is the banner instead, said once.
             ...(shownProblem || shownRetry
               ? {}

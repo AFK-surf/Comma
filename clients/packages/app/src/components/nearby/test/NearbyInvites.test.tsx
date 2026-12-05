@@ -94,6 +94,54 @@ it("shows whose invite came over AirDrop, accepts it in the core, then answers t
   expect(screen.getByRole("heading", { name: "Connected" })).toBeVisible();
 });
 
+it("resolves a Personal workspace instead of a Team workspace for nearby invite previews", async () => {
+  const bridge = installNativeBridgeMock({
+    os: "macos",
+    platform: "electron",
+    self: { role: "main-window", windowId: "win_main" },
+  });
+  vi.mocked(bridge.nearby.state.subscribe).mockImplementation((listener) => {
+    listener(held);
+    return () => undefined;
+  });
+  vi.mocked(bridge.nearby.answer).mockResolvedValue({ ...held, offers: [] });
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "workspace") {
+        return {
+          status: "ready",
+          selected: true,
+          workspace: { id: "ws-team", groupId: "grp-team", name: "Acme", kind: "team" },
+        };
+      }
+      if (topic.topic === "workspaces") {
+        return {
+          status: "ready",
+          activeId: "ws-team",
+          workspaces: [
+            { id: "ws-team", groupId: "grp-team", name: "Acme", kind: "team" },
+            { id: "ws-b", groupId: "grp-b", name: "Bo's workspace", kind: "standard" },
+          ],
+        };
+      }
+      return undefined;
+    },
+    calls: (name) =>
+      name === "taskRequests.invitePreview"
+        ? preview
+        : name === "taskRequests.acceptInvite"
+          ? { reciprocal: true }
+          : null,
+  });
+  render(
+    core.wrap(<CommaI18nProvider locale="en">{<NearbyInvites />}</CommaI18nProvider>)
+  );
+  await act(flush);
+  expect(core.sentTo("taskRequests.invitePreview")).toEqual([
+    { invite, workspace: "ws-b" },
+  ]);
+});
+
 it("comes up under the sender's name while the core reads the invite", async () => {
   let settle!: (value: unknown) => void;
   const reading = new Promise((resolve) => {

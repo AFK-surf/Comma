@@ -122,15 +122,15 @@ export function isTaskTogether(ctx: Ctx, task: TaskRef): boolean {
 }
 
 /** Each core's reader of its account's memberships, for the chat API to wait on before it names a Task's route. */
-const readers = new WeakMap<Ctx, () => Effect.Effect<void>>();
+const readers = new WeakMap<Ctx, (force?: boolean) => Effect.Effect<void>>();
 
 /**
- * Settles once the account's memberships were read at least once, so a Task opened first (a deep link, a reload) goes
- * to the right route. A failed read settles too: the Group's route then answers as it would.
+ * Settles once the account's memberships for the active workspace were read at least once, so a Task opened first
+ * (a deep link, a reload, or after switching workspaces) goes to the right route. A failed read settles too: the
+ * Group's route then answers as it would.
  */
 export function membershipsKnown(ctx: Ctx): Effect.Effect<void> {
-  if (memberTasks.has(ctx)) return Effect.void;
-  return readers.get(ctx)?.() ?? Effect.void;
+  return readers.get(ctx)?.(false) ?? Effect.void;
 }
 
 /**
@@ -139,7 +139,7 @@ export function membershipsKnown(ctx: Ctx): Effect.Effect<void> {
  */
 export function memberRouteGone(ctx: Ctx, task: TaskRef): Effect.Effect<void> {
   if (!memberTasks.get(ctx)?.has(taskKey(task))) return Effect.void;
-  return readers.get(ctx)?.() ?? Effect.void;
+  return readers.get(ctx)?.(true) ?? Effect.void;
 }
 
 /** The base path of a Task's transcript: a member's own route for a Task they joined, else the Group's. */
@@ -174,6 +174,7 @@ export class Collaborations {
    * shown.
    */
   #unscoped: readonly Collaboration[] = [];
+  #unscopedKnown = false;
   readonly #members = new Map<string, CollaborationMember[]>();
   readonly #membership = new Map<string, CollaborationMembership>();
   #accountKey: string | null = null;
@@ -182,7 +183,7 @@ export class Collaborations {
     this.#ctx = ctx;
     this.#workspaces = workspaces;
     this.#live = new Live(ctx.runner);
-    readers.set(ctx, () => this.#readForRoutes());
+    readers.set(ctx, (force = false) => this.#readForRoutes(force));
     // The host's Group routes of a Task the account joined are the host's: the panels a Task view opens (its files,
     // labels, suggestions, the Group's change feed) are refused here, not asked of a server that refuses them.
     ctx.api.refuse((path) => {
@@ -210,6 +211,7 @@ export class Collaborations {
       this.#active = null;
       this.#awaitingWorkspace = false;
       this.#unscoped = [];
+      this.#unscopedKnown = false;
       memberTasks.delete(ctx);
       memberGroups.delete(ctx);
       this.#invalidate();
@@ -558,17 +560,25 @@ export class Collaborations {
   }
 
   /**
-   * What a Task's route waits on (`membershipsKnown`): the active workspace's list, or, while the workspaces are not
-   * known yet (a Task opened first), the server's default list, kept for routing alone. It does not ask for the
-   * workspaces itself.
+   * What a Task's route waits on (`membershipsKnown`): resolves the workspaces first when not yet loaded so cold-start
+   * deep links to Team collaborative tasks read the active Team workspace's list (`?workspace_id=`), falling back to
+   * the server's default list only when workspaces cannot be loaded.
    */
-  #readForRoutes(): Effect.Effect<void> {
+  #readForRoutes(force = false): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      if (this.#workspaces.list(account.value) !== null)
+      if (this.#workspaces.list(account.value) === null) {
+        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
+      }
+      const workspace =
+        this.#workspaces.resolveForAccount(account.value, "")?.id ?? null;
+      if (workspace) {
+        if (!force && this.#shown.get(workspace)?.items != null) return;
         return yield* this.#load(false);
+      }
+      if (!force && this.#unscopedKnown) return;
       const accountKey = ctx.session.accountKey();
       const read = yield* ctx.api
         .request(
@@ -580,6 +590,7 @@ export class Collaborations {
         .pipe(Effect.option);
       if (Option.isNone(read) || ctx.session.accountKey() !== accountKey) return;
       this.#unscoped = read.value.data as Collaboration[];
+      this.#unscopedKnown = true;
       this.#noteMemberships();
     });
   }

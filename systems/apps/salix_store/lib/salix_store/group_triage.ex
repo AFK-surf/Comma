@@ -287,7 +287,9 @@ defmodule SalixStore.GroupTriage do
   Adds one ambient message to the collecting batch of its chat thread, or
   starts one. `context`: `tenant_id`, `provider`, `group_id`, `connect_id`,
   `router_agent_id`, `chat_id`, `chat_name`, `thread_key`. `message`:
-  `message_id`, `sender_id`, `sender_name`, `text`, `sent_at_ms`.
+  `message_id`, `sender_id`, `sender_name`, `text`, `sent_at_ms`, and an
+  optional `reply_to` (`message_id`, `sender_name`, `text`, `sent_at_ms`), the
+  earlier message it quotes.
 
   A message already in this chat's batches of the last day is ignored. Text
   is redacted (`Bearer` credentials) before it is stored, and a batch keeps
@@ -630,7 +632,11 @@ defmodule SalixStore.GroupTriage do
   # Sender names resolved at evaluation replace the stored ones; nothing else
   # of a message changes after intake.
   defp outcome_messages(messages) when is_list(messages),
-    do: Enum.map(messages, &Map.take(&1, ~w(message_id sender_id sender_name text sent_at_ms)))
+    do:
+      Enum.map(
+        messages,
+        &Map.take(&1, ~w(message_id sender_id sender_name text sent_at_ms reply_to))
+      )
 
   defp outcome_messages(_messages), do: nil
 
@@ -701,19 +707,41 @@ defmodule SalixStore.GroupTriage do
          sender_id: bounded(message[:sender_id] || "", 128),
          sender_name: bounded(message[:sender_name] || "", 256),
          text: message[:text] |> to_string() |> redact() |> bounded(@max_text_bytes),
-         sent_at_ms: message[:sent_at_ms]
+         sent_at_ms: message[:sent_at_ms],
+         reply_to: reply_to_json(message[:reply_to])
        }}
     end
   end
 
-  defp message_json(message),
-    do: %{
+  # The quoted message, stored as the message's context: redacted and bounded
+  # as message text is.
+  defp reply_to_json(%{} = quoted) do
+    id = present(quoted[:message_id])
+    text = quoted[:text] |> to_string() |> String.trim()
+
+    if is_binary(id) and text != "" do
+      %{
+        "message_id" => id,
+        "sender_name" => bounded(quoted[:sender_name] || "", 256),
+        "text" => text |> redact() |> bounded(@max_text_bytes),
+        "sent_at_ms" => if(is_integer(quoted[:sent_at_ms]), do: quoted[:sent_at_ms], else: 0)
+      }
+    end
+  end
+
+  defp reply_to_json(_quoted), do: nil
+
+  defp message_json(message) do
+    json = %{
       "message_id" => message.message_id,
       "sender_id" => message.sender_id,
       "sender_name" => message.sender_name,
       "text" => message.text,
       "sent_at_ms" => message.sent_at_ms
     }
+
+    if message.reply_to, do: Map.put(json, "reply_to", message.reply_to), else: json
+  end
 
   defp keys(attrs, keys) do
     values = Map.new(keys, &{&1, present(attrs[&1])})

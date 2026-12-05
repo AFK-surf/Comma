@@ -122,6 +122,25 @@ defmodule Comma.Admin.Organizations do
   end
 
   @doc """
+  Whether Organization `org` (as `CftBridge.get_org_for_admin/1` answers)
+  still pays through a valid `unlimited_metered` grant: its Agent Swarms get
+  no always-on seat until it is cut over to its pool. False when billing
+  names no account of the org (as `get/2` shows it), nil when billing
+  cannot answer.
+  """
+  @spec legacy_unlimited(map(), DateTime.t()) :: boolean() | nil
+  def legacy_unlimited(org, now \\ SystemsClock.utc_now()) do
+    case TeamWorkspacePools.resolve_admin_org_billing_account(org.id, org.billing_account_id) do
+      {:ok, account_id} -> TeamWorkspacePools.unlimited_metered_account?(account_id, now)
+      {:error, _reason} -> false
+    end
+  rescue
+    _ -> nil
+  catch
+    _kind, _reason -> nil
+  end
+
+  @doc """
   At most #{@lookup_limit} Organizations a search term names, for the Admin
   lookup. `{:error, reason}` when CFT cannot answer.
   """

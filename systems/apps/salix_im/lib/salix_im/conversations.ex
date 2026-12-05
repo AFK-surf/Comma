@@ -253,6 +253,36 @@ defmodule SalixIM.Conversations do
   end
 
   @doc false
+  @spec get_group_conversation_records(String.t(), [String.t()]) ::
+          {:ok, %{optional(String.t()) => map()}} | {:error, term()}
+  def get_group_conversation_records(group_id, conversation_ids)
+      when is_binary(group_id) and is_list(conversation_ids) do
+    cond do
+      not Ids.valid_group_id?(group_id) ->
+        {:error, {:bad_request, "invalid group_id"}}
+
+      conversation_ids == [] ->
+        with {:ok, _group} <- GroupDirectory.get_group(group_id), do: {:ok, %{}}
+
+      not Enum.all?(conversation_ids, &Ids.valid_conversation_id?/1) ->
+        {:error, {:bad_request, "invalid conversation_id"}}
+
+      true ->
+        with {:ok, _group} <- GroupDirectory.get_group(group_id) do
+          conversation_ids
+          |> Enum.uniq()
+          |> Enum.chunk_every(200)
+          |> Enum.reduce_while({:ok, %{}}, fn batch, {:ok, acc} ->
+            case ConversationPGStore.read_many(group_id, batch) do
+              {:ok, %{} = found} -> {:cont, {:ok, Map.merge(acc, found)}}
+              {:error, _reason} = error -> {:halt, error}
+            end
+          end)
+        end
+    end
+  end
+
+  @doc false
   @spec get_group_conversation_record(String.t(), String.t()) ::
           {:ok, map()} | {:error, term()}
   def get_group_conversation_record(group_id, conversation_id) do

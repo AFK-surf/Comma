@@ -41,8 +41,11 @@ const here = dirname(fileURLToPath(import.meta.url));
  * (`task-requests.ts`).
  * Raised to 1_960_000 for recommendation snapshot `origins` sidecar schema and expansion in
  * `@comma/recommendation-contract` (`recommendationOriginSchema`), which pushed the bundle to 1,950,546 bytes.
+ * Raised to 1_970_000 for streaming agent reply pipeline optimizations (`chat/http.ts`, `markdown/parse.ts`,
+ * `markdown/syntax.ts`, `channelStateChange.ts`), team/personal workspace alignment (`collaborations.ts`), and
+ * `collaboration-forwards.ts` member forwarding, which pushed the bundle to 1,960,143 bytes.
  */
-const MAX_BUNDLE_BYTES = 1_960_000;
+const MAX_BUNDLE_BYTES = 1_970_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

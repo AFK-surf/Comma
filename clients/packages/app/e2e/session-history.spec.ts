@@ -1154,7 +1154,17 @@ test("Web tabs share the desktop chat runtime and closing one tab preserves the 
     await expect(
       second.getByText("收到，stub 已生成回复。", { exact: true })
     ).toBeVisible();
-    expect(stub.messageBodies).toHaveLength(1);
+    // Leader-tab failover may retry an in-flight send once; every attempt must
+    // carry the same `client_request_id` so the server commits one message.
+    const requestIds = stub.messageBodies.map(
+      (body) => (body as { client_request_id?: unknown }).client_request_id
+    );
+    expect(requestIds.length).toBeGreaterThanOrEqual(1);
+    for (const id of requestIds) {
+      expect(typeof id).toBe("string");
+      expect((id as string).length).toBeGreaterThan(0);
+    }
+    expect(new Set(requestIds).size).toBe(1);
     await expect(second.getByRole("img", { name: "diagram.png" })).toBeVisible();
     expect(
       await second

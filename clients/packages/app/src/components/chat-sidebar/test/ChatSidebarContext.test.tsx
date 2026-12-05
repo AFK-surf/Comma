@@ -81,6 +81,7 @@ const tabCases: {
       sidebar.openMailPreview(host, {
         id: "https://outlook.live.com/owa/?ItemID=msg-1",
         href: "https://outlook.live.com/owa/?ItemID=msg-1",
+        sourceId: "ca-outlook-1",
         workspaceId: host.workspaceId,
       }),
     close: (sidebar) =>
@@ -229,6 +230,69 @@ describe("sidebar tab closing", () => {
       )
     );
     expect(result.current.isOpen).toBe(false);
+  });
+
+  it("adopts the caller's sourceId (including clearing it) when reopening a mail preview tab", () => {
+    installNativeBridgeMock({ platform: "web" });
+    const { result } = renderHook(useRegisteredSidebar, {
+      wrapper: ChatSidebarProvider,
+    });
+    const href = "https://mail.google.com/mail/u/0/#inbox/msg-1";
+
+    act(() =>
+      result.current.openMailPreview(host, {
+        id: href,
+        href,
+        sourceId: "ca-gmail-work",
+        title: "Work mail",
+        workspaceId: host.workspaceId,
+      })
+    );
+    expect(result.current.activeSession?.mailPreviews).toEqual([
+      {
+        id: href,
+        href,
+        sourceId: "ca-gmail-work",
+        title: "Work mail",
+        workspaceId: host.workspaceId,
+      },
+    ]);
+
+    act(() => result.current.selectMailPreview(host, href));
+    expect(result.current.activeSession?.mailPreviews?.[0]).toEqual({
+      id: href,
+      href,
+      sourceId: "ca-gmail-work",
+      title: "Work mail",
+      workspaceId: host.workspaceId,
+    });
+
+    act(() =>
+      result.current.openMailPreview(host, {
+        id: href,
+        href,
+        workspaceId: host.workspaceId,
+      })
+    );
+    expect(result.current.activeSession?.mailPreviews).toEqual([
+      {
+        id: href,
+        href,
+        workspaceId: host.workspaceId,
+      },
+    ]);
+
+    act(() =>
+      result.current.openMailPreview(host, {
+        id: href,
+        href,
+        sourceId: "ca-gmail-personal",
+        workspaceId: host.workspaceId,
+      })
+    );
+    expect(result.current.activeSession?.mailPreviews?.[0]?.sourceId).toBe(
+      "ca-gmail-personal"
+    );
   });
 });
 

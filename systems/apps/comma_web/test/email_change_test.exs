@@ -283,6 +283,70 @@ defmodule CommaWeb.EmailChangeTest do
     assert actor_id == actor["id"]
   end
 
+  test "email change claims eligible collaboration seats and retires remaining unclaimed ones for the released address",
+       ctx do
+    {:ok, host} = Accounts.create_user(%{"email" => "ec-host-#{ctx.prefix}@comma.test"})
+    tenant = SalixStore.Ids.new_tenant_id()
+    group = SalixStore.Ids.new_group_id(tenant)
+
+    host_ws =
+      Repo.insert!(%Comma.Data.Workspace{
+        id: "wsp_ec_#{ctx.prefix}",
+        owner_user_id: host["id"],
+        salix_tenant_id: tenant,
+        salix_group_id: group,
+        group_generation: "ec-test",
+        salix_router_agent_id: SalixStore.Ids.new_agent_id(group),
+        salix_worker_agent_id: SalixStore.Ids.new_agent_id(group),
+        billing_owner_id: "comma-ba-ec-#{ctx.prefix}",
+        name: "Host",
+        status: "active"
+      })
+
+    future = DateTime.add(SystemsClock.utc_now(), 3600, :second)
+    past = DateTime.add(SystemsClock.utc_now(), -3600, :second)
+
+    open_seat =
+      Repo.insert!(%Comma.Data.TaskCollaborator{
+        id: "tcb_ec_open_#{ctx.prefix}",
+        workspace_id: host_ws.id,
+        group_id: group,
+        conversation_id: "cnv_ec_open_#{ctx.prefix}",
+        title: "Open Invite",
+        host_user_id: host["id"],
+        invited_email: ctx.email,
+        invite_token: "tok_ec_open_#{ctx.prefix}",
+        invite_expires_at: future,
+        status: "invited"
+      })
+
+    expired_seat =
+      Repo.insert!(%Comma.Data.TaskCollaborator{
+        id: "tcb_ec_exp_#{ctx.prefix}",
+        workspace_id: host_ws.id,
+        group_id: group,
+        conversation_id: "cnv_ec_exp_#{ctx.prefix}",
+        title: "Expired Invite",
+        host_user_id: host["id"],
+        invited_email: ctx.email,
+        invite_token: "tok_ec_exp_#{ctx.prefix}",
+        invite_expires_at: past,
+        status: "invited"
+      })
+
+    new_email = "moved-#{ctx.prefix}@comma.test"
+    assert {:ok, _} = Comma.EmailChange.change(ctx.user["id"], new_email)
+
+    claimed = Repo.get!(Comma.Data.TaskCollaborator, open_seat.id)
+    assert claimed.user_id == ctx.user["id"]
+    assert is_nil(claimed.invite_token)
+
+    retired = Repo.get!(Comma.Data.TaskCollaborator, expired_seat.id)
+    assert retired.status == "declined"
+    assert is_nil(retired.user_id)
+    assert is_nil(retired.invite_token)
+  end
+
   defp wrong(code), do: if(code == "000000", do: "111111", else: "000000")
 
   defp post(path, attrs, token), do: call(:post, path, Jason.encode!(attrs), token)

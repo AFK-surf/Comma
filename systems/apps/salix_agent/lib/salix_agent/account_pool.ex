@@ -421,15 +421,30 @@ defmodule SalixAgent.AccountPool do
     expected = attrs["version"]
 
     # A stale edition fails before the credential normalization call.
+    replacing_credentials? = not is_nil(attrs["credentials"])
+
     with true <-
            is_binary(expected) and Store.edition(record["version"]) == Store.edition(expected),
          {:ok, replace} <- replacement(tenant, record, attrs["credentials"]) do
       Store.update_edition(tenant, record["id"], expected, fn current ->
-        Store.update(
-          tenant,
-          current |> replace.() |> Map.merge(Map.take(attrs, ["disabled"])),
-          current["version"]
-        )
+        next = current |> replace.() |> Map.merge(Map.take(attrs, ["disabled"]))
+
+        with {:ok, saved} <- Store.update(tenant, next, current["version"]),
+             {:ok, _} <-
+               if(replacing_credentials?,
+                 do: Store.reset_quota_poll(tenant, record["id"]),
+                 else: {:ok, :unchanged}
+               ),
+             {:ok, _} <-
+               if(
+                 saved["status"] == "ok" and saved["disabled"] == false and
+                   (replacing_credentials? or current["disabled"] == true or
+                      current["status"] != "ok"),
+                 do: Store.wake_runtime_bindings(tenant, record["id"]),
+                 else: {:ok, :unchanged}
+               ) do
+          {:ok, saved}
+        end
       end)
     else
       false -> {:error, :conflict}
@@ -447,11 +462,19 @@ defmodule SalixAgent.AccountPool do
 
       Map.keys(attrs) |> Enum.sort() == ["disabled", "version"] and is_boolean(attrs["disabled"]) ->
         Store.update_edition(tenant, record["id"], expected, fn current ->
-          Store.update(
-            tenant,
-            Map.put(current, "disabled", attrs["disabled"]),
-            current["version"]
-          )
+          with {:ok, saved} <-
+                 Store.update(
+                   tenant,
+                   Map.put(current, "disabled", attrs["disabled"]),
+                   current["version"]
+                 ),
+               {:ok, _} <-
+                 if(current["disabled"] == true and attrs["disabled"] == false,
+                   do: Store.wake_runtime_bindings(tenant, record["id"]),
+                   else: {:ok, :unchanged}
+                 ) do
+            {:ok, saved}
+          end
         end)
 
       Map.keys(attrs) |> Enum.sort() == ["connection", "credentials", "version"] ->
@@ -559,7 +582,13 @@ defmodule SalixAgent.AccountPool do
            "status" => "ok",
            "prepared" => false
          })
-         |> Map.drop(["quota", "reset_attempt"])
+         |> Map.drop([
+           "quota",
+           "expires_at",
+           "cooldown_until",
+           "refresh_deadline",
+           "reset_attempt"
+         ])
        end}
     end
   end
@@ -2121,7 +2150,11 @@ defmodule SalixAgent.AccountPool do
           with {:ok, route} <- plan_route(model, source),
                {:ok, %{} = record} <-
                  Store.reauthorization_account(tenant, source, route["model"], pin, model) do
-            subscription_sign_in(source, record)
+            subscription_sign_in(source, record, %{
+              pin: pin,
+              model: route["model"],
+              catalog_model: model
+            })
           else
             _ -> nil
           end
@@ -2687,7 +2720,11 @@ defmodule SalixAgent.AccountPool do
                          catalog_model
                        ) do
                     {:ok, %{} = record} ->
-                      subscription_sign_in(provider, record)
+                      subscription_sign_in(provider, record, %{
+                        pin: config["account_pin"],
+                        model: config["model"],
+                        catalog_model: catalog_model
+                      })
 
                     _ ->
                       SalixAgent.LLM.Error.subscription_accounts_unavailable(provider)
@@ -2759,25 +2796,128 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
-  defp subscription_sign_in(provider, record) do
+  @doc """
+  Whether a `subscription_authentication_required` stop has recovered for `tenant`.
+
+  Mirrors normal dispatch candidacy:
+  - Unpinned catalog route (`"pinned" => false` with `"catalog_model"`): any pool provider
+    serving `catalog_model` (via `plan_route/2`) that has an enabled, effectively signed-in
+    subscription candidate clears the stop.
+  - Unpinned single-provider pool route (`"pinned" => false` without `"catalog_model"`):
+    any enabled, effectively signed-in subscription of `source` serving `route["model"]`.
+  - Pinned route or missing route scope (fail-closed): only the named `profile_id` being
+    enabled and effectively signed in (including an active refresh claim).
+  """
+  def subscription_auth_recovered?(tenant, detail, scope \\ nil)
+
+  def subscription_auth_recovered?(tenant, %{} = detail, scope)
+      when is_binary(tenant) and tenant != "" do
+    route = if is_map(scope), do: scope, else: detail
+    profile_id = detail["profile_id"]
+    source = detail["source"]
+    catalog_model = route["catalog_model"]
+
+    cond do
+      route["pinned"] == false and is_binary(catalog_model) and catalog_model != "" ->
+        Enum.any?(@pool_sources, fn pool_source ->
+          case plan_route(catalog_model, pool_source) do
+            {:ok, planned} ->
+              Store.effective_candidates?(
+                tenant,
+                pool_source,
+                planned["model"],
+                nil,
+                catalog_model
+              )
+
+            _ ->
+              false
+          end
+        end)
+
+      route["pinned"] == false and is_binary(source) and source != "" ->
+        Store.effective_candidates?(
+          tenant,
+          source,
+          route["model"],
+          nil,
+          nil
+        )
+
+      is_binary(profile_id) and profile_id != "" ->
+        case Store.get(tenant, profile_id) do
+          {:ok, record} -> Store.effective_ok?(record)
+          _ -> false
+        end
+
+      true ->
+        false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def subscription_auth_recovered?(_tenant, _detail, _scope), do: false
+
+  @doc "Whether a Session activity carrying `subscription_authentication_required` has recovered."
+  def session_subscription_auth_recovered?(
+        agent_id,
+        %{
+          "state" => "error",
+          "issue" => "subscription_authentication_required",
+          "issue_detail" => %{} = detail
+        } = activity
+      )
+      when is_binary(agent_id) and agent_id != "" do
+    if SalixStore.Ids.valid_agent_id?(agent_id) do
+      tenant_id = SalixStore.Ids.tenant_id_from_agent!(agent_id)
+      subscription_auth_recovered?(tenant_id, detail, activity["subscription_auth_scope"])
+    else
+      false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def session_subscription_auth_recovered?(_agent_id, _activity), do: false
+
+  defp subscription_sign_in(provider, record, scope) do
     {:error, meta} =
       SalixAgent.LLM.Error.http(provider, 401, "subscription authorization required")
+
+    funding =
+      funding(provider, record)
+      |> Map.put("pinned", is_binary(scope[:pin]) and scope[:pin] != "")
+      |> then(fn map ->
+        if is_binary(scope[:model]) and scope[:model] != "",
+          do: Map.put(map, "model", scope[:model]),
+          else: map
+      end)
+      |> then(fn map ->
+        if is_binary(scope[:catalog_model]) and scope[:catalog_model] != "",
+          do: Map.put(map, "catalog_model", scope[:catalog_model]),
+          else: map
+      end)
 
     {:error,
      Map.merge(meta, %{
        "error_class" => "billing_unavailable",
        "reason" => "subscription_authentication_required",
        "retryable" => false,
-       "funding" => funding(provider, record)
+       "funding" => funding
      })}
   end
 
-  defp recovery_failure(tenant, provider, rejected) do
+  defp recovery_failure(tenant, provider, rejected, scope) do
     case Store.get(tenant, rejected["id"]) do
       {:ok, current} ->
         if same_credentials?(current, rejected) and current["status"] == "login" and
              is_nil(current["refresh_deadline"]) do
-          subscription_sign_in(provider, current)
+          subscription_sign_in(provider, current, scope)
         else
           refresh_unavailable(provider, current["refresh_deadline"])
         end
@@ -2933,7 +3073,11 @@ defmodule SalixAgent.AccountPool do
                         rest,
                         calls,
                         started?,
-                        recovery_failure(tenant, provider, record),
+                        recovery_failure(tenant, provider, record, %{
+                          pin: config["account_pin"],
+                          model: config["model"],
+                          catalog_model: attempts.catalog_model
+                        }),
                         attempts
                       )
                   end
@@ -2942,7 +3086,12 @@ defmodule SalixAgent.AccountPool do
                   result =
                     if recover_auth? do
                       if record["id"] in attempts.refreshed, do: require_sign_in(tenant, record)
-                      recovery_failure(tenant, provider, record)
+
+                      recovery_failure(tenant, provider, record, %{
+                        pin: config["account_pin"],
+                        model: config["model"],
+                        catalog_model: attempts.catalog_model
+                      })
                     else
                       result
                     end
@@ -2976,7 +3125,11 @@ defmodule SalixAgent.AccountPool do
             rest,
             calls,
             started?,
-            recovery_failure(tenant, provider, candidate),
+            recovery_failure(tenant, provider, candidate, %{
+              pin: config["account_pin"],
+              model: config["model"],
+              catalog_model: attempts.catalog_model
+            }),
             attempts
           )
 

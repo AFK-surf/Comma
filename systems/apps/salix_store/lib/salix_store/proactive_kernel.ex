@@ -122,13 +122,63 @@ defmodule SalixStore.ProactiveKernel do
         {index, strong, MapSet.difference(weak, common_weak)}
       end)
 
-    parents =
-      Enum.reduce(keyed, %{}, fn {index, strong, weak}, parents ->
-        Enum.reduce(keyed, Map.put_new(parents, index, index), fn {other, o_strong, o_weak},
-                                                                  acc ->
-          if other < index and joinable?(strong, weak, o_strong, o_weak),
-            do: union(acc, index, other),
-            else: acc
+    # Pass 1: union strictly on shared strong resource keys so strong-anchored
+    # components have fixed, order-independent resource identities.
+    {parents, comp_strong} =
+      Enum.reduce(keyed, {%{}, %{}}, fn {index, strong, _weak}, {parents, comp_strong} ->
+        parents = Map.put_new(parents, index, index)
+        comp_strong = Map.put_new(comp_strong, index, strong)
+
+        Enum.reduce(keyed, {parents, comp_strong}, fn {other, o_strong, _o_weak}, {p, cs} ->
+          if other < index and not MapSet.disjoint?(strong, o_strong) do
+            union_with_strong(p, cs, index, other)
+          else
+            {p, cs}
+          end
+        end)
+      end)
+
+    # Weak keys that touch >= 2 distinct strong Pass-1 components span multiple
+    # resources (e.g. a shared reviewer email across distinct PRs) and must not
+    # bridge those components through anchorless items.
+    cross_anchor_weak =
+      keyed
+      |> Enum.reduce(%{}, fn {index, _strong, weak}, acc ->
+        r = root(parents, index)
+
+        if MapSet.size(Map.get(comp_strong, r, MapSet.new())) > 0 do
+          Enum.reduce(weak, acc, fn w, m ->
+            Map.update(m, w, MapSet.new([r]), &MapSet.put(&1, r))
+          end)
+        else
+          acc
+        end
+      end)
+      |> Enum.filter(fn {_w, roots} -> MapSet.size(roots) > 1 end)
+      |> MapSet.new(&elem(&1, 0))
+
+    keyed =
+      Enum.map(keyed, fn {index, strong, weak} ->
+        {index, strong, MapSet.difference(weak, cross_anchor_weak)}
+      end)
+
+    # Pass 2: union on remaining weak keys only when the resulting component
+    # merge never joins two components that carry disjoint strong identities.
+    {parents, _comp_strong} =
+      Enum.reduce(keyed, {parents, comp_strong}, fn {index, _strong, weak}, acc ->
+        Enum.reduce(keyed, acc, fn {other, _o_strong, o_weak}, {p, cs} ->
+          if other < index and not MapSet.disjoint?(weak, o_weak) do
+            r1 = root(p, index)
+            r2 = root(p, other)
+            s1 = Map.get(cs, r1, MapSet.new())
+            s2 = Map.get(cs, r2, MapSet.new())
+
+            if r1 != r2 and strong_compatible?(s1, s2),
+              do: union_with_strong(p, cs, r1, r2),
+              else: {p, cs}
+          else
+            {p, cs}
+          end
         end)
       end)
 
@@ -206,7 +256,7 @@ defmodule SalixStore.ProactiveKernel do
     bucket = to_string(matter["toolkit"] || matter["source"] || matter["app"] || "")
 
     cond do
-      direct_human_relation?(matter) ->
+      direct_human_relation?(matter) or Enum.any?(members, &direct_human_relation?/1) ->
         :none
 
       MapSet.size(strong) > 0 ->
@@ -286,16 +336,26 @@ defmodule SalixStore.ProactiveKernel do
 
   defp normalize_burst_template(_other), do: ""
 
-  defp joinable?(strong, weak, o_strong, o_weak) do
-    cond do
-      not MapSet.disjoint?(strong, o_strong) ->
-        true
+  defp strong_compatible?(s1, s2) do
+    MapSet.size(s1) == 0 or MapSet.size(s2) == 0 or not MapSet.disjoint?(s1, s2)
+  end
 
-      MapSet.size(strong) > 0 and MapSet.size(o_strong) > 0 ->
-        false
+  defp union_with_strong(parents, comp_strong, a, b) do
+    ra = root(parents, a)
+    rb = root(parents, b)
 
-      true ->
-        not MapSet.disjoint?(weak, o_weak)
+    if ra == rb do
+      {parents, comp_strong}
+    else
+      {keep, drop} = if ra < rb, do: {ra, rb}, else: {rb, ra}
+
+      merged =
+        MapSet.union(
+          Map.get(comp_strong, keep, MapSet.new()),
+          Map.get(comp_strong, drop, MapSet.new())
+        )
+
+      {Map.put(parents, drop, keep), Map.put(comp_strong, keep, merged)}
     end
   end
 
@@ -337,11 +397,6 @@ defmodule SalixStore.ProactiveKernel do
       ^index -> index
       parent -> root(parents, parent)
     end
-  end
-
-  defp union(parents, a, b) do
-    {ra, rb} = {root(parents, a), root(parents, b)}
-    if ra == rb, do: parents, else: Map.put(parents, max(ra, rb), min(ra, rb))
   end
 
   @doc """
@@ -396,607 +451,8 @@ defmodule SalixStore.ProactiveKernel do
   def issue_numbers(_other), do: []
 
   # ---------------------------------------------------------------------------
-  # 2. Monotonic Matter Semilattice Reducer
+  # 2. Pure View Projections & Calibrated Jev Gate
   # ---------------------------------------------------------------------------
-
-  @doc "Creates an empty pure obligation ledger."
-  def new_ledger, do: %{matters: %{}, anchor_index: %{}}
-
-  @doc "Applies a sequence of events to `ledger` in order."
-  def reduce(ledger \\ new_ledger(), events) when is_list(events) do
-    Enum.reduce(events, ledger, fn event, acc ->
-      {next, _outcome} = apply_event(acc, event)
-      next
-    end)
-  end
-
-  @doc """
-  Applies one event to `ledger`, returning `{next_ledger, outcome}`.
-
-  Supported events:
-  - `{:arrive, %{id, anchors, at, summary, role, completeness, witness_ok, due_at, reserve_eligible}}`
-  - `{:sensor_claim, %{anchors, at, decision, role, completeness, witness_ok, due_at, reserve_eligible}}`
-  - `{:provider_truth, %{anchors, at, status}}` (`status` in `:closed | :merged | :answered | :draft | :open`)
-  - `{:jev_screen, %{anchors, at, choice, probability_bp, quiet_threshold_bp}}`
-  - `{:user_action, %{anchors, at, action}}` (`action` in `:resolve | :dismiss | :reopen`)
-  """
-  def apply_event(ledger, {:arrive, attrs}) when is_map(attrs) do
-    anchors = normalize_anchors(attrs)
-    witness_ok = Map.get(attrs, :witness_ok, true)
-    completeness = Map.get(attrs, :completeness, :complete)
-    at = Map.fetch!(attrs, :at)
-    role = normalize_role(Map.get(attrs, :role, :act))
-
-    cond do
-      not witness_ok ->
-        {ledger, {:noop, :unverified_witness}}
-
-      MapSet.size(anchors) == 0 ->
-        {ledger, {:noop, :missing_anchors}}
-
-      true ->
-        {ledger, existing} = locate_or_merge(ledger, anchors)
-        apply_arrival(ledger, existing, anchors, attrs, at, role, completeness)
-    end
-  end
-
-  def apply_event(ledger, {:sensor_claim, attrs}) when is_map(attrs) do
-    anchors = normalize_anchors(attrs)
-    witness_ok = Map.get(attrs, :witness_ok, true)
-    completeness = Map.get(attrs, :completeness, :complete)
-    decision = Map.fetch!(attrs, :decision)
-    at = Map.fetch!(attrs, :at)
-
-    cond do
-      not witness_ok ->
-        {ledger, {:noop, :unverified_witness}}
-
-      completeness != :complete and decision == :resolved ->
-        {ledger, {:noop, :incomplete_evidence}}
-
-      MapSet.size(anchors) == 0 ->
-        {ledger, {:noop, :missing_anchors}}
-
-      true ->
-        {ledger, existing} = locate_or_merge(ledger, anchors)
-        apply_sensor_claim(ledger, existing, anchors, attrs, decision, at, completeness)
-    end
-  end
-
-  def apply_event(ledger, {:provider_truth, attrs}) when is_map(attrs) do
-    anchors = normalize_anchors(attrs)
-    status = Map.fetch!(attrs, :status)
-    at = Map.fetch!(attrs, :at)
-
-    if MapSet.size(anchors) == 0 do
-      {ledger, {:noop, :missing_anchors}}
-    else
-      {ledger, existing} = locate_or_merge(ledger, anchors)
-      apply_provider_truth(ledger, existing, anchors, status, at)
-    end
-  end
-
-  def apply_event(ledger, {:jev_screen, attrs}) when is_map(attrs) do
-    anchors = normalize_anchors(attrs)
-    at = Map.fetch!(attrs, :at)
-
-    case gate_jev_decision(attrs) do
-      :quiet ->
-        {ledger, existing} = locate_or_merge(ledger, anchors)
-
-        case existing do
-          nil ->
-            {ledger, {:noop, :not_found}}
-
-          %{user_locked: true} ->
-            {ledger, {:noop, :user_locked}}
-
-          %{phase: phase} when phase in [:resolved, :dismissed] ->
-            {ledger, {:noop, :already_terminal}}
-
-          matter ->
-            updated = %{matter | phase: :quiet, evidence_at: max(matter.evidence_at, at)}
-            {put_matter(ledger, updated), :applied}
-        end
-
-      :escalate_to_llm ->
-        {ledger, :escalate_to_llm}
-    end
-  end
-
-  def apply_event(ledger, {:user_action, attrs}) when is_map(attrs) do
-    anchors = normalize_anchors(attrs)
-    action = Map.fetch!(attrs, :action)
-    at = Map.fetch!(attrs, :at)
-
-    if MapSet.size(anchors) == 0 do
-      {ledger, {:noop, :missing_anchors}}
-    else
-      {ledger, existing} = locate_or_merge(ledger, anchors)
-      apply_user_action(ledger, existing, anchors, action, at)
-    end
-  end
-
-  defp apply_arrival(ledger, nil, anchors, attrs, at, role, completeness) do
-    # Partial own-words reads (`:only_mine`) cannot fabricate a new unanswered obligation.
-    if completeness == {:partial, :only_mine} and role == :act do
-      {ledger, {:noop, :partial_only_mine}}
-    else
-      id = Map.get(attrs, :id) || default_id(anchors)
-      phase = phase_for_role(role)
-
-      matter = %{
-        id: id,
-        anchors: anchors,
-        phase: phase,
-        role: role,
-        opened_at: at,
-        evidence_at: at,
-        closed_at: nil,
-        user_locked: false,
-        due_at: Map.get(attrs, :due_at),
-        reserve_eligible: Map.get(attrs, :reserve_eligible, false) == true,
-        draft: false,
-        summary: Map.get(attrs, :summary, "")
-      }
-
-      {put_matter(ledger, matter), :applied}
-    end
-  end
-
-  defp apply_arrival(
-         ledger,
-         %{user_locked: true, phase: phase} = matter,
-         anchors,
-         _attrs,
-         _at,
-         _role,
-         _comp
-       )
-       when phase in [:resolved, :dismissed] do
-    {put_matter(ledger, %{matter | anchors: MapSet.union(matter.anchors, anchors)}),
-     {:noop, :user_locked}}
-  end
-
-  defp apply_arrival(ledger, %{phase: :dismissed} = matter, anchors, _attrs, _at, _role, _comp) do
-    {put_matter(ledger, %{matter | anchors: MapSet.union(matter.anchors, anchors)}),
-     {:noop, :dismissed}}
-  end
-
-  defp apply_arrival(
-         ledger,
-         %{phase: :resolved, closed_at: closed_at} = matter,
-         anchors,
-         attrs,
-         at,
-         role,
-         completeness
-       ) do
-    merged_anchors = MapSet.union(matter.anchors, anchors)
-
-    cond do
-      is_integer(closed_at) and at <= closed_at ->
-        {put_matter(ledger, %{matter | anchors: merged_anchors}), {:noop, :tombstone}}
-
-      completeness != :complete ->
-        {put_matter(ledger, %{matter | anchors: merged_anchors}), {:noop, :incomplete_evidence}}
-
-      true ->
-        reopened = %{
-          matter
-          | anchors: merged_anchors,
-            phase: phase_for_role(role),
-            role: role,
-            evidence_at: max(matter.evidence_at, at),
-            closed_at: nil,
-            due_at: Map.get(attrs, :due_at, matter.due_at),
-            reserve_eligible: Map.get(attrs, :reserve_eligible, matter.reserve_eligible) == true,
-            summary: non_empty(Map.get(attrs, :summary), matter.summary)
-        }
-
-        {put_matter(ledger, reopened), :applied}
-    end
-  end
-
-  defp apply_arrival(ledger, matter, anchors, attrs, at, role, completeness) do
-    merged_anchors = MapSet.union(matter.anchors, anchors)
-
-    if completeness == {:partial, :only_mine} do
-      {put_matter(ledger, %{matter | anchors: merged_anchors}), {:noop, :partial_only_mine}}
-    else
-      next_role = if matter.role == :act or role == :act, do: :act, else: role
-
-      updated = %{
-        matter
-        | anchors: merged_anchors,
-          phase:
-            if(matter.phase == :open or phase_for_role(next_role) == :open,
-              do: :open,
-              else: phase_for_role(next_role)
-            ),
-          role: next_role,
-          evidence_at: max(matter.evidence_at, at),
-          due_at: earliest_due(matter.due_at, Map.get(attrs, :due_at)),
-          reserve_eligible:
-            matter.reserve_eligible or Map.get(attrs, :reserve_eligible, false) == true,
-          summary: non_empty(Map.get(attrs, :summary), matter.summary)
-      }
-
-      {put_matter(ledger, updated), :applied}
-    end
-  end
-
-  defp apply_sensor_claim(ledger, nil, anchors, attrs, decision, at, completeness) do
-    cond do
-      decision in [:resolved, :quiet] ->
-        {ledger, {:noop, :not_found}}
-
-      completeness == {:partial, :only_mine} ->
-        {ledger, {:noop, :partial_only_mine}}
-
-      true ->
-        role = normalize_role(Map.get(attrs, :role, :act))
-        apply_arrival(ledger, nil, anchors, attrs, at, role, completeness)
-    end
-  end
-
-  defp apply_sensor_claim(
-         ledger,
-         %{user_locked: true} = matter,
-         anchors,
-         _attrs,
-         _decision,
-         _at,
-         _comp
-       ) do
-    {put_matter(ledger, %{matter | anchors: MapSet.union(matter.anchors, anchors)}),
-     {:noop, :user_locked}}
-  end
-
-  defp apply_sensor_claim(
-         ledger,
-         %{phase: :dismissed} = matter,
-         anchors,
-         _attrs,
-         _decision,
-         _at,
-         _comp
-       ) do
-    {put_matter(ledger, %{matter | anchors: MapSet.union(matter.anchors, anchors)}),
-     {:noop, :dismissed}}
-  end
-
-  defp apply_sensor_claim(ledger, matter, anchors, attrs, :resolved, at, _completeness) do
-    closed_at = max_ts(matter.closed_at, at)
-
-    updated = %{
-      matter
-      | anchors: MapSet.union(matter.anchors, anchors),
-        phase: :resolved,
-        closed_at: closed_at,
-        evidence_at: max(matter.evidence_at, at),
-        summary: non_empty(Map.get(attrs, :summary), matter.summary)
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_sensor_claim(
-         ledger,
-         %{phase: :resolved, closed_at: closed_at} = matter,
-         anchors,
-         attrs,
-         decision,
-         at,
-         completeness
-       )
-       when decision in [:interrupt, :ask, :briefing, :open] do
-    merged_anchors = MapSet.union(matter.anchors, anchors)
-
-    if (is_integer(closed_at) and at <= closed_at) or completeness != :complete do
-      {put_matter(ledger, %{matter | anchors: merged_anchors}), {:noop, :tombstone}}
-    else
-      role = normalize_role(Map.get(attrs, :role, :act))
-
-      updated = %{
-        matter
-        | anchors: merged_anchors,
-          phase: phase_for_role(role),
-          role: role,
-          closed_at: nil,
-          evidence_at: max(matter.evidence_at, at),
-          due_at: Map.get(attrs, :due_at, matter.due_at),
-          reserve_eligible: Map.get(attrs, :reserve_eligible, matter.reserve_eligible) == true
-      }
-
-      {put_matter(ledger, updated), :applied}
-    end
-  end
-
-  defp apply_sensor_claim(ledger, matter, anchors, attrs, decision, at, _completeness) do
-    role = normalize_role(Map.get(attrs, :role, matter.role))
-
-    phase =
-      cond do
-        decision == :quiet -> :quiet
-        role == :waiting -> :waiting
-        role == :reference -> :quiet
-        true -> :open
-      end
-
-    updated = %{
-      matter
-      | anchors: MapSet.union(matter.anchors, anchors),
-        phase: phase,
-        role: role,
-        evidence_at: max(matter.evidence_at, at),
-        due_at: earliest_due(matter.due_at, Map.get(attrs, :due_at)),
-        reserve_eligible:
-          matter.reserve_eligible or Map.get(attrs, :reserve_eligible, false) == true
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_provider_truth(ledger, nil, anchors, status, at)
-       when status in [:closed, :merged, :answered] do
-    matter = %{
-      id: default_id(anchors),
-      anchors: anchors,
-      phase: :resolved,
-      role: :act,
-      opened_at: at,
-      evidence_at: at,
-      closed_at: at,
-      user_locked: false,
-      due_at: nil,
-      reserve_eligible: false,
-      draft: false,
-      summary: ""
-    }
-
-    {put_matter(ledger, matter), :applied}
-  end
-
-  defp apply_provider_truth(ledger, nil, _anchors, _status, _at),
-    do: {ledger, {:noop, :not_found}}
-
-  defp apply_provider_truth(ledger, %{phase: :dismissed} = matter, anchors, _status, _at) do
-    {put_matter(ledger, %{matter | anchors: MapSet.union(matter.anchors, anchors)}),
-     {:noop, :dismissed}}
-  end
-
-  defp apply_provider_truth(ledger, matter, anchors, status, at)
-       when status in [:closed, :merged, :answered] do
-    updated = %{
-      matter
-      | anchors: MapSet.union(matter.anchors, anchors),
-        phase: :resolved,
-        closed_at: max_ts(matter.closed_at, at),
-        evidence_at: max(matter.evidence_at, at)
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_provider_truth(ledger, matter, anchors, :draft, at) do
-    updated = %{
-      matter
-      | anchors: MapSet.union(matter.anchors, anchors),
-        draft: true,
-        evidence_at: max(matter.evidence_at, at)
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_provider_truth(ledger, matter, anchors, :open, at) do
-    updated = %{
-      matter
-      | anchors: MapSet.union(matter.anchors, anchors),
-        draft: false,
-        evidence_at: max(matter.evidence_at, at)
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_user_action(ledger, existing, anchors, :dismiss, at) do
-    base = existing || blank_matter(anchors, at)
-
-    updated = %{
-      base
-      | anchors: MapSet.union(base.anchors, anchors),
-        phase: :dismissed,
-        closed_at: max_ts(base.closed_at, at),
-        evidence_at: max(base.evidence_at, at),
-        user_locked: true
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_user_action(ledger, existing, anchors, :resolve, at) do
-    base = existing || blank_matter(anchors, at)
-
-    updated = %{
-      base
-      | anchors: MapSet.union(base.anchors, anchors),
-        phase: :resolved,
-        closed_at: max_ts(base.closed_at, at),
-        evidence_at: max(base.evidence_at, at),
-        user_locked: true
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  defp apply_user_action(ledger, existing, anchors, :reopen, at) do
-    base = existing || blank_matter(anchors, at)
-
-    updated = %{
-      base
-      | anchors: MapSet.union(base.anchors, anchors),
-        phase: :open,
-        role: :act,
-        closed_at: nil,
-        evidence_at: max(base.evidence_at, at),
-        user_locked: false
-    }
-
-    {put_matter(ledger, updated), :applied}
-  end
-
-  # Locates one existing matter matching `anchors`; if `anchors` bridges
-  # multiple previously separate matters, joins them via the semilattice.
-  defp locate_or_merge(ledger, anchors) do
-    matched_ids =
-      anchors
-      |> Enum.flat_map(&List.wrap(ledger.anchor_index[&1]))
-      |> Enum.uniq()
-      |> Enum.sort()
-
-    case matched_ids do
-      [] ->
-        {ledger, nil}
-
-      [id] ->
-        {ledger, ledger.matters[id]}
-
-      [primary_id | rest_ids] ->
-        merged =
-          Enum.reduce(rest_ids, ledger.matters[primary_id], fn id, acc ->
-            join_matters(acc, ledger.matters[id])
-          end)
-
-        cleaned = Map.drop(ledger.matters, rest_ids)
-        next = put_matter(%{ledger | matters: cleaned}, merged)
-        {next, merged}
-    end
-  end
-
-  defp join_matters(a, b) do
-    {phase, closed_at, user_locked} =
-      cond do
-        a.phase == :dismissed or b.phase == :dismissed ->
-          {:dismissed, max_ts(a.closed_at, b.closed_at), a.user_locked or b.user_locked}
-
-        (a.user_locked and a.phase == :resolved) or (b.user_locked and b.phase == :resolved) ->
-          {:resolved, max_ts(a.closed_at, b.closed_at), true}
-
-        a.phase == :resolved and b.phase == :resolved ->
-          {:resolved, max_ts(a.closed_at, b.closed_at), false}
-
-        a.phase == :resolved ->
-          if b.evidence_at > (a.closed_at || a.evidence_at),
-            do: {b.phase, nil, false},
-            else: {:resolved, a.closed_at, false}
-
-        b.phase == :resolved ->
-          if a.evidence_at > (b.closed_at || b.evidence_at),
-            do: {a.phase, nil, false},
-            else: {:resolved, b.closed_at, false}
-
-        a.phase == :open or b.phase == :open ->
-          {:open, nil, false}
-
-        a.phase == :waiting or b.phase == :waiting ->
-          {:waiting, nil, false}
-
-        true ->
-          {:quiet, nil, false}
-      end
-
-    %{
-      id: min(a.id, b.id),
-      anchors: MapSet.union(a.anchors, b.anchors),
-      phase: phase,
-      role: if(a.role == :act or b.role == :act, do: :act, else: a.role),
-      opened_at: min(a.opened_at, b.opened_at),
-      evidence_at: max(a.evidence_at, b.evidence_at),
-      closed_at: closed_at,
-      user_locked: user_locked,
-      due_at: earliest_due(a.due_at, b.due_at),
-      reserve_eligible: a.reserve_eligible or b.reserve_eligible,
-      draft: a.draft and b.draft,
-      summary: non_empty(b.summary, a.summary)
-    }
-  end
-
-  defp put_matter(ledger, matter) do
-    index =
-      Enum.reduce(matter.anchors, ledger.anchor_index, fn anchor, acc ->
-        Map.put(acc, anchor, matter.id)
-      end)
-
-    %{matters: Map.put(ledger.matters, matter.id, matter), anchor_index: index}
-  end
-
-  defp blank_matter(anchors, at) do
-    %{
-      id: default_id(anchors),
-      anchors: anchors,
-      phase: :open,
-      role: :act,
-      opened_at: at,
-      evidence_at: at,
-      closed_at: nil,
-      user_locked: false,
-      due_at: nil,
-      reserve_eligible: false,
-      draft: false,
-      summary: ""
-    }
-  end
-
-  defp normalize_anchors(%{anchors: %MapSet{} = set}), do: set
-  defp normalize_anchors(%{anchors: list}) when is_list(list), do: MapSet.new(list, &to_string/1)
-  defp normalize_anchors(attrs) when is_map(attrs), do: keys(attrs)
-
-  defp normalize_role(role) when role in [:act, "act"], do: :act
-  defp normalize_role(role) when role in [:waiting, "waiting"], do: :waiting
-
-  defp normalize_role(role) when role in [:reference, "reference", "subscribed", "none"],
-    do: :reference
-
-  defp normalize_role(_other), do: :act
-
-  defp phase_for_role(:act), do: :open
-  defp phase_for_role(:waiting), do: :waiting
-  defp phase_for_role(:reference), do: :quiet
-
-  defp default_id(anchors), do: anchors |> Enum.sort() |> hd()
-
-  defp max_ts(nil, b), do: b
-  defp max_ts(a, nil), do: a
-  defp max_ts(a, b), do: max(a, b)
-
-  defp earliest_due(nil, b), do: b
-  defp earliest_due(a, nil), do: a
-  defp earliest_due(a, b), do: min(a, b)
-
-  defp non_empty(text, _fallback) when is_binary(text) and text != "", do: text
-  defp non_empty(_empty, fallback), do: fallback
-
-  # ---------------------------------------------------------------------------
-  # 3. Pure View Projections & Calibrated Jev Gate
-  # ---------------------------------------------------------------------------
-
-  @doc "All open matters in `ledger`."
-  def open_matters(ledger),
-    do: ledger.matters |> Map.values() |> Enum.filter(&(&1.phase == :open))
-
-  @doc "All resolved or dismissed matters in `ledger`."
-  def terminal_matters(ledger),
-    do: ledger.matters |> Map.values() |> Enum.filter(&(&1.phase in [:resolved, :dismissed]))
-
-  @doc "Projects actionable matters eligible for Routine (`phase == :open` and `role == :act`)."
-  def routine_matters(ledger) do
-    ledger.matters
-    |> Map.values()
-    |> Enum.filter(&(&1.phase == :open and &1.role == :act))
-    |> Enum.sort_by(&{&1.due_at || :infinity, -&1.evidence_at, &1.id})
-  end
 
   @doc """
   Whether a pooled `MemberSourceItem`'s recorded `attention` outcome remains
@@ -1389,14 +845,38 @@ defmodule SalixStore.ProactiveKernel do
       |> Enum.reject(&resurrected_closed?(&1, followups, closed, items_by_ref))
       |> Enum.map(&apply_terminal_issue_truth(&1, terminal_issues, items_by_ref))
 
+    open_followups =
+      Enum.filter(followups, fn f -> is_map(f) and not done_status?(f["status"]) end)
+
     missing =
-      for followup <- followups,
-          is_map(followup),
-          not done_status?(followup["status"]),
+      for followup <- open_followups,
           not Enum.any?(checked, &same_matter?(&1, followup)),
           do: Map.put(followup, "evidence", "")
 
-    Enum.take(checked ++ missing, max_items)
+    if length(checked) + length(missing) <= max_items do
+      checked ++ missing
+    else
+      kept_missing = Enum.take(missing, max_items)
+      slots_for_checked = max(max_items - length(kept_missing), 0)
+
+      indexed_checked = Enum.with_index(checked)
+
+      {carried, fresh} =
+        Enum.split_with(indexed_checked, fn {entry, _idx} ->
+          Enum.any?(open_followups, &same_matter?(entry, &1))
+        end)
+
+      kept_carried = Enum.take(carried, slots_for_checked)
+      slots_for_fresh = max(slots_for_checked - length(kept_carried), 0)
+      kept_fresh = Enum.take(fresh, slots_for_fresh)
+
+      kept_checked =
+        (kept_carried ++ kept_fresh)
+        |> Enum.sort_by(&elem(&1, 1))
+        |> Enum.map(&elem(&1, 0))
+
+      kept_checked ++ kept_missing
+    end
   end
 
   defp done_status?(status) when is_binary(status), do: String.starts_with?(status, "done")

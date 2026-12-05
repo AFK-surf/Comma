@@ -230,6 +230,88 @@ defmodule CommaWeb.AccountDeletionTest do
              Comma.Workers.AccountDeletion.run(operation.operation_id)
   end
 
+  test "account deletion preserves team blocked grants, declines pending incoming requests, and broadcasts updates",
+       ctx do
+    {:ok, colleague} = Accounts.create_user(%{"email" => "del-peer-#{ctx.prefix}@comma.test"})
+    org_id = "org_del_#{ctx.prefix}"
+    tenant = SalixStore.Ids.new_tenant_id()
+
+    {:ok, team} =
+      Comma.TeamWorkspaces.provision_for_member(%{
+        org_id: org_id,
+        org_name: "Delete Corp",
+        org_salix_tenant_id: tenant,
+        bft_user_id: "bft_del_owner_#{ctx.prefix}",
+        comma_user_id: ctx.user["id"],
+        binding_id: "bnd_del_owner_#{ctx.prefix}",
+        binding_version: 1
+      })
+
+    {:ok, peer_team} =
+      Comma.TeamWorkspaces.provision_for_member(%{
+        org_id: org_id,
+        org_name: "Delete Corp",
+        org_salix_tenant_id: tenant,
+        bft_user_id: "bft_del_peer_#{ctx.prefix}",
+        comma_user_id: colleague["id"],
+        binding_id: "bnd_del_peer_#{ctx.prefix}",
+        binding_version: 1
+      })
+
+    Repo.update_all(from(w in Workspace, where: w.id in ^[team["id"], peer_team["id"]]),
+      set: [status: "active"]
+    )
+
+    assert {:ok, %{"blocked" => true}} =
+             Comma.TaskRequests.block_colleague(ctx.user, %{}, team["id"], colleague["id"])
+
+    personal_req =
+      Repo.insert!(%Comma.Data.TaskRequest{
+        id: "trq_del_p_#{ctx.prefix}",
+        workspace_id: ctx.workspace.id,
+        sender_user_id: colleague["id"],
+        client_request_id: "del-p-#{ctx.prefix}",
+        title: "Personal pending",
+        content: "Please check",
+        status: "pending",
+        expires_at: DateTime.add(SystemsClock.utc_now(), 3600, :second)
+      })
+
+    :ok = Comma.TeamWorkspaces.subscribe_colleagues(peer_team)
+    :ok = Comma.TaskRequests.subscribe_sent(colleague, nil)
+
+    challenge = call(:post, "/v1/comma/me/account-deletion/code", %{}, ctx.token) |> json()
+
+    deleted =
+      call(
+        :post,
+        "/v1/comma/me/account-deletion",
+        %{"challenge_id" => challenge["challenge_id"], "code" => challenge["code"]},
+        ctx.token
+      )
+
+    assert deleted.status == 200
+    {:ok, scheduled_at, 0} = DateTime.from_iso8601(json(deleted)["deletion_scheduled_at"])
+    assert :ok = Comma.AccountDeletion.delete_due(scheduled_at)
+
+    # Blocked grant survives team workspace suspension on account deletion.
+    assert Repo.exists?(
+             from(g in Comma.Data.TaskRequestGrant,
+               where:
+                 g.workspace_id == ^team["id"] and g.grantee_user_id == ^colleague["id"] and
+                   g.status == "blocked"
+             )
+           )
+
+    # Pending personal incoming request is declined.
+    assert Repo.get!(Comma.Data.TaskRequest, personal_req.id).status == "declined"
+
+    # Real-time invalidations are broadcast post-commit.
+    colleague_id = colleague["id"]
+    assert_received {:team_colleagues_changed, ^org_id}
+    assert_received {:sent_task_requests_changed, ^colleague_id}
+  end
+
   defmodule SoleOwnerBridge do
     @moduledoc false
     def answer(result), do: Process.put({__MODULE__, :result}, result)

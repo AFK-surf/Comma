@@ -326,6 +326,8 @@ pub struct TaskConversation {
   pub updated_at : Option[Double]
   // The Loop's state when the Task is a Loop Task (`taskLoop`), for the `loops` bucket.
   pub loop_state : Option[String]
+  // The client the Task was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown).
+  pub client_platform : Option[String]
 }
 
 pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
@@ -349,6 +351,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     created_at: opt_num(v, "created_at", path)?,
     updated_at: opt_num(v, "updated_at", path)?,
     loop_state,
+    client_platform: opt_str(v, "client_platform", path)?,
   })
 }
 

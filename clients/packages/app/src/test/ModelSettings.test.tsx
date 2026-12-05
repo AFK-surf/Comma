@@ -11,7 +11,7 @@ import { modelsView } from "@comma/core/testing";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { render, screen, waitFor, within } from "@comma/test-utils/render";
+import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -19,6 +19,15 @@ import { Toaster } from "@comma/ui/components/toast";
 import { beforeEach, expect, it, vi } from "vitest";
 import { CommaWebClientSettingsProvider } from "../components/commaClientSettings";
 import { useModelsCategory } from "../components/models/useModelsCategory";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from "@tanstack/react-router";
+import { CommaSettingsOverlayProvider } from "../components/settingsOverlay";
+import { SettingsPageTrailProvider } from "../components/settingsPageTrail";
+import { useWindowHistory } from "../components/WindowBar";
 import { SettingsCategory } from "./settingsHarness";
 
 // Settings › Model & API over a scripted core: the page shows what the core
@@ -128,7 +137,12 @@ type Answer = (params: Record<string, unknown>) => unknown;
  * would for it, and answers each call by `answers` (else with nothing). A new
  * model for the Router shows at once, as the core shows it.
  */
-async function openModels(state: State, answers: Record<string, Answer> = {}) {
+async function openModels(
+  state: State,
+  answers: Record<string, Answer> = {},
+  /** Mounts the page in open Settings, whose back and forward `history` drives. */
+  withHistory = false
+) {
   const calls: [string, Record<string, unknown>][] = [];
   state.router ??= {
     ...router,
@@ -171,17 +185,41 @@ async function openModels(state: State, answers: Record<string, Answer> = {}) {
   });
   // On the fake clock, user-event's pause between events is a timer too.
   const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  let history: ReturnType<typeof useWindowHistory> | undefined;
+  function HistoryProbe() {
+    history = useWindowHistory();
+    return null;
+  }
+  const page = withHistory ? (
+    <RouterProvider
+      router={createRouter({
+        history: createMemoryHistory({ initialEntries: ["/"] }),
+        routeTree: createRootRoute({
+          component: () => (
+            <CommaSettingsOverlayProvider>
+              <SettingsPageTrailProvider initialCategory="models">
+                <ModelsPage />
+              </SettingsPageTrailProvider>
+              <HistoryProbe />
+            </CommaSettingsOverlayProvider>
+          ),
+        }),
+      })}
+    />
+  ) : (
+    <ModelsPage />
+  );
   render(
     scripted.wrap(
-      <CommaWebClientSettingsProvider>
-        <ModelsPage />
-      </CommaWebClientSettingsProvider>
+      <CommaWebClientSettingsProvider>{page}</CommaWebClientSettingsProvider>
     )
   );
   // The core sends what it keeps as microtasks: no time passes.
   await flush();
   screen.getByRole("button", { name: "Router" });
   return {
+    /** The window's back and forward, with `withHistory`. */
+    history: () => history!,
     user,
     /** The params of each call to `name`, in order. */
     called: (name: string) => calls.filter(([n]) => n === name).map(([, p]) => p),
@@ -720,6 +758,51 @@ const ollama: ModelProfile = {
   status: "active",
   version: "v1",
 };
+
+it("steps back and forward through Add profile's pages, keeping what was typed", async () => {
+  const t = await openModels({ profiles: [] }, {}, true);
+  const back = async () => {
+    act(() => t.history().goBack());
+    await flush();
+  };
+  const forward = async () => {
+    act(() => t.history().goForward());
+    await flush();
+  };
+  expect(t.history().canGoBack).toBe(false);
+
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  await t.user.click(
+    within(screen.getByRole("region", { name: "Other" })).getByRole("button", {
+      name: "Ollama",
+    })
+  );
+  await t.user.click(settingsContent().getByRole("textbox", { name: "Base URL" }));
+  await t.user.paste("https://ollama.example.com/v1");
+
+  // Back from the form to the provider picker, then to the Models page.
+  await back();
+  expect(screen.getByRole("region", { name: "Other" })).toBeInTheDocument();
+  await back();
+  expect(screen.queryByRole("region", { name: "Other" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Add profile" })).toBeInTheDocument();
+  expect(t.history().canGoBack).toBe(false);
+  expect(t.history().canGoForward).toBe(true);
+
+  // Forward into the picker and the form again, as it was left.
+  await forward();
+  expect(screen.getByRole("region", { name: "Other" })).toBeInTheDocument();
+  await forward();
+  expect(settingsContent().getByRole("textbox", { name: "Base URL" })).toHaveValue(
+    "https://ollama.example.com/v1"
+  );
+  expect(t.history().canGoForward).toBe(false);
+
+  // The page's own Back is a step back too: forward returns to the form.
+  await t.user.click(screen.getByRole("button", { name: "Choose a provider" }));
+  expect(screen.getByRole("region", { name: "Other" })).toBeInTheDocument();
+  expect(t.history().canGoForward).toBe(true);
+});
 
 it("lists the model labs and Custom first in the provider picker, and gateways and Ollama last", async () => {
   const t = await openModels({ profiles: [] });

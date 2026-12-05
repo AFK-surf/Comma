@@ -443,6 +443,23 @@ test "new task: ⌘N opens the panel, Create asks once under its key, a refusal 
   debug_assert(match m.new_task.get() { Some(d) => d.key != key0 && d.text == ""; None => false }, "a new panel, a new key")
   let _ = m.dispatch(AppAction::CloseNewTask)
   debug_assert(m.new_task.get() == None, "closed")
+  let _ = m.dispatch(AppAction::OpenCollaborationTask("ws_team", "u_maya", "Maya"))
+  let ckey = match m.new_task.get() {
+    Some(d) => {
+      debug_assert(d.collaborator_workspace == "ws_team" && d.collaborator_id == "u_maya" && d.collaborator_name == "Maya", "collab draft keeps person and workspace")
+      d.key
+    }
+    None => {
+      debug_assert(false, "collab open")
+      ""
+    }
+  }
+  let _ = m.dispatch(AppAction::NewTaskType("  Review launch plan  "))
+  debug_assert(
+    m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCollaboration(ckey, "ws_team", ["u_maya"], "Review launch plan")],
+    "Task together asks collaborations.start with the selected person and workspace",
+  )
+  let _ = m.dispatch(AppAction::CloseNewTask)
   let _ = m.dispatch(AppAction::SignedOut)
   let _ = m.dispatch(AppAction::OpenNewTask)
   debug_assert(m.new_task.get() == None, "signed out: no panel")

@@ -156,12 +156,8 @@ pub fn status_node(parent : view::View, chosen : signals::Signal[TaskStatus], lo
             })
           }
         }, along_row=true)
-        ring_node(item, ink=colors_untracked_fg_primary())
+        let _ = item.focus_ring(view::Live::By(fn() { Some((focus_ring_width(), 0.0, colors().fg_primary)) }))
       })
     }
   })
-}
-
-fn colors_untracked_fg_primary() -> Int64 {
-  signals::untracked(fn() { colors().fg_primary })
 }

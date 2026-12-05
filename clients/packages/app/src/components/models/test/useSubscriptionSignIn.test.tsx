@@ -1,13 +1,13 @@
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { useSubscriptionSignIn } from "../useSubscriptionSignIn";
 
-vi.mock("@comma/native-bridge", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@comma/native-bridge")>()),
-  getNativeBridge: () => ({ platform: "electron" }),
-}));
+beforeEach(() => {
+  installNativeBridgeMock({ platform: "electron" });
+});
 
 describe("useSubscriptionSignIn on desktop", () => {
   it("waits on the core's loopback sign-in, naming the profile a re-authorization renews", async () => {

@@ -30,6 +30,10 @@ import {
   type Failures,
 } from "./adminModel";
 import { makeAuditLogModel, type AuditLogModel } from "./AuditLogModel";
+import {
+  makeOrganizationSandboxesModel,
+  type OrganizationSandboxesModel,
+} from "./OrganizationSandboxesModel";
 import { pageLocale } from "./adminUi";
 import { messages } from "@comma/i18n";
 
@@ -113,6 +117,8 @@ export interface OrganizationDetailModel {
   readonly orgId: string;
   readonly state: SubscriptionRef.SubscriptionRef<OrganizationDetailState>;
   readonly confirmation: Confirmation;
+  /** The Organization's always-on seats, live sandbox limit, and the sandboxes holding a seat. */
+  readonly sandboxes: OrganizationSandboxesModel;
   readonly reload: Effect.Effect<void>;
   readonly dismissNotice: Effect.Effect<void>;
   readonly openGrant: Effect.Effect<void>;
@@ -494,10 +500,18 @@ const makeOrganizationDetailModel = (
       current.record.status === "ready" ? current.record.detail : undefined
     );
 
+    const sandboxes = yield* makeOrganizationSandboxesModel(orgId, {
+      onChanged: activity.reload,
+      poolRemaining: Effect.map(ready, (detail) =>
+        detail?.pool?.exists ? detail.pool.remaining_credits : undefined
+      ),
+    }).pipe(Effect.provideContext(services));
+
     const model: OrganizationDetailModel = {
       orgId,
       state,
       confirmation,
+      sandboxes,
       reload,
       dismissNotice: update((current) => ({ ...current, notice: undefined })),
       openGrant: Effect.gen(function* () {

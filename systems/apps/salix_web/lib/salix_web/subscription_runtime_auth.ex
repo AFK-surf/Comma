@@ -31,12 +31,12 @@ defmodule SalixWeb.SubscriptionRuntimeAuth do
       with {:ok, provider, switch?} <- managed_provider(tenant, group, device, runtime),
            :ok <- configure(key, provider, operation, Map.put(attrs, :switch?, switch?)) do
         # Keep an accepted selection when delivery fails; the existing worker retries it.
+        # Successful :bind deliveries probe inside deliver_connected/1 once per pending->ready
+        # transition; :unbind revokes and deletes the row so it probes explicitly here.
         delivery = deliver(key)
 
-        if match?({:ok, %{"auth" => _}}, delivery) and
-             (operation == :unbind or
-                match?({:ok, %{"auth" => %{"status" => "authenticated"}}}, delivery)),
-           do: Control.probe_runtime(device, runtime, group, tenant)
+        if operation == :unbind and match?({:ok, %{"auth" => _}}, delivery),
+          do: Control.probe_runtime(device, runtime, group, tenant)
 
         managed_projection(tenant, provider, managed_status(key), switch?)
       end
@@ -504,16 +504,31 @@ defmodule SalixWeb.SubscriptionRuntimeAuth do
         _ -> {"delivery_failed", false}
       end
 
-    SubscriptionStore.query(
-      """
-      UPDATE runtime_subscription_bindings SET
-        failures=CASE WHEN $5 THEN 0 ELSE failures END,
-        status=CASE WHEN $5 THEN $6 WHEN failures>=3 THEN $6 ELSE 'pending' END,
-        next_delivery_at=now()+interval '30 seconds'
-      WHERE tenant_id=$1 AND group_id=$2 AND device_id=$3 AND device_runtime_id=$4 AND revision=$7
-      """,
-      key ++ [success, status, revision]
-    )
+    probe_needed? =
+      case SubscriptionStore.query(
+             """
+             UPDATE runtime_subscription_bindings b SET
+               failures=CASE WHEN $5 THEN 0 ELSE b.failures END,
+               status=CASE WHEN $5 THEN $6 WHEN b.failures>=3 THEN $6 ELSE 'pending' END,
+               next_delivery_at=now()+interval '30 seconds'
+             FROM (
+               SELECT id, status AS prev_status
+               FROM runtime_subscription_bindings
+               WHERE tenant_id=$1 AND group_id=$2 AND device_id=$3 AND device_runtime_id=$4 AND revision=$7
+               FOR UPDATE
+             ) old
+             WHERE b.id=old.id
+             RETURNING old.prev_status
+             """,
+             key ++ [success, status, revision]
+           ) do
+        {:ok, %{rows: [[prev_status]]}} when prev_status != "ready" -> true
+        _ -> false
+      end
+
+    if probe_needed? and match?({:ok, %{"auth" => %{"status" => "authenticated"}}}, result) do
+      Control.probe_runtime(device, runtime, group, tenant)
+    end
 
     result
   end

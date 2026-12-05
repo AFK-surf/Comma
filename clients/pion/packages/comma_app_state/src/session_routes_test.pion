@@ -1,0 +1,235 @@
+// Session isolation, login validation, routing/history/recent tasks, deep link security,
+// CAPTCHA frame/answer bounds, updater transitions, and theme studio bounds.
+// Ported from LoginScreen.test.tsx, AppLayout.session.test.tsx, RouteScreens.test.tsx,
+// index.test.tsx, WindowBar.test.tsx, AutomaticUpdates.test.tsx, CaptchaChallenge.test.tsx,
+// miniAppLink.test.ts, miniAppRunLink.test.ts, and commaCustomThemeStudio.test.tsx.
+
+import "comma_tokens"
+
+test "login validation & code normalization: rejects whitespace/control chars and handles stages" {
+  // Valid addresses.
+  debug_assert(email_shaped("lin@example.com"), "standard email")
+  debug_assert(email_shaped("lin.z+tag@sub.example.co"), "sub-domain with plus")
+  // Malformed addresses including CR/TAB/VT/FF/NUL/DEL control characters (regression).
+  for bad in [
+    "", "lin", "@example.com", "lin@", "lin@example", "lin@example.", "lin@.com",
+    "a@b@c.com", "lin @example.com", "lin\t@example.com", "lin\n@example.com",
+    "lin\r@example.com", "lin\u{0b}@example.com", "lin\u{0c}@example.com",
+    "lin\u{00}@example.com", "lin\u{7f}@example.com",
+  ] {
+    debug_assert(!email_shaped(bad), "must reject: " + bad)
+  }
+
+  // SubmitEmail trims surrounding spaces/tabs/newlines, rejects malformed, emits RequestCode when valid.
+  let m = AppModel::new(route=Route::Login)
+  let _ = m.dispatch(AppAction::TypeEmail("   \t\r\n  "))
+  debug_assert(m.dispatch(AppAction::SubmitEmail).length() == 0 && m.trouble.get() == LoginTrouble::NoTrouble, "blank ignored")
+  let _ = m.dispatch(AppAction::TypeEmail("bad\remail@example.com"))
+  debug_assert(m.dispatch(AppAction::SubmitEmail).length() == 0 && m.trouble.get() == LoginTrouble::BadEmail, "embedded CR refused")
+  let _ = m.dispatch(AppAction::TypeEmail("  lin@example.com\r\n "))
+  debug_assert(m.trouble.get() == LoginTrouble::NoTrouble, "typing clears trouble")
+  debug_assert(m.dispatch(AppAction::SubmitEmail) == [Effect::RequestCode("lin@example.com")], "trimmed valid email requested")
+
+  // Code normalization and auto-verify at 6 chars; RetryCode & UseDifferentEmail.
+  debug_assert(normalize_code("a1-b2 c3!99") == "A1B2C3", "strips non-alnum, uppercases, caps at 6")
+  let _ = m.dispatch(AppAction::CodeSent("lin@example.com"))
+  debug_assert(m.dispatch(AppAction::TypeCode("ab12")).length() == 0, "4 chars does not verify")
+  debug_assert(m.dispatch(AppAction::TypeCode("ab-12 cd")) == [Effect::VerifyCode("lin@example.com", "AB12CD")], "6 chars verifies")
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::CodeRejected("wrong")))
+  debug_assert(m.dispatch(AppAction::RetryCode) == [Effect::VerifyCode("lin@example.com", "AB12CD")], "retry re-verifies 6-char code")
+  let _ = m.dispatch(AppAction::UseDifferentEmail)
+  debug_assert(m.login.get() == LoginStage::Email && m.trouble.get() == LoginTrouble::NoTrouble, "back to email")
+
+  // Google pending resets to Email on refusal.
+  debug_assert(m.dispatch(AppAction::ContinueWithGoogle) == [Effect::StartGoogle] && m.login.get() == LoginStage::GooglePending, "google pending")
+  let _ = m.dispatch(AppAction::LoginRefused(LoginTrouble::Refused("unsupported")))
+  debug_assert(m.login.get() == LoginStage::Email && m.trouble.get() == LoginTrouble::Refused("unsupported"), "refused resets google pending")
+}
+
+test "sign-out session isolation: clears all previous account state across model and surfaces" {
+  let m = AppModel::new(route=Route::Home)
+  let _ = m.dispatch(AppAction::SignedIn)
+  let _ = m.dispatch(AppAction::TypeEmail("lin@example.com"))
+  let _ = m.dispatch(AppAction::AccountLoaded(Account::{ name: "Lin", email: "lin@example.com", workspace: "Work A" }))
+  let _ = m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "m1", from: "", at_ms: 1L, parts: [Part::Said("secret")] }]))
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: fixture_tasks(), unread: ["t-smoke"], has_more: true, loading_more: false }))
+  let _ = m.dispatch(AppAction::RouterUnread(4L))
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Privacy))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Search("billing")))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::DeleteAccount)))
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::RunApp(Some("a-standup")))
+  let _ = m.dispatch(AppAction::OpenPlugin(Some("linear")))
+  let _ = m.dispatch(AppAction::PluginsQuery("lin"))
+  let _ = m.dispatch(AppAction::AppsQuery("stand"))
+  let _ = m.dispatch(AppAction::OpenPerson(Some("p-kai")))
+  let _ = m.dispatch(AppAction::CardPick("q-1", "opt-a"))
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-smoke"))))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded([WorkspaceRef::{ id: "ws_a", name: "Work A" }], "ws_a")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "secret.txt", size: 12L }])))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab("https://private.example.com")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::MarkReviewDone("t-smoke")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::SnoozeReview("t-q4", fixture_now_ms + 60000L)))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TryPluginInChat("private prompt")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::Notify("hi", "detail", NoticeTone::NoticeInfo)))
+  let _ = m.dispatch(AppAction::SetInboxFilter(Some(TaskState::NeedsReview)))
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::SetDriveFilter(DriveFilter::FilterImages)))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TogglePluginsManage))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::ToggleOutline))
+  let _ = m.dispatch(AppAction::ClosePalette)
+  let _ = m.dispatch(AppAction::CloseSettings)
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::Key(key("KeyG"), 10.0, false))
+  debug_assert(m.keys.get() != keys_idle, "pending G chord set before sign-out")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::Privacy))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Search("billing")))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::DeleteAccount)))
+  let _ = m.dispatch(AppAction::OpenNewTask)
+
+  // Sign out must clear every session-scoped signal so account B sees zero residue.
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.route.get() == Route::Login && m.login.get() == LoginStage::Email, "at login")
+  debug_assert(m.email.get() == "" && m.trouble.get() == LoginTrouble::NoTrouble, "email and trouble cleared")
+  debug_assert(m.account.get() == Account::{ name: "", email: "", workspace: "" }, "account cleared")
+  debug_assert(m.tasks.get().length() == 0 && m.chat.get().length() == 0 && m.threads.get().length() == 0, "tasks and chats cleared")
+  debug_assert(m.inbox_feed.get().is_none() && m.inbox_unread.get().length() == 0 && m.router_unread.get() == 0L, "inbox and router unread cleared")
+  debug_assert(m.inbox_filter.get().is_none() && !m.inbox_unread_only.get(), "inbox filters cleared")
+  debug_assert(m.keys.get() == keys_idle, "pending key sequence cleared")
+  debug_assert(m.cards.get().length() == 0 && m.palette.get().is_none() && m.new_task.get().is_none(), "cards, palette, new_task cleared")
+  debug_assert(m.settings.get().is_none() && m.settings_dialog.get() == SettingsDialog::NoDialog && m.settings_query.get() == "", "settings overlays cleared")
+  debug_assert(m.files.get().length() == 0 && m.drive_spaces.get().length() == 0 && m.spaces.length() == 0 && m.drive.get().preview.is_none(), "drive cleared")
+  debug_assert(m.ui.drive_filter.get() == DriveFilter::FilterAll && !m.ui.plugins_manage.get() && !m.ui.outline.get(), "surface filter/manage/outline cleared")
+  debug_assert(m.plugins.get().length() == 0 && m.plugin_open.get().is_none() && m.plugin_query.get() == "", "plugins cleared")
+  debug_assert(m.apps.get().length() == 0 && m.apps_query.get() == "" && m.app_running.get().is_none(), "apps cleared")
+  debug_assert(m.person_open.get().is_none(), "person cleared")
+  debug_assert(m.ui.attachments.get().length() == 0 && m.ui.transfers.get().length() == 0 && !m.ui.transfers_open.get(), "attachments and transfers cleared")
+  debug_assert(m.ui.review_done.get().length() == 0 && m.ui.review_snoozed.get().length() == 0 && m.ui.recent.get().length() == 0, "review and recent cleared")
+  debug_assert(m.ui.draft.get() == (0, "") && m.ui.workspaces.get().length() == 0 && m.ui.workspace_id.get() == "", "draft and workspaces cleared")
+  debug_assert(m.ui.browser_tabs.get().length() == 0 && m.ui.browser_at.get() == 0 && m.ui.notice.get().is_none() && m.ui.voice.get() == VoiceState::VoiceIdle, "browser, notice, voice cleared")
+  debug_assert(!m.can_back() && !m.can_forward(), "history cleared")
+}
+
+test "history, recent tasks cap, and defaultHomeView landing vs explicit navigation" {
+  // History back/forward and forward invalidation on fresh navigate (WindowBar.test.tsx).
+  let m = AppModel::new(route=Route::Home)
+  debug_assert(!m.can_back() && !m.can_forward(), "starts with empty history")
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  debug_assert(m.can_back() && !m.can_forward(), "can go back")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && m.can_back() && m.can_forward(), "at Inbox")
+  // Navigating to a new destination invalidates the forward stack.
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  debug_assert(!m.can_forward() && m.can_back(), "forward stack cleared")
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "back returns to Inbox")
+
+  // Recent tasks: newest-first, deduplicated, capped at recent_tasks_kept (8).
+  let tasks : Array[TaskItem] = []
+  for i in 0..<10 {
+    let id = "t-" + i.to_string()
+    tasks.push(TaskItem::{ id, title: "Task " + i.to_string(), state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: i.to_int64(), report: "" })
+  }
+  let r = AppModel::new(route=Route::Home, tasks=tasks)
+  for i in 0..<10 {
+    let _ = r.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-" + i.to_string()))))
+  }
+  let rec = r.recent_tasks()
+  debug_assert(rec.length() == recent_tasks_kept && rec[0].id == "t-9" && rec[7].id == "t-2", "capped at 8 newest-first")
+  // Re-opening t-3 promotes it to index 0 without duplicating.
+  let _ = r.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-3"))))
+  let rec2 = r.recent_tasks()
+  debug_assert(rec2.length() == recent_tasks_kept && rec2[0].id == "t-3" && rec2[1].id == "t-9", "promoted without duplicate")
+
+  // defaultHomeView landing (index.test.tsx): applied once while still landing, skipped after explicit navigation.
+  let d1 = AppModel::new(route=Route::Login)
+  let _ = d1.dispatch(AppAction::SignedIn)
+  debug_assert(d1.route.get() == Route::Home, "lands at Home before prefs arrive")
+  let _ = d1.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  debug_assert(d1.route.get() == Route::Place(Nav::Inbox), "moves to saved defaultHomeView while landing")
+
+  let d2 = AppModel::new(route=Route::Login)
+  let _ = d2.dispatch(AppAction::SignedIn)
+  let _ = d2.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = d2.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([("defaultHomeView", "inbox")])))
+  debug_assert(d2.route.get() == Route::Place(Nav::Drive), "explicit navigation preserved when prefs arrive")
+}
+
+test "deep links & security bounds: id length, path traversal, exact 43-char token, held link on sign-out" {
+  // Exact 256-char id accepted, 257-char rejected.
+  let mut id256 = ""
+  for _ in 0..<256 {
+    id256 = id256 + "a"
+  }
+  let id257 = id256 + "a"
+  debug_assert(parse_app_link("comma://task?workspace=" + id256 + "&group=g&task=t", "comma") == Some(AppLink::LinkTask(id256, "g", "t")), "256-char id allowed")
+  debug_assert(parse_app_link("comma://task?workspace=" + id257 + "&group=g&task=t", "comma") == None, "257-char id refused")
+
+  // Case-insensitive scheme/host and valid MiniApp 43-char token boundary.
+  let tok43 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklm01_-"
+  let tok42 = tok43.slice(0, 42)
+  let tok44 = tok43 + "z"
+  debug_assert(parse_app_link("COMMA://HOME", "comma") == Some(AppLink::LinkHome), "case-insensitive scheme and host")
+  debug_assert(parse_app_link("comma://apps/link/" + tok43, "comma") == Some(AppLink::LinkMiniApp(tok43)), "43-char token accepted")
+  debug_assert(parse_app_link("comma://apps/link/" + tok42, "comma") == None, "42-char token rejected")
+  debug_assert(parse_app_link("comma://apps/link/" + tok44, "comma") == None, "44-char token rejected")
+
+  // Security rejections: traversal, fragments, userinfo, ports, bad scheme, non-token chars.
+  for bad in [
+    "comma://task?workspace=.&group=g&task=t",
+    "comma://task?workspace=..&group=g&task=t",
+    "comma://task?workspace=w&group=g&task=t#frag",
+    "comma://user@home",
+    "comma://home:443",
+    "https://home",
+    "comma-staging://home",
+    "comma://apps/link/" + tok42 + "!",
+    "comma://task?workspace=w&group=g&task=",
+  ] {
+    debug_assert(parse_app_link(bad, "comma") == None, "rejected: " + bad)
+  }
+
+  // Held link while signed out is discarded on explicit SignedOut so it does not leak to a later session.
+  let m = AppModel::new(route=Route::Login)
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws", "g", "t-1")))
+  let _ = m.dispatch(AppAction::SignedOut)
+  let _ = m.dispatch(AppAction::SignedIn)
+  debug_assert(m.route.get() == Route::Home, "stale held link cleared on SignedOut")
+}
+
+test "captcha bounds, XSS escaping, updater transitions, and theme studio clamping" {
+  // Captcha token printable ASCII boundaries: 0x21 '!' and 0x7E '~' allowed; 0x20 ' ' and 0x7F rejected.
+  debug_assert(captcha_answer("ch_1\n!~", "ch_1") == Some("!~"), "boundary printable ASCII allowed")
+  debug_assert(captcha_answer("ch_1\n!", "ch_2") == None, "wrong challenge rejected")
+  debug_assert(captcha_answer("ch_1\n! ", "ch_1") == None, "0x20 space rejected")
+  debug_assert(captcha_answer("ch_1\n!\u{7f}", "ch_1") == None, "0x7F DEL rejected")
+  debug_assert(captcha_answer("ch_1\n!\t", "ch_1") == None, "tab rejected")
+
+  // Captcha frame HTML enforces exact origin, iframe source, and escapes script/quote injection.
+  let html = captcha_frame_html("https://api.example.test/v1/captcha?id=1&a='x'\"</script>", "ch\"\\1")
+  debug_assert(html.contains("e.origin!==o||e.source!==f.contentWindow"), "strict origin and source check")
+  debug_assert(html.contains("referrerpolicy=\"no-referrer\""), "no referrer")
+  debug_assert(!html.contains("</script>\""), "script breakout escaped")
+
+  // Updater state machine: Downloading and ReadyOnRestart ignore CheckUpdates; UpdateFailed allows retry.
+  let u = AppModel::new()
+  let _ = u.dispatch(AppAction::UpdateState(UpdateView::Downloading("0.2.0", 40)))
+  debug_assert(u.dispatch(AppAction::CheckUpdates).length() == 0, "no check while downloading")
+  debug_assert(u.dispatch(AppAction::RestartToUpdate).length() == 0, "no restart while downloading")
+  let _ = u.dispatch(AppAction::UpdateState(UpdateView::UpdateFailed("timeout")))
+  debug_assert(u.dispatch(AppAction::CheckUpdates) == [Effect::CheckUpdates] && u.update.get() == UpdateView::Checking, "retry check after failure")
+  let _ = u.dispatch(AppAction::UpdateState(UpdateView::UpToDate))
+  debug_assert(u.dispatch(AppAction::CheckUpdates) == [Effect::CheckUpdates], "can check again from UpToDate")
+
+  // Theme studio hue wrap-around [0, 360) and lightness clamping.
+  let t = AppModel::new()
+  let _ = t.dispatch(AppAction::SetStudio(Studio::{ hue: -30.0, chroma: 0.5, lightness: 0.0, scheme: Scheme::Dark }))
+  let s1 = t.studio.get()
+  debug_assert(s1.hue == 330.0 && s1.lightness == comma_tokens::theme_lightness_min && t.theme.get() == ThemeChoice::Custom, "negative hue wrapped & lightness clamped low")
+  let _ = t.dispatch(AppAction::SetStudio(Studio::{ hue: 725.0, chroma: 0.5, lightness: 1.0, scheme: Scheme::Light }))
+  let s2 = t.studio.get()
+  debug_assert(s2.hue == 5.0 && s2.lightness == comma_tokens::theme_lightness_max, "overflow hue wrapped & lightness clamped high")
+}

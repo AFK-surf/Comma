@@ -96,3 +96,201 @@ pub fn decode_started_task(v : json::Json, path : String) -> Result[StartedTask,
   let _ = obj_of(v, path)?
   Ok(StartedTask::{ task_id: req_str(v, "task_id", path)?, group_id: req_str(v, "group_id", path)? })
 }
+
+// `collaborations.start`: `POST /v1/comma/workspaces/:workspace/collaborations`.
+pub fn workspace_collaborations_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/collaborations"
+}
+
+pub fn start_collaboration_body(key : String, people : Array[String], text : String) -> json::Json {
+  let ids : Array[json::Json] = []
+  for p in people {
+    ids.push(jstr(p))
+  }
+  jobj([("client_request_id", jstr(key)), ("people", json::Json::Array(ids)), ("content", jstr(text.trim()))])
+}
+
+pub fn decode_started_collaboration(v : json::Json, path : String) -> Result[StartedTask, DecodeError] {
+  let _ = obj_of(v, path)?
+  let task = match field(v, "task") {
+    Some(t) => obj_of(t, path + ".task")?
+    None => return Err(DecodeError::new(path + ".task", "expected object"))
+  }
+  Ok(StartedTask::{ task_id: req_str(task, "id", path + ".task")?, group_id: req_str(task, "group_id", path + ".task")? })
+}
+
+// --- Tasks' facets (TasksRoute.tsx's filter menu, tasksSearch.ts) ---------------------------------------------------
+
+// The client platforms a link may name (`CLIENT_PLATFORMS`, tasksSearch.ts).
+pub let TASK_CLIENT_PLATFORMS : Array[String] = ["macos", "windows", "linux", "ios", "android", "web", "unknown"]
+
+// What Tasks narrows its list to besides the status: labels (a Task with any of them), where it came from (`origin`,
+// the filter menu's "platform": any of them) and the client it was asked from (any of them). An empty set narrows
+// nothing.
+#derive(Eq, Debug)
+pub struct TaskFacets {
+  pub labels : Array[String]
+  pub origins : Array[String]
+  pub client_platforms : Array[String]
+}
+
+pub fn no_task_facets() -> TaskFacets {
+  TaskFacets::{ labels: [], origins: [], client_platforms: [] }
+}
+
+pub fn TaskFacets::is_empty(self : TaskFacets) -> Bool {
+  self.labels.length() == 0 && self.origins.length() == 0 && self.client_platforms.length() == 0
+}
+
+// (each set once, in the order given; a client platform outside `TASK_CLIENT_PLATFORMS` dropped, as tasksSearch.ts
+// drops it)
+pub fn task_facets(labels : Array[String], origins : Array[String], client_platforms : Array[String]) -> TaskFacets {
+  let uniq = fn(xs : Array[String], ok : (String) -> Bool) -> Array[String] {
+    let out : Array[String] = []
+    for x in xs {
+      if x != "" && ok(x) && !out.contains(x) {
+        out.push(x)
+      }
+    }
+    out
+  }
+  TaskFacets::{
+    labels: uniq(labels, fn(_x : String) { true }),
+    origins: uniq(origins, fn(_x : String) { true }),
+    client_platforms: uniq(client_platforms, fn(x : String) { TASK_CLIENT_PLATFORMS.contains(x) }),
+  }
+}
+
+pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
+  if f.labels.length() > 0 {
+    let mut any = false
+    for l in t.labels {
+      if f.labels.contains(l) {
+        any = true
+      }
+    }
+    if !any {
+      return false
+    }
+  }
+  if f.origins.length() > 0 {
+    match t.origin {
+      Some(o) => if !f.origins.contains(o) { return false }
+      None => return false
+    }
+  }
+  if f.client_platforms.length() > 0 {
+    match t.client_platform {
+      Some(p) => if !f.client_platforms.contains(p) { return false }
+      None => return false
+    }
+  }
+  true
+}
+
+// --- Where a new Task runs (`chat.startTask`'s `stillfail`, `coding.start`'s `repo`) ---------------------------------
+
+// Comma's cloud (the Workspace's Task model); a still.fail device's station (`runs_on {kind: station, device_id,
+// station?}`, #6533: "" is the workspace's own station); or a coding sandbox with a repository checked out
+// (`coding.start`: `{owner, name, base_ref?}`, "" no base: the default branch).
+#derive(Eq, Debug)
+pub enum TaskPlace {
+  CloudPlace
+  StationPlace(String, String)
+  RepoPlace(String, String, String)
+}
+
+// `chat.startTask`'s body with its place (a repository Task goes through `coding_start_body`).
+pub fn start_task_body_at(key : String, text : String, place : TaskPlace) -> json::Json {
+  match place {
+    TaskPlace::StationPlace(device, station) => {
+      let runs_on : Array[(String, json::Json)] = [("kind", jstr("station")), ("device_id", jstr(device))]
+      if station != "" {
+        runs_on.push(("station", jstr(station)))
+      }
+      jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("runs_on", jobj(runs_on))])
+    }
+    _ => start_task_body(key, text)
+  }
+}
+
+// `coding.start`: `POST /v1/comma/workspaces/:workspace/coding/sessions`.
+pub fn coding_sessions_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/coding/sessions"
+}
+
+pub fn coding_start_body(key : String, text : String, owner : String, name : String, base_ref : String) -> json::Json {
+  let repo : Array[(String, json::Json)] = [("owner", jstr(owner)), ("name", jstr(name))]
+  if base_ref != "" {
+    repo.push(("base_ref", jstr(base_ref)))
+  }
+  jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("repo", jobj(repo))])
+}
+
+// A place's own bounds (chat.startTask: device and station 1..256; coding.start: owner and name 1..100), else why not.
+pub fn task_place_problem(place : TaskPlace) -> Option[String] {
+  match place {
+    TaskPlace::CloudPlace => None
+    TaskPlace::StationPlace(device, station) =>
+    if device == "" || device.length() > 256 || station.length() > 256 { Some("invalid") } else { None }
+    TaskPlace::RepoPlace(owner, name, base) =>
+    if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 { Some("invalid") } else { None }
+  }
+}
+
+// --- A workspace's stations (`pluginStationsSchema`, `/stillfail-stations`) ------------------------------------------
+
+pub fn plugin_stations_path(workspace : String, plugin : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/plugins/" + enc(plugin) + "/stillfail-stations"
+}
+
+// One station of a still.fail workspace (#6533).
+#derive(Eq, Debug)
+pub struct WorkspaceStation {
+  pub id : String
+  pub name : String
+}
+
+// A still.fail device a plugin connected, with its workspace's stations as it last said them.
+#derive(Eq, Debug)
+pub struct TaskDevice {
+  pub id : String
+  pub name : Option[String]
+  pub connected : Bool
+  pub workspace_name : Option[String]
+  // The workspace's own station ("" not said).
+  pub own_station : String
+  pub stations : Array[WorkspaceStation]
+}
+
+pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDevice], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[TaskDevice] = []
+  for i, r in req_array(v, "stations", path)? {
+    let rp = path + ".stations[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    let (workspace_name, own_station, stations) = match r.get("workspace") {
+      None | Some(json::Json::Null) => (None, "", [])
+      Some(w) => {
+        let wp = rp + ".workspace"
+        let _ = obj_of(w, wp)?
+        let list : Array[WorkspaceStation] = []
+        for j, s in opt_array(w, "stations", wp)?.unwrap_or([]) {
+          let sp = wp + ".stations[" + j.to_string() + "]"
+          let _ = obj_of(s, sp)?
+          list.push(WorkspaceStation::{ id: req_str(s, "id", sp)?, name: req_str(s, "name", sp)? })
+        }
+        (Some(req_str(w, "name", wp)?), nullish_str(w, "station", wp)?.unwrap_or(""), list)
+      }
+    }
+    out.push(TaskDevice::{
+      id: req_str(r, "id", rp)?,
+      name: nullish_str(r, "name", rp)?,
+      connected: req_bool(r, "connected", rp)?,
+      workspace_name,
+      own_station,
+      stations,
+    })
+  }
+  Ok(out)
+}

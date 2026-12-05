@@ -1,0 +1,99 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// Use Invar's secure editor for requests with secret fields. Keep field values
+// inside the card until the user submits a complete response.
+fn chat_card(parent : view::View, model : comma_app_state::AppModel, card : comma_app_state::Card) -> Unit {
+  match card {
+    comma_app_state::Card::Request(id, title, reason, fields) => {
+      for field in fields {
+        if field.secret {
+          secure_request(parent, model, card, id, title, reason, fields)
+          return
+        }
+      }
+    }
+    _ => ()
+  }
+  let _ = comma_app::card_node(parent, model, card)
+}
+
+fn secure_request(parent : view::View, model : comma_app_state::AppModel, card : comma_app_state::Card, id : String, title : String, reason : String, fields : Array[comma_app_state::RequestField]) -> Unit {
+  let is_open = fn() { model.card_state(card).answer == comma_app_state::CardAnswer::Open }
+  parent.show(is_open, fn(form : view::View) -> Unit {
+    let _ = form.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+    comma_ui::face(form, fn() { comma_tokens::radius_2xl }, card_surface, edge=fn() { (comma_tokens::border_width_default, border()) })
+    let _ = comma_app::words_node(form, fn() { title }, comma_tokens::type_small, ink_primary, weight=comma_tokens::weight_semibold, wrap=true)
+    let _ = comma_app::words_node(form, fn() { reason }, comma_tokens::type_small, ink_secondary, wrap=true)
+    let inputs : Array[(String, ui::Field)] = []
+    let revision = signals::signal(0)
+    let edited = fn(_s : String) { revision.set(revision.get() + 1) }
+    let read_values = fn() {
+      let values : Array[(String, String)] = []
+      for entry in inputs {
+        let (name, input) = entry
+        values.push((name, input.text()))
+      }
+      values
+    }
+    let ready = fn(values : Array[(String, String)]) {
+      let pending = comma_app_state::CardState::{ pick: "", values, answer: comma_app_state::CardAnswer::Open }
+      comma_app_state::request_ready(fields, pending)
+    }
+    let clear = fn() {
+      for entry in inputs { entry.1.set("") }
+    }
+    let submit = fn() {
+      let values = read_values()
+      if ready(values) {
+        for entry in values {
+          let (name, value) = entry
+          model.act(comma_app_state::AppAction::CardType(id, name, value))
+        }
+        clear()
+        model.act(comma_app_state::AppAction::CardSubmit(card))
+      }
+    }
+    for spec in fields {
+      let input = ui::Field::new()
+      inputs.push((spec.name, input))
+      let _ = form.box(fn(row : view::View) -> Unit {
+        let _ = row.gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = comma_app::words_node(row, fn() { spec.label }, comma_tokens::type_small, ink_secondary, weight=comma_tokens::weight_medium)
+        if spec.secret {
+          let _ = row.box(fn(editor : view::View) -> Unit {
+            let _ = editor.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+            comma_ui::face(editor, fn() { comma_tokens::radius_md }, page, edge=fn() { (comma_tokens::border_width_default, border()) })
+            let _ = ui::field(editor, input, label=spec.label, secret=true, min_lines=1, max_lines=1, enter_sends=true,
+              placeholder=if spec.optional { comma_app::msg("agent_request_optional") } else { "" },
+              size_by=fn() { type_body.size }, line=type_body.line,
+              colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) }, edited=edited, submitted=fn(_s : String) { submit() })
+              .grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          })
+        } else {
+          let _ = comma_ui::input_node(row, input, label=spec.label, placeholder=if spec.optional { comma_app::msg("agent_request_optional") } else { "" }, edited=edited, submitted=fn(_s : String) { submit() })
+        }
+      })
+    }
+    let _ = form.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
+      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("agent_request_decline") }, fn() { clear(); model.act(comma_app_state::AppAction::CardSkip(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("chat_question_send") }, submit, disabled=fn() { let _ = revision.get(); !ready(read_values()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+    })
+  })
+  parent.show(fn() { !is_open() }, fn(receipt : view::View) -> Unit {
+    let _ = comma_app::card_node(receipt, model, card)
+  })
+}
+
+fn card_surface() -> Int64 {
+  comma_ui::colors().bg_popup_secondary
+}

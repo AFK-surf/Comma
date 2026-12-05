@@ -160,7 +160,7 @@ final class ConversationPane {
         updateSuggestions()
     }
 
-    /// Hardware Tab accepts only into an empty draft. It never sends a message.
+    /// Hardware Tab or Right Arrow accepts only into an empty draft. It never sends a message.
     func acceptSuggestion() -> Bool {
         guard draftText.isEmpty, replyThread == nil, let prompt = suggestions.first?.prompt else { return false }
         draftText = prompt

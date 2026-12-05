@@ -1000,7 +1000,7 @@ defmodule CommaWeb.MemberPortrait do
   defp dismissed_pool_signals(%RecommendationProfile{} = profile, pool_items) do
     for item <- pool_items,
         is_binary(item.source_id) and is_binary(item.url),
-        Comma.Recommendations.dismissed?(profile, item.source_id, item.url),
+        Comma.Recommendations.dismissed_as_negative?(profile, item.source_id, item.url),
         raw_title = item.title || "",
         title = clean_text(raw_title, 120),
         title != "",
@@ -1041,15 +1041,9 @@ defmodule CommaWeb.MemberPortrait do
     if map_size(by_home_id) == 0 do
       []
     else
-      home_messages
-      |> Enum.chunk_every(2, 1)
-      |> Enum.flat_map(fn chunk ->
-        {prev, msg} =
-          case chunk do
-            [p, m] -> {p, m}
-            [m] -> {nil, m}
-          end
-
+      [nil | home_messages]
+      |> Enum.zip(home_messages)
+      |> Enum.flat_map(fn {prev, msg} ->
         if substantive_member_home_message?(msg) and dismissed_card_reply?(msg) do
           target_id =
             msg["reply_to_message_id"] ||
@@ -1527,9 +1521,11 @@ defmodule CommaWeb.MemberPortrait do
     |> Enum.flat_map(fn target ->
       case target do
         "#" <> name when kind != "interest" ->
-          if Regex.match?(~r/^[a-z0-9][a-z0-9._-]{0,79}$/, name) and
-               String.contains?(corpus, "#" <> name),
-             do: ["#" <> name],
+          down = String.downcase(name)
+
+          if Regex.match?(~r/^[a-z0-9][a-z0-9._-]{0,79}$/, down) and
+               String.contains?(corpus, "#" <> down),
+             do: ["#" <> down],
              else: []
 
         "repo:" <> repo when kind != "interest" ->
@@ -1739,7 +1735,7 @@ defmodule CommaWeb.MemberPortrait do
 
   defp work_watched_targets(parsed, excluded) do
     for %{"kind" => kind} = e <- parsed,
-        kind not in ~w(exclusion interest),
+        kind not in ~w(exclusion preference interest),
         t <- e["watch"] || [],
         norm = normalize_watch_target(t),
         norm != nil,

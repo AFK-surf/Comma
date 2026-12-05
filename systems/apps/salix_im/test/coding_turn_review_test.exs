@@ -151,6 +151,56 @@ defmodule SalixIM.CodingTurnReviewTest do
     assert {task, "active"} in Stations.told()
   end
 
+  test "a Message for the Worker of an escalated coding Task makes it active again; its own does not",
+       ctx do
+    task = start_task(ctx, "reopen-escalated", %{"kind" => "sandbox"})
+
+    assert {:ok, %{"status" => "escalated"}} =
+             ConversationServer.update_group_conversation(ctx.group_id, task, %{
+               "status" => "escalated"
+             })
+
+    reply(ctx, task, "r-escalated")
+    assert status(ctx, task) == "escalated"
+
+    follow_up(ctx, task)
+    assert status(ctx, task) == "active"
+    assert {task, "active"} in Stations.told()
+  end
+
+  test "an escalated coding sandbox Task stays escalated on task_loop_wake", ctx do
+    task = start_task(ctx, "escalated-loop-wake", %{"kind" => "sandbox"})
+
+    assert {:ok, %{"status" => "escalated"}} =
+             ConversationServer.update_group_conversation(ctx.group_id, task, %{
+               "status" => "escalated"
+             })
+
+    assert {:ok, %{"participants" => participants}} =
+             Conversations.list_group_conversation_participants(ctx.group_id, task)
+
+    worker = Enum.find(participants, &(&1["agent_id"] == ctx.worker_id))
+    session_id = get_in(worker, ["payload", "session_id"])
+
+    loop = %{
+      "id" => "lop_escalated_1",
+      "agent_id" => ctx.worker_id,
+      "session_id" => session_id,
+      "name" => "pr-watcher"
+    }
+
+    assert {:ok, :created} =
+             ConversationServer.task_loop_wake(
+               ctx.group_id,
+               task,
+               loop,
+               %{content: "New PR #42 review comment", dedup_key: "pr-42-escalated"},
+               "loop:lop_escalated_1:pr-42-escalated"
+             )
+
+    assert status(ctx, task) == "escalated"
+  end
+
   test "a follow-up after the Message that ended the turn keeps the coding Task active", ctx do
     task = start_task(ctx, "follow-up", %{"kind" => "sandbox"})
     seq = reply(ctx, task, "r1")

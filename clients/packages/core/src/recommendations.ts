@@ -263,6 +263,7 @@ export class Recommendations {
             workspace?: unknown;
             sourceId?: unknown;
             sourceUrl?: unknown;
+            reason?: unknown;
           } | null;
           if (
             typeof raw?.workspace !== "string" ||
@@ -274,6 +275,13 @@ export class Recommendations {
           )
             throw CoreError.invalid("workspace, sourceId and sourceUrl are required");
           const workspace = raw.workspace;
+          const reason =
+            raw.reason === "handled" || raw.reason === "dismissed"
+              ? raw.reason
+              : undefined;
+          const body = reason
+            ? { sourceId: raw.sourceId, sourceUrl: raw.sourceUrl, reason }
+            : { sourceId: raw.sourceId, sourceUrl: raw.sourceUrl };
           return ctx.session.account().pipe(
             Effect.flatMap((account) =>
               ctx.api.request(
@@ -281,7 +289,7 @@ export class Recommendations {
                 "POST",
                 `${recommendationsPath(workspace)}/dismissals`,
                 recommendationEnvelopeSchema,
-                { sourceId: raw.sourceId, sourceUrl: raw.sourceUrl }
+                body
               )
             ),
             Effect.tap((envelope) =>

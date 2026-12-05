@@ -237,11 +237,20 @@ const defaultContext: MarkdownStreamContextValue = {
 };
 
 const MarkdownStreamContext = createContext<MarkdownStreamContextValue>(defaultContext);
+const MarkdownStreamFinalContext = createContext(false);
 const MarkdownStreamAnimationVersionContext = createContext(0);
 const MarkdownStreamTextRevealContext = createContext<TextReveal | null>(null);
+type PendingRevealStyle = {
+  element: HTMLSpanElement;
+  enabled: boolean;
+  readColor: boolean;
+};
 const MarkdownStreamRevealRootContext = createContext<{
   leaves: Map<Text, TextRevealLeaf>;
+  orderedLeaves: TextRevealLeaf[];
+  orderDirty: boolean;
   dirty: boolean;
+  pendingStyles: PendingRevealStyle[];
 } | null>(null);
 const MarkdownStreamInsideLinkContext = createContext(false);
 // Inline elements live in their own context: nearly every markdown node
@@ -376,13 +385,53 @@ const nodeRenderSignature = (node: MarkdownNode) => {
   return signature;
 };
 
+const sameMarkdownValue = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  if (typeof a === "function" && typeof b === "function") return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameMarkdownValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  // Fast reject on the fields that change most often during streaming.
+  if (ao.type !== bo.type || ao.raw !== bo.raw || ao.content !== bo.content) {
+    return false;
+  }
+  const ak = Object.keys(ao);
+  const bk = Object.keys(bo);
+  let aDefined = 0;
+  for (let i = 0; i < ak.length; i++) {
+    const key = ak[i]!;
+    const av = ao[key];
+    if (av === undefined || typeof av === "function") continue;
+    aDefined++;
+    const bv = bo[key];
+    if (bv === undefined || typeof bv === "function") return false;
+    if (!sameMarkdownValue(av, bv)) return false;
+  }
+  let bDefined = 0;
+  for (let i = 0; i < bk.length; i++) {
+    const bv = bo[bk[i]!];
+    if (bv !== undefined && typeof bv !== "function") bDefined++;
+  }
+  return aDefined === bDefined;
+};
+
 const areCommaNodePropsEqual = (
   previous: CommaNodeProps<MarkdownNode>,
   next: CommaNodeProps<MarkdownNode>
 ) =>
   previous.indexKey === next.indexKey &&
-  nodeRenderSignature(previous.node) === nodeRenderSignature(next.node) &&
-  previous.ctx === next.ctx;
+  previous.ctx === next.ctx &&
+  (previous.node === next.node || sameMarkdownValue(previous.node, next.node));
 
 const memoCommaNode = <TNode extends MarkdownNode>(
   Component: CommaNodeComponent<TNode>
@@ -508,7 +557,7 @@ const usePartitionedMarkdownNodes = ({
   const stableRef = useRef<{
     epoch: number;
     nodes: MarkdownNode[];
-    signatures: string[];
+    signatures: (string | undefined)[];
   }>({
     epoch: 0,
     nodes: [],
@@ -522,22 +571,41 @@ const usePartitionedMarkdownNodes = ({
         : undefined;
     const stableCount =
       completeBlurMetrics?.stableCount ?? stableRootNodeCount(parsedNodes, final);
-    const stableCandidates = parsedNodes.slice(0, stableCount);
-    const signatures = stableCandidates.map(nodeRenderSignature);
     const cachedPrevious = stableRef.current;
     const previous =
       cachedPrevious.epoch === stableReuseEpoch
         ? cachedPrevious
         : { epoch: stableReuseEpoch, nodes: [], signatures: [] };
-    const stableNodes = stableCandidates.map((node, index) =>
-      previous.signatures[index] === signatures[index]
-        ? (previous.nodes[index] ?? node)
-        : node
-    );
-    const stableChanged =
+    const stableNodes: MarkdownNode[] = [];
+    const signatures: (string | undefined)[] = [];
+    let stableChanged =
       cachedPrevious.epoch !== stableReuseEpoch ||
-      previous.nodes.length !== stableNodes.length ||
-      stableNodes.some((node, index) => previous.nodes[index] !== node);
+      previous.nodes.length !== stableCount;
+    for (let index = 0; index < stableCount; index++) {
+      const node = parsedNodes[index]!;
+      const prevNode = previous.nodes[index];
+      // Fast path: when upstream structural sharing keeps the exact same
+      // settled MarkdownNode object, skip JSON.stringify signature hashing.
+      if (prevNode === node) {
+        stableNodes[index] = prevNode;
+        signatures[index] = previous.signatures[index];
+        continue;
+      }
+      const nextSignature = nodeRenderSignature(node);
+      if (prevNode !== undefined) {
+        const prevSignature =
+          previous.signatures[index] ??
+          (previous.signatures[index] = nodeRenderSignature(prevNode));
+        if (prevSignature === nextSignature) {
+          stableNodes[index] = prevNode;
+          signatures[index] = prevSignature;
+          continue;
+        }
+      }
+      stableNodes[index] = node;
+      signatures[index] = nextSignature;
+      stableChanged = true;
+    }
 
     if (stableChanged) {
       stableRef.current = {
@@ -1655,12 +1723,30 @@ function CommaTextNode(props: CommaNodeProps<MarkdownNode>) {
   );
 }
 
+const isInsideExcludedRevealAncestor = (element: HTMLElement): boolean => {
+  let current: HTMLElement | null = element.parentElement;
+  while (current) {
+    const tag = current.tagName;
+    if (tag === "PRE" || tag === "CODE" || tag === "SVG") return true;
+    const cls = current.className;
+    if (typeof cls === "string" && cls.includes("katex")) {
+      if (current.classList.contains("katex")) return true;
+    }
+    if (typeof cls === "string" && cls.includes("markdown-stream")) {
+      if (current.classList.contains("markdown-stream")) return false;
+    }
+    current = current.parentElement;
+  }
+  return false;
+};
+
 function CommaRevealingText({ content }: { content: string }) {
   const painter = useContext(MarkdownStreamTextRevealContext);
   const root = useContext(MarkdownStreamRevealRootContext);
   const { final, settled, isDark } = useContext(MarkdownStreamContext);
   const ref = useRef<HTMLSpanElement>(null);
   const previousNode = useRef<Text | null>(null);
+  const appliedEnabled = useRef(false);
   // The theme the leaf's colour was read in. The colour moves only with the
   // theme, so a streamed chunk reads no style: a read in this effect forced the
   // document's style once more for every chunk.
@@ -1669,44 +1755,65 @@ function CommaRevealingText({ content }: { content: string }) {
     const element = ref.current;
     const node = element?.firstChild;
     if (previousNode.current && previousNode.current !== node) {
-      root?.leaves.delete(previousNode.current);
-      if (root) root.dirty = true;
+      if (root?.leaves.delete(previousNode.current)) {
+        root.orderDirty = true;
+        root.dirty = true;
+      }
       previousNode.current = null;
     }
     if (!element) return;
+    // Fast path for completed/settled messages that were never marked for reveal:
+    // skip ancestor checks, toggleAttribute(), getComputedStyle(), and leaf tracking.
+    if ((final || settled) && !appliedEnabled.current && !previousNode.current) {
+      return;
+    }
     const text = node?.nodeType === Node.TEXT_NODE ? (node as Text) : null;
     const enabled =
       Boolean(text && painter) &&
       !final &&
       !settled &&
-      !element.closest("pre, code, svg, .katex");
-    // Only a leaf the painter can paint matches the stream's highlight rules.
-    // Settled and final text stays unmarked, so adding or removing those rules
-    // restyles the live tail instead of every reply in the transcript.
-    element.toggleAttribute("data-comma-text-reveal", enabled);
-    if (enabled) {
-      if (colorTheme.current !== isDark) {
-        colorTheme.current = isDark;
-        element.style.setProperty(
-          "--comma-stream-text-color",
-          getComputedStyle(element).color
-        );
+      !isInsideExcludedRevealAncestor(element);
+    const needsToggle = enabled !== appliedEnabled.current;
+    const needsColor = enabled && colorTheme.current !== isDark;
+    if (needsToggle || needsColor) {
+      appliedEnabled.current = enabled;
+      colorTheme.current = enabled ? isDark : undefined;
+      if (root) {
+        // Defer style reads and DOM attribute/style writes to CommaTextRevealRoot
+        // so all getComputedStyle reads batch before any DOM write (no layout thrash).
+        root.pendingStyles.push({ element, enabled, readColor: needsColor });
+      } else {
+        const color = needsColor ? getComputedStyle(element).color : undefined;
+        element.toggleAttribute("data-comma-text-reveal", enabled);
+        if (enabled && color !== undefined) {
+          element.style.setProperty("--comma-stream-text-color", color);
+        } else if (!enabled) {
+          element.style.removeProperty("--comma-stream-text-color");
+        }
       }
-    } else {
-      colorTheme.current = undefined;
-      element.style.removeProperty("--comma-stream-text-color");
     }
     if (!text) return;
     previousNode.current = text;
     if (root) {
-      root.leaves.set(text, { node: text, content, enabled });
-      root.dirty = true;
+      const existed = root.leaves.has(text);
+      const prevLeaf = root.leaves.get(text);
+      if (!existed) {
+        root.leaves.set(text, { node: text, content, enabled });
+        root.orderDirty = true;
+        root.dirty = true;
+      } else if (prevLeaf!.content !== content || prevLeaf!.enabled !== enabled) {
+        prevLeaf!.content = content;
+        prevLeaf!.enabled = enabled;
+        root.dirty = true;
+      }
     }
   }, [content, final, settled, isDark, painter, root]);
   useLayoutEffect(
     () => () => {
-      if (previousNode.current) root?.leaves.delete(previousNode.current);
-      if (root) root.dirty = true;
+      if (previousNode.current && root?.leaves.delete(previousNode.current)) {
+        root.orderDirty = true;
+        root.dirty = true;
+      }
       previousNode.current = null;
     },
     [root]
@@ -1727,25 +1834,74 @@ function CommaTextRevealRoot({
 }) {
   const painter = useContext(MarkdownStreamTextRevealContext);
   const root = useMemo(
-    () => ({ leaves: new Map<Text, TextRevealLeaf>(), dirty: false }),
+    () => ({
+      leaves: new Map<Text, TextRevealLeaf>(),
+      orderedLeaves: [] as TextRevealLeaf[],
+      orderDirty: false,
+      dirty: false,
+      pendingStyles: [] as PendingRevealStyle[],
+    }),
     // A document painter/root change starts a distinct registration lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [painter, rootKey]
   );
   // Descendant layout effects register the current ordinary text leaves first.
-  // Paint the whole changed root once, after structural replacements commit.
+  // Batch all computed-style reads before any DOM writes, then paint once.
   useLayoutEffect(() => {
+    const pending = root.pendingStyles;
+    if (pending.length > 0) {
+      let colors: (string | undefined)[] | undefined;
+      for (let i = 0; i < pending.length; i++) {
+        if (pending[i]!.readColor) {
+          colors ??= [];
+          colors[i] = getComputedStyle(pending[i]!.element).color;
+        }
+      }
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i]!;
+        item.element.toggleAttribute("data-comma-text-reveal", item.enabled);
+        if (item.enabled) {
+          const color = colors?.[i];
+          if (color !== undefined) {
+            item.element.style.setProperty("--comma-stream-text-color", color);
+          }
+        } else {
+          item.element.style.removeProperty("--comma-stream-text-color");
+        }
+      }
+      pending.length = 0;
+    }
     if (!painter || !root.dirty) return;
     root.dirty = false;
-    const leaves = [...root.leaves.values()].filter((leaf) => leaf.node.isConnected);
-    leaves.sort((a, b) =>
-      a.node === b.node
-        ? 0
-        : a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING
-          ? -1
-          : 1
-    );
-    painter.commitRoot(rootKey, leaves);
+    if (root.orderDirty) {
+      const leaves: TextRevealLeaf[] = [];
+      for (const leaf of root.leaves.values()) {
+        if (leaf.node.isConnected) leaves.push(leaf);
+      }
+      if (leaves.length > 1) {
+        leaves.sort((a, b) =>
+          a.node === b.node
+            ? 0
+            : a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING
+              ? -1
+              : 1
+        );
+      }
+      root.orderedLeaves = leaves;
+      root.orderDirty = false;
+    } else {
+      let allConnected = true;
+      for (let i = 0; i < root.orderedLeaves.length; i++) {
+        if (!root.orderedLeaves[i]!.node.isConnected) {
+          allConnected = false;
+          break;
+        }
+      }
+      if (!allConnected) {
+        root.orderedLeaves = root.orderedLeaves.filter((leaf) => leaf.node.isConnected);
+      }
+    }
+    painter.commitRoot(rootKey, root.orderedLeaves);
   });
   useLayoutEffect(() => () => painter?.unmountRoot(rootKey), [painter, rootKey]);
   return (
@@ -2046,6 +2202,7 @@ function CommaListItemNode(props: CommaNodeProps<MarkdownNode>) {
 
 function CommaLinkNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
+  const isFinal = useContext(MarkdownStreamFinalContext);
   const documentPolicy = useContext(MarkdownDocumentResourceContext);
   const linkDecorator = useContext(MarkdownStreamLinkDecoratorContext);
   const candidateHref = safeHref(props.node.href);
@@ -2110,7 +2267,7 @@ function CommaLinkNode(props: CommaNodeProps<MarkdownNode>) {
   // finality guarantee): a still-streaming href may be a truncated prefix of
   // the real link, and flipping between wrapped and bare would remount the
   // anchor while the user hovers it.
-  if (external && linkDecorator && config.final && !documentPolicy) {
+  if (external && linkDecorator && isFinal && !documentPolicy) {
     return <>{linkDecorator({ anchor, href })}</>;
   }
   return anchor;
@@ -2118,6 +2275,7 @@ function CommaLinkNode(props: CommaNodeProps<MarkdownNode>) {
 
 function CommaImageNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
+  const isFinal = useContext(MarkdownStreamFinalContext);
   const messages = useCommaMessages();
   const documentPolicy = useContext(MarkdownDocumentResourceContext);
   const insideLink = useContext(MarkdownStreamInsideLinkContext);
@@ -2154,7 +2312,7 @@ function CommaImageNode(props: CommaNodeProps<MarkdownNode>) {
     <Frame
       aria-label={alt || messages.chat_image_group_preview()}
       className="markdown-stream-image-preview markdown-stream-surface"
-      aria-busy={pending && !config.final}
+      aria-busy={pending && !isFinal}
       href={insideLink || pending ? undefined : (src ?? undefined)}
       rel={insideLink ? undefined : "noopener noreferrer"}
       target={insideLink ? undefined : "_blank"}
@@ -2384,10 +2542,11 @@ function CommaDefinitionListNode(props: CommaNodeProps<MarkdownNode>) {
 
 function CommaFootnoteNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
+  const isFinal = useContext(MarkdownStreamFinalContext);
   const id = asString(props.node.id);
   const hiddenContent = `[${id}]${nodeTextContent(props.node)}^`;
 
-  if (!config.final) {
+  if (!isFinal) {
     reserveHiddenCompleteBlurText(
       config.completeBlurTextQueue,
       hiddenContent,
@@ -2512,6 +2671,68 @@ function CommaVmrContainerNode(props: CommaNodeProps<MarkdownNode>) {
   );
 }
 
+const mathBlockContentStyle: CSSProperties = { minWidth: "100%" };
+
+const MemoMathInlineNode = memo(
+  function MemoMathInlineNode({
+    content,
+    raw,
+    loading,
+    markup,
+  }: {
+    content: string;
+    raw: string;
+    loading: boolean;
+    markup: string | undefined;
+  }) {
+    const node = useMemo(
+      () =>
+        ({
+          type: "math_inline",
+          content,
+          raw,
+          loading,
+          ...(markup !== undefined ? { markup } : {}),
+        }) as MathInlineRenderNode,
+      [content, raw, loading, markup]
+    );
+    return <MathInlineNode node={node} />;
+  },
+  (prev, next) =>
+    prev.content === next.content &&
+    prev.raw === next.raw &&
+    prev.loading === next.loading &&
+    prev.markup === next.markup
+);
+
+const MemoMathBlockNode = memo(
+  function MemoMathBlockNode({
+    content,
+    raw,
+    loading,
+  }: {
+    content: string;
+    raw: string;
+    loading: boolean;
+  }) {
+    const node = useMemo(
+      () =>
+        ({
+          type: "math_block",
+          content,
+          raw,
+          loading,
+        }) as MathBlockRenderNode,
+      [content, raw, loading]
+    );
+    return <MathBlockNode node={node} />;
+  },
+  (prev, next) =>
+    prev.content === next.content &&
+    prev.raw === next.raw &&
+    prev.loading === next.loading
+);
+
 function CommaMathInlineNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
   const content = asString(props.node.content) || asString(props.node.raw);
@@ -2550,14 +2771,14 @@ function CommaMathInlineNode(props: CommaNodeProps<MarkdownNode>) {
     );
   }
 
-  const node = {
-    ...props.node,
-    type: "math_inline",
-    content,
-    raw: asString(props.node.raw) || content,
-  } as MathInlineRenderNode;
-
-  return <MathInlineNode node={node} />;
+  return (
+    <MemoMathInlineNode
+      content={content}
+      loading={Boolean(props.node.loading)}
+      markup={typeof props.node.markup === "string" ? props.node.markup : undefined}
+      raw={asString(props.node.raw) || content}
+    />
+  );
 }
 
 function CommaMathBlockNode(props: CommaNodeProps<MarkdownNode>) {
@@ -2584,7 +2805,7 @@ function CommaMathBlockNode(props: CommaNodeProps<MarkdownNode>) {
         className="markdown-stream-surface m-0 border-[0.5px] border-markdown-border-table bg-markdown-bg-tool"
         orientation="horizontal"
         edgeEffect="none"
-        contentStyle={{ minWidth: "100%" }}
+        contentStyle={mathBlockContentStyle}
       >
         <pre className="m-0 p-lg font-mono text-sm leading-5 text-markdown-text-primary">
           <code>
@@ -2607,21 +2828,18 @@ function CommaMathBlockNode(props: CommaNodeProps<MarkdownNode>) {
     );
   }
 
-  const node = {
-    ...props.node,
-    type: "math_block",
-    content,
-    raw: asString(props.node.raw) || content,
-  } as MathBlockRenderNode;
-
   return (
     <ScrollArea
       className="markdown-stream-surface m-0 border-[0.5px] border-markdown-border-table bg-markdown-bg-tool p-md text-markdown-text-primary"
       orientation="horizontal"
       edgeEffect="none"
-      contentStyle={{ minWidth: "100%" }}
+      contentStyle={mathBlockContentStyle}
     >
-      <MathBlockNode node={node} />
+      <MemoMathBlockNode
+        content={content}
+        loading={Boolean(props.node.loading)}
+        raw={asString(props.node.raw) || content}
+      />
     </ScrollArea>
   );
 }
@@ -4397,19 +4615,28 @@ export const MarkdownStream = ({
   useLayoutEffect(() => {
     if (renderFinal) textReveal?.flush();
   }, [renderFinal, textReveal]);
-  const revealRootKeys = useMemo(
-    () =>
-      textReveal
-        ? (nodes ?? partitionedNodes.nodes).map((_, index) => `root:${index}`)
-        : [],
-    // Match DocumentSlot's root index within the same document lifetime. Source
-    // offsets belong to parsing; switching an equivalent tree's input format
-    // must not give already displayed words a second presentation identity.
-    [nodes, partitionedNodes.nodes, textReveal]
-  );
+  const activeNodeCount = (nodes ?? partitionedNodes.nodes).length;
+  const retainedRootCountRef = useRef<{
+    painter: TextReveal | null;
+    count: number;
+  }>({ painter: null, count: 0 });
   useLayoutEffect(() => {
-    textReveal?.retainRoots(new Set(revealRootKeys));
-  }, [textReveal, revealRootKeys]);
+    const prev = retainedRootCountRef.current;
+    if (!textReveal) {
+      retainedRootCountRef.current = { painter: null, count: 0 };
+      return;
+    }
+    // Root keys are always `root:0 .. root:(count - 1)`. While a streaming
+    // document only grows, no previously registered root can be absent.
+    if (prev.painter === textReveal && activeNodeCount >= prev.count) {
+      prev.count = activeNodeCount;
+      return;
+    }
+    retainedRootCountRef.current = { painter: textReveal, count: activeNodeCount };
+    const keys = new Set<string>();
+    for (let i = 0; i < activeNodeCount; i++) keys.add(`root:${i}`);
+    textReveal.retainRoots(keys);
+  }, [textReveal, activeNodeCount]);
   if (completeBlurTextQueue && usePartitionedRenderer) {
     completeBlurPlayback.textOffsetRef.current = partitionedNodes.totalTextCharacters;
     completeBlurLiveTextOffsetRef.current = partitionedNodes.stableTextCharacters;
@@ -4463,7 +4690,7 @@ export const MarkdownStream = ({
       blurAnimation,
       completeBlurTextQueue: undefined,
       ensureBlurAnimation,
-      final: renderFinal,
+      final: true,
       isDark,
       maxAnimatedCharacters,
       showCodeBlockHeader,
@@ -4479,7 +4706,6 @@ export const MarkdownStream = ({
       blurAnimation,
       ensureBlurAnimation,
       isDark,
-      renderFinal,
       maxAnimatedCharacters,
       showCodeBlockHeader,
       showCodeBlockCopy,
@@ -4489,15 +4715,27 @@ export const MarkdownStream = ({
       clipboard,
     ]
   );
+  const effectiveNodes = nodes ?? partitionedNodes.nodes;
+  const effectiveLiveRootStart = useMemo(
+    () =>
+      usePartitionedRenderer
+        ? partitionedNodes.stableCount
+        : stableRootNodeCount(
+            effectiveNodes as readonly ParsedMarkdownNode[],
+            renderFinal
+          ),
+    [usePartitionedRenderer, partitionedNodes.stableCount, effectiveNodes, renderFinal]
+  );
+  const liveAnimationVersion = animation === "blur" ? animationInputVersion : 0;
   const renderRoot = useCallback(
     (element: ReactNode, index: number) => {
-      const settled = usePartitionedRenderer && index < partitionedNodes.stableCount;
+      const settled = index < effectiveLiveRootStart;
       const renderedRoot = (
         <MarkdownStreamContext.Provider
           value={settled ? settledContextValue : contextValue}
         >
           <MarkdownStreamAnimationVersionContext.Provider
-            value={settled ? 0 : animationInputVersion}
+            value={settled ? 0 : liveAnimationVersion}
           >
             {element}
           </MarkdownStreamAnimationVersionContext.Provider>
@@ -4505,28 +4743,35 @@ export const MarkdownStream = ({
       );
       if (!textReveal) return renderedRoot;
       return (
-        <CommaTextRevealRoot rootKey={revealRootKeys[index]!}>
+        <CommaTextRevealRoot rootKey={`root:${index}`}>
           {renderedRoot}
         </CommaTextRevealRoot>
       );
     },
     [
-      usePartitionedRenderer,
-      partitionedNodes.stableCount,
-      revealRootKeys,
+      effectiveLiveRootStart,
       settledContextValue,
       contextValue,
-      animationInputVersion,
+      liveAnimationVersion,
       textReveal,
     ]
   );
 
-  const rootStyle = {
-    "--markdown-stream-char-blur": `${blurAnimation.blurRadiusPx}px`,
-    "--markdown-stream-char-duration": `${blurAnimation.durationMs}ms`,
-    "--markdown-stream-char-start-opacity": blurAnimation.initialOpacity,
-    "--markdown-stream-char-translate-y": `${blurAnimation.translateYEm}em`,
-  } as CSSProperties;
+  const rootStyle = useMemo(
+    () =>
+      ({
+        "--markdown-stream-char-blur": `${blurAnimation.blurRadiusPx}px`,
+        "--markdown-stream-char-duration": `${blurAnimation.durationMs}ms`,
+        "--markdown-stream-char-start-opacity": blurAnimation.initialOpacity,
+        "--markdown-stream-char-translate-y": `${blurAnimation.translateYEm}em`,
+      }) as CSSProperties,
+    [
+      blurAnimation.blurRadiusPx,
+      blurAnimation.durationMs,
+      blurAnimation.initialOpacity,
+      blurAnimation.translateYEm,
+    ]
+  );
   const rootRef = useRef<HTMLDivElement>(null);
   const activeBlurRoot = animation === "blur" && !renderFinal;
 
@@ -4609,44 +4854,46 @@ export const MarkdownStream = ({
   return (
     <MarkdownDocumentResourceContext.Provider value={documentResourcePolicy}>
       <MarkdownStreamInlineElementsContext.Provider value={normalizedInlineElements}>
-        <MarkdownStreamContext.Provider value={contextValue}>
-          <MarkdownStreamAnimationVersionContext.Provider value={animationInputVersion}>
-            <div
-              className={cx(
-                "markdown-stream text-markdown-text-primary",
-                blockPresentation === "bubbles" && "markdown-stream--bubbles",
-                className
-              )}
-              ref={rootRef}
-              style={rootStyle}
+        <MarkdownStreamFinalContext.Provider value={renderFinal}>
+          <MarkdownStreamContext.Provider value={contextValue}>
+            <MarkdownStreamAnimationVersionContext.Provider
+              value={liveAnimationVersion}
             >
-              <MarkdownStreamTextRevealContext.Provider value={textReveal}>
-                {textReveal && !renderFinal ? <style>{textReveal.css}</style> : null}
-                <MarkdownDocumentRenderer
-                  {...props}
-                  blockPresentation={blockPresentation}
-                  hasPictureRenderer={Boolean(documentResourcePolicy?.renderPicture)}
-                  {...(customHtmlTags ? { customHtmlTags } : {})}
-                  customId={customId}
-                  fade={false}
-                  final={renderFinal}
-                  htmlPolicy={htmlPolicy}
-                  indexKey={partitionedNodes.renderEpoch}
-                  isDark={isDark}
-                  liveRootStart={
-                    usePartitionedRenderer ? partitionedNodes.stableCount : 0
-                  }
-                  nodes={nodes ?? partitionedNodes.nodes}
-                  onTablePresenceChange={onTablePresenceChange}
-                  renderCodeBlocksAsPre
-                  sourceMode={usePartitionedRenderer ? "content" : "nodes"}
-                  typewriter={showCursor}
-                  wrapRoot={renderRoot}
-                />
-              </MarkdownStreamTextRevealContext.Provider>
-            </div>
-          </MarkdownStreamAnimationVersionContext.Provider>
-        </MarkdownStreamContext.Provider>
+              <div
+                className={cx(
+                  "markdown-stream text-markdown-text-primary",
+                  blockPresentation === "bubbles" && "markdown-stream--bubbles",
+                  className
+                )}
+                ref={rootRef}
+                style={rootStyle}
+              >
+                <MarkdownStreamTextRevealContext.Provider value={textReveal}>
+                  {textReveal && !renderFinal ? <style>{textReveal.css}</style> : null}
+                  <MarkdownDocumentRenderer
+                    {...props}
+                    blockPresentation={blockPresentation}
+                    hasPictureRenderer={Boolean(documentResourcePolicy?.renderPicture)}
+                    {...(customHtmlTags ? { customHtmlTags } : {})}
+                    customId={customId}
+                    fade={false}
+                    final={renderFinal}
+                    htmlPolicy={htmlPolicy}
+                    indexKey={partitionedNodes.renderEpoch}
+                    isDark={isDark}
+                    liveRootStart={effectiveLiveRootStart}
+                    nodes={effectiveNodes}
+                    onTablePresenceChange={onTablePresenceChange}
+                    renderCodeBlocksAsPre
+                    sourceMode={usePartitionedRenderer ? "content" : "nodes"}
+                    typewriter={showCursor}
+                    wrapRoot={renderRoot}
+                  />
+                </MarkdownStreamTextRevealContext.Provider>
+              </div>
+            </MarkdownStreamAnimationVersionContext.Provider>
+          </MarkdownStreamContext.Provider>
+        </MarkdownStreamFinalContext.Provider>
       </MarkdownStreamInlineElementsContext.Provider>
     </MarkdownDocumentResourceContext.Provider>
   );

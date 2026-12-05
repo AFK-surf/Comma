@@ -346,6 +346,69 @@ defmodule SalixWeb.OAuthFlowTest do
     refute Map.has_key?(hd(Salix.Control.OAuthBindings.list(group)), "comma_member")
   end
 
+  test "re-authorizing an existing comma_member alias preserves provenance only for the same Comma user",
+       %{group: group} do
+    member = %{"user_id" => "comma-user", "workspace_id" => "comma-workspace"}
+
+    assert {:ok, initial} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "github"},
+               comma_member: member
+             )
+
+    assert callback("github", %{"state" => initial["state"], "code" => "init"}).status == 200
+
+    # Same Comma user reconnecting via shared agent OAuth (owner: nil, authorized_by: comma_user|...)
+    # keeps their comma_member Routine provenance intact.
+    assert {:ok, same_user} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "github"},
+               authorized_by: "comma_user|comma-user"
+             )
+
+    assert callback("github", %{"state" => same_user["state"], "code" => "same"}).status == 200
+    {:ok, same_state} = AuthState.get(same_user["state"])
+    {:ok, same_conn} = SalixStore.OAuth.get(same_state["connection_id"])
+    assert same_conn["comma_member"] == member
+    assert same_conn["owner"] == nil
+
+    # A different alias authorized by the same user never inherits provenance from the github alias.
+    assert {:ok, other_alias} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "other"},
+               authorized_by: "comma_user|comma-user"
+             )
+
+    assert callback("github", %{"state" => other_alias["state"], "code" => "alias"}).status == 200
+    {:ok, other_alias_state} = AuthState.get(other_alias["state"])
+    {:ok, other_alias_conn} = SalixStore.OAuth.get(other_alias_state["connection_id"])
+    assert other_alias_conn["comma_member"] == nil
+
+    # A different user re-authorizing the same alias fails closed and clears comma_member.
+    assert {:ok, other_user} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "github"},
+               authorized_by: "comma_user|other-user"
+             )
+
+    assert callback("github", %{"state" => other_user["state"], "code" => "other"}).status == 200
+    {:ok, other_state} = AuthState.get(other_user["state"])
+    {:ok, other_conn} = SalixStore.OAuth.get(other_state["connection_id"])
+    assert other_conn["comma_member"] == nil
+
+    # Re-establish provenance, then verify an unattributed reconnect also clears comma_member.
+    assert {:ok, restore} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "github"},
+               comma_member: member
+             )
+
+    assert callback("github", %{"state" => restore["state"], "code" => "restore"}).status == 200
+
+    assert {:ok, unattributed} =
+             OAuthFlow.start_authorization(tenant_id(), group, "github", %{"alias" => "github"})
+
+    assert callback("github", %{"state" => unattributed["state"], "code" => "anon"}).status == 200
+    {:ok, unattr_state} = AuthState.get(unattributed["state"])
+    {:ok, unattr_conn} = SalixStore.OAuth.get(unattr_state["connection_id"])
+    assert unattr_conn["comma_member"] == nil
+  end
+
   test "a BFT member grant has no Group binding and only its owner deletes it", %{group: group} do
     owner = %{"org_id" => "org-1", "member_id" => "member-1", "user_id" => "user-1"}
 

@@ -174,11 +174,16 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp knowledge_query(batch) do
     batch.messages_json
     |> List.wrap()
-    |> Enum.map(&text(&1["text"]))
+    |> Enum.flat_map(&[quoted_text(&1), text(&1["text"])])
     |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
     |> Enum.join(" ")
     |> bounded(@max_knowledge_query_bytes)
   end
+
+  # A short "same here" names its subject only through the message it quotes.
+  defp quoted_text(%{"reply_to" => %{"text" => quoted}}), do: text(quoted)
+  defp quoted_text(_message), do: ""
 
   defp project_entry(%{kind: kind, payload: %{} = payload}) do
     subject = text(payload["subject"])

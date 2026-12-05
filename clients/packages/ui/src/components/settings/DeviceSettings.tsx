@@ -498,21 +498,18 @@ function DevicePage({
           title={props.agentsLabel}
           labelled
           action={
-            check ? (
+            check?.pending ? (
+              <span className="comma-devices__row-status" aria-busy="true">
+                <LoadingIndicator label={check.label} />
+                {check.label}
+              </span>
+            ) : check?.error && !check.disabled ? (
               <Button
                 // It keeps the header's 24px line: the 28px button hangs 2px past it each way.
                 className={cx(deviceSettingsButtonClassName, "-my-xxs")}
                 hierarchy="secondary-gray"
                 size="sm"
-                disabled={check.pending || check.disabled}
-                aria-busy={check.pending}
-                iconLeading={
-                  check.pending ? (
-                    <LoadingIndicator label={check.label} />
-                  ) : (
-                    <ReloadIcon className="size-3.5" />
-                  )
-                }
+                iconLeading={<ReloadIcon className="size-3.5" />}
                 onPress={check.onCheck}
               >
                 {check.label}

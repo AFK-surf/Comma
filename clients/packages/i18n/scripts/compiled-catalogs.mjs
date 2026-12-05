@@ -19,14 +19,16 @@ const stampName = ".compiled.json";
 const cachedOutputs = 40;
 
 /**
- * Where a CI host keeps the outputs: beside its node_modules snapshots
- * (.github/actions/setup-macos-cache/select-cache.sh), which every runner of
- * the host shares. None outside CI.
+ * Where a CI host keeps the outputs: `COMMA_I18N_CACHE` when a job names one
+ * (a Linux job restores it from the Actions cache), else beside the host's
+ * node_modules snapshots (.github/actions/setup-macos-cache/select-cache.sh),
+ * which every runner of the host shares. None outside CI.
  */
 export const hostCache = () =>
-  process.env.COMMA_NODE_MODULES_CACHE
+  process.env.COMMA_I18N_CACHE ||
+  (process.env.COMMA_NODE_MODULES_CACHE
     ? join(dirname(process.env.COMMA_NODE_MODULES_CACHE), "comma-i18n")
-    : undefined;
+    : undefined);
 
 /**
  * The `isServer` expression the runtime is compiled with: by a Vite build and

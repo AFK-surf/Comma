@@ -19,6 +19,7 @@ afterEach(async () => {
   host = undefined;
   document.documentElement.style.fontSize = "";
   document.documentElement.classList.remove("dark");
+  await commands.emulateMedia({ reducedMotion: "no-preference" });
 });
 
 const mount = (ui: Parameters<Root["render"]>[0]) => {
@@ -36,6 +37,12 @@ const picker = (name: string) => (
     {name}
   </button>
 );
+
+const clickAt = async (x: number, y: number) => {
+  await commands.mouseMove(x, y);
+  await commands.mouseDown();
+  await commands.mouseUp();
+};
 
 describe("a settings row's action", () => {
   it("matches the row's dropdown in height, radius, border and text", async () => {
@@ -229,5 +236,109 @@ describe("a settings row's action", () => {
     await expect.element(trigger).toHaveFocus();
     for (const fade of slot.getAnimations()) fade.finish();
     expect(getComputedStyle(slot).opacity).toBe("1");
+  });
+
+  it("opens an onOpen row from blank space in its lower half, icon, description, and trailing edge while keeping trailing buttons above it", async () => {
+    await page.viewport(960, 640);
+    const onOpen = vi.fn();
+    const onMeterPress = vi.fn();
+    const container = mount(
+      <SettingsSectionView
+        section={{
+          id: "profiles",
+          title: "Profiles",
+          items: [
+            {
+              id: "models.profile.openai-pro",
+              title: "alice@example.com",
+              description: "OpenAI · Pro",
+              icon: <span data-slot="test-profile-icon">O</span>,
+              controlLeading: (
+                <button onClick={onMeterPress} type="button">
+                  Weekly 100%
+                </button>
+              ),
+              onOpen,
+            },
+          ],
+        }}
+      />
+    );
+
+    const openButton = page.getByRole("button", { name: "alice@example.com" });
+    await expect.element(openButton).toBeVisible();
+    const openEl = openButton.element() as HTMLElement;
+    const row = container.querySelector<HTMLElement>('[data-slot="settings-row"]')!;
+    const icon = container.querySelector<HTMLElement>(
+      '[data-slot="test-profile-icon"]'
+    )!;
+    const description = page.getByText("OpenAI · Pro").element() as HTMLElement;
+    const chevron = container.querySelector<HTMLElement>(
+      '[data-slot="settings-row-chevron"]'
+    )!;
+    const meter = page
+      .getByRole("button", { name: "Weekly 100%" })
+      .element() as HTMLElement;
+
+    const rowBox = row.getBoundingClientRect();
+    const iconBox = icon.getBoundingClientRect();
+    const descBox = description.getBoundingClientRect();
+    const chevronBox = chevron.getBoundingClientRect();
+    const meterBox = meter.getBoundingClientRect();
+
+    // Blank areas in the lower half of the row (right of the short description text, in the gap, and in bottom padding).
+    const lowerBlankInsideDescX = descBox.right - 20;
+    const lowerBlankInsideDescY = descBox.top + descBox.height / 2;
+    const lowerGapX = descBox.right + (meterBox.left - descBox.right) / 2;
+    const lowerGapY = rowBox.top + rowBox.height * 0.78;
+    const bottomPaddingY = rowBox.bottom - 6;
+
+    const openTargets: Array<[string, number, number]> = [
+      [
+        "lower-half blank space beside description",
+        lowerBlankInsideDescX,
+        lowerBlankInsideDescY,
+      ],
+      ["lower-half gap before control", lowerGapX, lowerGapY],
+      ["bottom row padding", lowerBlankInsideDescX, bottomPaddingY],
+      ["description text", descBox.left + 12, descBox.top + descBox.height / 2],
+      [
+        "leading icon",
+        iconBox.left + iconBox.width / 2,
+        iconBox.top + iconBox.height / 2,
+      ],
+      [
+        "trailing chevron",
+        chevronBox.left + chevronBox.width / 2,
+        chevronBox.top + chevronBox.height / 2,
+      ],
+    ];
+
+    for (const [label, x, y] of openTargets) {
+      onOpen.mockClear();
+      expect(document.elementFromPoint(x, y), label).toBe(openEl);
+      await clickAt(x, y);
+      expect(onOpen, label).toHaveBeenCalledOnce();
+    }
+
+    // Trailing button in controlLeading (e.g. quota meter tooltip trigger) stays above the row's stretched hit target.
+    onOpen.mockClear();
+    onMeterPress.mockClear();
+    const meterX = meterBox.left + meterBox.width / 2;
+    const meterY = meterBox.top + meterBox.height / 2;
+    expect(document.elementFromPoint(meterX, meterY)).toBe(meter);
+    await clickAt(meterX, meterY);
+    expect(onMeterPress).toHaveBeenCalledOnce();
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Reduced-motion mode must not re-introduce a scale containing block on the stretched button.
+    await commands.emulateMedia({ reducedMotion: "reduce" });
+    onOpen.mockClear();
+    expect(getComputedStyle(openEl).scale).toBe("none");
+    expect(
+      document.elementFromPoint(lowerBlankInsideDescX, lowerBlankInsideDescY)
+    ).toBe(openEl);
+    await clickAt(lowerBlankInsideDescX, lowerBlankInsideDescY);
+    expect(onOpen).toHaveBeenCalledOnce();
   });
 });

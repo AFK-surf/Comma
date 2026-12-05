@@ -177,14 +177,11 @@ test(
         window.location.hash = "#/settings";
       });
       await page.getByRole("button", { name: "Devices", exact: true }).click();
-      await page
-        .getByRole("article", { name: "Studio" })
-        .getByRole("button", { name: /More actions for/ })
-        .click();
-      await page.getByRole("menuitem", { name: "Details", exact: true }).click();
-      await expect(page.getByRole("dialog", { name: "Studio" })).toContainText(
-        "ConnectionDirect"
-      );
+      await page.getByRole("button", { name: "Open Studio", exact: true }).click();
+      await page.getByRole("button", { name: "Device details", exact: true }).click();
+      await expect(
+        page.getByRole("region", { name: "Device details", exact: true })
+      ).toContainText("ConnectionDirect");
       await page.screenshot({ path: testInfo.outputPath("devices.png") });
 
       // Neither the page nor the station had the session token.

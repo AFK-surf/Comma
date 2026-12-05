@@ -14,6 +14,9 @@
   --comma-rail-fold-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --comma-window-corner-radius: var(--radius-xl);
   --comma-window-inset: var(--spacing-none);
+  /* The gap between the content panel and the window's right, bottom and,
+     with the rail collapsed, left edge. */
+  --comma-window-gutter: var(--spacing-xs);
   --comma-window-inner-corner-radius: calc(
     var(--comma-window-corner-radius) - var(--comma-window-inset)
   );

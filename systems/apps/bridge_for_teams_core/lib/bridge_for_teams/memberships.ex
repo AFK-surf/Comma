@@ -242,6 +242,39 @@ defmodule BridgeForTeams.Memberships do
   """
   @spec project_role(Ecto.UUID.t(), Ecto.UUID.t()) :: {:ok, String.t()} | {:error, :not_found}
   def project_role(project_id, user_id) do
+    project_roles_query(user_id)
+    |> where([p], p.id == ^project_id)
+    |> Repo.one()
+    |> case do
+      {_, kind, org_role, explicit, strict} ->
+        effective_project_role(kind, org_role, explicit, strict)
+
+      nil ->
+        nil
+    end
+    |> case do
+      nil -> {:error, :not_found}
+      role -> {:ok, role}
+    end
+  end
+
+  @doc "Effective roles on the requested Projects for one user, keyed by Project ID."
+  @spec project_roles([Ecto.UUID.t()], Ecto.UUID.t()) :: %{Ecto.UUID.t() => String.t()}
+  def project_roles([], _user_id), do: %{}
+
+  def project_roles(project_ids, user_id) do
+    rows =
+      project_roles_query(user_id)
+      |> where([p], p.id in ^project_ids)
+      |> Repo.all()
+
+    for {id, kind, org_role, explicit, strict} <- rows,
+        role = effective_project_role(kind, org_role, explicit, strict),
+        into: %{},
+        do: {id, role}
+  end
+
+  defp project_roles_query(user_id) do
     from(p in Project,
       left_join: om in OrgMembership,
       on: om.org_id == p.org_id and om.user_id == ^user_id,
@@ -249,21 +282,8 @@ defmodule BridgeForTeams.Memberships do
       on: pm.project_id == p.id and pm.user_id == ^user_id,
       left_join: o in Organization,
       on: o.id == p.org_id,
-      where: p.id == ^project_id,
-      select: {p.kind, om.role, pm.role, o.strict_swarm_governance}
+      select: {p.id, p.kind, om.role, pm.role, o.strict_swarm_governance}
     )
-    |> Repo.one()
-    |> case do
-      nil ->
-        nil
-
-      {kind, org_role, explicit, strict} ->
-        effective_project_role(kind, org_role, explicit, strict)
-    end
-    |> case do
-      nil -> {:error, :not_found}
-      role -> {:ok, role}
-    end
   end
 
   defp effective_project_role(kind, org_role, explicit, strict) do

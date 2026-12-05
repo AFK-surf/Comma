@@ -8,6 +8,7 @@ defmodule CommaWeb.StationEndpointsTest do
   alias SalixStore.Ids
 
   @origin "https://api.comma.test"
+  @sse_wait_ms 5_000
 
   defmodule Station do
     use WebSockex
@@ -611,8 +612,6 @@ defmodule CommaWeb.StationEndpointsTest do
   end
 
   test "station events stop when the session is revoked, whatever the event traffic", ctx do
-    SystemsRuntime.put_env(:comma_web, :station_events_heartbeat_ms, 200)
-    on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :station_events_heartbeat_ms) end)
     events = sse(ctx)
     :ok = Accounts.revoke_session(ctx.user["id"], ctx.session["id"])
     assert_sse_closed(events)
@@ -735,6 +734,9 @@ defmodule CommaWeb.StationEndpointsTest do
     assert_receive {:closed, {:remote, 4004, "station_removed"}}
 
     assert {:error, %WebSockex.RequestError{code: 404}} = Station.start(ctx.base, station)
+
+    :ok = Accounts.revoke_session(ctx.user["id"], ctx.session["id"])
+    assert_sse_closed(events)
   end
 
   test "where a station may be reached: told its peers and clients while it is online, never stored",
@@ -794,6 +796,9 @@ defmodule CommaWeb.StationEndpointsTest do
     assert listed(ctx, a.id) |> Map.take(["online", "home_relay", "addrs"]) == %{
              "online" => false
            }
+
+    :ok = Accounts.revoke_session(ctx.user["id"], ctx.session["id"])
+    assert_sse_closed(events)
   end
 
   describe "while servers of the release before still run" do
@@ -1159,6 +1164,9 @@ defmodule CommaWeb.StationEndpointsTest do
   end
 
   defp sse(ctx) do
+    SystemsRuntime.put_env(:comma_web, :station_events_heartbeat_ms, 200)
+    on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :station_events_heartbeat_ms) end)
+
     resp =
       Req.get!(ctx.base <> "/v1/comma/workspaces/#{ctx.workspace.id}/stations/events",
         headers: auth(ctx.session),
@@ -1171,7 +1179,12 @@ defmodule CommaWeb.StationEndpointsTest do
     resp
   end
 
-  defp assert_sse(resp, event, expected, buffer \\ "") do
+  defp assert_sse(resp, event, expected) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + @sse_wait_ms
+    assert_sse(resp, event, expected, deadline, "")
+  end
+
+  defp assert_sse(resp, event, expected, deadline, buffer) do
     case String.split(buffer, "\n\n", parts: 2) do
       [frame, rest] ->
         if String.contains?(frame, "event: #{event}\n") do
@@ -1179,40 +1192,45 @@ defmodule CommaWeb.StationEndpointsTest do
           decoded = Jason.decode!(data)
           assert Map.take(decoded, Map.keys(expected)) == expected
         else
-          assert_sse(resp, event, expected, rest)
+          assert_sse(resp, event, expected, deadline, rest)
         end
 
       [_partial] ->
-        SystemsRuntime.Proc.receive do
-          message
-          when message != :pong and
-                 not (is_tuple(message) and elem(message, 0) in [:frame, :closed]) ->
-            case Req.parse_message(resp, message) do
-              {:ok, chunks} ->
-                data = for {:data, d} <- chunks, into: "", do: d
-                assert_sse(resp, event, expected, buffer <> data)
+        case next_sse_message(resp, deadline, "no SSE #{event} event") do
+          {:ok, chunks} ->
+            data = for {:data, d} <- chunks, into: "", do: d
+            assert_sse(resp, event, expected, deadline, buffer <> data)
 
-              :unknown ->
-                assert_sse(resp, event, expected, buffer)
-            end
-        after
-          5_000 -> flunk("no SSE #{event} event")
+          :unknown ->
+            assert_sse(resp, event, expected, deadline, buffer)
         end
     end
   end
 
   defp assert_sse_closed(resp) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + @sse_wait_ms
+    assert_sse_closed(resp, deadline)
+  end
+
+  defp assert_sse_closed(resp, deadline) do
+    case next_sse_message(resp, deadline, "SSE stream still open") do
+      {:ok, chunks} -> if :done in chunks, do: :ok, else: assert_sse_closed(resp, deadline)
+      {:error, _} -> :ok
+      :unknown -> assert_sse_closed(resp, deadline)
+    end
+  end
+
+  defp next_sse_message(resp, deadline, error) do
+    remaining = deadline - SystemsClock.monotonic_time(:millisecond)
+    if remaining <= 0, do: flunk(error)
+
     SystemsRuntime.Proc.receive do
       message
       when message != :pong and
              not (is_tuple(message) and elem(message, 0) in [:frame, :closed]) ->
-        case Req.parse_message(resp, message) do
-          {:ok, chunks} -> if :done in chunks, do: :ok, else: assert_sse_closed(resp)
-          {:error, _} -> :ok
-          :unknown -> assert_sse_closed(resp)
-        end
+        Req.parse_message(resp, message)
     after
-      5_000 -> flunk("SSE stream still open")
+      remaining -> flunk(error)
     end
   end
 

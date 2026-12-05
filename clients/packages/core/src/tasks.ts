@@ -155,6 +155,7 @@ export function taskItem(
       ? { reviewVersion: conversation.review_version }
       : {}),
     ...(loop ? { loop, ...(loop.state === "ended" ? {} : { scheduled: true }) } : {}),
+    ...(conversation.model ? { model: conversation.model } : {}),
     ...(conversation.run_started_at === undefined
       ? {}
       : { runStartedAt: conversation.run_started_at }),

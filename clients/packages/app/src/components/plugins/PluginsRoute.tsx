@@ -4,6 +4,7 @@ import { Button } from "@comma/ui/components/Button";
 import {
   PluginCatalog,
   PluginDetail,
+  PluginInstalledList,
   type PluginCatalogCopy,
   type PluginCatalogTab,
   type PluginCategory,
@@ -21,7 +22,7 @@ import {
   useMacApps,
 } from "./MacApps";
 import { BLENDER_PLUGIN_ID, BlenderDetail, useBlender } from "./Blender";
-import { MCP_SERVER_KEYWORDS, McpServers } from "./McpServers";
+import { McpServers } from "./McpServers";
 import { PluginBrandArtwork } from "./PluginBrandArtwork";
 import { PluginColabUninstallDialog } from "./PluginColabUninstallDialog";
 import { usePluginInstall } from "./pluginInstall";
@@ -47,12 +48,17 @@ export function PluginsRoute() {
     emptyLabel: messages.plugins_no_results(),
     installedLabel: messages.plugins_installed(),
     manageLabel: messages.plugins_manage(),
+    mcpsSearchAriaLabel: messages.plugins_mcp_search(),
+    mcpsSearchPlaceholder: messages.plugins_mcp_search_placeholder(),
+    mcpsTitle: messages.plugins_mcps(),
     openPluginAriaLabel: (name) => messages.plugins_view_details({ name }),
     searchAriaLabel: messages.plugins_search(),
     searchPlaceholder: messages.plugins_search_placeholder(),
     showAllCategoryAriaLabel: (category) =>
       messages.plugins_show_all_category({ category }),
     showAllLabel: messages.plugins_show_all(),
+    viewAllInstalledAriaLabel: messages.plugins_view_all_installed(),
+    viewAllLabel: messages.plugins_view_all(),
     openSkillAriaLabel: (name) => messages.plugins_skills_view_details({ name }),
     skillCategoriesAriaLabel: messages.plugins_skills_categories(),
     skillsEmptyLabel: messages.plugins_skills_no_results(),
@@ -83,7 +89,9 @@ export function PluginsRoute() {
       : { topic: "plugins", prefer: preferredWorkspaceId }
   );
   const [selectedPluginId, setSelectedPluginId] = useState<string>();
+  const [showAllInstalled, setShowAllInstalled] = useState(false);
   const [catalogTab, setCatalogTab] = useState<PluginCatalogTab>("plugins");
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedSkillId, setSelectedSkillId] = useState<string>();
   const [skillCategoryId, setSkillCategoryId] = useState<string>();
   const [confirmUninstallColab, setConfirmUninstallColab] = useState(false);
@@ -417,20 +425,37 @@ export function PluginsRoute() {
       plugins: [macPlugin],
     });
 
+  if (showAllInstalled) {
+    return withScan(
+      <PluginInstalledList
+        backLabel={detailCopy.backLabel}
+        className="comma-plugins-route"
+        emptyLabel={catalogCopy.emptyLabel}
+        onBack={() => setShowAllInstalled(false)}
+        onPluginOpen={(plugin) => setSelectedPluginId(plugin.id)}
+        openPluginAriaLabel={catalogCopy.openPluginAriaLabel}
+        plugins={installedPlugins}
+        searchAriaLabel={catalogCopy.searchAriaLabel}
+        searchPlaceholder={catalogCopy.searchPlaceholder}
+        title={catalogCopy.installedLabel}
+      />
+    );
+  }
+
   return withScan(
     <PluginCatalog
       className="comma-plugins-route"
       categories={categories}
       copy={catalogCopy}
       installedPlugins={installedPlugins}
+      mcps={<McpServers searchQuery={searchQuery} workspace={state.workspace} />}
       onPluginInstall={(plugin) => mutatePlugin(plugin.id, true)}
       onPluginOpen={(plugin) => setSelectedPluginId(plugin.id)}
+      onSearchQueryChange={setSearchQuery}
       onTabChange={setCatalogTab}
+      onViewAllInstalled={() => setShowAllInstalled(true)}
       pendingPluginIds={pendingIds}
-      section={{
-        content: <McpServers workspace={state.workspace} />,
-        keywords: MCP_SERVER_KEYWORDS,
-      }}
+      searchQuery={searchQuery}
       onSkillCategoryChange={setSkillCategoryId}
       onSkillOpen={(skill) => setSelectedSkillId(skill.id)}
       skillsStatus={

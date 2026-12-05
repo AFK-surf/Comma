@@ -7,11 +7,12 @@ defmodule CommaWeb.LinkPreviewAvatar do
   # the client reads the image through `GET /v1/comma/link-preview-avatars/:ref`.
   # This server fetches it: a web client makes no provider request of its own,
   # and the desktop's own pinned loader cannot reach the avatar hosts through a
-  # proxy.
+  # proxy. The coding repo-owners endpoint names a GitHub account's or
+  # organization's avatar the same way (`avatar_ref`).
   #
   # The endpoint would otherwise be a proxy for any URL a caller composes, so
-  # a reference is signed and names only a URL this server itself put on a
-  # preview, on an avatar host a supported provider serves. The host is
+  # a reference is signed and names only a URL this server itself put in an
+  # answer, on an avatar host a supported provider serves. The host is
   # resolved to a public address and pinned (`SalixMCP.URLPolicy`), no
   # redirect is followed, and only a bounded image body is answered.
 

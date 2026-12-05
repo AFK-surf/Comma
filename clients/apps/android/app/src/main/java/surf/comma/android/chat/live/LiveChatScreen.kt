@@ -677,7 +677,7 @@ class LiveChatScreen(
         }
     }
 
-    /** A hardware Tab puts the first prompt into an empty composer without sending it. */
+    /** A hardware Tab or Right Arrow puts the first prompt into an empty composer without sending it. */
     private fun acceptSuggestion(): Boolean {
         val prompt = suggestions.value.firstOrNull()?.prompt ?: return false
         if (composer.field.text.isNotEmpty()) return false
@@ -852,7 +852,7 @@ class LiveChatScreen(
         composer.onSurfaceChanged = ::updateComposerGlass
         composer.onGlassTouch = { body.trackPress(COMPOSER_GLASS, it) }
         composer.transformOutgoing = triggerMenu::serialize
-        composer.onTabKey = ::acceptSuggestion
+        composer.onAcceptSuggestionKey = ::acceptSuggestion
         composer.transcribeDictation = repository::transcribeDictation
         composer.onDictated = triggerMenu::dismiss
         composer.onDictationFailed = ::showDictationFailure

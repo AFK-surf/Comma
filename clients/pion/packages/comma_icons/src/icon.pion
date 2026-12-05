@@ -1,25 +1,14 @@
-// Central Icons as Comma draws them (icons_made.pion, made by scripts/gen-icons.mjs): each glyph's layers in its own
-// view box (24 for Central, 20 for Comma's product mark). comma_ui's `icon_node` draws them: a stroke at Comma's one
-// on-screen stroke (comma_tokens `icon_stroke_width` for a glyph's 2, its finer strokes in proportion), whatever the
-// icon's size, as Comma's `vector-effect: non-scaling-stroke` does; a fill scaled with the icon.
+// Central Icons as Comma draws them (icons_made.pion, made by scripts/gen-icons.mjs): each glyph as the SVG document
+// Central's React component renders (its own elements and attributes: strokes, caps, joins, fill rules, opacities,
+// dashes and clip paths, all in currentColor), in its own view box (24 for Central, 20 for Comma's product mark).
+// comma_ui's `icon_node` draws them through Invar's `ui_svg` as an alpha mask in the icon's ink, a stroke at Comma's
+// one on-screen stroke whatever the icon's size, as Comma's `vector-effect: non-scaling-stroke` does.
 
 ///|
-/// One drawn layer of a glyph: SVG path data in the glyph's view box, filled (even-odd or nonzero) or stroked
-/// (`width` in the view box; `square` caps, else round), at `opacity`.
-pub struct IconLayer {
-  d : String
-  fill : Bool
-  width : Double
-  square : Bool
-  even_odd : Bool
-  opacity : Double
-}
-
-///|
-/// A glyph: its view box's side and its layers, drawn in order.
+/// A glyph: its view box's side and its SVG document (`viewBox="0 0 <view> <view>"`, every colour currentColor).
 pub struct Icon {
   view : Double
-  layers : Array[IconLayer]
+  svg : String
 }
 
 ///|

@@ -3,6 +3,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
   use SystemsClock.Case, async: false
   use SalixStore.QueueCase, queues: [:slack_mirror_outbox]
+  import SystemsClock.Assertions, only: [settle_receive: 1]
   @moduletag :clickhouse
   alias SalixAnalytics.{SlackSemanticIndex, SlackSemanticIndexer, SlackSemanticQueue}
   alias SalixIM.Provider.Slack
@@ -123,8 +124,16 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
           send_resp(conn, 204, "")
 
         "/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ->
-          SystemsRuntime.Proc.send(Agent.get(state, & &1.owner), :media_started)
-          if mode == :media_slow, do: SystemsClock.sleep(20_000)
+          owner = Agent.get(state, & &1.owner)
+          SystemsRuntime.Proc.send(owner, :media_started)
+
+          if mode == :media_slow do
+            SystemsRuntime.Proc.send(owner, {:held_media, SystemsRuntime.Proc.self()})
+
+            SystemsRuntime.Proc.receive do
+              :release -> :ok
+            end
+          end
 
           if mode == :media_heartbeat do
             conn = send_chunked(conn, 200)
@@ -1630,7 +1639,7 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
   test "a stalled background encoder does not block ordinary ingress, history or keyword search",
        ctx do
     message!(ctx.database, %{"text" => "ordinary history"})
-    Agent.update(ctx.state, &%{&1 | mode: :slow})
+    Agent.update(ctx.state, &%{&1 | mode: :hold_first})
     # A stopped clock: the encoder stalls for as long as the test runs, and the
     # ordinary paths must finish without any clock time passing.
     SystemsClock.manual(scope: ["Elixir.Salix"])
@@ -1638,31 +1647,39 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
 
     worker = SystemsRuntime.Proc.spawn(fn -> pass() end)
 
-    assert_receive :gpu_started
-    started = SystemsClock.monotonic_time(:millisecond)
+    assert_receive {:held_encode, request}
 
-    assert :ok =
-             SalixIM.SlackMessageMirror.observe(connect(), %{
-               "team_id" => "T123",
-               "event_id" => "Ev-semantic-isolation",
-               "event_time" => 1_780_000_001,
-               "event" => %{
-                 "type" => "message",
-                 "channel" => "C123",
-                 "user" => "U777",
-                 "ts" => "1780000001.000001",
-                 "text" => "mainline message"
-               }
-             })
+    try do
+      started = SystemsClock.monotonic_time(:millisecond)
 
-    assert {:ok, %{"messages" => [%{"text" => "ordinary history"}]}} = history()
+      assert :ok =
+               SalixIM.SlackMessageMirror.observe(connect(), %{
+                 "team_id" => "T123",
+                 "event_id" => "Ev-semantic-isolation",
+                 "event_time" => 1_780_000_001,
+                 "event" => %{
+                   "type" => "message",
+                   "channel" => "C123",
+                   "user" => "U777",
+                   "ts" => "1780000001.000001",
+                   "text" => "mainline message"
+                 }
+               })
 
-    assert {:ok, %{"messages" => [_]}} =
-             Slack.call(%{}, connect(), "slack.search", %{"query" => "history"})
+      assert {:ok, %{"messages" => [%{"text" => "ordinary history"}]}} = history()
 
-    assert SystemsClock.monotonic_time(:millisecond) == started
-    SystemsRuntime.Proc.exit(worker, :kill)
-    assert {:ok, %{"messages" => [_]}} = history()
+      assert {:ok, %{"messages" => [_]}} =
+               Slack.call(%{}, connect(), "slack.search", %{"query" => "history"})
+
+      assert SystemsClock.monotonic_time(:millisecond) == started
+      monitor = SystemsRuntime.Proc.monitor(worker)
+      SystemsRuntime.Proc.exit(worker, :kill)
+      settle_receive({:DOWN, ^monitor, :process, ^worker, :killed})
+      assert {:ok, %{"messages" => [_]}} = history()
+    after
+      # Let Bandit drain the held request before its supervisor shuts down.
+      SystemsRuntime.Proc.send(request, :release)
+    end
 
     on_exit(fn ->
       SalixStore.Repo.query!("DELETE FROM slack_mirror_outbox WHERE row->>'tenant_id' = $1", [
@@ -2021,13 +2038,18 @@ defmodule SalixAnalytics.SlackSemanticIndexTest do
     on_exit(&SystemsClock.reset/0)
     Agent.update(ctx.state, &%{&1 | mode: :media_slow})
     task = SystemsRuntime.Task.async(fn -> file_pass() end)
-    assert_receive :media_started
-    started = SystemsClock.monotonic_time(:millisecond)
-    assert {:ok, %{"messages" => [_]}} = history()
-    assert SystemsClock.monotonic_time(:millisecond) == started
-    SystemsClock.advance(15_000)
-    assert {:error, :semantic_unavailable} = SystemsRuntime.Task.await(task, :infinity)
-    assert {:ok, %{"messages" => [_]}} = history()
+    assert_receive {:held_media, request}
+
+    try do
+      started = SystemsClock.monotonic_time(:millisecond)
+      assert {:ok, %{"messages" => [_]}} = history()
+      assert SystemsClock.monotonic_time(:millisecond) == started
+      SystemsClock.advance(15_000)
+      assert {:error, :semantic_unavailable} = SystemsRuntime.Task.await(task, :infinity)
+      assert {:ok, %{"messages" => [_]}} = history()
+    after
+      SystemsRuntime.Proc.send(request, :release)
+    end
   end
 
   defp seed_file_connect do

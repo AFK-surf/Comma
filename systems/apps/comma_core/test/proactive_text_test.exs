@@ -44,4 +44,23 @@ defmodule Comma.ProactiveTextTest do
     assert ProactiveText.scan_https_urls("http://insecure.example.com") == []
     assert ProactiveText.scan_https_urls(nil) == []
   end
+
+  test "scan_https_urls and strip_trailing_url_punct preserve balanced parentheses inside URLs while stripping unmatched outer parens" do
+    text =
+      "Check https://en.wikipedia.org/wiki/Foo_(bar). and (https://en.wikipedia.org/wiki/Baz_(qux))."
+
+    assert ProactiveText.scan_https_urls(text) == [
+             "https://en.wikipedia.org/wiki/Foo_(bar)",
+             "https://en.wikipedia.org/wiki/Baz_(qux)"
+           ]
+
+    assert ProactiveText.strip_trailing_url_punct("https://en.wikipedia.org/wiki/Foo_(bar).") ==
+             "https://en.wikipedia.org/wiki/Foo_(bar)"
+
+    assert ProactiveText.strip_trailing_url_punct("https://en.wikipedia.org/wiki/Foo_(bar))") ==
+             "https://en.wikipedia.org/wiki/Foo_(bar)"
+
+    assert ProactiveText.strip_trailing_url_punct("https://example.com/a).") ==
+             "https://example.com/a"
+  end
 end

@@ -16,9 +16,11 @@ import { HoverCard } from "@comma/ui/components/hover-card";
  * and keyboard focus.
  */
 export function MessageQuoteBlocks({
+  align = "end",
   messageId,
   quotes,
 }: {
+  align?: "start" | "end";
   messageId: string;
   quotes: readonly string[];
 }) {
@@ -45,7 +47,7 @@ export function MessageQuoteBlocks({
                 <p className={aiInputQuotePreviewText}>{quote}</p>
               </div>
             }
-            placement="top start"
+            placement={align === "start" ? "top start" : "top end"}
           >
             <button
               aria-label={messagesApi.ui_ai_quoted_text_named({ text: quote })}

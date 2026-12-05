@@ -108,6 +108,10 @@ A coding Task adds `repo {owner, name, base_ref?, branch?}` and uses its own wor
   Each Task idles out after three minutes in review or two hours while active, even when its Session waits. The machine stays up while another attached Task needs it.
   A failed or lost sandbox posts a `sandbox_notice` to active Tasks without waking the Router. Idle shutdown keeps Git work on disk.
 - Keepalive. A Worker can lease its own Task's machine for 1 to 30 days (`internal.task.keepalive`), overriding idle limits ([lease](architecture/DOMAIN_CONCEPTS.md#coding-sandboxes)).
+  Swarm managers can grant, renew, or release a lease in Task details. The signed-in manager authorizes the grant, including for Tasks from unlinked chats.
+  Organization owners and admins can view seats and release Team Workspace leases in Settings. Team Workspace rows omit private details.
+  Releasing a Swarm lease there also requires the project admin role, including for archived Swarms. Only active, visible Swarms show names.
+  Use `bft org sandboxes list` or `release`, and `bft swarms tasks keepalive status`, `set`, or `release`.
 - Recovery. New work can wake a stopped sandbox for an active Task: not a notice, event, or Message its Station has.
   L4ES starts it from retained disk once stopped. A fresh Station rebuilds a checkout from the pushed branch.
 - Completion. Ending a shared Task removes its GitHub grant and asks the Station to leave it. Salix retries unconfirmed detachments. Ending an isolated Task stops its sandbox.

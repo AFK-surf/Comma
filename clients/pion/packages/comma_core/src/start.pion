@@ -63,6 +63,49 @@ fn Core::start_task(self : Core, key : String, text : String) -> Unit {
   self.bump_starts()
 }
 
+fn Core::start_collaboration(self : Core, key : String, workspace : String, people : Array[String], text : String) -> Unit {
+  if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
+    return
+  }
+  match self.live.starts.get(key) {
+    Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
+    _ => ()
+  }
+  if text.trim() == "" || people.length() == 0 {
+    self.live.starts.set(key, StartState::StartFailed("invalid", ""))
+    self.bump_starts()
+    return
+  }
+  let ws = if workspace != "" {
+    workspace
+  } else {
+    match self.current_workspace {
+      Some(w) => w
+      None => {
+        self.live.starts.set(key, StartState::StartFailed("no_workspace", ""))
+        self.bump_starts()
+        return
+      }
+    }
+  }
+  let crid = match self.live.start_ids.get(key) {
+    Some(c) => c
+    None => {
+      let c = self.random_id("collab")
+      self.live.start_ids.set(key, c)
+      c
+    }
+  }
+  let sent = self.live_request(
+    "POST",
+    comma_protocol::workspace_collaborations_path(ws),
+    Some(comma_protocol::start_collaboration_body(crid, people, text)),
+    LiveReq::StartCollaboration(key),
+  )
+  self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
+  self.bump_starts()
+}
+
 // What a refusal says beyond its code: a `refused` or `machine_offline` refusal's words (`refusedWithWhy`,
 // chat/index.ts:1417: its `message`), a billing refusal's reason (`billingFailureReason`, billingError.ts:13: its
 // `reason`); "" otherwise.
@@ -99,6 +142,22 @@ fn Core::on_start_task(self : Core, gen : Int, key : String, r : HttpResult, tim
       Ok(t) => {
         self.live.starts.set(key, StartState::Started(t.group_id, t.task_id))
         // (the list reads it again; the Task opens before the list has it)
+        self.refresh_tasks()
+      }
+      Err(_) => self.live.starts.set(key, StartState::StartFailed("bad_response", ""))
+    }
+    self.bump_starts()
+  }, fn(e : comma_protocol::ApiError) {
+    self.live.starts.set(key, StartState::StartFailed(e.code, refusal_detail(r, e.code)))
+    self.bump_starts()
+  })
+}
+
+fn Core::on_start_collaboration(self : Core, gen : Int, key : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_started_collaboration(v, "$") {
+      Ok(t) => {
+        self.live.starts.set(key, StartState::Started(t.group_id, t.task_id))
         self.refresh_tasks()
       }
       Err(_) => self.live.starts.set(key, StartState::StartFailed("bad_response", ""))

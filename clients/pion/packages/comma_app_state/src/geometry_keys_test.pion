@@ -1,0 +1,211 @@
+// Shell geometry, rail fold springs, keyboard shortcuts, resize settle, and paused surfaces.
+// Ported from shellGeometry.test.ts, KeyboardShortcutsSettings.test.tsx, commaSurfacePause.test.tsx,
+// WindowBar.test.tsx, and shell-layout.chromium.test.ts.
+
+test "shell geometry: rail folds, resized greet width, collapsed rails, tasksFirst, and merge" {
+  // Exact 997 / 681 thresholds with no hysteresis.
+  debug_assert(resolve_rail_folds(rail_folds_open, 997.0) == rail_folds_open, "both rails fit at 997")
+  let one = resolve_rail_folds(rail_folds_open, 996.0)
+  debug_assert(!one.greet && one.tasks, "tasks folds at 996")
+  debug_assert(resolve_rail_folds(one, 997.0) == rail_folds_open, "re-opens immediately at 997")
+  let both = resolve_rail_folds(one, 680.0)
+  debug_assert(both.greet && both.tasks, "both fold below 681")
+  debug_assert(resolve_rail_folds(both, 681.0) == RailFolds::{ greet: false, tasks: true }, "greet re-opens at 681")
+
+  // Resized greet width (420 -> tasks fold threshold shifts to 681 + 420 + 16 = 1117).
+  let resized = resolve_rail_folds(rail_folds_open, 1116.0, greet_width=420.0)
+  debug_assert(!resized.greet && resized.tasks, "resized greet reserves 420px")
+  debug_assert(resolve_rail_folds(resized, 1117.0, greet_width=420.0) == rail_folds_open, "both fit at 1117 with 420px greet")
+  // Collapsing greet releases its reserved width so tasks stays open down to 681.
+  debug_assert(resolve_rail_folds(rail_folds_open, 681.0, greet_width=420.0, greet_collapsed=true) == rail_folds_open, "collapsed greet lets tasks stay at 681")
+
+  // Chat Sidebar open (`tasks_first=true`): Greeting yields first (threshold 681 + 300 + 16 = 997), Tasks stays down to 681.
+  let tf_one = resolve_rail_folds(rail_folds_open, 996.0, tasks_first=true)
+  debug_assert(tf_one.greet && !tf_one.tasks, "tasksFirst folds greet first")
+  debug_assert(resolve_rail_folds(tf_one, 680.0, tasks_first=true) == RailFolds::{ greet: true, tasks: true }, "tasksFirst folds tasks below 681")
+  // Tasks collapsed under tasksFirst releases its column so greet stays down to 681.
+  debug_assert(resolve_rail_folds(rail_folds_open, 681.0, tasks_collapsed=true, tasks_first=true) == rail_folds_open, "collapsed tasks frees room for greet under tasksFirst")
+
+  // greet_max_width: keeps chat at 393 + gutters beside open tasks or clearance beside shut tasks, floored at 240.
+  debug_assert(greet_max_width(1200.0, 300.0, false, 300.0, 48.0) == 443.0, "open tasks max width: 1200 - 425 - 16 - 300 - 16")
+  debug_assert(greet_max_width(1200.0, 300.0, true, 300.0, 48.0) == 711.0, "shut tasks max width: 1200 - 425 - 16 - 48")
+  debug_assert(greet_max_width(700.0, 300.0, false, 300.0, 48.0) == 300.0, "never shrinks below current greet_width when tasks open")
+  debug_assert(greet_max_width(600.0, 200.0, true, 300.0, 48.0) == home_rail_min_width, "floored at home_rail_min_width 240")
+
+  // rail_fits_frame and chat_sidebar_max_for_frame.
+  debug_assert(rail_fits_frame(0.0, home_content_min_width), "unmeasured frame keeps rail")
+  debug_assert(rail_fits_frame(left_rail_width + home_content_min_width, home_content_min_width), "fits at exact floor")
+  debug_assert(!rail_fits_frame(left_rail_width + home_content_min_width - 1.0, home_content_min_width), "drops 1px below floor")
+  debug_assert(!rail_fits_frame(left_rail_width + home_content_min_width + chat_sidebar_min_width - 1.0, home_content_min_width, chat_sidebar_open=true), "sidebar min width counted")
+  debug_assert(chat_sidebar_max_for_frame(0.0, left_rail_width, home_content_min_width) == None, "unmeasured sidebar max is None")
+  debug_assert(chat_sidebar_max_for_frame(1200.0, left_rail_width, home_content_min_width) == Some(707.0), "1200 - 68 - 425 = 707")
+  debug_assert(chat_sidebar_max_for_frame(600.0, left_rail_width, home_content_min_width) == Some(chat_sidebar_min_width), "floored at chat_sidebar_min_width")
+
+  // merge_rail_folds combines layout folds and user collapses.
+  debug_assert(merge_rail_folds(RailFolds::{ greet: false, tasks: true }, RailFolds::{ greet: true, tasks: false }) == RailFolds::{ greet: true, tasks: true }, "merged")
+  debug_assert(merge_rail_folds(one, rail_folds_open) == one, "no collapse preserves layout folds")
+}
+
+test "rail fold spring: under, critically and over-damped closed forms, mid-flight retarget, instant and clamp" {
+  let start = SpringState::{ position: 0.0, velocity: 0.0 }
+  // t <= 0 returns initial state untouched.
+  debug_assert(spring_at(rail_fold_spring, start, 1.0, 0.0) == start, "t=0 unchanged")
+  debug_assert(spring_at(rail_fold_spring, start, 1.0, -0.5) == start, "negative t unchanged")
+
+  // Under-damped (rail_fold_spring: k=275, c=30, zeta ~ 0.905 < 1).
+  let u_mid = spring_at(rail_fold_spring, start, 1.0, 0.1)
+  let u_end = spring_at(rail_fold_spring, start, 1.0, 2.0)
+  debug_assert(u_mid.position > 0.0 && u_mid.velocity > 0.0, "under-damped moves toward target")
+  debug_assert(u_end.position > 0.999 && u_end.position < 1.001, "under-damped settles at 1")
+
+  // Critically damped (k=100, c=20 -> zeta = 1.0).
+  let crit = SpringConfig::{ stiffness: 100.0, damping: 20.0 }
+  let c_end = spring_at(crit, start, 1.0, 2.0)
+  debug_assert(c_end.position > 0.999 && c_end.position <= 1.0, "critically damped settles monotonically")
+
+  // Over-damped (k=100, c=30 -> zeta = 1.5).
+  let over = SpringConfig::{ stiffness: 100.0, damping: 30.0 }
+  let o_mid = spring_at(over, start, 1.0, 0.2)
+  let o_end = spring_at(over, start, 1.0, 4.0)
+  debug_assert(o_mid.position > 0.0 && o_mid.position < 1.0, "over-damped approaches smoothly")
+  debug_assert(o_end.position > 0.999 && o_end.position <= 1.0, "over-damped settles at 1")
+
+  // Fold mid-flight retarget keeps velocity and clamps progress to [0, 1].
+  let f = Fold::new(false, 100.0)
+  debug_assert(f.at_rest(100.0, 300.0) && f.progress(100.0) == 0.0, "starts open at rest")
+  f.go(true, 100.0)
+  let mid_v = f.at(180.0).velocity
+  debug_assert(mid_v > 0.0 && !f.at_rest(180.0, 300.0), "in flight closing")
+  f.go(false, 180.0)
+  debug_assert(f.start.velocity == mid_v, "retarget preserves velocity")
+  debug_assert(f.at_rest(2500.0, 300.0) && f.progress(2500.0) == 0.0, "settles back to open")
+  f.go(true, 3000.0, instant=true)
+  debug_assert(f.at_rest(3000.0, 300.0) && f.progress(3000.0) == 1.0, "instant lands at rest immediately")
+}
+
+test "shortcuts: platform keycaps, Drive shortcut present, browser Cmd+N suppressed, typing & sequence timeout" {
+  // KeyboardShortcutsSettings: Drive shortcut is present in registry and has G D keycaps.
+  debug_assert(shortcuts().contains(Shortcut::GoDrive), "Drive shortcut registered")
+  debug_assert(keycaps(Shortcut::GoDrive, Platform::MacOS) == ["G", "D"], "G D keycaps")
+  debug_assert(keycaps(Shortcut::GoSearch, Platform::MacOS) == ["⌘", "K"], "macOS primary")
+  debug_assert(keycaps(Shortcut::GoSearch, Platform::Windows) == ["Ctrl", "K"], "Windows primary")
+  debug_assert(keycaps(Shortcut::GoSearch, Platform::Linux) == ["Ctrl", "K"], "Linux primary")
+  debug_assert(keycaps(Shortcut::ToggleRightSidebar, Platform::MacOS) == ["⌥", "⌘", "B"], "macOS alt chord")
+  debug_assert(keycaps(Shortcut::ToggleRightSidebar, Platform::Windows) == ["Alt", "Ctrl", "B"], "Windows alt chord")
+  debug_assert(keycaps(Shortcut::Escape, Platform::Linux) == ["Esc"], "Escape keycap")
+
+  // Platform modifier isolation: Ctrl+K ignored on macOS; Cmd+K ignored on Windows/Linux.
+  debug_assert(key_step(keys_idle, key("KeyK", mods="ctrl"), 0.0, Platform::MacOS).0 == None, "Ctrl+K ignored on macOS")
+  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::Windows).0 == None, "Cmd+K ignored on Windows")
+  debug_assert(key_step(keys_idle, key("KeyK", mods="ctrl"), 0.0, Platform::Linux).0 == Some(Shortcut::GoSearch), "Ctrl+K works on Linux")
+
+  // Browser mode leaves Cmd/Ctrl+N to the browser, while allowing Cmd/Ctrl+K.
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=true).0 == None, "browser suppresses Cmd+N")
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=false).0 == Some(Shortcut::NewTask), "desktop allows Cmd+N")
+  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::MacOS, browser=true).0 == Some(Shortcut::GoSearch), "browser keeps Cmd+K")
+
+  // Typing suppresses G sequences, but chords and Escape still fire.
+  let (h_t, st_t) = key_step(keys_idle, key("KeyG"), 100.0, Platform::MacOS, typing=true)
+  debug_assert(h_t == None && st_t == keys_idle, "typing ignores G prefix")
+  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 100.0, Platform::MacOS, typing=true).0 == Some(Shortcut::GoSearch), "chord works while typing")
+  debug_assert(key_step(keys_idle, key("Escape"), 100.0, Platform::MacOS, typing=true).0 == Some(Shortcut::Escape), "Escape works while typing")
+
+  // Exact sequence timeout boundary (<= 1000.0 succeeds; > 1000.0 expires).
+  let (_, g_state) = key_step(keys_idle, key("KeyG"), 1000.0, Platform::Linux)
+  debug_assert(key_step(g_state, key("KeyD"), 1000.0 + sequence_timeout_ms, Platform::Linux).0 == Some(Shortcut::GoDrive), "at exact timeout succeeds")
+  debug_assert(key_step(g_state, key("KeyD"), 1000.0 + sequence_timeout_ms + 0.1, Platform::Linux).0 == None, "past timeout expires")
+  // G followed by G refreshes the pending timestamp.
+  let (_, g2) = key_step(g_state, key("KeyG"), 1500.0, Platform::Linux)
+  debug_assert(key_step(g2, key("KeyI"), 2500.0, Platform::Linux).0 == Some(Shortcut::GoInbox), "second G refreshes window")
+}
+
+test "model shortcuts & modals: Escape closes palette > new_task > settings > open task; Inbox M/K respects modals" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t-smoke")), platform=Platform::MacOS)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::OpenPalette)
+  debug_assert(m.palette.get().is_some() && m.new_task.get().is_some() && m.settings.get().is_some(), "all overlays open")
+
+  // Escape #1 closes palette only.
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 10.0, false))
+  debug_assert(m.palette.get().is_none() && m.new_task.get().is_some() && m.settings.get().is_some(), "Escape 1 closes palette")
+  // Escape #2 closes new_task before settings.
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 20.0, false))
+  debug_assert(m.new_task.get().is_none() && m.settings.get().is_some(), "Escape 2 closes new_task")
+  // Escape #3 closes settings.
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 30.0, false))
+  debug_assert(m.settings.get().is_none() && m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-smoke")), "Escape 3 closes settings")
+  // Escape #4 closes the open task beside the board.
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 40.0, false))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, None), "Escape 4 closes task")
+
+  // Inbox M/K blocked while settings, new_task, palette, or typing is active.
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 50.0, false))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while Settings open")
+  let _ = m.dispatch(AppAction::CloseSettings)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 60.0, false))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while NewTask open")
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 70.0, true))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "M blocked while typing")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 80.0, false))
+  debug_assert(m.route.get() == Route::InboxOpen("t-smoke"), "M steps Inbox when clear")
+
+  // Signed-out AuthGate guard (P1-3): G I, Cmd+K, Cmd+,, OpenPalette, OpenSettings all blocked on Route::Login.
+  let out = AppModel::new(route=Route::Login, platform=Platform::MacOS)
+  let _ = out.dispatch(AppAction::Key(key("KeyG"), 100.0, false))
+  let _ = out.dispatch(AppAction::Key(key("KeyI"), 120.0, false))
+  debug_assert(out.route.get() == Route::Login && out.keys.get() == keys_idle, "G I blocked while signed out")
+  let _ = out.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 140.0, false))
+  debug_assert(out.route.get() == Route::Login && out.palette.get().is_none(), "Cmd+K blocked while signed out")
+  let _ = out.dispatch(AppAction::Key(key("Comma", mods="cmd"), 160.0, false))
+  debug_assert(out.route.get() == Route::Login && out.settings.get().is_none(), "Cmd+, blocked while signed out")
+  let _ = out.dispatch(AppAction::OpenPalette)
+  let _ = out.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  debug_assert(out.palette.get().is_none() && out.settings.get().is_none(), "direct OpenPalette/OpenSettings blocked while signed out")
+
+  // Modal G* guard (P1-3): Settings and NewTask modals block G D sequence navigation behind them.
+  let home = AppModel::new(route=Route::Home, platform=Platform::MacOS)
+  let _ = home.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = home.dispatch(AppAction::Key(key("KeyG"), 200.0, false))
+  let _ = home.dispatch(AppAction::Key(key("KeyD"), 220.0, false))
+  debug_assert(home.route.get() == Route::Home && home.keys.get() == keys_idle, "G D blocked while Settings open")
+  let _ = home.dispatch(AppAction::CloseSettings)
+  let _ = home.dispatch(AppAction::OpenNewTask)
+  let _ = home.dispatch(AppAction::Key(key("KeyG"), 240.0, false))
+  let _ = home.dispatch(AppAction::Key(key("KeyD"), 260.0, false))
+  debug_assert(home.route.get() == Route::Home && home.keys.get() == keys_idle, "G D blocked while NewTask open")
+  let _ = home.dispatch(AppAction::CloseNewTask)
+  let _ = home.dispatch(AppAction::Key(key("KeyG"), 280.0, false))
+  let _ = home.dispatch(AppAction::Key(key("KeyD"), 300.0, false))
+  debug_assert(home.route.get() == Route::Place(Nav::Drive), "G D works once modals are closed")
+}
+
+test "resize settle & paused surface: quiet period, host settled, pointer down, selection stash" {
+  let s0 = resize_still
+  debug_assert(s0.transitions_on(), "transitions on at rest")
+  let s1 = resize_step(s0, ResizeEvent::Resized(100.0))
+  debug_assert(!s1.transitions_on() && s1.quiet_until == 600.0, "resizing starts quiet timer")
+  let s2 = resize_step(s1, ResizeEvent::Tick(599.0))
+  debug_assert(!s2.transitions_on(), "still resizing before 500ms")
+  let s3 = resize_step(s2, ResizeEvent::Resized(300.0))
+  debug_assert(s3.quiet_until == 800.0, "new resize extends quiet deadline")
+  debug_assert(resize_step(s3, ResizeEvent::Tick(800.0)).transitions_on(), "tick at deadline settles")
+  debug_assert(resize_step(s3, ResizeEvent::HostSettled).transitions_on(), "host settled ends resize")
+  debug_assert(resize_step(s3, ResizeEvent::PointerDown).transitions_on(), "pointer down ends resize")
+
+  // Paused surface (commaSurfacePause.test.tsx): hides stashes caret selection, shows restores once, idempotent.
+  let vis = surface_seen
+  debug_assert(vis.runs_frames(), "visible runs frames")
+  let hid = vis.hide(Some((3, 9)))
+  debug_assert(!hid.runs_frames() && hid.kept_selection == Some((3, 9)), "hidden stashes selection")
+  // Hiding an already hidden surface preserves the original stashed selection.
+  debug_assert(hid.hide(Some((0, 0))) == hid, "double hide keeps original selection")
+  let (back, sel) = hid.show()
+  debug_assert(back.runs_frames() && sel == Some((3, 9)), "show restores stashed selection")
+  let (back2, sel2) = back.show()
+  debug_assert(back2 == surface_seen && sel2 == None, "double show returns None")
+}

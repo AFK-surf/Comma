@@ -1678,7 +1678,16 @@ describe("a plugin's still.fail stations", () => {
         connected_at: Date.UTC(2026, 10, 7, 22) as number | null,
         task_models: { claude: ["claude-opus-5-5"], agy: ["gemini-4-neon"] },
         // What the station says of its workspace now wins over the name it connected with.
-        workspace: { name: "Labs", emoji: "🦊", station: "mini", station_count: 3 },
+        workspace: {
+          name: "Labs",
+          emoji: "🦊",
+          station: "mini",
+          station_count: 3,
+          stations: [
+            { id: "st_mini", name: "mini" },
+            { id: "st_build", name: "build" },
+          ],
+        },
       },
     ];
     t.api.on("GET", stationsPath, () => json(200, { stations }));
@@ -1721,6 +1730,10 @@ describe("a plugin's still.fail stations", () => {
           emoji: "🦊",
           station: "mini",
           stationCount: 3,
+          stations: [
+            { id: "st_mini", name: "mini" },
+            { id: "st_build", name: "build" },
+          ],
           taskModels: { claude: ["claude-opus-5-5"], agy: ["gemini-4-neon"] },
         },
       ],

@@ -1,0 +1,284 @@
+// Home Desk, Chat Markdown/Highlighter, Compact Composer, and Agent/Dynamic-UI Cards journeys (W12-C2).
+// Covers HomeFirstPrinciples, ChatMessageList, CodeBlock, AiInput, QuestionCard, OptionsCard, StagesCard, AgentRequestCard.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn w12_custom_task(id : String, title : String, state : comma_app_state::TaskState, updated_ms : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{
+    id,
+    title,
+    state,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms,
+    report: "Report for " + title,
+  }
+}
+
+test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & running bar, undo/snooze wake" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_empty_title")), "starts with empty Home chat")
+  // Typing a draft in empty Home is preserved when live ChatLoaded transitions empty -> thread
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("draft before live load")
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_), "Send active while typing draft in empty Home")
+  // Live ChatLoaded("home", ...) immediately transitions Home from empty state to live thread without losing draft
+  m.act(comma_app_state::AppAction::ChatLoaded("home", comma_app_state::fixture_home_chat()))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("chat_empty_title")) && shows(t, "帮我整理本周的发布计划，并创建一个跟进任务。"), "Home router chat updates live on ChatLoaded")
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_), "composer stays non-empty across empty->thread ChatLoaded")
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "draft before live load")), "composer preserved exact draft across empty->thread ChatLoaded")
+  // Live TasksLoaded updates To Decide cards, Running dock, and inline TaskMention/TaskCard in thread
+  let next_tasks : Array[comma_app_state::TaskItem] = []
+  for tk in m.tasks.get() {
+    if tk.id == "t-smoke" {
+      next_tasks.push(comma_app_state::TaskItem::{ ..tk, title: "冒烟任务（已更新）" })
+    } else {
+      next_tasks.push(tk)
+    }
+  }
+  next_tasks.push(w12_custom_task("t-rev-new", "Approve release notes", comma_app_state::TaskState::NeedsReview, comma_app_state::fixture_now_ms + 1000L))
+  next_tasks.push(w12_custom_task("t-run-new", "Build nightly package", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms + 2000L))
+  m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Approve release notes") && shows(t, "Build nightly package") && shows(t, "冒烟任务（已更新）"), "To Decide, Running dock, and inline task chips/cards react to live TasksLoaded")
+  // Mark as done hides card from To decide; Undo restores it
+  m.act(surface(comma_app_state::SurfaceAct::MarkReviewDone("t-rev-new")))
+  t.run_shown(350.0)
+  debug_assert(!shows(t, "Report for Approve release notes") && m.review_tasks().length() == 1, "marked done hides decision")
+  m.act(surface(comma_app_state::SurfaceAct::UndoReviewDone("t-rev-new")))
+  t.run_shown(350.0)
+  debug_assert(shows(t, "Report for Approve release notes") && m.review_tasks().length() == 2, "undo restores decision")
+  // Snooze hides decision until clock advances past wake time
+  let wake = comma_app_state::fixture_now_ms + 3600000L
+  m.act(surface(comma_app_state::SurfaceAct::SnoozeReview("t-rev-new", wake)))
+  t.run_shown(350.0)
+  debug_assert(!shows(t, "Report for Approve release notes") && m.review_tasks().length() == 1, "snoozed decision hidden before wake time")
+  m.act(comma_app_state::AppAction::Clock(wake + 1000L))
+  t.run_shown(350.0)
+  debug_assert(shows(t, "Report for Approve release notes") && m.review_tasks().length() == 2, "snoozed decision wakes when clock passes target")
+  // Narrow viewport (< 681) folds deck and keeps reactive running bar count
+  m.act(comma_app_state::AppAction::Resized(640.0, 800.0, 400.0))
+  t.resize(640.0, 800.0)
+  t.run_shown(250.0)
+  debug_assert(!shows(t, "To decide") && shows(t, "3 running"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/whitespace/attachments/voice" {
+  let rich_md = "~~old plan~~ and [**bold link**](https://example.com)\n\n![arch diagram](https://example.com/a.png)\n\n- [x] Ship release\n- [ ] Verify logs\n\n> Quote line\n\n---\n\n```rust\nfn main() -> i32 { 42 }\n```"
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{
+      id: "m-rich",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [comma_app_state::Part::Markdown(rich_md)],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  // Verify rich markdown rendering (strikethrough, formatted link, image alt, GFM task list, quote, rust code)
+  debug_assert(shows(t, "old plan and bold link") && shows(t, "arch diagram"), "strike, formatted link, image alt: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "☑") && shows(t, "☐") && shows(t, "Ship release") && shows(t, "Verify logs"), "GFM task list checkboxes: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Quote line") && shows(t, "rust"), "blockquote and rust code block")
+  // Code block Copy button sets Copied state and resets back after 1.5s
+  t.click(view::Role::Button, label="Copy code")
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("markdown_copied")), "code copy triggers inline Copied feedback")
+  t.run_shown(1500.0)
+  debug_assert(!shows(t, msg("markdown_copied")), "Copied feedback resets after 1.5s")
+  // Highlighter unit checks across Rust, Elixir, Pion, SQL/fallback
+  let rs = highlight("pub fn run(n: usize) -> bool { true } // ok", lang_of("rs"))
+  debug_assert(rs.length() == 1 && rs[0][0] == ("pub", Tok::Keyword), "rust keyword")
+  let ex = highlight("defmodule Foo do\n  :ok\nend", lang_of("elixir"))
+  debug_assert(ex.length() == 3 && ex[0][0] == ("defmodule", Tok::Storage), "elixir defmodule")
+  let pi = highlight("let x : Int = 10", lang_of("pion"))
+  debug_assert(pi.length() == 1 && pi[0][0] == ("let", Tok::Storage), "pion let storage")
+  let unk = highlight("plain text 123", lang_of("unknown"))
+  debug_assert(unk.length() == 1 && unk[0][0] == ("plain text 123", Tok::Plain), "unknown language stays plain")
+  // Compact composer: prefilled draft via TryPluginInChat enables Send arrow directly
+  m.act(surface(comma_app_state::SurfaceAct::TryPluginInChat("p-linear")))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_), "prefilled composer shows Send button instead of mic")
+  // Sending prefilled message emits SendMessage and clears composer field
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  t.run_shown(250.0)
+  let mut sent_home = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage("home", body) => if body != "" { sent_home += 1 }
+      _ => ()
+    }
+  }
+  debug_assert(sent_home == 1, "prefilled message sent once: \{sent_home}")
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")) is Some(_), "composer clears back to voice button after send")
+  // Whitespace-only text (spaces/tabs) does NOT light up Send or emit SendMessage
+  t.click(view::Role::TextField, label="Type / for commands, @ for context")
+  t.type_text(" \t  ")
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is None, "whitespace-only composer does not show Send button")
+  t.key(ui::key_enter)
+  t.run_shown(150.0)
+  let mut sent_after_ws = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage("home", _) => sent_after_ws += 1
+      _ => ()
+    }
+  }
+  debug_assert(sent_after_ws == 1, "whitespace-only message must not emit SendMessage")
+  // Attachments: Attaching shows chip; AttachRefused alone must NOT light up Send or send an empty message
+  m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [
+    comma_app_state::PickedFile::{ name: "spec.pdf", size: 2048L },
+  ])))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "spec.pdf"), "attaching chip rendered")
+  let att_id = m.ui.attachments.get()[0].id
+  m.act(surface(comma_app_state::SurfaceAct::AttachmentSaid(att_id, comma_app_state::AttachStage::AttachRefused("Too large"))))
+  t.run_shown(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_send_message")) is None, "AttachRefused alone must not light up Send button")
+  t.click(view::Role::TextField, label="Type / for commands, @ for context")
+  t.key(ui::key_enter)
+  t.run_shown(150.0)
+  let mut sent_after_refused = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage("home", _) => sent_after_refused += 1
+      _ => ()
+    }
+  }
+  debug_assert(sent_after_refused == 1, "AttachRefused with blank composer must not emit SendMessage")
+  m.act(surface(comma_app_state::SurfaceAct::RemoveAttachment(att_id)))
+  t.run_shown(150.0)
+  debug_assert(!shows(t, "spec.pdf"), "removed attachment chip disappears")
+  // Voice toggle & unavailable state
+  m.act(surface(comma_app_state::SurfaceAct::ToggleVoice))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StartVoice)), "voice start emitted")
+  m.act(surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable("No microphone"))))
+  t.run_shown(200.0)
+  debug_assert(m.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle && shows(t, "No microphone"), "voice unavailable resets to idle and shows notice")
+  t.dispose()
+}
+
+test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard live typing + required validation" {
+  let q_card = comma_app_state::Card::Question("q-env", "Which environment should we deploy to?", [
+    comma_app_state::Choice::{ id: "staging", label: "Staging", detail: "Safe preview cluster", recommended: true },
+    comma_app_state::Choice::{ id: "prod", label: "Production", detail: "Live traffic", recommended: false },
+  ])
+  let opt_card = comma_app_state::Card::Options("opt-1", "Recommended flights", [
+    comma_app_state::CardOption::{ id: "f1", primary: "NH 848 · HND → SFO", meta: "Nonstop · 9h 40m", price: "$920", tags: ["Direct"], reason: "Fastest arrival", recommended: true },
+    comma_app_state::CardOption::{ id: "f2", primary: "JL 002 · HND → SFO", meta: "Nonstop · 9h 55m", price: "$980", tags: [], reason: "Evening departure", recommended: false },
+  ])
+  let st_card = comma_app_state::Card::Stages("st-1", "Release rollout", [
+    comma_app_state::Stage::{ label: "Build", state: comma_app_state::StageState::StageDone, detail: "Artifacts signed" },
+    comma_app_state::Stage::{ label: "Canary", state: comma_app_state::StageState::StageCurrent, detail: "10% traffic" },
+    comma_app_state::Stage::{ label: "General", state: comma_app_state::StageState::StageUpcoming, detail: "100% traffic" },
+  ], "ETA 15m")
+  let req_decline = comma_app_state::Card::Request("req-decline", "Provide webhook secret", "Needed for signing", [
+    comma_app_state::RequestField::{ name: "webhook_secret", label: "Webhook Secret", secret: true, optional: false },
+  ])
+  let req_card = comma_app_state::Card::Request("req-key", "Provide API credentials", "Needed for integration check", [
+    comma_app_state::RequestField::{ name: "api_key", label: "API Key", secret: true, optional: false },
+    comma_app_state::RequestField::{ name: "region", label: "Region", secret: false, optional: true },
+  ])
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{
+      id: "m-cards",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::Card(req_decline),
+        comma_app_state::Part::Card(q_card),
+        comma_app_state::Part::Card(opt_card),
+        comma_app_state::Part::Card(st_card),
+      ],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1800.0)
+  t.set_a11y(true)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  // Stages and Options render their content
+  debug_assert(shows(t, "Release rollout") && shows(t, "Canary") && shows(t, "NH 848 · HND → SFO"), "stages & options rendered")
+  // Question card: pick Staging and submit -> receipt (clears its Send button)
+  t.tap_text("Staging")
+  t.run_shown(150.0)
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::CardSubmit(q_card)) })
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::AnswerCard("q-env", "staging")), "question card submitted")
+  // Secret request card declined: masked visually & in a11y tree, never written to m.cards while typing or after Decline
+  t.click(view::Role::TextField, label="Webhook Secret")
+  t.type_text("tok_decline_999")
+  t.run_shown(200.0)
+  debug_assert(!shows(t, "tok_decline_999"), "secret field must not render plaintext visually")
+  debug_assert(!t.a11y_dump().contains("tok_decline_999"), "secret field must not expose plaintext in accessibility tree")
+  debug_assert(m.card_state(req_decline).values.length() == 0, "secret typing must not leak into m.cards before submit")
+  t.click(view::Role::Button, label=msg("agent_request_decline"))
+  t.run_shown(300.0)
+  debug_assert(m.card_state(req_decline).answer == comma_app_state::CardAnswer::Skipped && m.card_state(req_decline).values.length() == 0, "declining secret request leaves zero plaintext in m.cards")
+  // Load second secret request card and verify disabled Send when empty, masked secret, and explicit Send submission
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-req-2",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms + 1000L,
+      parts: [comma_app_state::Part::Card(req_card)],
+    },
+  ]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("chat_question_send"))
+  t.run_shown(150.0)
+  let mut filled_before = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::FillRequest("req-key", _) => filled_before = true
+      _ => ()
+    }
+  }
+  debug_assert(!filled_before, "request card must not submit with empty required field")
+  t.click(view::Role::TextField, label="API Key")
+  t.type_text("tok_test_12345")
+  t.run_shown(200.0)
+  debug_assert(!shows(t, "tok_test_12345"), "API Key secret must be masked visually")
+  debug_assert(!t.a11y_dump().contains("tok_test_12345"), "API Key secret must not leak in a11y tree")
+  debug_assert(m.card_state(req_card).values.length() == 0, "API Key must not enter m.cards until explicit Send")
+  t.click(view::Role::Button, label=msg("chat_question_send"))
+  t.run_shown(300.0)
+  let mut filled_after = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::FillRequest("req-key", vals) => {
+        if vals.contains(("api_key", "tok_test_12345")) {
+          filled_after = true
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(filled_after, "request card submits typed secret field via Send button and closes into receipt")
+  // Options card skip closes into receipt
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::CardSkip("opt-1")) })
+  t.run_shown(250.0)
+  debug_assert(fx.contains(comma_app_state::Effect::AnswerCard("opt-1", "")), "options card skip emits empty AnswerCard")
+  t.dispose()
+}

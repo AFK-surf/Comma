@@ -1,0 +1,124 @@
+// comma_ui's icons through Invar's ui_svg: the strokes the desktop draws, every glyph drawn by Invar's SVG renderer,
+// the Inbox tray's square caps flush with its walls, and a node's one texture per size and ink.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "svg"
+import "ui"
+import "view"
+
+///|
+// (alpha of `px`'s pixel (x, y), premultiplied RGBA rows of `w`)
+fn alpha_at(px : FixedArray[Byte], w : Int, x : Int, y : Int) -> Int {
+  px[(y * w + x) * 4 + 3].to_int()
+}
+
+///|
+fn raster(xml : String, long_side : Int) -> (Int, Int, FixedArray[Byte]) {
+  match svg::SvgDoc::parse(xml.to_bytes()) {
+    Some(doc) =>
+      match doc.rasterize_premul(long_side) {
+        Some(r) => r
+        None => {
+          debug_assert(false, "rasterizes")
+          (0, 0, FixedArray::make(0, 0.to_byte()))
+        }
+      }
+    None => {
+      debug_assert(false, "parses: \{xml}")
+      (0, 0, FixedArray::make(0, 0.to_byte()))
+    }
+  }
+}
+
+test "icon_svg: a stroke keeps Comma's width on the screen at every size; fills and the phone's glyphs stay the glyph's own" {
+  let tick = comma_icons::outlined_checkmark_1
+  debug_assert(comma_tokens::icon_stroke_width == 1.5, "Comma's token is 1.5")
+  // (1.5 on the screen: 1.5 × 24 / 16 in a 16 icon's view box, 1.5 × 24 / 32 in a 32's)
+  debug_assert(icon_svg(tick, 16.0).contains("stroke-width=\"2.25\""), "16: \{icon_svg(tick, 16.0)}")
+  debug_assert(icon_svg(tick, 24.0).contains("stroke-width=\"1.5\""), "24")
+  debug_assert(icon_svg(tick, 32.0).contains("stroke-width=\"1.125\""), "32")
+  // (a finer sub-stroke keeps its ratio to 2: 0.5 draws a quarter of the token, as styles.css's `0.25px` calc)
+  let sub = icon_svg(comma_icons::outlined_window_cursor, 24.0)
+  debug_assert(sub.contains("stroke-width=\"0.5625\""), "0.75 draws 0.5625: \{sub}")
+  // (the checkbox's `[--comma-icon-stroke-width:1.67]`)
+  debug_assert(icon_svg(tick, 12.0, stroke=1.67).contains("stroke-width=\"3.34\""), "\{icon_svg(tick, 12.0, stroke=1.67)}")
+  // (the phone draws the iOS app's asset, Central's own SVG; a filled glyph has no stroke to keep)
+  debug_assert(icon_svg(tick, 24.0, stroke=0.0) == tick.svg, "the glyph's own")
+  debug_assert(icon_svg(comma_icons::comma_product_mark, 20.0) == comma_icons::comma_product_mark.svg, "fills untouched")
+  debug_assert(icon_stroke_on_screen(1.0) == comma_tokens::icon_stroke_width * 0.5, "finer stroke in proportion")
+}
+
+test "every glyph Comma draws parses and draws through Invar's SVG renderer" {
+  let all : Array[(String, comma_icons::Icon)] = comma_icons::registry()
+  all.push(("product mark", comma_icons::comma_product_mark))
+  all.push(("brand mark", comma_icons::brand_comma_mark))
+  for e in all {
+    let (name, icon) = e
+    for side in [16.0, 24.0] {
+      let (w, h, px) = raster(icon_svg(icon, side), (side * 2.0).to_int())
+      debug_assert(w == (side * 2.0).to_int() && h == w, "\{name} at \{side}@2x is \{w}×\{h}")
+      let mut ink = 0
+      for i in 0..<(w * h) {
+        ink += px[i * 4 + 3].to_int()
+      }
+      debug_assert(ink > 255 * 8, "\{name} at \{side}@2x draws something (\{ink})")
+    }
+  }
+}
+
+test "the Inbox tray's square caps end flush with its walls, with no nub past them (24pt at 3x, both strokes)" {
+  for stroke in [comma_tokens::icon_stroke_width, 0.0] {
+    let (w, h, px) = raster(icon_svg(comma_icons::outlined_box_2, 24.0, stroke=stroke), 72)
+    debug_assert(w == 72 && h == 72, "72 px")
+    // (the walls at x 4 and 20 of 24, half the stroke either side: Comma's 1.5 → 9.75..62.25 px, the glyph's 2 → 9..63)
+    let half = if stroke > 0.0 { 0.75 } else { 1.0 }
+    let lo = ((4.0 - half) * 3.0).floor().to_int()
+    let hi = ((20.0 + half) * 3.0).ceil().to_int()
+    for y in 0..<h {
+      for x in 0..<w {
+        if x < lo || x >= hi {
+          debug_assert(alpha_at(px, w, x, y) == 0, "stroke \{stroke}: nothing outside the tray's walls at (\{x}, \{y}): \{alpha_at(px, w, x, y)}")
+        }
+      }
+    }
+    // (the tray's ledge at y 13 runs into both walls: inked just inside them)
+    debug_assert(alpha_at(px, w, 13, 39) > 200 && alpha_at(px, w, 58, 39) > 200, "stroke \{stroke}: the ledge meets the walls")
+  }
+}
+
+test "icon_node: one exact-pixel texture a glyph and size, shared by its nodes, and a change of ink draws again with none new" {
+  ui::host_image_bytes_known([("icon_test", 64 * 1024)])
+  let dark = signals::signal(false)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true))
+        let ink = fn() { if dark.get() { 0xFFFFFFFFL } else { 0x111111FFL } }
+        let _ = icon_node(row, comma_icons::outlined_box_2, 24.0, ink, label="Inbox")
+        let _ = icon_node(row, comma_icons::outlined_box_2, 24.0, ink)
+        let _ = icon_node(row, comma_icons::outlined_box_2, 16.0, ink)
+      })
+    },
+    w=200.0,
+    h=100.0,
+    scale=3.0,
+    loc="icon_test:1",
+  )
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  let loads = t.image_loads()
+  debug_assert(loads.length() == 2, "two sizes, two textures: \{loads.length()}")
+  let mut sizes = 0
+  for l in loads {
+    sizes += l.1
+  }
+  debug_assert(sizes == 72 + 48, "24pt and 16pt at 3x, each at its exact pixels: \{sizes}")
+  dark.set(true)
+  t.frame(ms=16.0)
+  debug_assert(t.image_loads().length() == 2, "a change of ink loads nothing new")
+  debug_assert(t.query(view::Role::Image, label="Inbox") is Some(_), "read out as an image")
+  t.dispose()
+}

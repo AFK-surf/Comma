@@ -245,3 +245,45 @@ it("preserves active tail ages when a late link rewrites the beginning of a long
   paint.tick(170);
   expect(paint.ranges()).toHaveLength(0);
 });
+
+it("reads each text span's own computed color when outer slot styles differ", () => {
+  paintHarness();
+  const realGetComputedStyle = window.getComputedStyle;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+    const slot = el.closest?.(".node-slot");
+    const index = slot?.getAttribute("data-node-index");
+    if (index === "0") {
+      return { color: "rgb(11, 22, 33)" } as CSSStyleDeclaration;
+    }
+    if (index === "1") {
+      return { color: "rgb(44, 55, 66)" } as CSSStyleDeclaration;
+    }
+    return realGetComputedStyle(el, pseudo);
+  });
+  const { container, rerender } = render(
+    <MarkdownStream
+      animation="reveal"
+      content="First paragraph"
+      streamId="distinct-slot-colors"
+    />
+  );
+  const firstSpan = container.querySelector<HTMLElement>(
+    '[data-node-index="0"] [data-comma-text-reveal]'
+  );
+  expect(firstSpan?.style.getPropertyValue("--comma-stream-text-color")).toBe(
+    "rgb(11, 22, 33)"
+  );
+  rerender(
+    <MarkdownStream
+      animation="reveal"
+      content={"First paragraph\n\nSecond paragraph"}
+      streamId="distinct-slot-colors"
+    />
+  );
+  const secondSpan = container.querySelector<HTMLElement>(
+    '[data-node-index="1"] [data-comma-text-reveal]'
+  );
+  expect(secondSpan?.style.getPropertyValue("--comma-stream-text-color")).toBe(
+    "rgb(44, 55, 66)"
+  );
+});

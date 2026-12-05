@@ -23,6 +23,7 @@ import {
   type Messages,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 /** What an in-flight operation on a plugin row says; none while it is idle. */
 function activityLabel(m: Messages, activity: PluginActivity): string | undefined {
@@ -67,6 +68,14 @@ export function useTeamSettingsPluginsTab(
     label: m.team_settings_plugins(),
     keywords: ["plugins", "skills", "插件", "技能"],
   };
+  // A plugin's page is a step back and forward go through.
+  useSettingsSubpage(
+    teamCategoryIds.plugins,
+    "team-plugins.plugin",
+    selected,
+    selected,
+    setSelected
+  );
   const state = teamStateSections(ctx, "team.plugins");
   if (!active || state || !overview) return { ...base, sections: state ?? [] };
 

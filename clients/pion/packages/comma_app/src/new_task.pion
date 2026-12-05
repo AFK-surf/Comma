@@ -18,11 +18,17 @@ pub fn new_task_dialog(f : Frame) -> Unit {
   let field = ui::Field::new()
   let _ = f.layer.node().reacts(fn() { m.new_task.get() != None }, fn(on : Bool) -> Unit {
     if on && !signals::untracked(fn() { open.get() }) {
-      // (each panel starts empty)
-      field.set("")
+      // (each panel starts with the draft's words: empty, or those the model put there)
+      field.set(match signals::untracked(fn() { m.new_task.get() }) { Some(d) => d.text; None => "" })
     }
     open.set(on)
   })
+  // (words the model puts in the panel (a briefing row's "open the task form" with its prompt) shown in its field)
+  let _ = f.layer.node().reacts(fn() { match m.new_task.get() { Some(d) => d.text; None => "" } }, fn(t : String) -> Unit {
+    if t != "" && field.text() != t {
+      field.set(t)
+    }
+  }, at_start=false)
   // (the dialog closed by the scrim or Escape: the model's panel too)
   let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
     if !on && signals::untracked(fn() { m.new_task.get() }) != None {
@@ -49,13 +55,175 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     m.act(comma_app_state::AppAction::NewTaskType(field.text()))
     m.act(comma_app_state::AppAction::NewTaskSubmit)
   }
-  comma_ui::dialog_node(f.layer, open, fn() { msg("station_task_new") }, body=fn(b : view::View) {
-    let _ = comma_ui::text_area_node(b, field, placeholder=msg("station_task_first_message"), label=msg("station_task_first_message"), lines=4, invalid=fn() { refused() != "" }, disabled=starting)
-    b.show(fn() { refused() != "" }, fn(e : view::View) -> Unit {
-      let _ = e.words(view::Live::By(refused), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+  let title = fn() {
+    match m.new_task.get() {
+      Some(d) => if d.collaborator_id != "" { msg("people_task_together") } else { msg("station_task_new") }
+      None => msg("station_task_new")
+    }
+  }
+  let collaborator_name = fn() {
+    match m.new_task.get() {
+      Some(d) => d.collaborator_name
+      None => ""
+    }
+  }
+  comma_ui::dialog_node(f.layer, open, title, body=fn(b : view::View) {
+    let _ = b.box(fn(slot : view::View) -> Unit {
+      slot.switch_by(collaborator_name, fn(c : view::View, who : String) -> Unit {
+        if who != "" {
+          let _ = words_node(c, fn() { who }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        }
+      })
+    })
+    // (where it runs (NewStationTaskDialog.tsx, the Machine chip): Comma's cloud, a station of a Monoid workspace (the
+    // one chosen for it before), or a repository; not for a Task together)
+    let _ = b.box(fn(slot : view::View) -> Unit {
+      slot.show(fn() { match m.new_task.get() { Some(d) => d.collaborator_id == ""; None => false } }, fn(r : view::View) -> Unit {
+        target_row(r, f, starting)
+      })
+    })
+    let _ = comma_ui::input_node(b, field, placeholder=msg("station_task_first_message"), label=msg("station_task_first_message"), lines=4, invalid=fn() { refused() != "" }, disabled=starting, edited=fn(s : String) { m.act(comma_app_state::AppAction::NewTaskType(s)) })
+    let _ = b.box(fn(slot : view::View) -> Unit {
+      slot.switch_by(refused, fn(e : view::View, why : String) -> Unit {
+        if why != "" {
+          let _ = words_node(e, fn() { why }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+        }
+      })
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("auth_captcha_cancel") }, fn() { m.act(comma_app_state::AppAction::CloseNewTask) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("station_task_create") }, fn() { if !starting() { create() } }, hierarchy=comma_ui::Hierarchy::Primary)
+    // (a repository chosen goes only once it is named)
+    let named = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != ""; _ => true } }
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("station_task_create") }, fn() { if !starting() && signals::untracked(named) { create() } }, hierarchy=comma_ui::Hierarchy::Primary)
+  })
+}
+
+// (the draft's place now)
+fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
+  match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+}
+
+///|
+/// `owner/name[@ref]` as a repository target; None where it is not one.
+pub fn parse_repo(s : String) -> Option[comma_app_state::NewTaskTarget] {
+  let w = s.trim(" ").to_string()
+  let (path, base) = match index_of(w, 0x40) {
+    Some(i) => (w.slice(0, i), w.slice(i + 1, w.length()))
+    None => (w, "")
+  }
+  match index_of(path, 0x2F) {
+    Some(i) => {
+      let owner = path.slice(0, i)
+      let name = path.slice(i + 1, path.length())
+      if owner == "" || name == "" || index_of(name, 0x2F) != None || index_of(w, 0x20) != None || index_of(w, 0x09) != None || (index_of(w, 0x40) != None && base == "") {
+        None
+      } else {
+        Some(comma_app_state::NewTaskTarget::TargetRepo(owner, name, base))
+      }
+    }
+    None => None
+  }
+}
+
+// (where `c` is first in `s`)
+fn index_of(s : String, c : Int) -> Option[Int] {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == c {
+      return Some(i)
+    }
+  }
+  None
+}
+
+// (the places a new Task can run, each with its words, its hint and the target it is: the cloud computer, each Monoid
+// workspace (each of its stations where it has more than one; one alone goes to the station chosen for it before), a
+// repository)
+fn target_choices(m : comma_app_state::AppModel, devices : Array[comma_app_state::NewTaskDevice]) -> Array[(String, String, comma_app_state::NewTaskTarget)] {
+  let out : Array[(String, String, comma_app_state::NewTaskTarget)] = [(msg("station_task_cloud"), msg("station_task_cloud_hint"), comma_app_state::NewTaskTarget::TargetCloud)]
+  for dv in devices {
+    if dv.stations.length() > 1 {
+      for st in dv.stations {
+        out.push((dv.name + " · " + st.1, "", comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)))
+      }
+    } else {
+      out.push((dv.name, "", comma_app_state::NewTaskTarget::TargetStation(dv.id, signals::untracked(fn() { m.station_for(dv) }))))
+    }
+  }
+  out.push((msg("coding_repo"), msg("station_task_code_hint"), comma_app_state::NewTaskTarget::TargetRepo("", "", "")))
+  out
+}
+
+// (which of `choices` the draft's place is: a station by its device and station (the device's own for ""), any
+// repository the repository's)
+fn choice_of(choices : Array[(String, String, comma_app_state::NewTaskTarget)], now : comma_app_state::NewTaskTarget, devices : Array[comma_app_state::NewTaskDevice]) -> Int {
+  for i, c in choices {
+    let same = match (c.2, now) {
+      (comma_app_state::NewTaskTarget::TargetCloud, comma_app_state::NewTaskTarget::TargetCloud) => true
+      (comma_app_state::NewTaskTarget::TargetRepo(_, _, _), comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => true
+      (comma_app_state::NewTaskTarget::TargetStation(d1, s1), comma_app_state::NewTaskTarget::TargetStation(d2, s2)) => {
+        let mut own = ""
+        let mut many = false
+        for dv in devices {
+          if dv.id == d1 {
+            own = dv.own_station
+            many = dv.stations.length() > 1
+          }
+        }
+        d1 == d2 && (!many || s1 == (if s2 == "" { own } else { s2 }))
+      }
+      _ => false
+    }
+    if same {
+      return i
+    }
+  }
+  0
+}
+
+// (the Machine section (NewStationTaskDialog.tsx's machine choice): its name over a radio row per place, the draft's
+// one on; a repository's `owner/name@branch` field under them while a repository is chosen)
+fn target_row(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let _ = parent.gap(view::Live::Is(comma_tokens::space_md))
+  let _ = words_node(parent, fn() { msg("station_task_machine") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { m.new_task_devices.get() }, fn(g : view::View, devices : Array[comma_app_state::NewTaskDevice]) -> Unit {
+      let choices = target_choices(m, devices)
+      let chosen = signals::signal(signals::untracked(fn() { choice_of(choices, target_now(m), devices) }))
+      // (the model's place shown as it changes; a row chosen made the draft's place)
+      let _ = g.reacts(fn() { choice_of(choices, target_now(m), devices) }, fn(i : Int) -> Unit {
+        if signals::untracked(fn() { chosen.get() }) != i {
+          chosen.set(i)
+        }
+      }, at_start=false)
+      let _ = g.reacts(fn() { chosen.get() }, fn(i : Int) -> Unit {
+        if i != signals::untracked(fn() { choice_of(choices, target_now(m), devices) }) && !signals::untracked(starting) {
+          m.act(comma_app_state::AppAction::NewTaskSetTarget(choices[i].2))
+        }
+      }, at_start=false)
+      let options : Array[(String, String)] = []
+      for c in choices {
+        options.push((c.0, c.1))
+      }
+      let _ = comma_ui::radio_group_node(g, options, chosen, label=msg("station_task_machine"))
+    })
+  })
+  // (a repository chosen: its `owner/name@branch`, taken as it is typed once it names one)
+  parent.show(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
+    let typed = match signals::untracked(fn() { target_now(m) }) {
+      comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => if o == "" { "" } else if b == "" { o + "/" + n } else { o + "/" + n + "@" + b }
+      _ => ""
+    }
+    let repo = ui::Field::new(text=typed)
+    // (what does not name one, emptied or malformed, leaves the repository unnamed: Create waits for it)
+    let _ = comma_ui::input_node(r, repo, placeholder="owner/repo@branch", label=msg("coding_repo"), size=comma_ui::ControlSize::ControlSm, leading=ic("BranchIcon"), disabled=starting, edited=fn(s : String) {
+      let t = match parse_repo(s) { Some(t) => t; None => comma_app_state::NewTaskTarget::TargetRepo("", "", "") }
+      if signals::untracked(fn() { target_now(m) }) != t {
+        m.act(comma_app_state::AppAction::NewTaskSetTarget(t))
+      }
+    })
   })
 }

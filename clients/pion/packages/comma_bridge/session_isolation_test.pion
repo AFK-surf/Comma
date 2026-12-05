@@ -1,0 +1,287 @@
+// Session & workspace isolation, auth error localization, CAPTCHA view vs browser handling,
+// host shell delegation vs fallback notices, Drive save success/failure, and task link format.
+// Ported from AuthGate.{browser,electron}.test.tsx, core-session-host-controller.test.tsx,
+// operation-error-message.test.ts, AppLayout.session.test.tsx, nativePlatformActions.test.ts,
+// fileDownloads.test.tsx, and CaptchaChallenge.test.tsx.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "session isolation: sign-out clears model and bridge caches; re-sign-in reloads account, tasks and workspaces" {
+  let r = signed_in()
+  let m = r.b.model
+  debug_assert(m.account.get().email == "lin@example.com", "account loaded")
+  debug_assert(m.tasks.get().length() == 3, "tasks loaded")
+  debug_assert(m.ui.workspaces.get().length() == 1 && m.ui.workspace_id.get() == "ws_demo", "workspace loaded")
+
+  // Populate Drive, Plugins, and a chat attachment before sign-out.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(m.files.get().length() > 0, "drive populated")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  debug_assert(m.plugins.get().length() > 0, "plugins populated")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("note.txt", "hi".to_bytes())])
+
+  // Sign out: model is cleared and bridge forgets all session-scoped caches.
+  r.b.act(comma_app_state::AppAction::SignOut)
+  debug_assert(m.route.get() == comma_app_state::Route::Login, "returned to login")
+  debug_assert(m.account.get().email == "", "account cleared on sign-out")
+  debug_assert(m.tasks.get().length() == 0, "tasks cleared on sign-out")
+  debug_assert(m.ui.workspaces.get().length() == 0 && m.ui.workspace_id.get() == "", "workspaces cleared on sign-out")
+  debug_assert(m.files.get().length() == 0 && m.plugins.get().length() == 0, "drive and plugins cleared on sign-out")
+
+  // Regression: signing back in as the SAME account must reload account, tasks, workspaces, Drive and Plugins
+  // instead of skipping updates due to stale account_seen / tasks_seen / workspaces_seen.
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "signed back in at Home")
+  debug_assert(m.account.get().email == "lin@example.com" && m.account.get().name == "Lin", "account reloaded")
+  debug_assert(m.tasks.get().length() == 3, "tasks reloaded")
+  debug_assert(m.ui.workspaces.get().length() == 1 && m.ui.workspace_id.get() == "ws_demo", "workspaces reloaded")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(m.files.get().length() > 0, "drive reloaded after re-sign-in")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  debug_assert(m.plugins.get().length() > 0, "plugins reloaded after re-sign-in")
+}
+
+test "workspace switch: resets workspace-scoped bridge caches and reloads Drive and Plugins for new workspace" {
+  let host = comma_core::FakeHost::new(test_info())
+  let signals = comma_core::CoreSignals::new(host.core)
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: host.core,
+    signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = signals.apply(host.core)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = signals.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+
+  // Sign in with two workspaces ws_a (g_a) and ws_b (g_b).
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_a\",\"group_id\":\"g_a\",\"name\":\"Alpha\",\"status\":\"ready\"},{\"id\":\"ws_b\",\"group_id\":\"g_b\",\"name\":\"Beta\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_a\",\"group_id\":\"g_a\",\"name\":\"Alpha\"}}"), "bootstrap")
+  settle()
+  debug_assert(b.model.ui.workspaces.get().length() == 2 && b.model.ui.workspace_id.get() == "ws_a", "starts on ws_a")
+
+  // Open Drive in ws_a with subfolder & preview; verify alpha-secret.md is searchable in Cmd+K.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_a/drive/tree", 200, "{\"entries\":[{\"path\":\"reports\",\"name\":\"reports\",\"kind\":\"directory\"},{\"path\":\"reports/alpha-secret.md\",\"name\":\"alpha-secret.md\",\"kind\":\"file\",\"size\":42,\"modified_at\":1720000000}]}"), "ws_a drive tree")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_a/task-files", 200, "{\"data\":[],\"next_cursor\":null}"), "ws_a task files")
+  settle()
+  let mut alpha_fid = ""
+  for f in b.model.files.get() {
+    if !f.folder && f.name == "alpha-secret.md" {
+      alpha_fid = f.id
+    }
+  }
+  debug_assert(alpha_fid != "", "ws_a drive file loaded")
+  b.act(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+  b.act(comma_app_state::AppAction::PreviewFile(Some(alpha_fid)))
+  debug_assert(b.model.drive.get().path == ["reports"] && b.model.drive.get().preview == Some(alpha_fid), "ws_a drive path and preview set")
+  let pal_a = comma_app_state::palette_groups("alpha-secret", b.model.tasks.get(), b.model.files.get(), fn(_s : comma_app_state::Shortcut) { "" })
+  debug_assert(pal_a.length() == 1, "ws_a file visible in Cmd+K before switch")
+
+  // Open Plugins in ws_a, run a MiniApp, and open a task conversation so back_stack/open_conv/app_running are active.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/plugins", 200, "{\"data\":[" + demo_plugin("linear", "Linear", "Issues", "linear", true, true) + "]}"), "ws_a plugins")
+  settle()
+  debug_assert(b.model.plugins.get().length() == 1 && b.model.plugins.get()[0].id == "linear", "ws_a plugin shown")
+  b.act(comma_app_state::AppAction::RunApp(Some("app-alpha")))
+  debug_assert(b.model.app_running.get() == Some("app-alpha") && b.mini_app_key("app-alpha").is_some(), "ws_a mini app running")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-alpha"))))
+  debug_assert(b.open_conv == "t-alpha" && b.model.can_back(), "ws_a task conversation open with history")
+
+  // Switch workspace to ws_b (P1-1): clears model & bridge state, closes open_conv and running MiniApp,
+  // clears Cmd+K files, resets Drive path/preview, and drops ws_a route history.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
+  settle()
+  debug_assert(b.model.ui.workspace_id.get() == "ws_b", "switched to ws_b")
+  debug_assert(b.model.files.get().length() == 0, "ws_a files cleared immediately on switch")
+  let pal_b = comma_app_state::palette_groups("alpha-secret", b.model.tasks.get(), b.model.files.get(), fn(_s : comma_app_state::Shortcut) { "" })
+  debug_assert(pal_b.length() == 0, "ws_a files absent from Cmd+K after switch")
+  debug_assert(b.model.drive.get().space == "" && b.model.drive.get().path.length() == 0 && b.model.drive.get().preview.is_none(), "drive space/path/preview reset on switch")
+  debug_assert(b.model.app_running.get().is_none() && b.mini_app_key("app-alpha").is_none(), "ws_a mini app stopped on switch")
+  debug_assert(b.open_conv == "" && b.model.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "ws_a open task closed and route returned to list")
+  debug_assert(!b.model.can_back() && !b.model.can_forward(), "history stacks cleared on switch")
+
+  // Loading ws_b Drive (same fixed hosted space id) must keep path == [] and preview == None.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_b/drive/tree", 200, "{\"entries\":[{\"path\":\"beta.md\",\"name\":\"beta.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":1720000100}]}"), "ws_b drive tree")
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_b/task-files", 200, "{\"data\":[],\"next_cursor\":null}"), "ws_b task files")
+  settle()
+  debug_assert(b.model.drive.get().path.length() == 0 && b.model.drive.get().preview.is_none(), "ws_b DriveLoaded does not retain ws_a path or preview")
+  debug_assert(b.model.files.get().length() == 1 && b.model.files.get()[0].name == "beta.md", "ws_b drive file loaded")
+
+  // Navigate to Plugins in ws_b: bridge must reload ws_b plugins.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/plugins", 200, "{\"data\":[" + demo_plugin("github", "GitHub", "PRs", "github", true, false) + "]}"), "ws_b plugins asked")
+  settle()
+  debug_assert(b.model.plugins.get().length() == 1 && b.model.plugins.get()[0].id == "github", "ws_b plugin replaced ws_a")
+}
+
+test "auth error key mapping, CAPTCHA in-view vs external browser, and cancel flow" {
+  // Localized auth error mapping (operation-error-message.test.ts).
+  debug_assert(auth_error_key("invalid_code") == "auth_verification_code_invalid", "invalid_code")
+  debug_assert(auth_error_key("invalid_challenge") == "auth_verification_code_invalid", "invalid_challenge")
+  debug_assert(auth_error_key("challenge_expired") == "auth_verification_code_expired", "challenge_expired")
+  debug_assert(auth_error_key("verification_code_expired") == "auth_verification_code_expired", "verification_code_expired")
+  debug_assert(auth_error_key("network_unavailable") == "auth_network_unavailable", "network_unavailable")
+  debug_assert(auth_error_key("rate_limited") == "auth_rate_limited", "rate limit")
+  debug_assert(auth_error_key("unknown_xyz") == "auth_sign_in_failed", "fallback")
+
+  // CAPTCHA in external browser vs native web view + user cancellation -> AnswerCaptcha(id, None).
+  for in_view in [false, true] {
+    let host = comma_core::FakeHost::new(test_info())
+    let signals = comma_core::CoreSignals::new(host.core)
+    let opened : Array[String] = []
+    let cancelled : Array[String] = []
+    let ports = BridgePorts::{
+      core: host.core,
+      signals,
+      dispatch: fn(c : comma_core::CoreCmd) {
+        match c {
+          comma_core::CoreCmd::AnswerCaptcha(id, None) => cancelled.push(id)
+          _ => ()
+        }
+        host.cmd(c)
+        let _ = signals.apply(host.core)
+      },
+      open_url: fn(u : String) { opened.push(u) },
+      platform: comma_app_state::Platform::MacOS,
+      traffic_lights: true,
+    }
+    let b = Bridge::new(ports)
+    b.captcha_in_view = in_view
+    host.start()
+    let _ = signals.apply(host.core)
+    b.sync()
+    b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    let cap_url = host.core.config().api_base_url + "/v1/comma/auth/captcha?challenge_id=cap_7&action=email_login"
+    let cap_body = "{\"error\":\"captcha_required\",\"challenge\":{\"id\":\"cap_7\",\"secret\":\"sec_7\",\"expires_at\":1700000600,\"method\":\"captcha\",\"enforce\":true,\"action\":\"email_login\",\"email\":\"lin@example.com\",\"captcha_url\":\"" + cap_url + "\"}}"
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 428, cap_body), "captcha challenge")
+    let _ = signals.apply(host.core)
+    b.sync()
+    debug_assert(b.model.trouble.get() == comma_app_state::LoginTrouble::SecurityCheck, "security check shown")
+    if in_view {
+      debug_assert(opened.length() == 0, "in-view suppresses external open_url")
+    } else {
+      debug_assert(opened == [cap_url], "external browser opened")
+    }
+    // User dismisses dialog -> bridge sends AnswerCaptcha("cap_7", None).
+    b.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::NoTrouble))
+    debug_assert(cancelled == ["cap_7"], "dismissal cancels captcha in core")
+  }
+}
+
+test "host shell delegation vs fallback notices, Drive save success/error, and task_link format" {
+  let r = signed_in()
+  let m = r.b.model
+
+  // Without on_shell: PickFiles shows failed notice; StartVoice marks VoiceUnavailable.
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach)))
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed, "no-shell picker notice")
+    None => debug_assert(false, "expected no-shell notice")
+  }
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
+  debug_assert(m.ui.voice.get() == comma_app_state::VoiceState::VoiceIdle, "voice stood down without shell")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == "Voice input isn't available", "no-shell voice notice")
+    None => debug_assert(false, "expected no-shell voice notice")
+  }
+
+  // With on_shell: effects delegate directly to the host shell.
+  let shell_seen : Array[comma_app_state::Effect] = []
+  r.b.on_shell(fn(e : comma_app_state::Effect) { shell_seen.push(e) })
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach)))
+  debug_assert(shell_seen == [comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach))], "delegated to shell")
+
+  // Drive save: success returns Moved(path); error returns Refused(why).
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let fid = m.files.get()[0].id
+  let mut save_file = ""
+  for f in m.files.get() {
+    if !f.folder {
+      save_file = f.id
+      break
+    }
+  }
+  debug_assert(save_file != "" && fid != "", "found file to save")
+  r.b.on_save(fn(_name : String, _bytes : Bytes) -> Result[String, String] { Err("disk full") })
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(save_file)))
+  let ts1 = m.ui.transfers.get()
+  debug_assert(ts1.length() == 1 && ts1[0].stage == comma_app_state::TransferStage::Refused("disk full"), "save failure surfaced")
+
+  r.b.on_save(fn(name : String, _bytes : Bytes) -> Result[String, String] { Ok("/downloads/" + name) })
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(save_file)))
+  let ts2 = m.ui.transfers.get()
+  debug_assert(ts2.length() == 2, "second transfer tracked")
+  match ts2[1].stage {
+    comma_app_state::TransferStage::Moved(p) => debug_assert(p.starts_with("/downloads/"), "save success path recorded")
+    _ => debug_assert(false, "expected Moved")
+  }
+
+  // task_link matches parse_app_link grammar for the core's channel scheme.
+  let link = r.b.task_link("t-smoke")
+  let scheme = r.app.host.core.config().url_scheme
+  debug_assert(comma_app_state::parse_app_link(link, scheme) == Some(comma_app_state::AppLink::LinkTask("ws_demo", "g_demo", "t-smoke")), "task_link parses cleanly")
+}
+
+test "window key handler (P1-3): blocks signed-out shortcuts and consumes Cmd/Ctrl+K, Cmd/Ctrl+N, and Escape" {
+  let r = signed_in()
+  let mut root_ref : Option[view::View] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref = Some(root)
+    render_app(root, r.b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  match root_ref {
+    None => debug_assert(false, "expected root view")
+    Some(root) => {
+      // Signed in on Linux (Ctrl primary): Ctrl+K opens palette (consumed), Escape closes it (consumed).
+      debug_assert(handle_window_key(root, r.b, 1000 + 107, ui::mod_ctrl), "Ctrl+K consumed when opening palette")
+      debug_assert(r.b.model.palette.get().is_some(), "palette opened")
+      debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed when closing palette")
+      debug_assert(r.b.model.palette.get().is_none(), "palette closed")
+
+      // Ctrl+N opens NewTask (consumed), Escape closes it (consumed).
+      debug_assert(handle_window_key(root, r.b, 1000 + 110, ui::mod_ctrl), "Ctrl+N consumed when opening NewTask")
+      debug_assert(r.b.model.new_task.get().is_some(), "NewTask opened")
+      debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed when closing NewTask")
+      debug_assert(r.b.model.new_task.get().is_none(), "NewTask closed")
+
+      // Signed out: Ctrl+K, Ctrl+,, and G I are not consumed and never bypass AuthGate.
+      r.b.act(comma_app_state::AppAction::SignOut)
+      debug_assert(r.b.model.route.get() == comma_app_state::Route::Login, "signed out at Login")
+      debug_assert(!handle_window_key(root, r.b, 1000 + 107, ui::mod_ctrl), "Ctrl+K ignored while signed out")
+      debug_assert(!handle_window_key(root, r.b, 1000 + 44, ui::mod_ctrl), "Ctrl+, ignored while signed out")
+      debug_assert(!handle_window_key(root, r.b, 1000 + 103, 0), "G ignored while signed out")
+      debug_assert(!handle_window_key(root, r.b, 1000 + 105, 0), "I ignored while signed out")
+      debug_assert(r.b.model.route.get() == comma_app_state::Route::Login && r.b.model.palette.get().is_none() && r.b.model.settings.get().is_none(), "AuthGate intact")
+    }
+  }
+  t.dispose()
+}

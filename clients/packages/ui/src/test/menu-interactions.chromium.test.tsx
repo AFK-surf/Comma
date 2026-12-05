@@ -2,7 +2,8 @@ import "@comma/ui/styles.css";
 
 import { Button } from "@comma/ui/components/Button";
 import { Dropdown } from "@comma/ui/components/dropdown";
-import { HoverCard } from "@comma/ui/components/hover-card";
+import { HoverCard, HoverPanel } from "@comma/ui/components/hover-card";
+import { OverlayBoundaryProvider } from "@comma/ui/components/portal";
 import {
   Menu,
   MenuItem,
@@ -458,6 +459,68 @@ function HoverCardFixture() {
   );
 }
 
+function BoundedHoverCardFixture() {
+  const boundaryRef = useRef<HTMLDivElement | null>(null);
+  return (
+    <div className="flex">
+      <div
+        className="flex flex-col items-end justify-center gap-4 border"
+        data-testid="bounded-pane"
+        ref={boundaryRef}
+        style={{ width: 520, height: 360, padding: 16 }}
+      >
+        <OverlayBoundaryProvider boundaryRef={boundaryRef}>
+          <HoverCard
+            closeDelay={0}
+            content={<p>Bounded quote preview</p>}
+            delay={0}
+            placement="top start"
+          >
+            <button className="h-10 w-60" type="button">
+              Right quote
+            </button>
+          </HoverCard>
+          <HoverCard
+            className="w-max max-w-[200px]"
+            closeDelay={0}
+            content={
+              <p>
+                A long single-line file path that must stay capped at the caller&apos;s
+                tighter max-width even inside a wider boundary
+              </p>
+            }
+            delay={0}
+            placement="top end"
+          >
+            <button className="h-10 w-28 self-start" type="button">
+              Capped file
+            </button>
+          </HoverCard>
+          <HoverPanel
+            className="w-max max-w-[200px]"
+            closeDelay={0}
+            content={
+              <p className="p-2">
+                A long single-line panel description that must stay within both the
+                caller cap and a shrinking boundary
+              </p>
+            }
+            delay={0}
+            label="Capped panel details"
+            placement="top start"
+          >
+            <button className="h-10 w-28 self-start" type="button">
+              Capped panel
+            </button>
+          </HoverPanel>
+        </OverlayBoundaryProvider>
+        <div className="size-20" data-testid="bounded-neutral" />
+      </div>
+      <div style={{ width: 320, height: 360 }} />
+    </div>
+  );
+}
+
 async function mountHoverCards() {
   root?.unmount();
   document.body.replaceChildren();
@@ -648,6 +711,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await commands.mouseUp().catch(() => {});
   document.documentElement.style.removeProperty("--motion-duration-menu-exit");
+  document.documentElement.style.removeProperty("--motion-duration-hover-card-enter");
   document.documentElement.style.removeProperty("--motion-duration-hover-card-exit");
   window.getSelection()?.removeAllRanges();
   root?.unmount();
@@ -720,6 +784,118 @@ describe("menu, tooltip and selection components in the browser", () => {
     await userEvent.click(first);
     await nextFrames();
     expect(shown(hoverCard("First preview"))).toBe(false);
+  });
+
+  it("a bounded hover card keeps its exit transition, stays within its boundary, and preserves tighter max-width classes", async () => {
+    document.documentElement.style.setProperty(
+      "--motion-duration-hover-card-exit",
+      "2000ms"
+    );
+
+    root?.unmount();
+    document.body.replaceChildren();
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    root.render(
+      <StrictMode>
+        <BoundedHoverCardFixture />
+      </StrictMode>
+    );
+
+    const pane = page.getByTestId("bounded-pane");
+    const quoteTrigger = page.getByRole("button", { name: "Right quote" });
+    const fileTrigger = page.getByRole("button", { name: "Capped file" });
+    const panelTrigger = page.getByRole("button", { name: "Capped panel" });
+    const neutral = page.getByTestId("bounded-neutral");
+    await expect.element(quoteTrigger).toBeVisible();
+
+    await userEvent.hover(quoteTrigger);
+    const quoteCard = page.getByRole("tooltip");
+    await expect.element(quoteCard).toBeVisible();
+    await finishMotion();
+    const paneRect = rectOf(pane.element());
+    const quoteCardRect = rectOf(quoteCard.element());
+    expect(quoteCard.element().dataset.bounded).toBe("true");
+    expect(quoteCardRect.right).toBeLessThanOrEqual(paneRect.right);
+
+    // Leaving a bounded card fades it out via data-exiting, matching unbounded cards.
+    await userEvent.hover(neutral);
+    await expect.element(quoteCard).toHaveAttribute("data-exiting");
+    expect(transitionDurationsAreZero(quoteCard.element())).toBe(false);
+    await finishMotion();
+    await expect.element(quoteCard).not.toBeInTheDocument();
+
+    // Dismissing mid-enter must cancel the in-flight filter transition and
+    // unmount immediately instead of lingering behind the next surface.
+    document.documentElement.style.setProperty(
+      "--motion-duration-hover-card-enter",
+      "2000ms"
+    );
+    await userEvent.hover(quoteTrigger);
+    await expect.element(quoteCard).toBeInTheDocument();
+    await nextFrames();
+    await userEvent.click(quoteTrigger);
+    await nextFrames();
+    expect(document.querySelector('[data-slot="hover-card"]')).toBeNull();
+    document.documentElement.style.removeProperty("--motion-duration-hover-card-enter");
+
+    // A caller's smaller max-w utility wins in a wide boundary, yet clamps to
+    // the boundary when the pane narrows below that cap, then restores on grow.
+    await userEvent.hover(fileTrigger);
+    const fileCard = page.getByRole("tooltip");
+    await expect.element(fileCard).toBeVisible();
+    await finishMotion();
+    const widePaneRect = rectOf(pane.element());
+    const wideFileRect = rectOf(fileCard.element());
+    expect(wideFileRect.width).toBeGreaterThan(180);
+    expect(wideFileRect.width).toBeLessThanOrEqual(201);
+    expect(wideFileRect.left).toBeGreaterThanOrEqual(widePaneRect.left);
+    expect(wideFileRect.right).toBeLessThanOrEqual(widePaneRect.right);
+
+    (pane.element() as HTMLElement).style.width = "180px";
+    await nextFrames();
+    expect(fileCard.element().hasAttribute("data-exiting")).toBe(false);
+    const narrowPaneRect = rectOf(pane.element());
+    const narrowFileRect = rectOf(fileCard.element());
+    expect(narrowFileRect.width).toBeLessThanOrEqual(157);
+    expect(narrowFileRect.left).toBeGreaterThanOrEqual(narrowPaneRect.left);
+    expect(narrowFileRect.right).toBeLessThanOrEqual(narrowPaneRect.right);
+
+    (pane.element() as HTMLElement).style.width = "520px";
+    await nextFrames();
+    expect(fileCard.element().hasAttribute("data-exiting")).toBe(false);
+    const restoredFileRect = rectOf(fileCard.element());
+    expect(restoredFileRect.width).toBeGreaterThan(180);
+    expect(restoredFileRect.width).toBeLessThanOrEqual(201);
+
+    // Dismiss the card, then check the same wide -> narrow -> wide clamping on HoverPanel.
+    await userEvent.keyboard("{Escape}");
+    await expect.element(fileCard).not.toBeInTheDocument();
+
+    await userEvent.hover(panelTrigger);
+    const panel = page.getByRole("dialog", { name: "Capped panel details" });
+    await expect.element(panel).toBeVisible();
+    await finishMotion();
+    const widePanelRect = rectOf(panel.element());
+    expect(widePanelRect.width).toBeGreaterThan(180);
+    expect(widePanelRect.width).toBeLessThanOrEqual(201);
+    expect(widePanelRect.left).toBeGreaterThanOrEqual(widePaneRect.left);
+    expect(widePanelRect.right).toBeLessThanOrEqual(widePaneRect.right);
+
+    (pane.element() as HTMLElement).style.width = "180px";
+    await nextFrames();
+    const narrowPanelPaneRect = rectOf(pane.element());
+    const narrowPanelRect = rectOf(panel.element());
+    expect(narrowPanelRect.width).toBeLessThanOrEqual(157);
+    expect(narrowPanelRect.left).toBeGreaterThanOrEqual(narrowPanelPaneRect.left);
+    expect(narrowPanelRect.right).toBeLessThanOrEqual(narrowPanelPaneRect.right);
+
+    (pane.element() as HTMLElement).style.width = "520px";
+    await nextFrames();
+    const restoredPanelRect = rectOf(panel.element());
+    expect(restoredPanelRect.width).toBeGreaterThan(180);
+    expect(restoredPanelRect.width).toBeLessThanOrEqual(201);
   });
 
   it("selection action bar rests above the selection and flips near the top edge", async () => {
@@ -1285,7 +1461,7 @@ describe("menu, tooltip and selection components in the browser", () => {
       }).toEqual({ duration: "0s", property: "none" });
 
       const pressed = await holdButton("Custom action feedback");
-      expect(pressed.scale).toBe("1");
+      expect(pressed.scale).toBe("none");
       expect(pressed.transform).toBe("none");
       expect(pressed.transitionDuration).toBe("0s");
       expect(pressed.transitionProperty).toBe("none");

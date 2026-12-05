@@ -1,0 +1,9 @@
+test "interrupt: cancellation survives socket detachment" {
+  let interrupt = Interrupt::new()
+  debug_assert(!interrupt.fired(), "a new connection may proceed")
+  debug_assert(interrupt.attach(-1), "socket registration before cancellation")
+  interrupt.fire()
+  interrupt.detach()
+  debug_assert(interrupt.fired(), "detaching does not reset cancellation")
+  debug_assert(!interrupt.attach(-1), "a late socket must be closed by its caller")
+}

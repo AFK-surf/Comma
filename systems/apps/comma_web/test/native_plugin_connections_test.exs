@@ -759,11 +759,12 @@ defmodule CommaWeb.NativePluginConnectionsTest do
                "connection_id" => "lark-member"
              })
 
-    # The Routine finds it as the member's own Lark source.
+    # The Routine finds it as the member's own Lark source (including when a legacy caller passes "generic").
     assert {:ok, [%{"appId" => "lark", "kind" => "managed_oauth", "appName" => "Lark"}]} =
              CommaWeb.RecommendationSources.discover(w, user["id"], "member")
 
-    assert {:ok, []} = CommaWeb.RecommendationSources.discover(w, user["id"], "generic")
+    assert {:ok, [%{"appId" => "lark", "kind" => "managed_oauth", "appName" => "Lark"}]} =
+             CommaWeb.RecommendationSources.discover(w, user["id"], "generic")
 
     # It refreshes with the member's own app, not a tenant Lark app.
     [binding] =

@@ -1,0 +1,210 @@
+// Input, TextArea, InputField and AiInput (composer) behavioral contracts ported from
+// InputField.handlers.test.tsx, AiInput.test.tsx and e2e/ai-input.spec.ts.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+test "input: sm vs md sizing, editing callback, Enter submission and icon slots" {
+  let f_md = ui::Field::new()
+  let f_sm = ui::Field::new()
+  let last_edit = ui::ref_new("")
+  let submitted = ui::ref_new("")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(320.0))).gap(view::Live::Is(12.0))
+      let _ = input_node(w, f_md, placeholder="Search tasks", label="Search", size=ControlSize::ControlMd, leading=comma_icons::outlined_magnifying_glass, trailing=comma_icons::outlined_cross_small, edited=fn(s : String) { last_edit.v = s }, submitted=fn(s : String) { submitted.v = s })
+      let _ = input_node(w, f_sm, placeholder="Small input", label="Small", size=ControlSize::ControlSm)
+    })
+  })
+  t.tap_text("Search tasks")
+  t.type_text("release")
+  t.run_shown(200.0)
+  debug_assert(f_md.text() == "release" && last_edit.v == "release", "typing updates field and fires edited")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(submitted.v == "release", "Enter submits single-line input: \{submitted.v}")
+  t.dispose()
+}
+
+test "input: disabled blocks pointer focus, keyboard tabbing, typing and submission" {
+  let f_off = ui::Field::new(text="locked")
+  let edits = ui::ref_new(0)
+  let submits = ui::ref_new(0)
+  let next_hits = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(320.0))).gap(view::Live::Is(12.0))
+      let _ = input_node(w, f_off, placeholder="Locked", label="Locked", disabled=fn() { true }, edited=fn(_s : String) { edits.v = edits.v + 1 }, submitted=fn(_s : String) { submits.v = submits.v + 1 })
+      let _ = button_node(w, fn() { "Next" }, fn() { next_hits.v = next_hits.v + 1 })
+    })
+  })
+  // Tap directly on the disabled field (page padding 40,40; input width 320, height 40)
+  t.tap(200.0, 60.0)
+  t.type_text("abc")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(f_off.text() == "locked" && edits.v == 0 && submits.v == 0, "disabled input ignores tap, typing and Enter")
+  // Tabbing skips the disabled input and lands on the Next button
+  t.tab()
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(next_hits.v == 1 && f_off.text() == "locked", "Tab skips disabled input and focuses Next")
+  t.dispose()
+
+  // Focusing while enabled and then dynamically disabling drops focus and blocks further keystrokes
+  let f_dyn = ui::Field::new()
+  let dyn_off = signals::signal(false)
+  let dyn_submits = ui::ref_new(0)
+  let t2 = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(320.0)))
+      let _ = input_node(w, f_dyn, placeholder="Dynamic", label="Dynamic", disabled=fn() { dyn_off.get() }, submitted=fn(_s : String) { dyn_submits.v = dyn_submits.v + 1 })
+    })
+  })
+  t2.tap_text("Dynamic")
+  t2.type_text("ok")
+  t2.run_shown(150.0)
+  debug_assert(f_dyn.text() == "ok", "enabled input accepts typing while focused")
+  dyn_off.set(true)
+  t2.run_shown(150.0)
+  t2.type_text("nope")
+  t2.key(ui::key_enter)
+  t2.run_shown(150.0)
+  debug_assert(f_dyn.text() == "ok" && dyn_submits.v == 0, "dynamically disabling focused input blocks subsequent typing and submit")
+  t2.dispose()
+}
+
+test "input field and text area: label, hint, invalid error ink and multiline height" {
+  let f_email = ui::Field::new()
+  let f_bio = ui::Field::new()
+  let invalid = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = input_field_node(p, f_email, label="Work email", hint="Use your team email", placeholder="lin@example.com", invalid=fn() { invalid.get() })
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(320.0)))
+      let _ = text_area_node(w, f_bio, placeholder="Notes", label="Notes", lines=3)
+    })
+  })
+  debug_assert(t.find("Work email") is Some(_), "label renders")
+  debug_assert(t.find("Use your team email") is Some(_), "hint renders")
+  let mut hint_ink = 0L
+  for d in t.drawn() {
+    if d.words == "Use your team email" {
+      hint_ink = d.ink
+    }
+  }
+  debug_assert(hint_ink == colors().text_tertiary, "valid hint uses text_tertiary")
+  invalid.set(true)
+  t.run_shown(200.0)
+  let mut err_ink = 0L
+  for d in t.drawn() {
+    if d.words == "Use your team email" {
+      err_ink = d.ink
+    }
+  }
+  debug_assert(err_ink == colors().text_error_primary, "invalid hint switches to text_error_primary")
+  debug_assert(t.find("Notes") is Some(_), "text area placeholder renders")
+  t.dispose()
+}
+
+test "ai_input: initial non-empty field enables send, whitespace-only stays disabled, Enter & button send" {
+  let prefilled = ui::Field::new(text="Draft message")
+  let sent_pre : Array[String] = []
+  let t1 = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = ai_input_node(w, prefilled, fn(s : String) { sent_pre.push(s); prefilled.set("") }, placeholder="Ask Comma")
+    })
+  })
+  debug_assert(!t1.get(view::Role::Button, label="Send message").disabled, "prefilled field enables Send button immediately")
+  t1.click(view::Role::Button, label="Send message")
+  t1.run_shown(200.0)
+  debug_assert(sent_pre.length() == 1 && sent_pre[0] == "Draft message", "clicking Send sends initial text")
+  debug_assert(t1.get(view::Role::Button, label="Send message").disabled, "clearing field via Field::set disables Send")
+  prefilled.set("Restored")
+  t1.run_shown(200.0)
+  debug_assert(!t1.get(view::Role::Button, label="Send message").disabled, "restoring draft via Field::set re-enables Send")
+  t1.click(view::Role::Button, label="Send message")
+  t1.run_shown(200.0)
+  debug_assert(sent_pre.length() == 2 && sent_pre[1] == "Restored", "clicking Send sends text restored via Field::set")
+  t1.dispose()
+
+  let f = ui::Field::new()
+  let sent : Array[String] = []
+  let t2 = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = ai_input_node(w, f, fn(s : String) { sent.push(s) }, placeholder="Ask anything")
+    })
+  })
+  debug_assert(t2.get(view::Role::Button, label="Send message").disabled, "empty composer disables Send")
+  t2.tap_text("Ask anything")
+  t2.type_text("   ")
+  t2.run_shown(200.0)
+  debug_assert(t2.get(view::Role::Button, label="Send message").disabled, "whitespace-only composer keeps Send disabled")
+  t2.key(ui::key_enter)
+  t2.run_shown(200.0)
+  debug_assert(sent.length() == 0, "Enter does not submit whitespace-only prompt")
+  t2.type_text("Ship it")
+  t2.run_shown(200.0)
+  debug_assert(!t2.get(view::Role::Button, label="Send message").disabled, "non-blank text enables Send")
+  t2.key(ui::key_enter)
+  t2.run_shown(200.0)
+  debug_assert(sent.length() == 1 && sent[0] == "   Ship it", "Enter submits non-blank prompt")
+  t2.dispose()
+}
+
+test "ai_input: running swaps Send for Stop, disabled blocks editing/attach/send, extra toolbar renders" {
+  let f = ui::Field::new(text="Analyze logs")
+  let running = signals::signal(false)
+  let disabled = signals::signal(false)
+  let attached = ui::ref_new(0)
+  let stopped = ui::ref_new(0)
+  let sends = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = ai_input_node(
+        w,
+        f,
+        fn(_s : String) { sends.v = sends.v + 1 },
+        placeholder="Prompt",
+        attach=fn() { attached.v = attached.v + 1 },
+        stop=fn() { stopped.v = stopped.v + 1 },
+        running=fn() { running.get() },
+        disabled=fn() { disabled.get() },
+        extra=fn(v : view::View) { let _ = badge_node(v, fn() { "Model: Fast" }) },
+      )
+    })
+  })
+  debug_assert(t.find("Model: Fast") is Some(_), "extra toolbar slot renders")
+  t.click(view::Role::Button, label="Add attachment")
+  t.run_shown(200.0)
+  debug_assert(attached.v == 1, "attach button invokes callback")
+  // Running state swaps Send for Stop and blocks Enter send
+  running.set(true)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label="Stop") is Some(_), "Stop button shown while running")
+  debug_assert(t.query(view::Role::Button, label="Send message") is None, "Send button hidden while running")
+  t.click(view::Role::Button, label="Stop")
+  t.run_shown(200.0)
+  debug_assert(stopped.v == 1, "Stop button fires stop callback")
+  // Disabled state blocks Send, Attach and prompt editing
+  running.set(false)
+  disabled.set(true)
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::Button, label="Send message").disabled, "Send disabled when composer disabled")
+  debug_assert(t.get(view::Role::Button, label="Add attachment").disabled, "Attach disabled when composer disabled")
+  match t.find("Analyze logs") {
+    Some((x, y)) => t.tap(x, y)
+    None => ()
+  }
+  t.type_text(" more")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(f.text() == "Analyze logs" && sends.v == 0, "disabled composer blocks typing and Enter submit")
+  t.dispose()
+}

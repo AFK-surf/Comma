@@ -1,0 +1,139 @@
+// The wire of this wave's desk areas: follow-up suggestions, the briefing's envelope, Tasks' facets and a new Task's
+// place, and the OAuth resume handle.
+
+import "json"
+
+fn pj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "suggestions: route, statuses, a null target and an empty item refused" {
+  debug_assert(
+    chat_suggestions_path("g 1", "c/2", "zh-CN", Some("m_9"), Some("m_9")) ==
+    "/v1/comma/groups/g%201/conversations/c%2F2/suggestions?locale=zh-CN&message_id=m_9&known_target_message_id=m_9",
+    "path with every part",
+  )
+  debug_assert(chat_suggestions_path("g", "c", "en", None, None) == "/v1/comma/groups/g/conversations/c/suggestions?locale=en", "path bare")
+  match decode_suggestions(pj("{\"data\":[{\"id\":\"s1\",\"label\":\"Do it\",\"prompt\":\"Please do it\"}],\"target_message_id\":\"m1\"}"), "$") {
+    Ok(a) => debug_assert(a.status == SuggestionsStatus::SuggestionsReady && a.items.length() == 1 && a.target_message_id == Some("m1"), "ready by default")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_suggestions(pj("{\"data\":[],\"status\":\"unchanged\",\"target_message_id\":null}"), "$") {
+    Ok(a) => debug_assert(a.status == SuggestionsStatus::SuggestionsUnchanged && a.target_message_id == None, "unchanged, null target")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_suggestions(pj("{\"data\":[],\"status\":\"maybe\"}"), "$").is_err(), "unknown status refused")
+  debug_assert(decode_suggestions(pj("{\"data\":[{\"id\":\"s1\",\"label\":\"\",\"prompt\":\"p\"}]}"), "$").is_err(), "empty label refused")
+}
+
+test "hidden runtime notes: task_manual_status and the watch notes, never a person's message" {
+  let msg = fn(meta : String) -> SalixMessage {
+    match decode_message(pj("{\"message_id\":\"m\",\"kind\":\"message\",\"actor_type\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]" + meta + "}"), "$") {
+      Ok(m) => m
+      Err(e) => {
+        debug_assert(false, e.to_string())
+        panic("unreachable")
+      }
+    }
+  }
+  debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_manual_status\"}")), "manual status hidden")
+  debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_worker_nudge\"}")), "nudge hidden")
+  debug_assert(!hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"sandbox_notice\"}")), "a notice is shown")
+  debug_assert(!hidden_runtime_message(msg("")), "no metadata shown")
+}
+
+let ENV_SETTINGS : String = "\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]}"
+
+pub fn sample_envelope(generation : Int) -> String {
+  "{\"state\":\"fresh\"," + ENV_SETTINGS + ",\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":" + generation.to_string() +
+  ",\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[]," +
+  "\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two threads wait for you.\"}]," +
+  "\"prompts\":{\"p1\":{\"sourceId\":\"slack:C1:1\",\"sourceUrl\":\"https://example.com/t/1\",\"objective\":\"Answer Kai about the launch\",\"context\":\"Kai asked when\",\"contextLabel\":\"Slack\"}}," +
+  "\"cards\":[{\"id\":\"card_1\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_1\"],\"items\":[" +
+  "{\"id\":\"i1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/1\",\"label\":\"Launch thread\",\"sourceId\":\"slack:C1:1\",\"promptId\":\"p1\"}}],\"action\":{\"type\":\"send_to_comma\",\"label\":\"Reply\",\"requiresConfirmation\":true,\"promptId\":\"p1\"}}," +
+  "{\"id\":\"i2\",\"parts\":[{\"kind\":\"markdown\",\"text\":\"Read the notes\"}],\"action\":{\"type\":\"open_url\",\"label\":\"Open\",\"href\":\"https://example.com/n\",\"requiresConfirmation\":false}}" +
+  "]},{\"id\":\"card_2\",\"title\":\"Later\",\"template\":\"future-card@3\",\"fallbackText\":\"Something new\",\"sourceIds\":[\"conn_1\"]}]}}"
+}
+
+test "briefing envelope: prompts expanded into the row's action and link; unknown templates keep their text only" {
+  match decode_recommendation_envelope(pj(sample_envelope(3)), "$") {
+    Ok(e) => {
+      debug_assert(e.state == "fresh" && e.any_source_enabled() && e.sources_checked_at == Some("2026-12-05T01:00:00Z"), "envelope head")
+      let s = match e.snapshot {
+        Some(s) => s
+        None => panic("no snapshot")
+      }
+      debug_assert(s.generation == 3L && s.summary == "Two threads wait for you." && s.cards.length() == 2, "snapshot")
+      let row = s.cards[0].items[0]
+      debug_assert(row.title == "Answer Kai about the launch", "a lone link's objective is its title")
+      debug_assert(row.dismiss_source() == Some(("slack:C1:1", "https://example.com/t/1")), "dismiss source")
+      let a = match row.action {
+        Some(a) => a
+        None => panic("no action")
+      }
+      debug_assert(a.kind == "send_to_comma" && a.prompt == "Answer Kai about the launch\n\nhttps://example.com/t/1" && a.source_id == Some("slack:C1:1"), "prompt expanded")
+      debug_assert(s.cards[0].items[1].title == "Read the notes" && s.cards[0].items[1].dismiss_source() == None, "words row")
+      debug_assert(s.cards[1].items.length() == 0 && s.cards[1].fallback_text == "Something new", "unknown template")
+    }
+    Err(err) => debug_assert(false, err.to_string())
+  }
+  // (a prompt no row uses, or a row naming one that is not there, makes the snapshot invalid)
+  let unused = sample_envelope(1).replace(",\"promptId\":\"p1\"}}],\"action\"", "}}],\"action\"").replace("\"requiresConfirmation\":true,\"promptId\":\"p1\"}", "\"requiresConfirmation\":true,\"prompt\":\"x\"}")
+  debug_assert(decode_recommendation_envelope(pj(unused), "$").is_err(), "unreferenced prompt refused")
+  debug_assert(decode_recommendation_envelope(pj(sample_envelope(1).replace("\"protocolVersion\":1", "\"protocolVersion\":2")), "$").is_err(), "another protocol version refused")
+  debug_assert(decode_recommendation_envelope(pj("{\"state\":\"empty\"," + ENV_SETTINGS + ",\"snapshot\":null,\"lastError\":null}"), "$").is_ok(), "empty briefing")
+  debug_assert(encode(recommendation_dismiss_body("s", "https://x", DismissReason::Handled)) == "{\"sourceId\":\"s\",\"sourceUrl\":\"https://x\",\"reason\":\"handled\"}", "dismiss body")
+  debug_assert(recommendations_read_path("ws 1", "Asia/Shanghai") == "/v1/comma/workspaces/ws%201/recommendations?timezone=Asia%2FShanghai", "read path")
+}
+
+test "tasks: facets narrow by any label, origin and client platform; a new Task's place on the wire" {
+  let t = match decode_task(pj("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"labels\":[\"bug\",\"ui\"],\"origin\":\"slack\",\"client_platform\":\"macos\"}"), "$") {
+    Ok(t) => t
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      panic("unreachable")
+    }
+  }
+  debug_assert(task_matches_facets(t, no_task_facets()), "nothing narrows")
+  debug_assert(task_matches_facets(t, task_facets(["ui", "docs"], [], [])), "any label")
+  debug_assert(!task_matches_facets(t, task_facets(["docs"], [], [])), "no label of the set")
+  debug_assert(task_matches_facets(t, task_facets([], ["slack", "lark"], ["macos"])), "origin and client")
+  debug_assert(!task_matches_facets(t, task_facets([], [], ["ios"])), "another client")
+  debug_assert(task_facets([], [], ["beos", "web", "web"]).client_platforms == ["web"], "unknown client dropped, each once")
+  debug_assert(encode(start_task_body_at("key_12345", " hi ", TaskPlace::StationPlace("dev_1", "st_2"))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"}}", "station body")
+  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::StationPlace("dev_1", ""))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\"}}", "own station")
+  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::CloudPlace)) == encode(start_task_body("key_12345", "hi")), "cloud as before")
+  debug_assert(encode(coding_start_body("key_12345", "fix it", "acme", "app", "")) == "{\"client_request_id\":\"key_12345\",\"text\":\"fix it\",\"repo\":{\"owner\":\"acme\",\"name\":\"app\"}}", "repo body")
+  debug_assert(task_place_problem(TaskPlace::RepoPlace("", "app", "")) == Some("invalid"), "a repository needs its owner")
+  match decode_task_devices(pj("{\"stations\":[{\"id\":\"dev_1\",\"name\":null,\"connected\":true,\"workspace\":{\"name\":\"Lab\",\"station\":\"st_1\",\"stations\":[{\"id\":\"st_1\",\"name\":\"gt\"},{\"id\":\"st_2\",\"name\":\"pvg\"}]}},{\"id\":\"dev_2\",\"connected\":false}]}"), "$") {
+    Ok(ds) => debug_assert(ds.length() == 2 && ds[0].own_station == "st_1" && ds[0].stations.length() == 2 && ds[1].stations.length() == 0, "devices")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "oauth resume: only a UUID handle is kept, lower case; every handle is scrubbed; the target is the API origin" {
+  let h = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+  match capture_oauth_handle("https://app.example.com/login?next=%2Fhome&oauth_handle=" + h + "#top") {
+    Some(c) => debug_assert(c.handle == Some("3f2504e0-4f89-11d3-9a0c-0305e82c3301") && c.url == "https://app.example.com/login?next=%2Fhome#top", "captured and scrubbed")
+    None => debug_assert(false, "no capture")
+  }
+  match capture_oauth_handle("https://app.example.com/login?oauth_handle=https%3A%2F%2Fevil.example&x=1") {
+    Some(c) => debug_assert(c.handle == None && c.url == "https://app.example.com/login?x=1", "malformed dropped, still scrubbed")
+    None => debug_assert(false, "no capture")
+  }
+  match capture_oauth_handle("https://app.example.com/login?oauth_handle=" + h + "&oauth_handle=evil") {
+    Some(c) => debug_assert(c.handle == Some(ascii_lower(h)) && c.url == "https://app.example.com/login", "every copy removed")
+    None => debug_assert(false, "no capture")
+  }
+  debug_assert(capture_oauth_handle("https://app.example.com/login?next=1") == None, "none carried")
+  debug_assert(capture_oauth_handle("not a url") == None, "not a URL")
+  debug_assert(!is_oauth_handle("3f2504e0-4f89-11d3-9a0c-0305e82c330"), "short")
+  debug_assert(!is_oauth_handle("3f2504e0x4f89-11d3-9a0c-0305e82c3301"), "dash missing")
+  debug_assert(oauth_resume_url("https://api.example.com//", "3f2504e0-4f89-11d3-9a0c-0305e82c3301") == "https://api.example.com/oauth2/authorize?resume=3f2504e0-4f89-11d3-9a0c-0305e82c3301", "resume on the API origin")
+}

@@ -4,7 +4,9 @@ defmodule SalixIM.MailInteraction do
   @limit 128
   @max_bytes 256_000
   @stale_evict_ms 14 * 24 * 60 * 60 * 1000
+  @recent_detail_ms 7 * 24 * 60 * 60 * 1000
   @automatic_stale_evict_ms 3 * 24 * 60 * 60 * 1000
+  @max_reason_chars 200
 
   # Two budgets per owner, each split into an ordinary pool and a reserve.
   # Automatic handoffs wake the Router with evidence; their daily cap bounds
@@ -57,11 +59,15 @@ defmodule SalixIM.MailInteraction do
   @agent_accounts ~w(station_task task)
   @stillfail_notification_levels ~w(off action_needed issues all)
   @default_stillfail_notification_level "action_needed"
-  # The action window of the reserve: a cost due from a day ago to a day
-  # ahead, or three days ahead when it cannot be undone. A cost that cannot be
-  # undone and names no time cannot be shown to wait.
-  @reserve_window_ms 24 * 60 * 60 * 1000
+  # The action window of the reserve:
+  # - Reversible costs: overdue by at most 2h to due within 6h (so loose next-day
+  #   or day-old reversible items stay in the ordinary spaced pool).
+  # - Irreversible costs: overdue by at most 24h to due within 72h, or undated
+  #   irreversible threats (e.g. an unrecognized sign-in).
+  @reserve_window_ms 6 * 60 * 60 * 1000
+  @reserve_reversible_overdue_ms 2 * 60 * 60 * 1000
   @reserve_irreversible_ms 72 * 60 * 60 * 1000
+  @reserve_irreversible_overdue_ms 24 * 60 * 60 * 1000
 
   def entries(conversation), do: get_in(conversation, ["metadata", @key]) || %{}
   def key(account, thread), do: Jason.encode!([account, thread])
@@ -235,12 +241,12 @@ defmodule SalixIM.MailInteraction do
         {:ok, due, _offset} ->
           left = DateTime.to_unix(due, :millisecond) - now
 
-          window =
+          {overdue, window} =
             if assessment["reversible"] == false,
-              do: @reserve_irreversible_ms,
-              else: @reserve_window_ms
+              do: {@reserve_irreversible_overdue_ms, @reserve_irreversible_ms},
+              else: {@reserve_reversible_overdue_ms, @reserve_window_ms}
 
-          left >= -@reserve_window_ms and left <= window
+          left >= -overdue and left <= window
 
         _ ->
           is_nil(assessment["due"]) and assessment["reversible"] == false
@@ -307,7 +313,7 @@ defmodule SalixIM.MailInteraction do
 
     case spends(conversation, owner, field, now) do
       sent when length(sent) >= limit ->
-        {:closed, max(List.last(sent) + @window_ms, hd(sent) + spacing)}
+        {:closed, max(Enum.at(sent, limit - 1) + @window_ms, hd(sent) + spacing)}
 
       [latest | _] when spacing > 0 and now - latest < spacing ->
         {:closed, latest + spacing}
@@ -491,18 +497,11 @@ defmodule SalixIM.MailInteraction do
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
-      budget_error = automatic_budget_error(conversation, owner, command, current, now) ->
-        budget_error
-
       not is_binary(command["request_id"]) or byte_size(command["request_id"]) not in 1..128 ->
         {:error, :mail_request_id_required}
 
       is_nil(current) and command["action"] not in ~w(present track) ->
         {:error, :mail_source_not_found}
-
-      is_nil(current) and map_size(values) >= @limit and
-          evictable(values, now, protected_keys) == [] ->
-        {:error, :mail_tracking_capacity}
 
       is_map(current) and command["generation"] != current["generation"] ->
         {:error, :mail_source_changed}
@@ -510,6 +509,13 @@ defmodule SalixIM.MailInteraction do
       is_map(current) and current["state"] == "handled" and command["action"] in ~w(present track) and
           command["message_id"] == current["message_id"] ->
         {:error, :mail_source_handled}
+
+      budget_error = automatic_budget_error(conversation, owner, command, current, now) ->
+        budget_error
+
+      is_nil(current) and map_size(values) >= @limit and
+          evictable(values, now, protected_keys) == [] ->
+        {:error, :mail_tracking_capacity}
 
       true ->
         transition(current, owner, command, now)
@@ -633,11 +639,14 @@ defmodule SalixIM.MailInteraction do
           # What happens if the owner does nothing, and the earlier matter this
           # one continues, as the latest automatic handoff judged them.
           "assessment" =>
-            if(action == "present", do: command["assessment"], else: base["assessment"]),
+            if(action == "present",
+              do: compact_assessment(command["assessment"], :active),
+              else: base["assessment"]
+            ),
           "continues" =>
             if(action == "present",
-              do: command["continues"] || base["continues"],
-              else: base["continues"]
+              do: compact_continues(command["continues"]) || compact_continues(base["continues"]),
+              else: compact_continues(base["continues"])
             ),
           # The latest Loop wakes on this matter, so a redelivered older wake is
           # recognized as a duplicate instead of re-presenting the matter.
@@ -650,7 +659,11 @@ defmodule SalixIM.MailInteraction do
           "decision" =>
             cond do
               action in ~w(notify quiet) ->
-                %{"decision" => action, "reason" => command["reason"], "decided_at" => now}
+                %{
+                  "decision" => action,
+                  "reason" => clip_text(command["reason"], @max_reason_chars),
+                  "decided_at" => now
+                }
 
               action == "present" and is_map(command["direct_home"]) ->
                 %{
@@ -730,7 +743,8 @@ defmodule SalixIM.MailInteraction do
     values =
       conversation
       |> entries()
-      |> Map.put(key, compact_entry_if_finalized(value))
+      |> Map.put(key, value)
+      |> compact_entries(now)
       |> fit(key, now, protected_keys)
 
     metadata = Map.put(conversation["metadata"] || %{}, @key, values)
@@ -740,28 +754,25 @@ defmodule SalixIM.MailInteraction do
       else: {:error, :mail_tracking_capacity}
   end
 
-  # A full store first compacts legacy finalized `last_command` payloads in place,
-  # then makes room by dropping Tier-1 settled matters (handled, quiet or failed,
-  # with nothing pending, no Schedule, no Task, and not actively watched) oldest
-  # first; if none remain, Tier-2 stale matters untouched for at least 14 days
-  # (unlinked active matters or settled matters retaining an old task_id,
-  # excluding active watches and owned `task` matters still awaiting a `left:`
-  # leave observation); and only if neither remains, Tier-3 unlinked automatic
-  # active reminders untouched for at least 3 days (never manual matters, never
-  # pending, scheduled, task-linked, watched, or awaiting-leave `task` matters).
-  # When active watch lookup is `:unavailable`, eviction fails closed across
-  # every tier rather than dropping a potentially watched matter.
+  # Every commit eagerly compacts finalized entries in place (digesting legacy
+  # `last_command`, trimming `continues` to `subject`, stripping verbose prose
+  # and recipes from settled/stale automatic matters, and omitting empty keys)
+  # so active conversations stay far below the 256 KB ceiling instead of parking
+  # against it. When the store is still full, eviction drops Tier-1 settled
+  # matters (handled, quiet or failed, with nothing pending, no Schedule, no
+  # Task, and not actively watched) oldest first; then Tier-2 stale matters
+  # untouched for at least 14 days (unlinked active matters or settled matters
+  # retaining an old task_id, excluding active watches and owned `task` matters
+  # still awaiting a `left:` leave observation); and finally Tier-3 unlinked
+  # automatic active reminders untouched for at least 3 days (never manual
+  # matters, never pending, scheduled, task-linked, watched, or awaiting-leave
+  # `task` matters). When active watch lookup is `:unavailable`, eviction fails
+  # closed across every tier rather than dropping a potentially watched matter.
   defp fit(values, key, now, protected_keys) do
     if fits?(values) do
       values
     else
-      compacted = compact_legacy_entries(values)
-
-      if fits?(compacted) do
-        compacted
-      else
-        evict_until_fits(compacted, key, now, protected_keys)
-      end
+      evict_until_fits(values, key, now, protected_keys)
     end
   end
 
@@ -884,21 +895,130 @@ defmodule SalixIM.MailInteraction do
 
   defp compact_command(other), do: other
 
-  defp compact_entry_if_finalized(%{"pending" => nil, "last_command" => cmd} = entry)
-       when is_map(cmd),
-       do: Map.put(entry, "last_command", compact_command(cmd))
-
-  defp compact_entry_if_finalized(%{"last_command" => cmd} = entry)
-       when not is_map_key(entry, "pending") and is_map(cmd),
-       do: Map.put(entry, "last_command", compact_command(cmd))
-
-  defp compact_entry_if_finalized(entry), do: entry
-
-  defp compact_legacy_entries(values) do
+  defp compact_entries(values, now) do
     Map.new(values, fn {key, value} ->
-      {key, if(is_map(value), do: compact_entry_if_finalized(value), else: value)}
+      {key, if(is_map(value), do: compact_entry_if_finalized(value, now), else: value)}
     end)
   end
+
+  defp compact_entry_if_finalized(%{"pending" => pending} = entry, _now)
+       when not is_nil(pending),
+       do: entry
+
+  defp compact_entry_if_finalized(entry, now) when is_map(entry) do
+    terminal? = entry["state"] in ~w(quiet handled failed) and is_nil(entry["schedule_id"])
+
+    old_detail? =
+      is_integer(now) and is_integer(entry["changed_at"]) and
+        now - entry["changed_at"] >= @recent_detail_ms
+
+    stale_auto_active? =
+      entry["state"] == "active" and entry["automatic"] == true and
+        is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) and old_detail?
+
+    assessment_mode =
+      cond do
+        old_detail? and (terminal? or stale_auto_active?) -> :stale
+        terminal? -> :terminal_recent
+        true -> :active
+      end
+
+    drop_reason? = (entry["state"] in ~w(quiet handled) and old_detail?) or stale_auto_active?
+
+    slim_read? =
+      (entry["state"] == "quiet" and entry["automatic"] == true and is_nil(entry["task_id"]) and
+         is_nil(entry["schedule_id"])) or stale_auto_active?
+
+    entry
+    |> Map.delete("display_names")
+    |> maybe_update_key("last_command", &compact_command/1)
+    |> put_or_drop("continues", compact_continues(entry["continues"]))
+    |> put_or_drop("decision", compact_decision(entry["decision"], drop_reason?))
+    |> put_or_drop("assessment", compact_assessment(entry["assessment"], assessment_mode))
+    |> then(fn map -> if terminal?, do: Map.delete(map, "followup_reason"), else: map end)
+    |> then(fn map ->
+      if slim_read? and is_map(map["read"]),
+        do: Map.put(map, "read", slim_read(map["read"])),
+        else: map
+    end)
+    |> Enum.reject(fn {_k, v} -> v in [nil, []] end)
+    |> Map.new()
+  end
+
+  defp compact_continues(%{"subject" => subject}) when is_binary(subject) and subject != "",
+    do: %{"subject" => clip_text(subject, @max_reason_chars)}
+
+  defp compact_continues(_), do: nil
+
+  defp compact_decision(%{} = decision, true), do: Map.delete(decision, "reason")
+
+  defp compact_decision(%{"reason" => reason} = decision, false) when is_binary(reason),
+    do: Map.put(decision, "reason", clip_text(reason, @max_reason_chars))
+
+  defp compact_decision(%{} = decision, false), do: decision
+  defp compact_decision(_, _), do: nil
+
+  defp compact_assessment(%{} = assessment, :stale) do
+    kept =
+      assessment
+      |> Map.take(["code", "signal"])
+      |> Enum.filter(fn {_k, v} -> v == true end)
+      |> Map.new()
+
+    if kept == %{}, do: nil, else: kept
+  end
+
+  defp compact_assessment(%{} = assessment, :terminal_recent) do
+    kept =
+      assessment
+      |> Map.take(["code", "signal"])
+      |> Enum.filter(fn {_k, v} -> v == true end)
+      |> Map.new()
+      |> then(fn map ->
+        case assessment["due"] do
+          due when is_binary(due) and due != "" -> Map.put(map, "due", due)
+          _ -> map
+        end
+      end)
+
+    if kept == %{}, do: nil, else: kept
+  end
+
+  defp compact_assessment(%{"cost" => cost} = assessment, :active) when is_binary(cost),
+    do: Map.put(assessment, "cost", clip_text(cost, @max_reason_chars))
+
+  defp compact_assessment(%{} = assessment, :active), do: assessment
+  defp compact_assessment(_, _), do: nil
+
+  defp slim_read(%{"tool" => tool} = read) when is_binary(tool) do
+    case get_in(read, ["arguments", "tool_slug"]) do
+      slug when is_binary(slug) and slug != "" ->
+        %{"tool" => tool, "arguments" => %{"tool_slug" => slug}}
+
+      _ ->
+        %{"tool" => tool}
+    end
+  end
+
+  defp slim_read(read), do: read
+
+  defp clip_text(text, max) when is_binary(text) do
+    if String.length(text) > max,
+      do: String.slice(text, 0, max - 1) <> "…",
+      else: text
+  end
+
+  defp clip_text(other, _max), do: other
+
+  defp maybe_update_key(map, key, fun) do
+    case Map.fetch(map, key) do
+      {:ok, value} when is_map(value) -> Map.put(map, key, fun.(value))
+      _ -> map
+    end
+  end
+
+  defp put_or_drop(map, key, nil), do: Map.delete(map, key)
+  defp put_or_drop(map, key, value), do: Map.put(map, key, value)
 
   defp same_command?(
          %{

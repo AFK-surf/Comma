@@ -58,8 +58,27 @@ struct StoreHarness {
                            core: core, custody: custody, apple: AppleSignInSheet(),
                            workspacePreferences: UserDefaults(suiteName: UUID().uuidString)!)
         let drafts = Drafts()
+        let activeWorkspace = ActiveWorkspace()
         core.on("chat.resolveWorkspaceChat") { _ in
             ["status": "ready", "workspaceId": "w1", "groupId": "g1", "conversationId": "router"]
+        }
+        core.on("workspace.select") { [weak core] params in
+            let id = params["workspace"] as? String ?? ""
+            activeWorkspace.set(id)
+            core?.publish("workspaces", [
+                "status": "ready",
+                "activeWorkspaceId": id,
+                "workspaces": [["id": id, "groupId": "g1", "name": ""]],
+            ])
+            return nil
+        }
+        core.serve("workspaces") { _ in
+            guard let id = activeWorkspace.get() else { return nil }
+            return [
+                "status": "ready",
+                "activeWorkspaceId": id,
+                "workspaces": [["id": id, "groupId": "g1", "name": ""]],
+            ]
         }
         core.on("chatView.setDraft") { params in
             drafts.set(params["draft"] as? String ?? "", for: params["conversation"] as? String ?? "")
@@ -91,6 +110,13 @@ private final class Drafts: @unchecked Sendable {
     private var saved: [String: String] = [:]
     func set(_ text: String, for conversation: String) { lock.withLock { saved[conversation] = text } }
     func get(_ conversation: String) -> String { lock.withLock { saved[conversation] ?? "" } }
+}
+
+private final class ActiveWorkspace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: String?
+    func set(_ next: String) { lock.withLock { id = next } }
+    func get() -> String? { lock.withLock { id } }
 }
 
 extension TaskSummary {

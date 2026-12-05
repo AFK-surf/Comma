@@ -350,4 +350,384 @@ defmodule Comma.ConversationsParticipantStatusTest do
     assert team_stop["state"] == "error"
     assert team_stop["issue"] == "insufficient_credits"
   end
+
+  test "publishes subscription_authentication_required detail and clears it once reauthorized" do
+    tenant = SalixStore.Ids.new_tenant_id()
+    account_id = SalixAgent.SubscriptionStore.id()
+    other_id = SalixAgent.SubscriptionStore.id()
+
+    {:ok, expired} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => account_id,
+        "credential" => "subscription",
+        "source" => "claude",
+        "name" => "Team Claude",
+        "email" => "lin@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    {:ok, _other_expired} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => other_id,
+        "credential" => "subscription",
+        "source" => "codex",
+        "name" => "Team Codex",
+        "email" => "sam@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    activity = %{
+      "state" => "error",
+      "status" => "error: the model subscription needs reauthorization in Settings > Model & API",
+      "updated_at" => 1_780_000_000.0,
+      "issue" => "subscription_authentication_required",
+      "issue_detail" => %{
+        "source" => "claude",
+        "profile_id" => account_id,
+        "profile_name" => "Team Claude"
+      }
+    }
+
+    workspace = %{"id" => "wsp_sub_reauth", "salix_tenant_id" => tenant}
+    context = Map.put(@stream_context, :workspace, workspace)
+
+    # While still requiring sign-in: keep error and expose bounded funding detail.
+    still_expired = Comma.Conversations.public_participant_status(activity, context)
+    assert still_expired["state"] == "error"
+    assert still_expired["issue"] == "subscription_authentication_required"
+
+    assert still_expired["issue_detail"] == %{
+             "source" => "claude",
+             "profile_id" => account_id,
+             "profile_name" => "Team Claude"
+           }
+
+    # Reauthorized while disabled: fail closed and keep error.
+    {:ok, disabled_ok} =
+      SalixAgent.SubscriptionStore.update(
+        tenant,
+        Map.merge(expired, %{"status" => "ok", "disabled" => true}),
+        expired["version"]
+      )
+
+    disabled_status = Comma.Conversations.public_participant_status(activity, context)
+    assert disabled_status["state"] == "error"
+    assert disabled_status["issue"] == "subscription_authentication_required"
+
+    # Reauthorized and enabled: clear stale error to stopped.
+    {:ok, _active} =
+      SalixAgent.SubscriptionStore.update(
+        tenant,
+        Map.merge(disabled_ok, %{"status" => "ok", "disabled" => false}),
+        disabled_ok["version"]
+      )
+
+    recovered = Comma.Conversations.public_participant_status(activity, context)
+    assert recovered["state"] == "stopped"
+    assert recovered["status"] == ""
+    assert recovered["updated_at"] == 1_780_000_000.0
+    refute Map.has_key?(recovered, "issue")
+    refute Map.has_key?(recovered, "issue_detail")
+
+    # Missing profile_id or tenant fails closed.
+    for {incomplete_activity, incomplete_ctx} <- [
+          {Map.delete(activity, "issue_detail"), context},
+          {Map.put(activity, "issue_detail", %{"source" => "claude"}), context},
+          {activity, @stream_context}
+        ] do
+      kept = Comma.Conversations.public_participant_status(incomplete_activity, incomplete_ctx)
+      assert kept["state"] == "error"
+      assert kept["issue"] == "subscription_authentication_required"
+    end
+
+    # Task participant statuses recheck per unique {tenant_id, profile_id}:
+    # recovered account clears while another still-expired account stays in error.
+    other_activity =
+      put_in(activity, ["issue_detail"], %{
+        "source" => "codex",
+        "profile_id" => other_id,
+        "profile_name" => "Team Codex"
+      })
+
+    stream_ctx = %{
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      workspace: workspace,
+      task_participants: %{
+        "ptp_1" => %{
+          conversation_id: "cnv_1",
+          participant_id: "ptp_1",
+          actor_id: "actor_1",
+          actor_role: "worker",
+          name: "Worker",
+          workspace: workspace,
+          status: %{"activity" => activity}
+        },
+        "ptp_2" => %{
+          conversation_id: "cnv_1",
+          participant_id: "ptp_2",
+          actor_id: "actor_2",
+          actor_role: "worker",
+          name: "Other Worker",
+          workspace: workspace,
+          status: %{"activity" => other_activity}
+        }
+      },
+      worker_sessions: [
+        %{
+          conversation_id: "cnv_1",
+          participant_id: "ptp_1",
+          actor_id: "actor_1",
+          slot: "lead",
+          label: "Worker",
+          name: "Worker",
+          is_primary: true,
+          owner_pid: self(),
+          model: nil,
+          runtime: nil,
+          workspace: workspace,
+          status: %{"activity" => activity}
+        }
+      ]
+    }
+
+    task_payload = Comma.Conversations.task_participant_statuses(stream_ctx)
+
+    assert [
+             %{"participant_id" => "ptp_1", "state" => "stopped", "status" => ""} = p1,
+             %{
+               "participant_id" => "ptp_2",
+               "state" => "error",
+               "issue" => "subscription_authentication_required",
+               "issue_detail" => %{"profile_id" => ^other_id}
+             }
+           ] = task_payload["participants"]
+
+    refute Map.has_key?(p1, "issue")
+    assert [%{"state" => "stopped", "status" => ""} = ws] = task_payload["worker_sessions"]
+    refute Map.has_key?(ws, "issue")
+
+    # recheck_subscription_auth/1 reports transition once and is a no-op until recovery state changes again.
+    {next_ctx, true} = Comma.Conversations.recheck_subscription_auth(stream_ctx)
+    {emitted, next_ctx} = Comma.Conversations.task_participant_statuses_with_state(next_ctx)
+
+    assert [
+             %{"participant_id" => "ptp_1", "state" => "stopped"},
+             %{"participant_id" => "ptp_2", "issue" => "subscription_authentication_required"}
+           ] = emitted["participants"]
+
+    assert {^next_ctx, false} = Comma.Conversations.recheck_subscription_auth(next_ctx)
+  end
+
+  test "unpinned subscription_authentication_required clears when sibling account recovers or refreshes without leaking scope" do
+    tenant = SalixStore.Ids.new_tenant_id()
+    account_a = SalixAgent.SubscriptionStore.id()
+    account_b = SalixAgent.SubscriptionStore.id()
+
+    {:ok, _} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => account_a,
+        "credential" => "subscription",
+        "source" => "claude",
+        "name" => "Claude A",
+        "email" => "lin@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    {:ok, expired_b} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => account_b,
+        "credential" => "subscription",
+        "source" => "claude",
+        "name" => "Claude B",
+        "email" => "sam@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    base_activity = %{
+      "state" => "error",
+      "status" => "error: the model subscription needs reauthorization in Settings > Model & API",
+      "updated_at" => 1_780_000_000.0,
+      "issue" => "subscription_authentication_required",
+      "issue_detail" => %{
+        "source" => "claude",
+        "profile_id" => account_a,
+        "profile_name" => "Claude A"
+      }
+    }
+
+    unpinned_activity =
+      Map.put(base_activity, "subscription_auth_scope", %{"pinned" => false})
+
+    pinned_activity =
+      Map.put(base_activity, "subscription_auth_scope", %{"pinned" => true})
+
+    context =
+      Map.put(@stream_context, :workspace, %{"id" => "wsp_pool", "salix_tenant_id" => tenant})
+
+    still_err = Comma.Conversations.public_participant_status(unpinned_activity, context)
+    assert still_err["state"] == "error"
+    refute Map.has_key?(still_err, "subscription_auth_scope")
+    refute Map.has_key?(still_err["issue_detail"], "pinned")
+
+    {:ok, ok_b} =
+      SalixAgent.SubscriptionStore.update(
+        tenant,
+        Map.put(expired_b, "status", "ok"),
+        expired_b["version"]
+      )
+
+    {:ok, _refreshing_b} =
+      SalixAgent.SubscriptionStore.update_background(
+        tenant,
+        Map.merge(ok_b, %{
+          "status" => "login",
+          "refresh_deadline" => SystemsClock.system_time(:second) + 60
+        }),
+        ok_b["version"]
+      )
+
+    recovered_unpinned = Comma.Conversations.public_participant_status(unpinned_activity, context)
+    assert recovered_unpinned["state"] == "stopped"
+    assert recovered_unpinned["status"] == ""
+    refute Map.has_key?(recovered_unpinned, "issue")
+
+    kept_pinned = Comma.Conversations.public_participant_status(pinned_activity, context)
+    assert kept_pinned["state"] == "error"
+    assert kept_pinned["issue"] == "subscription_authentication_required"
+  end
+
+  test "Participant projection preserves subscription_auth_scope and open SSE re-surfaces error after rejected refresh" do
+    tenant = SalixStore.Ids.new_tenant_id()
+    account_a = SalixAgent.SubscriptionStore.id()
+    account_b = SalixAgent.SubscriptionStore.id()
+
+    {:ok, _} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => account_a,
+        "credential" => "subscription",
+        "source" => "codex",
+        "name" => "Codex A",
+        "email" => "lin@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    {:ok, expired_b} =
+      SalixAgent.SubscriptionStore.create(tenant, %{
+        "id" => account_b,
+        "credential" => "subscription",
+        "source" => "codex",
+        "name" => "Codex B",
+        "email" => "sam@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    session_activity =
+      SalixAgent.SessionActivity.project(%{
+        "status" => "failed",
+        "updated_at" => 1_780_000_000.0,
+        "issue" => "subscription_authentication_required",
+        "funding" => %{
+          "source" => "codex",
+          "profile_id" => account_a,
+          "profile_name" => "Codex A",
+          "pinned" => false,
+          "model" => "gpt-5"
+        }
+      })
+
+    participant_status =
+      SalixIM.ConversationParticipantActivity.status_result(
+        "grp_1",
+        "cnv_1",
+        "ptp_1",
+        session_activity
+      )
+
+    assert participant_status["activity"]["subscription_auth_scope"] == %{
+             "pinned" => false,
+             "model" => "gpt-5"
+           }
+
+    stream_ctx = %{
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      task_participants: %{
+        "ptp_1" => %{
+          group_id: "grp_1",
+          conversation_id: "cnv_1",
+          participant_id: "ptp_1",
+          name: "Worker",
+          actor_id: "agt_1",
+          actor_role: "worker",
+          workspace: %{"id" => "wsp_sse", "salix_tenant_id" => tenant},
+          status: participant_status
+        }
+      },
+      worker_sessions: []
+    }
+
+    # Initial SSE snapshot: error (both A and B signed out).
+    {initial_payload, sse_ctx} =
+      Comma.Conversations.task_participant_statuses_with_state(stream_ctx)
+
+    assert hd(initial_payload["participants"])["state"] == "error"
+    assert hd(initial_payload["participants"])["issue"] == "subscription_authentication_required"
+    refute Map.has_key?(hd(initial_payload["participants"]), "subscription_auth_scope")
+
+    # Reauthorize B and enter in-flight refresh (status: "login" + future refresh_deadline).
+    {:ok, ok_b} =
+      SalixAgent.SubscriptionStore.update(
+        tenant,
+        Map.put(expired_b, "status", "ok"),
+        expired_b["version"]
+      )
+
+    {:ok, refreshing_b} =
+      SalixAgent.SubscriptionStore.update_background(
+        tenant,
+        Map.merge(ok_b, %{
+          "status" => "login",
+          "refresh_deadline" => SystemsClock.system_time(:second) + 60
+        }),
+        ok_b["version"]
+      )
+
+    {sse_ctx, true} = Comma.Conversations.recheck_subscription_auth(sse_ctx)
+
+    {recovered_payload, sse_ctx} =
+      Comma.Conversations.task_participant_statuses_with_state(sse_ctx)
+
+    assert hd(recovered_payload["participants"])["state"] == "stopped"
+    assert {^sse_ctx, false} = Comma.Conversations.recheck_subscription_auth(sse_ctx)
+
+    # Background refresh is rejected: open SSE MUST transition back to error, matching a fresh read!
+    {:ok, _failed_b} =
+      SalixAgent.SubscriptionStore.update_background(
+        tenant,
+        Map.merge(refreshing_b, %{"status" => "login", "refresh_deadline" => nil}),
+        refreshing_b["version"]
+      )
+
+    {sse_ctx, true} = Comma.Conversations.recheck_subscription_auth(sse_ctx)
+
+    {re_errored_payload, sse_ctx} =
+      Comma.Conversations.task_participant_statuses_with_state(sse_ctx)
+
+    fresh_payload = Comma.Conversations.task_participant_statuses(stream_ctx)
+
+    assert hd(re_errored_payload["participants"])["state"] == "error"
+
+    assert hd(re_errored_payload["participants"])["issue"] ==
+             "subscription_authentication_required"
+
+    assert re_errored_payload == fresh_payload
+    assert {^sse_ctx, false} = Comma.Conversations.recheck_subscription_auth(sse_ctx)
+  end
 end

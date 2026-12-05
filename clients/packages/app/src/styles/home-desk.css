@@ -1004,13 +1004,14 @@
   --comma-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --comma-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   /* One surface language for every deck card: raised card on Home's panel,
-     like the cards of Home's classic rails, 0.5px border, shadow-xs. */
+     like the chat dock's focus card, 1px border, shadow-xs. */
   --fp-card-bg: var(--color-bg-popup-primary);
   --fp-rail-bg: var(--color-main-panel-bg);
   --fp-tint: 6.5%;
   /* Wide enough for a two-word label ("Yearly price") on one line. */
   --fp-label-col: 88px;
   --fp-card-pad-x: 18px;
+  --fp-card-badge-size: 22px;
   /* The desk is Home's width owner, as the Home chat route is for the
      classic layout: rail widths resolve against it (100cqw). */
   container: comma-home / inline-size;
@@ -1341,7 +1342,7 @@
   min-width: 0;
   flex-direction: column;
   overflow: hidden;
-  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border: var(--border-width-default) solid var(--color-border-primary);
   border-radius: var(--radius-2xl);
   background: var(--fp-card-bg);
   box-shadow: var(--shadow-xs);
@@ -1350,7 +1351,6 @@
   transition:
     transform 200ms var(--comma-ease-out),
     opacity 180ms var(--comma-ease-out),
-    border-color 150ms ease,
     box-shadow 150ms ease;
 }
 
@@ -1362,11 +1362,6 @@
   .comma-fp-feed-card[data-clickable="true"]:hover:not(
       :has(.comma-fp-card-footer:hover, .comma-fp-editable:hover)
     ) {
-    border-color: color-mix(
-      in srgb,
-      var(--color-text-primary) 16%,
-      var(--color-border-primary)
-    );
     box-shadow: var(--shadow-sm);
   }
 
@@ -1513,8 +1508,8 @@
 
 .comma-fp-card-icon-badge {
   display: inline-flex;
-  width: 22px;
-  height: 22px;
+  width: var(--fp-card-badge-size);
+  height: var(--fp-card-badge-size);
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
@@ -2558,24 +2553,9 @@ ol.comma-fp-prose-list {
    unmistakable soft-surface editable reply, borderless secondary controls. */
 
 .comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-head {
-  gap: 8px;
-  padding: 14px var(--fp-card-pad-x) 0;
+  gap: var(--spacing-md);
+  padding: var(--spacing-xl) var(--fp-card-pad-x) 0;
   background: transparent;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-icon-badge {
-  width: auto;
-  height: auto;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-glyph,
-.comma-fp-feed-card[data-brief="true"] .comma-fp-card-glyph svg {
-  width: 15px;
-  height: 15px;
 }
 
 .comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-title {
@@ -2602,14 +2582,19 @@ ol.comma-fp-prose-list {
 }
 
 .comma-fp-feed-card[data-brief="true"] .comma-fp-feed-card-sections {
-  gap: 10px;
-  padding-block: 6px 0;
+  gap: var(--spacing-lg);
+  padding-block: var(--spacing-xxs) 0;
 }
 
+/* The summary is the title's second line: it starts where the title does,
+   past the logo, and sits close under it. */
 .comma-fp-brief-context {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding-inline-start: calc(
+    var(--fp-card-pad-x) + var(--fp-card-badge-size) + var(--spacing-md)
+  );
 }
 
 .comma-fp-brief-understanding {
@@ -2621,24 +2606,38 @@ ol.comma-fp-prose-list {
   overflow-wrap: anywhere;
 }
 
+/* A small button at the end of the summary, the card's main button in
+   miniature: it stays inside the text line, so the line keeps its height. */
 .comma-fp-brief-original-inline {
-  display: inline;
-  margin-inline-start: 6px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text-quaternary);
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  margin-inline-start: var(--spacing-sm);
+  padding: 0 var(--spacing-sm);
+  border: var(--border-width-0-5) solid var(--color-border-primary);
+  border-radius: var(--radius-sm);
+  background: var(--fp-card-bg);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-tertiary);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: var(--font-weight-medium);
-  line-height: inherit;
+  line-height: 1;
+  /* `middle` centres on the Latin x-height, a pixel low beside CJK text. */
+  vertical-align: middle;
+  translate: 0 -1px;
+  white-space: nowrap;
   cursor: pointer;
-  transition: color 150ms ease;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
 }
 
 .comma-fp-brief-original-inline:hover,
 .comma-fp-brief-original-inline[data-expanded="true"] {
-  color: var(--color-text-secondary);
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
 }
 
 .comma-fp-brief-original-expanded {
@@ -2680,7 +2679,7 @@ ol.comma-fp-prose-list {
 .comma-fp-brief-action {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--spacing-md);
 }
 
 .comma-fp-brief-options {
@@ -2694,7 +2693,7 @@ ol.comma-fp-prose-list {
   display: inline-flex;
   align-items: center;
   min-height: 26px;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border: 0;
   border-radius: var(--radius-md);
   background: transparent;
@@ -2728,7 +2727,7 @@ ol.comma-fp-prose-list {
   width: 100%;
   min-height: calc(13px * 1.55 + 18px);
   margin: 0;
-  padding: 9px 11px;
+  padding: 9px 10px;
   border: var(--border-width-0-5) solid transparent;
   border-radius: var(--radius-xl);
   background: var(--color-bg-secondary);
@@ -2750,8 +2749,11 @@ ol.comma-fp-prose-list {
   background: var(--fp-card-bg);
 }
 
+/* The icon buttons' glyphs, not their 32px hit areas, end on the content
+   edge, in line with the header's source link above. */
 .comma-fp-feed-card[data-brief="true"] .comma-fp-card-footer {
-  padding: 12px var(--fp-card-pad-x) 14px;
+  padding: var(--spacing-xl) calc(var(--fp-card-pad-x) - var(--spacing-md))
+    var(--spacing-xl) var(--fp-card-pad-x);
 }
 
 .comma-fp-feed-card[data-brief="true"] .comma-fp-quiet-icon-btn {

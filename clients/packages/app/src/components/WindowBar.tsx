@@ -6,7 +6,7 @@ import {
 } from "@comma/ui/components/settings-shortcut";
 import { cx } from "@comma/ui/components/utils";
 import { useCanGoBack, useRouter } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button as AriaButton } from "react-aria-components";
 import { useIsGuestSession } from "./auth-context";
 import { GuestSignUpBanner } from "./GuestSignUpBanner";
@@ -15,6 +15,7 @@ import { ChatSidebarToggle } from "./chat-sidebar/ChatSidebar";
 import { useCommandPalette } from "./search/CommandPaletteContext";
 import { RecentTasksMenu } from "./sidebar/RecentTasksMenu";
 import { useAppShortcutBinding } from "./shortcuts/commaAppShortcuts";
+import { useSettingsPageHistory } from "./settingsOverlay";
 
 /**
  * The row across the top of the window frame: the native traffic lights'
@@ -227,12 +228,24 @@ export function useWindowHistory() {
     });
   }, [router.history]);
 
-  return {
-    canGoBack,
-    canGoForward,
-    goBack: () => router.history.back(),
-    goForward: () => router.history.forward(),
-  };
+  // Open Settings steps through its own pages first; past either end, the
+  // window's history goes on from the location Settings shows over.
+  const settings = useSettingsPageHistory();
+  return useMemo(
+    () => ({
+      canGoBack: Boolean(settings?.canGoBack) || canGoBack,
+      canGoForward: Boolean(settings?.canGoForward) || canGoForward,
+      goBack: () => {
+        if (settings?.canGoBack) settings.goBack();
+        else router.history.back();
+      },
+      goForward: () => {
+        if (settings?.canGoForward) settings.goForward();
+        else router.history.forward();
+      },
+    }),
+    [canGoBack, canGoForward, router.history, settings]
+  );
 }
 
 function browserNavigation() {

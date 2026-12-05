@@ -7,6 +7,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "lg"
 import "ui"
 import "view"
 
@@ -34,7 +35,7 @@ fn carousel_words() -> Array[String] {
 }
 
 fn on_phone(ph : Phone, dark : Bool, m : comma_app_state::AppModel, nav : MobileNav) -> ui::Tester {
-  comma_ui::set_dark(Some(dark))
+  set_dark(Some(dark))
   let t = ui::Tester::tree(fn(root : view::View) { mobile_root(root, m, nav) }, w=ph.w, h=ph.h, dark~, theme=comma_ui::ui_theme)
   // (the time of day the greeting reads: the fixture's morning)
   t.set_wall(comma_app_state::fixture_now_ms.to_double())
@@ -173,11 +174,11 @@ test "Tasks: the switcher chooses a status and Home lists its Tasks" {
   let t = on_phone(ph, false, m, nav)
   t.tap_text("In progress")
   t.run_shown(200.0)
-  t.click(view::Role::Button, label="Needs review")
+  t.click(view::Role::Tab, label="Needs review")
   t.run_shown(600.0)
   debug_assert(nav.bucket.get() == comma_app_state::TaskState::NeedsReview, "Needs review chosen")
   debug_assert(shows(t, "冒烟任务") && shows(t, "整理周会纪要并发给 Kai 和 Mia") && !shows(t, "整理 Q4 季度报告"), "its Tasks: \{joined(t)}")
-  t.click(view::Role::Button, label="Done")
+  t.click(view::Role::Tab, label="Done")
   t.run_shown(600.0)
   debug_assert(shows(t, "Draft the launch deck for Smoke Workspace") && shows(t, "核对 11 月发票"), "Done: \{joined(t)}")
   holds(t, ph, "tasks done")
@@ -233,7 +234,7 @@ test "Inbox: by day with unread dots and ages; a row reads and opens its Task" {
       let nav = MobileNav::new()
       let t = on_phone(ph, dark, m, nav)
       let label = "inbox \{ph.w} dark=\{dark}"
-      t.click(view::Role::Button, label="Inbox")
+      t.click(view::Role::Tab, label="Inbox")
       t.run_shown(800.0)
       debug_assert(nav.tab.get() == Tab::Inbox, "\{label}: the tab")
       debug_assert(shows(t, "Inbox") && shows(t, comma_app::msg("inbox_today")) && shows(t, "冒烟任务"), "\{label}: \{joined(t)}")
@@ -255,13 +256,19 @@ test "Settings: from the bar's menu; grouped sections; the account row pushes th
       let nav = MobileNav::new()
       let t = on_phone(ph, dark, m, nav)
       let label = "settings \{ph.w} dark=\{dark}"
-      t.click(view::Role::Button, label="More")
+      t.click(view::Role::Tab, label="More")
       t.run_shown(400.0)
       debug_assert(nav.menu_open.get(), "\{label}: the menu opened")
       need(t, ["Apps", "Drive", "Plugins", "Settings"], label + " menu")
       t.click(view::Role::Button, label="Settings")
       t.run_shown(800.0)
       debug_assert(nav.tab.get() == Tab::Settings && !nav.menu_open.get(), "\{label}: Settings chosen")
+      t.click(view::Role::Tab, label="More")
+      t.run_shown(400.0)
+      debug_assert(nav.menu_open.get(), "\{label}: More tab reselect reopens menu while already on Settings")
+      t.click(view::Role::Button, label="Close menu")
+      t.run_shown(600.0)
+      debug_assert(!nav.menu_open.get(), "\{label}: menu closed again")
       debug_assert(shows(t, "lin@example.com") && shows(t, "Smoke Workspace") && shows(t, comma_app::msg("settings_group_preferences")) && shows(t, "Notifications"), "\{label}: \{joined(t)}")
       holds(t, ph, label)
       bar_in_place(t, ph, label)
@@ -274,6 +281,42 @@ test "Settings: from the bar's menu; grouped sections; the account row pushes th
       t.dispose()
     }
   }
+}
+
+test "Tab bar: native reselect handles both primary tabs and reopening the overflow menu on a menu tab" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  debug_assert(nav.tab.get() == Tab::Home && nav.reselect.get() == 0, "starts on Home with reselect=0")
+  // Primary tab reselect via accessibility press and via pointer tap
+  t.click(view::Role::Tab, label="Home")
+  t.run_shown(200.0)
+  debug_assert(nav.tab.get() == Tab::Home && nav.reselect.get() == 1, "clicking selected Home triggers reselect")
+  let (hx, hy, hw, hh) = t.get(view::Role::Tab, label="Home").rect
+  t.tap(hx + hw / 2.0, hy + hh / 2.0)
+  t.run_shown(200.0)
+  debug_assert(nav.tab.get() == Tab::Home && nav.reselect.get() == 2, "tapping selected Home triggers reselect")
+  // Switch to a menu tab (Settings) and verify tapping the 4th slot natively reopens the overflow menu
+  t.click(view::Role::Tab, label="More")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Settings")
+  t.run_shown(600.0)
+  debug_assert(nav.tab.get() == Tab::Settings && !nav.menu_open.get(), "on Settings with menu closed")
+  let (mx, my, mw, mh) = t.get(view::Role::Tab, label="More").rect
+  t.tap(mx + mw / 2.0, my + mh / 2.0)
+  t.run_shown(400.0)
+  debug_assert(nav.menu_open.get(), "tapping 4th slot while on Settings reopens overflow menu via native reselect")
+  t.click(view::Role::Button, label="Close menu")
+  t.run_shown(600.0)
+  debug_assert(!nav.menu_open.get(), "overflow menu closed")
+  // Neighboring People tab remains cleanly tappable without obstruction
+  let (px, py, pw, ph_h) = t.get(view::Role::Tab, label="People").rect
+  t.tap(px + pw / 2.0, py + ph_h / 2.0)
+  t.run_shown(900.0)
+  debug_assert(nav.tab.get() == Tab::People && !nav.menu_open.get(), "tapping People switches cleanly from menu tab")
+  lg::assert_no_nested_glass(t, label="Tab bar native reselect")
+  t.dispose()
 }
 
 test "navigation: reselecting a tab returns it to its root; a menu tab takes the menu's slot" {
@@ -305,29 +348,39 @@ test "Home: the greeting follows the time of day the host reads (a Tester's as i
   t.dispose()
 }
 
-test "Inbox W9: Filters chooses All, Unread or Needs review" {
+test "Inbox W11: the filter sheet narrows to Unread only and a status, and the applied status comes off" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
-  t.click(view::Role::Button, label="Inbox")
+  t.click(view::Role::Tab, label="Inbox")
   t.run_shown(600.0)
   let all = m.inbox_shown().length()
   t.click(view::Role::Button, label="Filters")
+  t.run_shown(600.0)
+  need(t, ["Unread only", "All filters", "Status"], "the filter sheet")
+  t.click(view::Role::Button, label="Unread only")
   t.run_shown(300.0)
-  need(t, ["All", "Unread", "Needs review"], "the filter menu")
-  t.click(view::Role::Button, label="Unread")
-  t.run_shown(400.0)
   debug_assert(m.inbox_unread_only.get() && m.inbox_shown().length() < all, "unread only")
   for r in m.inbox_shown() {
     debug_assert(m.unread(r.id), "unread row " + r.id)
   }
-  t.click(view::Role::Button, label="Filters")
+  t.click(view::Role::Button, label="Unread only")
   t.run_shown(300.0)
+  debug_assert(!m.inbox_unread_only.get(), "unread only off again")
+  t.click(view::Role::Button, label="Status")
+  t.run_shown(600.0)
   t.click(view::Role::Button, label="Needs review")
-  t.run_shown(400.0)
-  debug_assert(!m.inbox_unread_only.get() && m.inbox_filter.get() == Some(comma_app_state::TaskState::NeedsReview), "needs review")
-  holds(t, ph, "inbox filtered")
+  t.run_shown(300.0)
+  debug_assert(m.inbox_filter.get() == Some(comma_app_state::TaskState::NeedsReview), "needs review")
+  for r in m.inbox_shown() {
+    debug_assert(r.state == comma_app_state::TaskState::NeedsReview, "needs review row " + r.id)
+  }
+  need(t, ["Applied filters"], "the applied status")
+  t.click(view::Role::Button, label="Remove Status filter")
+  t.run_shown(300.0)
+  debug_assert(m.inbox_filter.get() == None, "the status removed")
+  holds(t, ph, "inbox filter sheet")
   t.dispose()
 }
 
@@ -366,5 +419,379 @@ test "Settings W9: every row opens what it names; a category is comma_app's page
   t.run_shown(600.0)
   debug_assert(nav.settings_path.get().length() == 0 && m.settings.get() == None, "popped, the model's Settings closed")
   debug_assert(shows(t, "Off"), "the row says it is off")
+  t.dispose()
+}
+
+test "Router: answering an inline question dispatches through the active model" {
+  let ph = phones()[1]
+  let card = comma_app_state::Card::Question("question-demo", "Choose a plan", [
+    comma_app_state::Choice::{ id: "review", label: "Ask for review", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "later", label: "Decide later", detail: "", recommended: false },
+  ])
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
+    comma_app_state::Message::{ id: "answer-demo", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Card(card)] },
+  ])
+  let effects : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Decide later")
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=comma_app::msg("chat_question_send"))
+  t.run_shown(300.0)
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked("later"), "the active model records the answer")
+  debug_assert(effects.contains(comma_app_state::Effect::AnswerCard("question-demo", "later")), "the choice reached the host")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("chat_question_send")).is_none(), "the receipt replaces the open card")
+  lg::assert_no_nested_glass(t, label="Router with an answered inline question")
+  t.dispose()
+}
+
+test "Router: a task mention opens its sheet without closing the chat" {
+  let ph = phones()[1]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
+    comma_app_state::Message::{ id: "mention-demo", from: "delegator", at_ms: 0L, parts: [
+      comma_app_state::Part::TaskMention("The task ", "t-smoke", " is ready."),
+      comma_app_state::Part::TaskCard("t-deck"),
+    ] },
+  ])
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Button, label="冒烟任务").is_none(), "the mention is waiting for task data")
+  m.act(comma_app_state::AppAction::TasksLoaded(mobile_tasks()))
+  t.run_shown(600.0)
+  need(t, ["The task ", "冒烟任务", " is ready.", "Draft the launch deck for Smoke Workspace"], "late task data fills in the mention and card")
+  t.click(view::Role::Button, label="冒烟任务")
+  t.run_shown(800.0)
+  debug_assert(nav.task.get() == Some("t-smoke"), "the mention opens the named task")
+  debug_assert(nav.router_open.get(), "the Router remains behind the task sheet")
+  lg::assert_no_nested_glass(t, label="Task opened from a Router mention")
+  t.click(view::Role::Button, label="Close task")
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Button, label="冒烟任务").is_some(), "the conversation is still available")
+  t.dispose()
+}
+
+test "Router and Task composers restore drafts when the workspace changes" {
+  let ph = phones()[0]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let spaces = [
+    comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace" },
+    comma_app_state::WorkspaceRef::{ id: "second", name: "Second workspace" },
+  ]
+  let switch_workspace = fn(id : String) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(spaces, id)))
+  }
+  switch_workspace("first")
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label="Message Comma")
+  t.type_text("router draft")
+  switch_workspace("second")
+  t.run_shown(600.0)
+  debug_assert(t.get(view::Role::TextField, label="Message Comma").value == "", "the second workspace starts with an empty Router draft")
+  switch_workspace("first")
+  t.run_shown(600.0)
+  debug_assert(t.get(view::Role::TextField, label="Message Comma").value == "router draft", "the first workspace restores its Router draft")
+  nav.open_task("t-smoke")
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label="Reply to this task")
+  t.type_text("task draft")
+  switch_workspace("second")
+  t.run_shown(600.0)
+  debug_assert(t.get(view::Role::TextField, label="Reply to this task").value == "", "the second workspace starts with an empty Task draft")
+  switch_workspace("first")
+  t.run_shown(600.0)
+  debug_assert(t.get(view::Role::TextField, label="Reply to this task").value == "task draft", "the first workspace restores its Task draft")
+  t.dispose()
+}
+
+test "Inbox: Mark all as read includes unread tasks outside the loaded page" {
+  let ph = phones()[0]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let unread = ["t-smoke", "t-notes"]
+  let page : Array[comma_app_state::TaskItem] = []
+  for row in mobile_tasks() {
+    if row.id == "t-smoke" { page.push(row) }
+  }
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false }))
+  let t = on_phone(ph, false, m, MobileNav::new())
+  t.click(view::Role::Tab, label="Inbox")
+  t.run_shown(600.0)
+  debug_assert(m.unread("t-smoke") && m.unread("t-notes"), "one unread task is outside the loaded page")
+  t.click(view::Role::Button, label=comma_app::msg("inbox_actions"))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("inbox_mark_all_read"))
+  t.run_shown(600.0)
+  debug_assert(!m.unread("t-smoke") && !m.unread("t-notes"), "the bulk action clears unread tasks on other pages")
+  t.dispose()
+}
+
+test "Router: a compact Markdown table leaves trailing space and aligns its cells" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
+    comma_app_state::Message::{ id: "table-demo", from: "delegator", at_ms: 0L, parts: [
+      comma_app_state::Part::Markdown("| Item | Count |\n| :--- | ---: |\n| Book | 3 |"),
+    ] },
+  ])
+  let t = on_phone(ph, true, m, MobileNav::new())
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  need(t, ["Item", "Count", "Book", "3"], "the Markdown table")
+  for d in words(t) {
+    if d.words == "Count" || d.words == "3" {
+      debug_assert(d.x + d.w < ph.w * 2.0 / 3.0, "compact table leaves its trailing third empty")
+    }
+  }
+  holds(t, ph, "compact Markdown table")
+  lg::assert_no_nested_glass(t, label="Router compact table")
+  t.dispose()
+}
+
+fn transcript_word_visible(t : ui::Tester, ph : Phone, text : String) -> Bool {
+  for d in words(t) {
+    if d.words == text && d.y >= ph.top && d.y + d.h < ph.h - home_indicator - composer_height {
+      return true
+    }
+  }
+  false
+}
+
+fn long_mobile_history() -> Array[comma_app_state::Message] {
+  let messages : Array[comma_app_state::Message] = []
+  for i in 0..<70 {
+    messages.push(comma_app_state::Message::{
+      id: "history-" + i.to_string(), from: "delegator", at_ms: i.to_int64(),
+      parts: [comma_app_state::Part::Said("History " + i.to_string())],
+    })
+  }
+  messages
+}
+
+test "Router: a long conversation opens at the latest message and follows new replies" {
+  let ph = phones()[1]
+  let messages = long_mobile_history()
+  for i in 0..<69 {
+    messages[i] = comma_app_state::Message::{
+      id: messages[i].id, from: "delegator", at_ms: i.to_int64(),
+      parts: [comma_app_state::Part::TaskMention("Follow ", "t-smoke", "")],
+    }
+  }
+  let nav = MobileNav::new()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=mobile_tasks(), chat=messages)
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(800.0)
+  debug_assert(transcript_word_visible(t, ph, "History 69"), "opening shows the newest message above the composer")
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the jump is hidden at the end")
+  let newer : Array[comma_app_state::Message] = []
+  for msg in messages {
+    newer.push(msg)
+  }
+  newer.push(comma_app_state::Message::{ id: "new-reply", from: "delegator", at_ms: 70L, parts: [comma_app_state::Part::Said("Newest reply")] })
+  m.chat.set(newer)
+  t.run_shown(800.0)
+  debug_assert(transcript_word_visible(t, ph, "Newest reply"), "the newest reply is visible without scrolling")
+  t.drag(ph.w / 2.0, 220.0, ph.w / 2.0, 660.0, steps=12)
+  t.run_shown(800.0)
+  debug_assert(!transcript_word_visible(t, ph, "Newest reply"), "the reader can move away from the newest reply")
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_some(), "the history shows the jump control")
+  let mut mentioned = false
+  for node in t.semantics() {
+    let (x, y, w, h) = node.rect
+    if node.role == view::Role::Button && node.label == "冒烟任务" && y > ph.top + 60.0 && y + h < ph.h - 160.0 {
+      mentioned = true
+      t.tap(x + w / 2.0, y + h / 2.0)
+      if nav.task.get() == Some("t-smoke") { break }
+    }
+  }
+  debug_assert(mentioned, "a task mention is visible inside the history")
+  t.run_shown(150.0)
+  debug_assert(nav.task.get() == Some("t-smoke"), "the visible mention opens the task")
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the entering Task hides the jump control")
+  lg::assert_no_nested_glass(t, label="Task entering over Router history")
+  t.run_shown(650.0)
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the open Task keeps the jump control hidden")
+  lg::assert_no_nested_glass(t, label="Task open over Router history")
+  t.click(view::Role::Button, label="Close task")
+  t.run_shown(800.0)
+  let later : Array[comma_app_state::Message] = []
+  for msg in newer {
+    later.push(msg)
+  }
+  later.push(comma_app_state::Message::{ id: "later-reply", from: "delegator", at_ms: 71L, parts: [comma_app_state::Part::Said("Later reply")] })
+  m.chat.set(later)
+  t.run_shown(800.0)
+  debug_assert(!transcript_word_visible(t, ph, "Later reply"), "a reply does not jump the reader back to the end")
+  t.drag(ph.w / 2.0, 220.0, ph.w / 2.0, 660.0, steps=12)
+  t.run_shown(800.0)
+  t.click(view::Role::Button, label="Jump to latest")
+  t.run_shown(500.0)
+  debug_assert(transcript_word_visible(t, ph, "Later reply"), "returning to the end shows the unread reply")
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the jump leaves at the end")
+  let streamed : Array[comma_app_state::Message] = []
+  for i in 0..<(later.length() - 1) {
+    streamed.push(later[i])
+  }
+  streamed.push(comma_app_state::Message::{ id: "later-reply", from: "delegator", at_ms: 71L, parts: [
+    comma_app_state::Part::Said("Later reply"), comma_app_state::Part::Said("Streaming continuation"),
+  ] })
+  m.chat.set(streamed)
+  t.run_shown(500.0)
+  debug_assert(transcript_word_visible(t, ph, "Streaming continuation"), "returning to the end resumes following a growing reply")
+  t.run_shown(800.0)
+  lg::assert_no_nested_glass(t, label="Router long transcript")
+  t.dispose()
+}
+
+test "Login: a refused code remains editable and a retry resubmits the same code" {
+  let ph = phones()[0]
+  let m = mobile_model(route=comma_app_state::Route::Login, w=ph.w, h=ph.h)
+  let effects : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(effect : comma_app_state::Effect) { effects.push(effect) })
+  let t = on_phone(ph, false, m, MobileNav::new())
+  m.act(comma_app_state::AppAction::CodeSent("lin@example.com"))
+  t.run_shown(600.0)
+  t.type_text("042317")
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::LoginRefused(comma_app_state::LoginTrouble::CodeRejected("Verification is temporarily unavailable.")))
+  t.run_shown(600.0)
+  need(t, ["Verification is temporarily unavailable."], "the code step shows the host error")
+  debug_assert(m.login.get() == comma_app_state::LoginStage::Code("lin@example.com", "042317"), "the input stays intact")
+  effects.clear()
+  t.click(view::Role::Button, label=comma_app::msg("auth_try_again"))
+  t.run_shown(600.0)
+  debug_assert(effects == [comma_app_state::Effect::VerifyCode("lin@example.com", "042317")], "retry submits the same code exactly once")
+  debug_assert(!shows(t, "Verification is temporarily unavailable."), "retry clears the visible error")
+  m.act(comma_app_state::AppAction::TypeCode("04231"))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::RetryCode)
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::TextField, label="Verification code").value == "", "retry clears incomplete input in the editor")
+  lg::assert_no_nested_glass(t, label="code retry")
+  t.dispose()
+}
+
+test "Home: a search with no matches is distinct from an empty status" {
+  let ph = phones()[0]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let t = on_phone(ph, false, m, MobileNav::new())
+  let search = comma_app::msg("chat_menu_tasks_search")
+  t.click(view::Role::Tab, label="Automated")
+  t.run_shown(600.0)
+  need(t, ["No tasks in this status"], "empty Automated status")
+  t.click(view::Role::Button, label=search)
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label=search)
+  t.type_text("no such task exists")
+  t.run_shown(600.0)
+  need(t, [comma_app::msg("search_palette_no_results")], "an empty search")
+  t.click(view::Role::Button, label=search)
+  t.run_shown(600.0)
+  need(t, ["No tasks in this status"], "closing search restores the selected status")
+  lg::assert_no_nested_glass(t, label="Home after closing search")
+  t.dispose()
+}
+
+test "New task: failure retains the prompt and retry opens the created task" {
+  let ph = phones()[1]
+  let m = mobile_model(w=ph.w, h=ph.h)
+  let nav = MobileNav::new()
+  let starts : Array[(String, String)] = []
+  m.on_effect(fn(effect : comma_app_state::Effect) {
+    match effect {
+      comma_app_state::Effect::StartTask(key, words) => {
+        starts.push((key, words))
+        if starts.length() == 2 {
+          m.act(comma_app_state::AppAction::NewTaskStarted(key, "t-smoke"))
+        }
+      }
+      _ => ()
+    }
+  })
+  let t = on_phone(ph, true, m, nav)
+  t.click(view::Role::Button, label="New task")
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Create task")
+  debug_assert(starts.length() == 0, "an empty prompt cannot start a task")
+  t.click(view::Role::TextField, label="Task instructions")
+  t.type_text("Draft the workshop agenda")
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Create task")
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Create task")
+  debug_assert(starts.length() == 1 && starts[0].1 == "Draft the workshop agenda", "one submission starts while the request is pending")
+  let key = starts[0].0
+  m.act(comma_app_state::AppAction::NewTaskFailed(key, "Try again later"))
+  t.run_shown(600.0)
+  need(t, ["Try again later"], "the sheet shows the refusal")
+  t.click(view::Role::TextField, label="Task instructions")
+  debug_assert(t.field_words() == "Draft the workshop agenda", "the editor retains the prompt")
+  t.click(view::Role::Button, label="Create task")
+  t.run_shown(300.0)
+  debug_assert(starts.length() == 2 && starts[1] == starts[0], "retry keeps the original request key and prompt")
+  t.run_shown(800.0)
+  debug_assert(nav.task.get() == Some("t-smoke"), "success opens the created task")
+  debug_assert(t.query(view::Role::TextField, label="Task instructions").is_none(), "success closes the creation editor")
+  lg::assert_no_nested_glass(t, label="a created task opens from the editor")
+  t.dispose()
+}
+
+test "Router: secret request values stay masked and are removed after sending" {
+  let ph = phones()[0]
+  let card = comma_app_state::Card::Request("request-demo", "Connect a demo service", "The service needs a key.", [
+    comma_app_state::RequestField::{ name: "key", label: "Demo service key", secret: true, optional: false },
+  ])
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
+    comma_app_state::Message::{ id: "request-message", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Card(card)] },
+  ])
+  let effects : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
+  let t = on_phone(ph, false, m, MobileNav::new())
+  t.click(view::Role::Button, label="Comma")
+  t.run_shown(600.0)
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("chat_question_send")).disabled, "a required secret must be entered before sending")
+  t.click(view::Role::TextField, label="Demo service key")
+  t.type_text("fixture-only")
+  t.run_shown(300.0)
+  debug_assert(!t.get(view::Role::Button, label=comma_app::msg("chat_question_send")).disabled, "entering a secret enables Send")
+  debug_assert(!joined(t).contains("fixture-only"), "the secret is masked on the screen")
+  debug_assert(t.get(view::Role::TextField, label="Demo service key").value == "", "accessibility does not expose the secret value")
+  debug_assert(m.card_state(card).values.length() == 0, "the secret stays local until submission")
+  t.click(view::Role::Button, label=comma_app::msg("chat_question_send"))
+  t.run_shown(600.0)
+  debug_assert(effects.contains(comma_app_state::Effect::FillRequest("request-demo", [("key", "fixture-only")])), "the host receives the value once submitted")
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Sent && m.card_state(card).values.length() == 0, "the receipt does not keep the secret")
+  debug_assert(!joined(t).contains("fixture-only"), "the receipt does not display the value")
+  lg::assert_no_nested_glass(t, label="Router secret request receipt")
+  t.dispose()
+}
+
+test "Task: Jump to latest returns from history to the last reply" {
+  let ph = phones()[1]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks(), threads=[("t-smoke", long_mobile_history())])
+  let nav = MobileNav::new()
+  let t = on_phone(ph, false, m, nav)
+  t.click(view::Role::Tab, label="Needs review")
+  t.run_shown(600.0)
+  t.tap_text("冒烟任务")
+  t.run_shown(800.0)
+  debug_assert(transcript_word_visible(t, ph, "History 69"), "the Task opens at the latest reply")
+  for _ in 0..<2 {
+    t.drag(ph.w / 2.0, 220.0, ph.w / 2.0, 660.0, steps=12)
+    t.run_shown(800.0)
+  }
+  debug_assert(!transcript_word_visible(t, ph, "History 69"), "the reader moved away from the end")
+  t.click(view::Role::Button, label="Jump to latest")
+  t.run_shown(1400.0)
+  debug_assert(transcript_word_visible(t, ph, "History 69"), "the button restores the newest reply")
+  debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the button disappears at the end")
+  t.run_shown(800.0)
+  lg::assert_no_nested_glass(t, label="Task timeline back at its end")
   t.dispose()
 }

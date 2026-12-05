@@ -15,15 +15,18 @@ export type Face = {
 const nameOf = (person: Face) => person.name || person.email || "";
 
 /** The surface a stack sits on: its faces are cut out of each other by a ring of it. */
-type Surface = "card" | "panel" | "popup";
+type Surface = "card" | "panel" | "popup" | "choice";
 
-/** `2xs` (16px) sits in a line of chips; `xs` (24px) and `sm` (32px) stand alone. */
-type StackSize = "2xs" | "xs" | "sm";
+/** `2xs` (16px) sits in a line of chips; `compact` (20px) beside a line of small text; `xs` (24px) and `sm` (32px)
+ * stand alone. */
+type StackSize = "2xs" | "compact" | "xs" | "sm";
 
 const rings: Record<Surface, string> = {
   card: "ring-todo-kanban-bg-card-primary",
   panel: "ring-main-panel-bg",
   popup: "ring-bg-popup-primary",
+  // A row of a `ChoiceList`, whose fill follows hover and the pick.
+  choice: "ring-(--comma-choice-list-option-bg)",
 };
 
 /** A face on show, or still on its way in or out. */
@@ -96,6 +99,7 @@ function usePresence(people: readonly Face[], animate: boolean) {
 
 const faceSizes: Record<StackSize, string> = {
   "2xs": "var(--spacing-xl)",
+  compact: "var(--spacing-2xl)",
   xs: "var(--spacing-3xl)",
   sm: "var(--spacing-4xl)",
 };
@@ -171,7 +175,9 @@ export function AvatarStack({
               ? "size-8 text-xs ring-2"
               : size === "xs"
                 ? "size-6 text-[11px] ring-2"
-                : "size-4 text-[8px] ring-1",
+                : size === "compact"
+                  ? "size-5 text-[10px] ring-2"
+                  : "size-4 text-[8px] ring-1",
             rings[surface]
           )}
         >
@@ -196,10 +202,14 @@ function StackedAvatar({
     <span
       className={cx(
         "relative flex rounded-full after:pointer-events-none after:absolute after:inset-0 after:rounded-full after:border-[0.5px] after:border-primary",
+        // The hairline is a photo's edge here: the white ring a lone photo has, between it and the cut-out, would
+        // blur that edge at a stack's small sizes.
+        "[&_img]:ring-0",
         size === "2xs" ? "ring-1" : "ring-2",
         rings[surface],
         // Initials a step smaller than a lone face's, so neighbours never touch.
         size === "xs" && "[&_span]:text-[10px]",
+        size === "compact" && "[&_span]:text-[9px]",
         size === "2xs" && "[&>*>img]:size-4! [&>*>span]:size-4! [&>*>span]:text-[8px]!"
       )}
     >

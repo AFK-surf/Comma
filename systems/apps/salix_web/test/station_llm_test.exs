@@ -130,7 +130,7 @@ defmodule SalixWeb.StationLLMTest do
           {:ok, state}
 
         %{"type" => "request", "id" => id, "method" => "station_profiles", "params" => params} ->
-          send(owner, {:coding_profiles, params["profiles"]})
+          send(owner, {:coding_profiles, self(), params["profiles"]})
 
           {:reply,
            {:text,
@@ -564,7 +564,7 @@ defmodule SalixWeb.StationLLMTest do
 
     {:ok, next_socket} = Socket.start(token, self())
     on_exit(fn -> if Process.alive?(next_socket), do: Process.exit(next_socket, :kill) end)
-    settle_receive({:coding_profiles, next_profiles})
+    settle_receive({:coding_profiles, ^next_socket, next_profiles})
 
     assert Enum.find(next_profiles, &(&1["id"] == platform["id"]))["version"] ==
              platform["version"]
@@ -632,12 +632,12 @@ defmodule SalixWeb.StationLLMTest do
     {:ok, socket} = Socket.start(token, self())
     on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
 
-    settle_receive({:coding_profiles, initial})
+    settle_receive({:coding_profiles, ^socket, initial})
     refute Enum.any?(initial, &(&1["profile"]["runtime"] == "claude"))
 
     {_account_id, claude_share} = account(connection.tenant_id, "live-claude")
 
-    settle_receive({:coding_profiles, updated})
+    settle_receive({:coding_profiles, ^socket, updated})
 
     assert Enum.any?(
              updated,
@@ -769,6 +769,8 @@ defmodule SalixWeb.StationLLMTest do
     assert ask(platform["profile"]["key"], %{"input" => []}).status == 200
     assert_received {:provider, _, _, _}
     {account, share} = account(connection.tenant_id, "next")
+    settle_receive({:coding_profiles, ^socket, _})
+    settle()
 
     assert {:ok, _} =
              SalixStore.CodingSandboxes.update(workload.id, fn w ->
@@ -799,7 +801,7 @@ defmodule SalixWeb.StationLLMTest do
 
     {:ok, next_socket} = Socket.start(token, self())
     on_exit(fn -> if Process.alive?(next_socket), do: Process.exit(next_socket, :kill) end)
-    settle_receive({:coding_profiles, next_profiles})
+    settle_receive({:coding_profiles, ^next_socket, next_profiles})
     assert Enum.any?(next_profiles, &(&1["id"] == share))
 
     assert %{"type" => "response", "result" => %{"profile" => %{"key" => "sk-next"}}} =
@@ -812,6 +814,8 @@ defmodule SalixWeb.StationLLMTest do
        } do
     {workload, socket, _profiles} = coding_connection(connection)
     {next_account, next_share} = account(connection.tenant_id, "racing")
+    settle_receive({:coding_profiles, ^socket, _})
+    settle()
     handler = "station-account-snapshot-" <> SystemsRuntime.Proc.uuid()
 
     :ok =
@@ -886,6 +890,8 @@ defmodule SalixWeb.StationLLMTest do
   } do
     {workload, socket, _} = coding_connection(connection)
     {_other_account, share} = account(connection.tenant_id, "unselected")
+    settle_receive({:coding_profiles, ^socket, _})
+    settle()
     allocation = SalixStore.Repo.get!(SalixStore.Compute.Allocation, workload.allocation_id)
     SalixStore.Repo.delete!(workload)
     SalixStore.Repo.delete!(allocation)
@@ -924,8 +930,10 @@ defmodule SalixWeb.StationLLMTest do
 
     {:ok, socket} = Socket.start(token, self())
     on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
-    settle_receive({:coding_profiles, [_platform]})
+    settle_receive({:coding_profiles, ^socket, [_platform]})
     {_id, share} = account(connection.tenant_id, "after-owner-deletion")
+    settle_receive({:coding_profiles, ^socket, _})
+    settle()
     delete_workload(workload)
 
     assert %{"type" => "error"} =
@@ -967,7 +975,7 @@ defmodule SalixWeb.StationLLMTest do
 
     {:ok, socket} = Socket.start(token, self())
     on_exit(fn -> if Process.alive?(socket), do: Process.exit(socket, :kill) end)
-    settle_receive({:coding_profiles, profiles})
+    settle_receive({:coding_profiles, ^socket, profiles})
     assert Enum.count(profiles, &(&1["profile"]["runtime"] == "claude")) == 1
     {workload, socket, profiles}
   end

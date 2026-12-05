@@ -31,6 +31,8 @@ import surf.comma.android.tasks.ui.KnownTasks
 /** Row kinds the live chat adds to the timeline. Payloads are plain delimited fields. */
 object LiveRowKinds {
     const val TASK_REF = "task.ref"
+    /** Compact bordered list view card for messages outputting more than two Tasks (3+). */
+    const val TASK_LIST = "task.list"
     const val ATTACHMENT = "attachment"
     /** A message's generated UI: its summary, opened by a tap. The payload is its [surf.comma.android.dynamicui.DynamicUiTarget]'s JSON, if any. */
     const val INTERACTIVE_SUMMARY = "ui.summary"
@@ -70,6 +72,36 @@ object LiveRowKinds {
         val fields = payload.orEmpty().split(SEPARATOR)
         return TaskRef(fields.getOrNull(0)?.ifEmpty { null }, fields.getOrNull(1)?.ifEmpty { null },
             fields.getOrNull(2)?.ifEmpty { null }, fields.getOrNull(3) == "1", fields.getOrNull(4).orEmpty())
+    }
+
+    fun encodeTaskList(tasks: List<TaskRef>): String {
+        val array = JSONArray()
+        for (task in tasks) {
+            array.put(
+                JSONObject()
+                    .put("id", task.conversationId.orEmpty())
+                    .put("title", task.title.orEmpty())
+                    .put("status", task.status.orEmpty())
+                    .put("unavailable", task.unavailable)
+            )
+        }
+        return array.toString()
+    }
+
+    fun decodeTaskList(payload: String?): List<TaskRef> {
+        if (payload.isNullOrBlank()) return emptyList()
+        val array = runCatching { JSONArray(payload) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<TaskRef>(array.length())
+        for (index in 0 until array.length()) {
+            val obj = array.optJSONObject(index) ?: continue
+            out += TaskRef(
+                conversationId = obj.optString("id").ifEmpty { null },
+                title = obj.optString("title").ifEmpty { null },
+                status = obj.optString("status").ifEmpty { null },
+                unavailable = obj.optBoolean("unavailable"),
+            )
+        }
+        return out
     }
 
     fun encode(attachment: Attachment) = listOf(if (attachment.image) "image" else "file", attachment.name,
@@ -288,6 +320,8 @@ private class RowBuilder(
     private var agentSpeaker: String? = null
     /** The Participant row that authored the current message, if present. */
     private var messageParticipantId: String? = null
+    /** Task conversation IDs already announced earlier in this chat. */
+    private val seenTaskIds = HashSet<String>()
 
     fun message(key: String, message: LiveMessage, labels: LiveLabels, replyPreview: ReplyPreviewRef? = null) {
         val start = rows.size
@@ -338,6 +372,13 @@ private class RowBuilder(
         }
     }
 
+    private class TaskPresentation(
+        val taskList: List<LiveRowKinds.TaskRef>?,
+        val extraInlineCards: List<LiveRowKinds.TaskRef>,
+        val stripIds: Set<String>?,
+        val suppressStandaloneIds: Set<String>?,
+    )
+
     private fun messageParts(key: String, message: LiveMessage, labels: LiveLabels, user: Boolean) {
         val role = when {
             user -> ChatRole.USER
@@ -346,17 +387,84 @@ private class RowBuilder(
         }
         val createdAt = message.createdAt ?: 0L
         // An agent's message as the core parsed it: its runs of text, and the parts between them.
-        message.markdown?.let { markdown ->
-            treeRows(key, message, JSONArray(markdown), role, createdAt, labels)
-            mediaAndRefRows(key, message, role, createdAt, labels)
-            miniAppRows(key, message, role, createdAt)
-            questionRows(key, message, role, createdAt)
-            return
+        val rawTree = message.markdown?.let(::JSONArray) ?: partsTree(message.parts)
+        val presentation = computeTaskPresentation(message, rawTree)
+        val effectiveTree = if (presentation.stripIds != null) {
+            stripRedundantInlineTaskLists(rawTree, message.parts, presentation.stripIds)
+        } else {
+            rawTree
         }
-        treeRows(key, message, partsTree(message.parts), role, createdAt, labels)
-        mediaAndRefRows(key, message, role, createdAt, labels)
+        treeRows(key, message, effectiveTree, role, createdAt, labels, suppressStandaloneTaskIds = presentation.suppressStandaloneIds)
+        mediaAndRefRows(key, message, role, createdAt, labels, presentation.taskList, presentation.extraInlineCards)
         miniAppRows(key, message, role, createdAt)
         questionRows(key, message, role, createdAt)
+    }
+
+    /**
+     * Computes how an announcing message's Tasks present below the text:
+     * - 3+ Tasks collapse into a single compact list card (`taskList`).
+     * - 1–2 Tasks stay individual cards (including historical 1–2 item bare inline Task lists,
+     *   promoted via `extraInlineCards` and stripped from the markdown body so listing existing
+     *   Tasks never repeats inline).
+     * - Ordinary user messages (including another member's messages in a collaborative Task) never
+     *   announce Tasks; Quick Chat user messages (`messageType == "quick_chat"`) do.
+     */
+    private fun computeTaskPresentation(message: LiveMessage, rawTree: JSONArray): TaskPresentation {
+        if (!announcesTasks(message)) {
+            return TaskPresentation(null, emptyList(), null, null)
+        }
+        val blockTasks = ArrayList<LiveRowKinds.TaskRef>()
+        val blockIds = HashSet<String>()
+        for (ref in message.refs) {
+            if (ref.kind != "agent_task" || ref.conversationId.isBlank()) continue
+            if (blockIds.add(ref.conversationId)) {
+                blockTasks += LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)
+            }
+        }
+        val inlineTasks = ArrayList<LiveRowKinds.TaskRef>()
+        val inlineIds = HashSet<String>()
+        for (part in message.parts) {
+            if (part !is MessagePart.TaskChip || part.unavailable) continue
+            val id = part.conversationId ?: continue
+            if (id.isNotBlank() && inlineIds.add(id)) {
+                inlineTasks += LiveRowKinds.TaskRef(id, part.title, part.status, unavailable = false)
+            }
+        }
+
+        val listedInlineIds = pureListedInlineTaskIds(rawTree, message.parts)
+        val presented = ArrayList<LiveRowKinds.TaskRef>(blockTasks)
+        val presentedIds = HashSet<String>(blockIds)
+        val includeAllInline = inlineTasks.size >= TASK_LIST_THRESHOLD
+        for (task in inlineTasks) {
+            val id = task.conversationId ?: continue
+            if ((includeAllInline || id in listedInlineIds || !seenTaskIds.contains(id)) && presentedIds.add(id)) {
+                presented += task
+            }
+        }
+        seenTaskIds.addAll(blockIds)
+        seenTaskIds.addAll(inlineIds)
+
+        if (presented.size >= TASK_LIST_THRESHOLD) {
+            return TaskPresentation(
+                taskList = presented,
+                extraInlineCards = emptyList(),
+                stripIds = presentedIds,
+                suppressStandaloneIds = presentedIds,
+            )
+        }
+        val extraInlineCards = inlineTasks.filter { task ->
+            val id = task.conversationId
+            id != null && id in listedInlineIds && id !in blockIds
+        }
+        val cardIds = HashSet<String>(blockIds)
+        extraInlineCards.mapNotNullTo(cardIds) { it.conversationId }
+        val nonEmptyCardIds = cardIds.takeIf { it.isNotEmpty() }
+        return TaskPresentation(
+            taskList = null,
+            extraInlineCards = extraInlineCards,
+            stripIds = nonEmptyCardIds,
+            suppressStandaloneIds = nonEmptyCardIds,
+        )
     }
 
     /** Request cards, each a row of its own in the current turn. */
@@ -385,6 +493,7 @@ private class RowBuilder(
 
     private fun treeRows(
         key: String, message: LiveMessage, tree: JSONArray, role: ChatRole, createdAt: Long, labels: LiveLabels,
+        suppressStandaloneTaskIds: Set<String>? = null,
     ) {
         val parts = message.parts
         // A part deeper in the text than a paragraph of its own (interactive content in a list item) is read as its words.
@@ -416,6 +525,9 @@ private class RowBuilder(
                     val at = MarkdownTree.partIndex(piece.key) ?: return@forEachIndexed
                     when (val part = parts.getOrNull(at)) {
                         is MessagePart.TaskChip -> {
+                            if (suppressStandaloneTaskIds != null && part.conversationId in suppressStandaloneTaskIds) {
+                                return@forEachIndexed
+                            }
                             add("$key#p$at", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(
                                 LiveRowKinds.TaskRef(part.conversationId, part.title, part.status, part.unavailable)))
                             chipAwaitingText = rows.lastIndex
@@ -432,14 +544,30 @@ private class RowBuilder(
         }
     }
 
-    private fun mediaAndRefRows(key: String, message: LiveMessage, role: ChatRole, createdAt: Long, labels: LiveLabels) {
+    private fun mediaAndRefRows(
+        key: String, message: LiveMessage, role: ChatRole, createdAt: Long, labels: LiveLabels,
+        taskList: List<LiveRowKinds.TaskRef>?,
+        extraInlineCards: List<LiveRowKinds.TaskRef>,
+    ) {
         val attachments = message.attachments.mapIndexed { index, attachment ->
             "$key#a${attachment.blockIndex.takeIf { it >= 0 } ?: "n$index"}" to attachment.toChatAttachment(conversationId, message.messageId, labels.file)
         } + message.workspaceFiles.mapIndexed { index, file -> "$key#f$index" to file.toChatAttachment() }
         mediaRows(attachments, role, createdAt)
-        message.refs.forEachIndexed { index, ref ->
-            add("$key#r$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(
-                LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)))
+        if (taskList != null) {
+            add("$key#tl", role, "", createdAt, LiveRowKinds.TASK_LIST, LiveRowKinds.encodeTaskList(taskList))
+            message.refs.forEachIndexed { index, ref ->
+                if (ref.kind == "agent_task") return@forEachIndexed
+                add("$key#r$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(
+                    LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)))
+            }
+        } else {
+            message.refs.forEachIndexed { index, ref ->
+                add("$key#r$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(
+                    LiveRowKinds.TaskRef(ref.conversationId, ref.title, ref.status, unavailable = false)))
+            }
+            extraInlineCards.forEachIndexed { index, task ->
+                add("$key#ri$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(task))
+            }
         }
     }
 
@@ -876,6 +1004,129 @@ internal fun attachedPunctuationLength(text: String): Int {
 private val PARAGRAPH_BREAK = Regex("\n{2,}")
 
 private const val ATTACHED_PUNCTUATION = ".,;:!?…)]}’”»›%。，、；：！？）】」』》〉〕］｝"
+
+private const val TASK_LIST_THRESHOLD = 3
+private const val QUICK_CHAT_MESSAGE_TYPE = "quick_chat"
+private val TRIVIAL_TASK_LIST_SEPARATOR = Regex("^[\\s.,;:!?·•\\-–—()\\[\\]【】、，。；：]*$")
+
+private fun announcesTasks(message: LiveMessage): Boolean =
+    message.role != surf.comma.android.conversation.ChatRole.USER || message.messageType == QUICK_CHAT_MESSAGE_TYPE
+
+private fun taskChipKeyMap(parts: List<MessagePart>): Map<String, String> {
+    val map = HashMap<String, String>()
+    parts.forEachIndexed { index, part ->
+        if (part is MessagePart.TaskChip && !part.unavailable && !part.conversationId.isNullOrBlank()) {
+            map["element-${index.toString(36)}"] = part.conversationId
+        }
+    }
+    return map
+}
+
+private fun inspectPureTaskNodes(
+    nodes: JSONArray,
+    keyToTaskId: Map<String, String>,
+    allowedIds: Set<String>?,
+): Pair<Boolean, List<String>> {
+    val found = ArrayList<String>()
+    for (i in 0 until nodes.length()) {
+        val node = nodes.opt(i)
+        if (node is String) {
+            if (!TRIVIAL_TASK_LIST_SEPARATOR.matches(node)) return false to emptyList()
+            continue
+        }
+        val arr = node as? JSONArray ?: return false to emptyList()
+        when (arr.optString(0)) {
+            "comma-inline" -> {
+                val attrs = (arr.opt(1) as? JSONObject) ?: (arr.opt(2) as? JSONObject)
+                val key = attrs?.optString("key").orEmpty()
+                val taskId = keyToTaskId[key]
+                if (taskId == null || (allowedIds != null && taskId !in allowedIds)) return false to emptyList()
+                found += taskId
+            }
+            "br" -> Unit
+            "p", "b", "i", "s" -> {
+                val kids = arr.opt(1) as? JSONArray ?: continue
+                val (pure, inner) = inspectPureTaskNodes(kids, keyToTaskId, allowedIds)
+                if (!pure) return false to emptyList()
+                found += inner
+            }
+            else -> return false to emptyList()
+        }
+    }
+    return true to found
+}
+
+private fun pureTaskListNodeIds(
+    node: Any?,
+    keyToTaskId: Map<String, String>,
+    allowedIds: Set<String>?,
+): List<String>? {
+    val arr = node as? JSONArray ?: return null
+    return when (arr.optString(0)) {
+        "list" -> {
+            val items = arr.opt(1) as? JSONArray ?: return null
+            if (items.length() == 0) return null
+            val out = ArrayList<String>()
+            for (i in 0 until items.length()) {
+                val li = items.opt(i) as? JSONArray ?: return null
+                if (li.optString(0) != "li") return null
+                val kids = li.opt(1) as? JSONArray ?: return null
+                if (kids.length() == 0) return null
+                val (pure, ids) = inspectPureTaskNodes(kids, keyToTaskId, allowedIds)
+                if (!pure || ids.isEmpty()) return null
+                out += ids
+            }
+            out
+        }
+        "p" -> {
+            val kids = arr.opt(1) as? JSONArray ?: return null
+            if (kids.length() == 0) return null
+            val (pure, ids) = inspectPureTaskNodes(kids, keyToTaskId, allowedIds)
+            if (pure && ids.size >= 2) ids else null
+        }
+        else -> null
+    }
+}
+
+/**
+ * Returns Task IDs appearing inside top-level bare inline-task bullet lists (1+ items) or bare
+ * multi-task paragraphs (2+ chips) with no surrounding prose.
+ */
+internal fun pureListedInlineTaskIds(tree: JSONArray, parts: List<MessagePart>): Set<String> {
+    val keyToTaskId = taskChipKeyMap(parts)
+    if (keyToTaskId.isEmpty()) return emptySet()
+    val out = HashSet<String>()
+    for (i in 0 until tree.length()) {
+        pureTaskListNodeIds(tree.opt(i), keyToTaskId, allowedIds = null)?.let(out::addAll)
+    }
+    return out
+}
+
+/**
+ * Strips top-level bare inline-task bullet lists (or bare 2+ task paragraphs) whose items carry
+ * no prose beyond Task chips already presented as cards or in the compact list card below.
+ */
+internal fun stripRedundantInlineTaskLists(
+    tree: JSONArray,
+    parts: List<MessagePart>,
+    listedIds: Set<String>,
+): JSONArray {
+    if (listedIds.isEmpty()) return tree
+    val keyToTaskId = taskChipKeyMap(parts)
+    if (keyToTaskId.isEmpty()) return tree
+
+    val out = JSONArray()
+    var changed = false
+    for (i in 0 until tree.length()) {
+        val node = tree.opt(i)
+        if (pureTaskListNodeIds(node, keyToTaskId, allowedIds = listedIds) != null) {
+            changed = true
+            continue
+        }
+        out.put(node)
+    }
+    return if (changed) out else tree
+}
 
 /** The first line of the server's issue text, kept short enough for a card. */
 private fun shortIssue(issue: String): String? {

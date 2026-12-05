@@ -135,6 +135,8 @@ data class ChatMessage(
     /** The Participant row that authored this message (distinguishes worker sessions on multi-session Tasks). */
     val participantId: String? = null,
     val replyPreview: ReplyPreviewData? = null,
+    /** Message subtype from metadata (`quick_chat`, ...), as the core reports it. */
+    val messageType: String? = null,
 )
 
 /** Structured provider/account detail accompanying a participant `issue`. */

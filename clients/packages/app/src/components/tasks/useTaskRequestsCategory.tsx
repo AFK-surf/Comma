@@ -26,7 +26,7 @@ import {
   type SettingsCategoryDetail,
 } from "@comma/ui/components/settings";
 import { type SettingsPanelItem } from "@comma/ui/components/settings-panel";
-import { useWorkspacePreference } from "../activeWorkspace";
+import { useIsTeamWorkspace, useWorkspacePreference } from "../activeWorkspace";
 import {
   openNativePlatformExternalUrl,
   nativePlatformClipboard,
@@ -41,6 +41,7 @@ import {
   takeCftLinkResult,
 } from "./cftPersonalLink";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 type Detail =
   | { kind: "swarm"; request: SentSwarmRequest }
@@ -49,6 +50,12 @@ type Detail =
   | { kind: "invite"; link: string; from?: InviteFrom | "gone" | "unread" | undefined }
   /** A chat account link a Router posted: who it names, once read. */
   | { kind: "link"; link: string; account?: { provider: string; name: string | null } };
+
+/** Which page a detail is: a request's by its id; an invite's or a link's while its text is edited. */
+const detailPage = (detail: Detail) =>
+  detail.kind === "swarm" || detail.kind === "review"
+    ? `${detail.kind}:${detail.request.id}`
+    : detail.kind;
 
 type InviteFrom = {
   workspace: { name: string | null; owner: TaskRequestPerson | null };
@@ -94,6 +101,7 @@ export function useTaskRequestsCategory(
   const locale = useCommaLocale();
   const call = useCall();
   const prefer = useWorkspacePreference();
+  const isTeamWorkspace = useIsTeamWorkspace();
   const newTask = useNewTaskDialog();
   const { value } = useTopic(
     enabled && prefer !== undefined ? { topic: "taskRequests", prefer } : null
@@ -279,16 +287,22 @@ export function useTaskRequestsCategory(
         },
       };
     const other = grant.mode === "auto_accept" ? "review" : "auto_accept";
-    return {
-      id: `task-requests.grant.${grant.id}`,
-      title: personName(grant.grantee),
-      description: m.task_requests_limits({ mode, daily: String(grant.daily_limit) }),
-      control: {
-        type: "menu",
-        label: m.task_requests_manage(),
-        icon: <MoreHorizontalIcon />,
-        disabled: busy,
-        items: [
+    const granteeId = grant.grantee?.id;
+    const blockAction = granteeId
+      ? {
+          id: "block",
+          label: m.people_block({ name: personName(grant.grantee) }),
+          tone: "destructive" as const,
+          onPress: () =>
+            workspace &&
+            void run(() => call("taskRequests.block", { workspace, user: granteeId })),
+        }
+      : undefined;
+    const menuItems = isTeamWorkspace
+      ? blockAction
+        ? [blockAction]
+        : []
+      : [
           {
             id: "mode",
             label:
@@ -306,8 +320,22 @@ export function useTaskRequestsCategory(
               ),
           },
           revoke,
-        ],
-      },
+        ];
+    return {
+      id: `task-requests.grant.${grant.id}`,
+      title: personName(grant.grantee),
+      description: m.task_requests_limits({ mode, daily: String(grant.daily_limit) }),
+      ...(menuItems.length > 0
+        ? {
+            control: {
+              type: "menu" as const,
+              label: m.task_requests_manage(),
+              icon: <MoreHorizontalIcon />,
+              disabled: busy,
+              items: menuItems,
+            },
+          }
+        : {}),
     };
   });
   if (value?.grants && grantRows.length === 0)
@@ -534,58 +562,67 @@ export function useTaskRequestsCategory(
       {
         id: "task-requests.senders",
         title: m.task_requests_senders(),
-        // Where Comma can look nearby, one Add offers both ways of giving an invite.
-        titleAction: nearby.available ? (
-          <>
-            <MenuTrigger>
-              <Button
-                hierarchy="secondary-gray"
-                iconLeading={<PlusIcon />}
-                isDisabled={busy}
-                size="sm"
-              >
-                {m.task_requests_add()}
-              </Button>
-              <MenuPopover placement="bottom end">
-                <Menu>
-                  <MenuItem id="nearby" onAction={nearby.open}>
-                    {m.nearby_dialog_title()}
-                  </MenuItem>
-                  <MenuItem id="link" onAction={createInvite}>
-                    {m.task_requests_create_invite()}
-                  </MenuItem>
-                </Menu>
-              </MenuPopover>
-            </MenuTrigger>
-            {nearby.dialog}
-          </>
-        ) : (
-          <Button
-            hierarchy="secondary-gray"
-            iconLeading={<PlusIcon />}
-            isDisabled={!workspace || busy}
-            onPress={createInvite}
-            size="sm"
-          >
-            {m.task_requests_create_invite()}
-          </Button>
-        ),
+        // Team workspaces connect colleagues through the org, not personal/nearby invite links.
+        ...(!isTeamWorkspace
+          ? {
+              // Where Comma can look nearby, one Add offers both ways of giving an invite.
+              titleAction: nearby.available ? (
+                <>
+                  <MenuTrigger>
+                    <Button
+                      hierarchy="secondary-gray"
+                      iconLeading={<PlusIcon />}
+                      isDisabled={busy}
+                      size="sm"
+                    >
+                      {m.task_requests_add()}
+                    </Button>
+                    <MenuPopover placement="bottom end">
+                      <Menu>
+                        <MenuItem id="nearby" onAction={nearby.open}>
+                          {m.nearby_dialog_title()}
+                        </MenuItem>
+                        <MenuItem id="link" onAction={createInvite}>
+                          {m.task_requests_create_invite()}
+                        </MenuItem>
+                      </Menu>
+                    </MenuPopover>
+                  </MenuTrigger>
+                  {nearby.dialog}
+                </>
+              ) : (
+                <Button
+                  hierarchy="secondary-gray"
+                  iconLeading={<PlusIcon />}
+                  isDisabled={!workspace || busy}
+                  onPress={createInvite}
+                  size="sm"
+                >
+                  {m.task_requests_create_invite()}
+                </Button>
+              ),
+            }
+          : {}),
         items: grantRows,
       },
       {
         id: "task-requests.targets",
         title: m.task_requests_targets(),
-        titleAction: (
-          <Button
-            hierarchy="secondary-gray"
-            iconLeading={<PlusIcon />}
-            isDisabled={busy}
-            onPress={() => setDetail({ kind: "invite", link: "" })}
-            size="sm"
-          >
-            {m.task_requests_enter_invite()}
-          </Button>
-        ),
+        ...(!isTeamWorkspace
+          ? {
+              titleAction: (
+                <Button
+                  hierarchy="secondary-gray"
+                  iconLeading={<PlusIcon />}
+                  isDisabled={busy}
+                  onPress={() => setDetail({ kind: "invite", link: "" })}
+                  size="sm"
+                >
+                  {m.task_requests_enter_invite()}
+                </Button>
+              ),
+            }
+          : {}),
         items: targetRows,
       },
       { id: "task-requests.sent", title: m.task_requests_sent(), items: sentRows },
@@ -839,6 +876,15 @@ export function useTaskRequestsCategory(
       ),
     };
   }
+
+  // A request's, an invite's or a link's page is a step back and forward go through.
+  useSettingsSubpage(
+    "task-requests",
+    "task-requests.detail",
+    detail ? detailPage(detail) : undefined,
+    detail,
+    setDetail
+  );
 
   return view ? { ...category, detail: view } : category;
 }

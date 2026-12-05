@@ -1,3 +1,12 @@
+extern "C" fn remove(path : Ptr) -> Int
+
+fn cleanup_sqlite(path : String) -> Unit {
+  for p in [path, path + "-wal", path + "-shm"] {
+    let _ = remove(p.as_cstr())
+    let _ = p.length()
+  }
+}
+
 fn exercise(s : dyn KvStore) -> Unit {
   let failed = apply_writes(s, [
     StoreWrite::Put("comma.client-settings", "{\"theme\":\"dark\"}"),
@@ -36,7 +45,161 @@ test "store: SQLite store applies the same writes and survives reopening" {
         }
         Err(e) => debug_assert(false, e)
       }
+      cleanup_sqlite(path)
     }
     Err(e) => debug_assert(false, e)
   }
+}
+
+struct FailingStore {
+  fail_put : Bool
+  fail_del : Bool
+  fail_prefix : Bool
+  mut calls : Int
+}
+
+impl KvStore for FailingStore {
+  fn get(self : FailingStore, _key : String) -> Option[String] {
+    None
+  }
+
+  fn put(self : FailingStore, _key : String, _value : String) -> Result[Unit, String] {
+    self.calls = self.calls + 1
+    if self.fail_put { Err("disk full") } else { Ok(()) }
+  }
+
+  fn delete(self : FailingStore, _key : String) -> Result[Unit, String] {
+    self.calls = self.calls + 1
+    if self.fail_del { Err("locked") } else { Ok(()) }
+  }
+
+  fn delete_prefix(self : FailingStore, _prefix : String) -> Result[Unit, String] {
+    self.calls = self.calls + 1
+    if self.fail_prefix { Err("readonly") } else { Ok(()) }
+  }
+
+  fn entries(self : FailingStore) -> Array[(String, String)] {
+    []
+  }
+}
+
+test "store: apply_writes counts failures and continues remaining writes" {
+  let fs = FailingStore::{ fail_put: true, fail_del: false, fail_prefix: true, calls: 0 }
+  let failed = apply_writes(fs, [
+    StoreWrite::Put("a", "1"),
+    StoreWrite::Delete("a"),
+    StoreWrite::DeletePrefix("acct:"),
+    StoreWrite::Put("b", "2"),
+  ])
+  debug_assert(fs.calls == 4, "all writes attempted")
+  debug_assert(failed == 3, "exact failure count: \{failed}")
+}
+
+test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQLite and Memory" {
+  let check_edges = fn(s : dyn KvStore) {
+    let sb = StringBuilder::new()
+    for _i in 0..<80000 {
+      sb.write_string("x")
+    }
+    let big = sb.to_string()
+    let failed = apply_writes(s, [
+      StoreWrite::Put("empty_val", ""),
+      StoreWrite::Put("big_val", big),
+      StoreWrite::Put("acct:u_1%:a", "percent-match"),
+      StoreWrite::Put("acct:u_1X:a", "not-percent"),
+      StoreWrite::Put("acct:u_1_:a", "underscore-match"),
+      StoreWrite::Put("acct:中文:1", "cjk-1"),
+      StoreWrite::Put("acct:中文:2", "cjk-2"),
+      StoreWrite::Put("acct:中:3", "cjk-other"),
+    ])
+    debug_assert(failed == 0, "edge writes applied")
+    debug_assert(s.get("empty_val") == Some(""), "empty string value kept")
+    debug_assert(s.get("big_val") == Some(big), "80 KiB value kept")
+    // LIKE wildcards (% and _) must be matched literally, not as SQL wildcards.
+    debug_assert(s.delete_prefix("acct:u_1%:").is_ok(), "delete literal % prefix")
+    debug_assert(s.get("acct:u_1%:a").is_none(), "literal % deleted")
+    debug_assert(s.get("acct:u_1X:a") == Some("not-percent"), "non-matching X preserved")
+    debug_assert(s.get("acct:u_1_:a") == Some("underscore-match"), "underscore preserved")
+    // UTF-8 prefix deletion deletes only matching prefix.
+    debug_assert(s.delete_prefix("acct:中文:").is_ok(), "delete UTF-8 prefix")
+    debug_assert(s.get("acct:中文:1").is_none() && s.get("acct:中文:2").is_none(), "cjk prefix gone")
+    debug_assert(s.get("acct:中:3") == Some("cjk-other"), "shorter cjk key preserved")
+    // Deleting missing key is a no-op Ok.
+    debug_assert(s.delete("does-not-exist").is_ok(), "delete missing key ok")
+    // Empty prefix deletes everything (app reset semantics).
+    debug_assert(s.delete_prefix("").is_ok(), "empty prefix clears all")
+    debug_assert(s.entries().length() == 0, "all entries cleared")
+  }
+  check_edges(MemoryStore::new())
+  let path = temp_dir() + "/comma_store_edges_" + clock_monotonic_us().to_string() + ".sqlite"
+  match SqliteStore::open(path) {
+    Ok(s) => {
+      check_edges(s)
+      s.close()
+      cleanup_sqlite(path)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "store: SQLite slot reuse bumps generation so stale handle never touches new DB" {
+  let ts = clock_monotonic_us().to_string()
+  let p1 = temp_dir() + "/comma_store_gen1_" + ts + ".sqlite"
+  let p2 = temp_dir() + "/comma_store_gen2_" + ts + ".sqlite"
+  match SqliteStore::open(p1) {
+    Ok(s1) => {
+      debug_assert(s1.put("k", "v1").is_ok(), "put s1")
+      s1.close()
+      // Opening p2 reuses the freed slot with a higher generation.
+      match SqliteStore::open(p2) {
+        Ok(s2) => {
+          debug_assert(s2.put("k", "v2").is_ok(), "put s2")
+          // Stale handle s1 must be refused for every operation and never mutate s2.
+          debug_assert(s1.get("k").is_none(), "stale get refused")
+          debug_assert(s1.put("k", "corrupt").is_err(), "stale put refused")
+          debug_assert(s1.delete("k").is_err(), "stale delete refused")
+          debug_assert(s1.delete_prefix("").is_err(), "stale delete_prefix refused")
+          debug_assert(s1.entries().length() == 0, "stale entries empty")
+          debug_assert(s2.get("k") == Some("v2"), "s2 untouched by stale handle")
+          s2.close()
+          cleanup_sqlite(p2)
+        }
+        Err(e) => debug_assert(false, e)
+      }
+      cleanup_sqlite(p1)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC) without panic" {
+  // Craft a dump buffer with kn = 0x7FFFFFFC (would overflow `at + 4 + kn + 4` to negative in 32-bit Int).
+  let bad_kn = Bytes::new(12)
+  bad_kn[0] = (0xFC).to_byte()
+  bad_kn[1] = (0xFF).to_byte()
+  bad_kn[2] = (0xFF).to_byte()
+  bad_kn[3] = (0x7F).to_byte()
+  debug_assert(decode_dump_entries(bad_kn).length() == 0, "0x7FFFFFFC kn rejected safely")
+
+  // Craft a valid first entry ("a" -> "1") followed by a corrupt entry with vn = 0x7FFFFFFC.
+  let mixed = Bytes::new(22)
+  // Entry 1: kn=1, "a", vn=1, "1" (10 bytes: 0..10)
+  mixed[0] = (1).to_byte()
+  mixed[4] = (97).to_byte()
+  mixed[5] = (1).to_byte()
+  mixed[9] = (49).to_byte()
+  // Entry 2 at offset 10: kn=1, "b", vn=0x7FFFFFFC
+  mixed[10] = (1).to_byte()
+  mixed[14] = (98).to_byte()
+  mixed[15] = (0xFC).to_byte()
+  mixed[16] = (0xFF).to_byte()
+  mixed[17] = (0xFF).to_byte()
+  mixed[18] = (0x7F).to_byte()
+  let got = decode_dump_entries(mixed)
+  debug_assert(got.length() == 1 && got[0].0 == "a" && got[0].1 == "1", "valid prefix kept and 0x7FFFFFFC vn stopped safely")
+}
+
+test "store: SQLite refuses unwritable path cleanly" {
+  let bad_path = temp_dir() + "/nonexistent_dir_w12a_" + clock_monotonic_us().to_string() + "/sub/cache.sqlite"
+  debug_assert(SqliteStore::open(bad_path).is_err(), "unwritable path returns Err")
 }

@@ -20,9 +20,19 @@ defmodule CommaWeb.MemberSourceIngest do
   alias CommaWeb.{HomeMail, MemberSourceTriggers, Proactive, ProactiveCheck, ProactiveWatch}
   alias CommaWeb.{RecommendationRuntime, RecommendationSourceCollector}
 
-  # One collection per owner every 15 minutes: at most 96 bounded member
-  # collections a day. Consumers call a model only for new or changed items.
+  # Adaptive polling intervals:
+  # - Active polling sources: 15 minutes (at most 96 bounded collections/day).
+  # - Webhook-backed profiles (all enabled sources have active triggers): 60m fallback.
+  # - Billing cooldown active: 2 hours (matches ProactiveCheck billing cooldown).
+  # - All enabled sources failing with permanent reconnect/identity errors: 1h -> 6h -> 24h.
+  # - Zero enabled sources: 24 hours (keeps daily portrait/glossary alive without 96x/day churn).
   @interval_s 15 * 60
+  @webhook_interval_s 60 * 60
+  @billing_cooldown_interval_s 2 * 60 * 60
+  @reconnect_backoff_short_s 60 * 60
+  @reconnect_backoff_medium_s 6 * 60 * 60
+  @reconnect_backoff_long_s 24 * 60 * 60
+  @zero_source_interval_s 24 * 60 * 60
 
   def interval_s, do: @interval_s
 
@@ -31,12 +41,45 @@ defmodule CommaWeb.MemberSourceIngest do
   # workspace; a later entry restarts a chain that stopped.
   def enqueue(user, session, group) do
     with {:ok, workspace} <- Comma.Workspaces.authorize_group(user, session, group),
-         true <- workspace["owner_user_id"] == user["id"],
-         {:ok, _job} <- insert(%{"group_id" => group, "user_id" => user["id"]}) do
-      :ok
+         true <- workspace["owner_user_id"] == user["id"] do
+      _ = retire_legacy_defaults(user, session, group)
+
+      with {:ok, _job} <- insert(%{"group_id" => group, "user_id" => user["id"]}) do
+        :ok
+      end
     else
       false -> {:error, :comma_owner_authority_required}
       error -> error
+    end
+  end
+
+  @doc """
+  Pulls a far-out scheduled collection job forward to run now when the member
+  enables or reconnects a source in Settings or Plugins.
+  """
+  def wake(group, owner) when is_binary(group) and is_binary(owner) do
+    now = SystemsClock.utc_now()
+
+    from(j in Oban.Job,
+      where:
+        j.worker == "CommaWeb.MemberSourceIngest" and
+          j.state == "scheduled" and
+          fragment("? = ?", j.args, ^%{"group_id" => group, "user_id" => owner})
+    )
+    |> Comma.Repo.update_all(set: [state: "available", scheduled_at: now])
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  def wake(_group, _owner), do: :ok
+
+  defp retire_legacy_defaults(user, session, group) do
+    with {:ok, _workspace, ctx, _home} <- HomeMail.context(user, session, group) do
+      ProactiveWatch.retire_defaults(ctx, user["id"])
+    else
+      _ -> :ok
     end
   end
 
@@ -91,8 +134,6 @@ defmodule CommaWeb.MemberSourceIngest do
     with {:ok, workspace, ctx, home} <- HomeMail.context(%{"id" => owner}, %{}, group),
          Logger.metadata(workspace_id: workspace["id"]),
          true <- workspace["owner_user_id"] == owner,
-         # This chain replaced the default proactive Loops; they converge here.
-         :ok <- ProactiveWatch.retire_defaults(ctx, owner),
          # The chain collects for the owner's automatic messages. While they are
          # off it stops; turning them on starts it again.
          {:ok, true} <- Proactive.automatic?(group, owner) do
@@ -105,15 +146,15 @@ defmodule CommaWeb.MemberSourceIngest do
 
         {:error, reason} ->
           Logger.warning("member_source_ingest failed reason=#{inspect(reason, limit: 3)}")
-          # The notebook shows the failed read.
-          CommaWeb.ProactiveNotebook.enqueue(group, owner)
       end
+
+      delay_s = next_poll_interval_s(workspace, owner)
 
       # The running collection is incomplete itself, so its successor is unique
       # only among scheduled collections. Two chains that meet there merge.
       with {:ok, _job} <-
              insert(%{"group_id" => group, "user_id" => owner},
-               schedule_in: @interval_s,
+               schedule_in: delay_s,
                unique: [period: :infinity, fields: [:worker, :args], states: [:scheduled]]
              ),
            do: :ok
@@ -139,7 +180,6 @@ defmodule CommaWeb.MemberSourceIngest do
   """
   def ingest(workspace, owner, opts \\ []) do
     with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], owner),
-         "member" <- Recommendations.relevance_mode(profile),
          enabled = MemberSourceItems.enabled_source_ids(profile),
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
       if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
@@ -153,9 +193,6 @@ defmodule CommaWeb.MemberSourceIngest do
 
         {:ok, %{new: 0, changed: 0}}
       else
-        states_before =
-          if opts[:proactive] == true, do: MemberSourceItems.states(profile.id), else: []
-
         with {:ok, collection} <- read(workspace, profile, owner, read, opts),
              {:ok, counts} <- record(profile.id, pool(collection), enabled) do
           # Triggers and the proactive consumer serve the owner's automatic
@@ -171,19 +208,6 @@ defmodule CommaWeb.MemberSourceIngest do
             # What the owner left open in their own Slack messages, for the notebook.
             if has_enabled_slack?(profile), do: CommaWeb.OpenThreads.enqueue(profile)
 
-            # The notebook shows source status and hourly read timestamps; skip
-            # re-enqueueing when an unchanged same-hour poll cannot alter it.
-            if notebook_dirty?(
-                 states_before,
-                 enabled,
-                 collection,
-                 counts,
-                 profile.timezone,
-                 SystemsClock.utc_now()
-               ) do
-              CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], owner)
-            end
-
             if enabled != [] and
                  (MemberSourceItems.pending?(profile.id) or
                     CommaWeb.ProactiveMeetingPrep.due?(profile.id)),
@@ -195,37 +219,74 @@ defmodule CommaWeb.MemberSourceIngest do
         end
       end
     else
-      "generic" -> {:ok, :idle}
       {:error, :not_found} -> {:ok, :idle}
     end
   end
 
+  defp next_poll_interval_s(workspace, owner) do
+    now = SystemsClock.utc_now()
+
+    case Recommendations.get_runtime_profile(workspace["id"], owner) do
+      {:ok, profile} ->
+        states = MemberSourceItems.states(profile.id)
+        cooldown? = ProactiveCheck.billing_cooldown_active?(profile.id, now)
+        next_interval_s(profile, states, cooldown?, now)
+
+      _ ->
+        @zero_source_interval_s
+    end
+  end
+
   @doc false
-  def notebook_dirty?(states_before, enabled, collection, counts, timezone, now) do
+  def next_interval_s(profile, states, billing_cooldown?, now \\ SystemsClock.utc_now()) do
+    enabled = MemberSourceItems.enabled_source_ids(profile)
+    by_id = Map.new(states, &{&1.source_id, &1})
+    enabled_states = for id <- enabled, state = by_id[id], do: state
+
     cond do
       enabled == [] ->
-        true
+        @zero_source_interval_s
 
-      counts.new > 0 or counts.changed > 0 ->
-        true
+      billing_cooldown? ->
+        @billing_cooldown_interval_s
 
-      List.wrap(collection[:failures]) != [] ->
-        true
+      length(enabled_states) == length(enabled) and
+          Enum.all?(enabled_states, &permanent_reconnect_state?/1) ->
+        reconnect_backoff_s(enabled_states, now)
 
-      states_before == [] ->
-        true
-
-      MapSet.new(states_before, & &1.source_id) != MapSet.new(enabled) ->
-        true
-
-      Enum.any?(states_before, fn state ->
-        not is_nil(state.failure) or is_nil(state.collected_at) or
-            hour_bucket(state.collected_at, timezone) != hour_bucket(now, timezone)
-      end) ->
-        true
+      length(enabled_states) == length(enabled) and
+          Enum.all?(enabled_states, &healthy_webhook_state?/1) ->
+        @webhook_interval_s
 
       true ->
-        false
+        @interval_s
+    end
+  end
+
+  defp permanent_reconnect_state?(%{failure: %{"class" => class}})
+       when class in ~w(reconnect identity),
+       do: true
+
+  defp permanent_reconnect_state?(_state), do: false
+
+  defp healthy_webhook_state?(%{failure: nil, trigger_id: trigger_id})
+       when is_binary(trigger_id) and trigger_id != "",
+       do: true
+
+  defp healthy_webhook_state?(_state), do: false
+
+  defp reconnect_backoff_s(states, now) do
+    since =
+      states
+      |> Enum.map(&(&1.collected_at || &1.baseline_at || &1.inserted_at || now))
+      |> Enum.max(DateTime, fn -> now end)
+
+    age_s = max(DateTime.diff(now, since, :second), 0)
+
+    cond do
+      age_s >= 12 * 3_600 -> @reconnect_backoff_long_s
+      age_s >= 2 * 3_600 -> @reconnect_backoff_medium_s
+      true -> @reconnect_backoff_short_s
     end
   end
 
@@ -234,18 +295,6 @@ defmodule CommaWeb.MemberSourceIngest do
       source["enabled"] == true and
         (source["appId"] == "slack" or source["toolkit"] == "slack")
     end)
-  end
-
-  defp hour_bucket(%DateTime{} = at, timezone) do
-    tz = if is_binary(timezone) and timezone != "", do: timezone, else: "Etc/UTC"
-
-    shifted =
-      case DateTime.shift_zone(at, tz) do
-        {:ok, dt} -> dt
-        _ -> at
-      end
-
-    {shifted.year, shifted.month, shifted.day, shifted.hour}
   end
 
   # Binding checks and recording share the lock used by settings and source
@@ -322,35 +371,67 @@ defmodule CommaWeb.MemberSourceIngest do
     Enum.map(sources, &CommaWeb.MemberPortrait.with_targets(&1, targets, now))
   end
 
-  # The pool is collected again first when an enabled source was not attempted
-  # within `:max_age_s` or its latest attempt failed, as every run retried
-  # failed sources. Items read under an account binding the member has since
-  # changed are also read again: publication would reject them.
+  # Re-collect only enabled sources that are missing, failed, older than
+  # `:max_age_s`, or whose member account binding changed. Fresh, healthy
+  # sibling sources are reused directly from the pool without duplicate API reads.
   defp pooled(workspace, profile, enabled, opts) do
     sources = current(profile.id, enabled)
 
-    if enabled == [] or
-         (MemberSourceItems.fresh?(profile.id, enabled, opts[:max_age_s]) and
-            Enum.all?(sources, & &1.collected) and
-            RecommendationRuntime.member_subjects_valid?(profile, subjects(sources))) do
+    stale_ids =
+      stale_source_ids(
+        profile,
+        enabled,
+        sources,
+        opts[:max_age_s],
+        SystemsClock.utc_now()
+      )
+
+    if stale_ids == [] do
       {:ok, sources}
     else
-      with {:ok, _} <-
-             ingest(workspace, profile.user_id, Keyword.take(opts, [:collection_timeout_ms])),
+      ingest_opts =
+        opts
+        |> Keyword.take([:collection_timeout_ms])
+        |> Keyword.put(:source_ids, stale_ids)
+
+      with {:ok, _} <- ingest(workspace, profile.user_id, ingest_opts),
            do: {:ok, current(profile.id, enabled)}
     end
   end
 
+  @doc false
+  def stale_source_ids(profile, enabled, sources, max_age_s, now \\ SystemsClock.utc_now()) do
+    cutoff =
+      if is_integer(max_age_s) and max_age_s > 0,
+        do: DateTime.add(now, -max_age_s, :second),
+        else: nil
+
+    by_id = Map.new(sources, &{&1.state.source_id, &1})
+
+    Enum.filter(enabled, fn id ->
+      case by_id[id] do
+        %{collected: true, state: %{attempted_at: %DateTime{} = attempted_at} = state} ->
+          stale? = not is_nil(cutoff) and DateTime.compare(attempted_at, cutoff) == :lt
+
+          valid_subject? =
+            case state.subject do
+              %{} = subject ->
+                RecommendationRuntime.member_subjects_valid?(profile, %{id => subject})
+
+              _ ->
+                true
+            end
+
+          stale? or not valid_subject?
+
+        _ ->
+          true
+      end
+    end)
+  end
+
   defp current(profile_id, enabled),
     do: Enum.filter(MemberSourceItems.current(profile_id), &(&1.state.source_id in enabled))
-
-  defp subjects(sources),
-    do:
-      for(
-        %{collected: true, state: %{subject: %{} = subject} = state} <- sources,
-        into: %{},
-        do: {state.source_id, subject}
-      )
 
   # One pooled source as a collected fact. Consented mail keeps identities the
   # mail Task projection and Routine attention items read. Items already settled
@@ -367,6 +448,8 @@ defmodule CommaWeb.MemberSourceIngest do
       "memberSubject" => state.subject,
       "bound" => state.bound,
       "items" => Enum.map(eligible, &candidate/1),
+      "itemUpdatedAtMs" =>
+        Map.new(eligible, &{&1.url, Comma.Recommendations.handled_item_version_ms(&1)}),
       "data" =>
         if(state.toolkit in ~w(gmail outlook),
           do: %{

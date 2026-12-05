@@ -25,6 +25,8 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let reviewVersion: Int?
     /// Its Loop: set on a Loop Task, while the Loop runs it and after it ended.
     let loop: TaskLoop?
+    /// The model the Task runs on, when known.
+    let model: TaskModelSummary?
     /// Where a Task a station hosts runs; nil for any other.
     let host: TaskHost?
     /// What the core says this Task cannot take (`archive`, `pin`, `share`): not offered.
@@ -33,6 +35,10 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let together: [String]
     /// How many people that Task has now, its host included; `together` names only the first 8. Nil when not said.
     let togetherCount: Int?
+    /// For a Task created from an incoming Task Request, the requester's display name.
+    let requestedByName: String?
+    /// For a Task created from an incoming Task Request, the requester's `sender-avatar` file descriptor.
+    let requestedByAvatar: TaskRequesterAvatar?
 
     var isTask: Bool { kind == "agent_task" }
     /// Its Loop still runs it: it never waits for a review to accept.
@@ -53,8 +59,8 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         self.id = id
         groupID = ""; workspaceID = ""; self.title = title; status = ""; bucket = .inProgress; listBucket = .inProgress
         failed = false; kind = "agent_task"; labels = []; origin = nil; clientPlatform = nil; updatedAt = 0
-        archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; host = nil
-        unsupported = []; together = []; togetherCount = nil
+        archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; model = nil; host = nil
+        unsupported = []; together = []; togetherCount = nil; requestedByName = nil; requestedByAvatar = nil
     }
 
     init?(_ item: NSDictionary) {
@@ -77,10 +83,14 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         }
         reviewVersion = item.int("reviewVersion")
         loop = TaskLoop(item.object("loop"))
+        model = TaskModelSummary(item.object("model"))
         host = item.object("host").map(TaskHost.init)
         unsupported = Set(item.strings("unsupported"))
         together = item.strings("together")
         togetherCount = item.int("togetherCount")
+        let requestedBy = item.object("requestedBy")
+        requestedByName = requestedBy?.string("name")
+        requestedByAvatar = TaskRequesterAvatar(requestedBy?.object("avatar"))
         listBucket = bucket
     }
 
@@ -108,10 +118,76 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         }
         reviewVersion = nil
         loop = TaskLoop(item.object("loop"))
+        model = TaskModelSummary(item.object("model"))
         host = nil
         unsupported = []
         together = item.strings("together")
         togetherCount = item.int("together_count")
+        requestedByName = item.string("requested_by")
+        requestedByAvatar = TaskRequesterAvatar(item.object("requested_by_avatar"))
+    }
+}
+
+/// Sender avatar reference for a Task created from a Task Request (`files.read` `sender-avatar` source).
+struct TaskRequesterAvatar: Equatable, Sendable {
+    let workspace: String
+    let request: String
+    let revision: String
+
+    init?(_ dict: NSDictionary?) {
+        guard let dict,
+              let workspace = dict.string("workspace"), !workspace.isEmpty,
+              let request = dict.string("request"), !request.isEmpty,
+              let revision = dict.string("revision"), !revision.isEmpty else {
+            return nil
+        }
+        self.workspace = workspace
+        self.request = request
+        self.revision = revision
+    }
+
+    var fileSource: NSDictionary {
+        ["source": "sender-avatar", "workspace": workspace, "request": request, "revision": revision]
+    }
+}
+
+/// The model a Task runs on, as its summary and list carry it.
+struct TaskModelSummary: Equatable, Sendable {
+    let kind: String
+    let name: String?
+    let provider: String?
+    let vendor: String?
+
+    init?(_ dict: NSDictionary?) {
+        guard let dict, let kind = dict.string("kind"), !kind.isEmpty else { return nil }
+        self.kind = kind
+        self.name = dict.string("name")
+        self.provider = dict.string("provider")
+        self.vendor = dict.string("vendor")
+    }
+
+    var displayName: String? {
+        switch kind {
+        case "platform":
+            return String(localized: "Official model")
+        case "catalog":
+            return name
+        case "runtime":
+            return name ?? provider
+        default:
+            return name
+        }
+    }
+
+    var resolvedVendor: String? {
+        if kind == "platform" { return "comma" }
+        if let vendor, !vendor.isEmpty { return vendor }
+        switch provider?.lowercased() {
+        case "claude": return "anthropic"
+        case "codex": return "openai"
+        case "gemini": return "google"
+        default: return nil
+        }
     }
 }
 

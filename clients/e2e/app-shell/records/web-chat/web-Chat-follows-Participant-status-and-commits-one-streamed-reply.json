@@ -1555,6 +1555,7 @@
     "call": "chatView.send",
     "params": {
      "text": "Verify streamed completion state",
+     "clientRequestId": "15f5e975-04f8-40f2-8b52-8310bcfb05af",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1632,7 +1633,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "20bce850-c886-4aa5-953a-eb932efe9fca"
+      "set": "15f5e975-04f8-40f2-8b52-8310bcfb05af"
      },
      {
       "path": [
@@ -1657,11 +1658,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "20bce850-c886-4aa5-953a-eb932efe9fca",
+       "clientRequestId": "15f5e975-04f8-40f2-8b52-8310bcfb05af",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:20bce850-c886-4aa5-953a-eb932efe9fca",
+       "messageId": "pending:15f5e975-04f8-40f2-8b52-8310bcfb05af",
        "display": {
         "body": "Verify streamed completion state",
         "quotes": [],
@@ -1690,7 +1691,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "20bce850-c886-4aa5-953a-eb932efe9fca",
+       "clientRequestId": "15f5e975-04f8-40f2-8b52-8310bcfb05af",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "Verify streamed completion state"
@@ -1762,7 +1763,7 @@
       "key": [
        "messageId"
       ],
-      "drop": "pending:20bce850-c886-4aa5-953a-eb932efe9fca"
+      "drop": "pending:15f5e975-04f8-40f2-8b52-8310bcfb05af"
      },
      {
       "path": [
@@ -1776,7 +1777,7 @@
        "actorType": "user",
        "attachments": [],
        "blocksKey": "[{\"type\":\"text\",\"text\":\"Verify streamed completion state\"}]",
-       "clientRequestId": "20bce850-c886-4aa5-953a-eb932efe9fca",
+       "clientRequestId": "15f5e975-04f8-40f2-8b52-8310bcfb05af",
        "createdAt": 1720000001,
        "delivery": "sent",
        "display": {
@@ -1820,7 +1821,7 @@
       "key": [
        "clientRequestId"
       ],
-      "drop": "20bce850-c886-4aa5-953a-eb932efe9fca"
+      "drop": "15f5e975-04f8-40f2-8b52-8310bcfb05af"
      },
      {
       "path": [
@@ -1834,7 +1835,7 @@
        "actorType": "user",
        "attachments": [],
        "blocksKey": "[{\"type\":\"text\",\"text\":\"Verify streamed completion state\"}]",
-       "clientRequestId": "20bce850-c886-4aa5-953a-eb932efe9fca",
+       "clientRequestId": "15f5e975-04f8-40f2-8b52-8310bcfb05af",
        "createdAt": 1720000001,
        "delivery": "sent",
        "display": {
@@ -2432,6 +2433,19 @@
   },
   {
    "at": 150,
+   "dir": "out",
+   "data": {
+    "id": 41,
+    "subscribe": {
+     "topic": "taskLabels",
+     "group": "grp-smoke",
+     "key": "",
+     "mode": "known"
+    }
+   }
+  },
+  {
+   "at": 150,
    "dir": "rest"
   },
   {
@@ -2481,6 +2495,18 @@
    "data": {
     "id": 40,
     "value": null
+   }
+  },
+  {
+   "at": 150,
+   "dir": "in",
+   "data": {
+    "id": 41,
+    "value": {
+     "catalog": null,
+     "error": true,
+     "loading": true
+    }
    }
   },
   {

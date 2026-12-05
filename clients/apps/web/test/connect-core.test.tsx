@@ -21,6 +21,10 @@ function page(answer: (name: string) => unknown = () => true) {
   return { calls, unwire, settled };
 }
 
+function pagehide(persisted: boolean) {
+  return Object.assign(new Event("pagehide"), { persisted });
+}
+
 function pageshow(persisted: boolean) {
   return Object.assign(new Event("pageshow"), { persisted });
 }
@@ -87,6 +91,15 @@ describe("the page and its core", () => {
     expect(localStorage.getItem(marker)).toBeNull();
     await settled();
     expect(calls).toEqual([["settled", {}]]);
+    unwire();
+  });
+
+  it("suspends for bfcache and closes the core on page unload", async () => {
+    const { unwire, settled } = page();
+    window.dispatchEvent(pagehide(true));
+    await expect(settled()).resolves.toBe(true);
+    window.dispatchEvent(pagehide(false));
+    await expect(settled()).rejects.toThrow("The core is closed.");
     unwire();
   });
 });

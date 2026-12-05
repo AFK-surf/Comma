@@ -1,0 +1,327 @@
+// Ported tests covering electron-session, web-session, sign-in-loopback, workspace, profile, account,
+// app-reset, abuse-protection edge cases, and VaultBook persistence invariants.
+
+import "comma_protocol"
+import "json"
+
+fn sa_session_json(session : String, bearer : String, user_id : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"token\":\"" + bearer +
+  "\",\"user\":{\"id\":\"" + user_id + "\",\"email\":\"" + email + "\",\"name\":\"Test User\"}}"
+}
+
+fn sa_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "vault_book: round-trips active & pending credentials and rejects corrupt documents as indeterminate" {
+  let b = VaultBook::new()
+  let _ = b.strip_issued("https://api.example.com", sa_session_json("s1", "tok-secret-1", "u1", "lin@example.com"))
+  let _ = b.change(VaultChange::Commit("cred_1"))
+  let _ = b.strip_issued("https://api.example.com", sa_session_json("s2", "tok-secret-2", "u1", "lin@example.com"))
+  let _ = b.change(VaultChange::Quarantine("cred_2"))
+  // Uncommitted issued credential is never persisted.
+  let _ = b.strip_issued("https://api.example.com", sa_session_json("s3", "tok-ephemeral", "u1", "lin@example.com"))
+
+  let doc = b.to_document()
+  debug_assert(!doc.contains("tok-ephemeral"), "issued credentials never persisted")
+  match VaultBook::from_document(doc) {
+    Some(b2) => {
+      debug_assert(match b2.active { Some(a) => a.bearer == "tok-secret-1" && a.session_id == "s1"; None => false }, "active restored")
+      debug_assert(b2.pending.length() == 1 && b2.pending[0].bearer == "tok-secret-2", "pending restored")
+    }
+    None => debug_assert(false, "valid document must restore")
+  }
+
+  // Stale next_ref in document must still advance past existing cred_<n> refs to prevent ref collision.
+  let low_next = "{\"version\":1,\"next_ref\":1,\"active\":{\"ref\":\"cred_7\",\"bearer\":\"b1\",\"session_id\":\"s1\",\"user_id\":\"u1\",\"email\":\"lin@example.com\",\"expires_at\":2000000000,\"audience\":\"https://api.example.com\"},\"pending\":[{\"ref\":\"cred_9\",\"bearer\":\"b2\",\"session_id\":\"s2\",\"user_id\":\"u1\",\"email\":\"lin@example.com\",\"expires_at\":2000000000,\"audience\":\"https://api.example.com\"}]}"
+  match VaultBook::from_document(low_next) {
+    Some(b3) => debug_assert(b3.new_ref() == "cred_10", "next_ref strictly greater than existing cred_<n>")
+    None => debug_assert(false, "low next_ref doc should restore safely")
+  }
+
+  // Corrupt or malformed documents MUST return None (indeterminate), never silently empty!
+  for bad in [
+    "",
+    "not json",
+    "null",
+    "[]",
+    "123",
+    "\"str\"",
+    "{}",
+    "{\"version\":2,\"next_ref\":1,\"active\":null,\"pending\":[]}",
+    "{\"version\":1,\"next_ref\":0,\"active\":null,\"pending\":[]}",
+    "{\"version\":1,\"next_ref\":\"1\",\"active\":null,\"pending\":[]}",
+    "{\"version\":1,\"next_ref\":1,\"active\":{\"corrupt\":true},\"pending\":[]}",
+    "{\"version\":1,\"next_ref\":1,\"active\":null,\"pending\":\"not-array\"}",
+    "{\"version\":1,\"next_ref\":1,\"active\":null,\"pending\":[{\"ref\":\"r1\"}]}",
+  ] {
+    debug_assert(VaultBook::from_document(bad).is_none(), "must reject corrupt vault doc: " + bad)
+  }
+}
+
+test "session: foreign-audience credentials are retired locally without calling remote logout" {
+  let h = FakeHost::new(test_host_info())
+  h.book.active = Some(BookCred::{
+    ref_: "foreign_active",
+    bearer: "bearer-old-origin",
+    session_id: "s_old",
+    user_id: "u_old",
+    email: "old@example.com",
+    expires_at: 2000000000L,
+    audience: "https://other-origin.example.com",
+  })
+  h.book.pending.push(BookCred::{
+    ref_: "foreign_pending",
+    bearer: "bearer-old-pend",
+    session_id: "s_old_2",
+    user_id: "u_old",
+    email: "old@example.com",
+    expires_at: 2000000000L,
+    audience: "https://other-origin.example.com",
+  })
+  h.start()
+  debug_assert(phase(h) == "signed_out", "retired locally -> signed out")
+  debug_assert(h.active_bearer().is_none() && h.pending_revocations() == 0, "foreign creds dropped locally")
+  debug_assert(sa_count(h, "POST", "/v1/comma/auth/logout") == 0, "never sends bearer to wrong origin")
+  debug_assert(sa_count(h, "GET", "/v1/comma/auth/session") == 0, "never probes foreign origin")
+}
+
+test "session: probe protocol mismatch enters Indeterminate and recovers cleanly via RetrySession" {
+  // Reflected credential in probe answer triggers ProtocolMismatch -> Indeterminate.
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(phase(h) == "signed_in", "optimistic warm start")
+  // Note: respond_with passes through VaultBook::strip_issued which strips "token" into "credential",
+  // and a probe returning "credential" is a protocol mismatch!
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, sa_session_json("s_0", "leaked-bearer", "u_1", "lin@example.com")), "probe answered with leaked token")
+  debug_assert(phase(h) == "indeterminate", "reflected bearer -> indeterminate")
+  debug_assert(h.gate().is_none(), "gate closed on indeterminate")
+  match h.core.session().phase {
+    comma_protocol::SessionPhase::Indeterminate(prob) =>
+      debug_assert(prob.code.name() == "protocol_mismatch", "protocol_mismatch")
+    _ => debug_assert(false, "expected indeterminate")
+  }
+  // RetrySession re-reads vault and recovers on valid 200.
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_0")), "retry probe answered")
+  debug_assert(phase(h) == "signed_in" && h.gate().is_some(), "recovered via RetrySession")
+
+  // 302 redirect on probe also triggers ProtocolMismatch.
+  let h2 = FakeHost::new(test_host_info())
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 302, ""), "302 redirect")
+  debug_assert(phase(h2) == "indeterminate", "3xx -> indeterminate")
+}
+
+test "session: Google sign-in unsupported, cancel, error, direct issue and retired quarantine" {
+  // Unsupported host (google: false).
+  let h0 = FakeHost::new(HostInfo::{ ..test_host_info(), google: false })
+  h0.start()
+  h0.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(h0.core.auth().error == Some("unsupported") && sa_count(h0, "POST", "/v1/comma/auth/google/attempt") == 0, "google unsupported")
+
+  // Window cancelled by user.
+  let h1 = FakeHost::new(test_host_info())
+  h1.start()
+  h1.cmd(CoreCmd::SignInWithGoogle)
+  let _ = h1.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"electron\"}")
+  let w1 = h1.google_windows[0].0
+  h1.inputs.push(Input::GoogleGranted(w1, Err("cancelled")))
+  h1.pump()
+  debug_assert(phase(h1) == "signed_out" && h1.core.auth().error == Some("cancelled"), "window cancelled")
+
+  // Window unexpected error.
+  let h2 = FakeHost::new(test_host_info())
+  h2.start()
+  h2.cmd(CoreCmd::SignInWithGoogle)
+  let _ = h2.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_2\",\"client_id\":\"cid\",\"nonce\":\"n2\",\"platform\":\"electron\"}")
+  let w2 = h2.google_windows[0].0
+  h2.inputs.push(Input::GoogleGranted(w2, Err("loopback bind failed")))
+  h2.pump()
+  debug_assert(phase(h2) == "signed_out" && h2.core.auth().error == Some("unknown"), "window error")
+
+  // Direct Issued (without otp_required) signs in and notifies window ok=true.
+  let h3 = FakeHost::new(test_host_info())
+  h3.start()
+  h3.cmd(CoreCmd::SignInWithGoogle)
+  let _ = h3.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_3\",\"client_id\":\"cid\",\"nonce\":\"n3\",\"platform\":\"electron\"}")
+  debug_assert(h3.grant_google("code-direct"), "granted")
+  debug_assert(h3.respond("POST", "/v1/comma/auth/google", 200, sa_session_json("s_g3", "bearer-g3", "u_1", "lin@example.com")), "direct issue")
+  debug_assert(phase(h3) == "signed_in" && h3.active_bearer() == Some("bearer-g3"), "signed in directly")
+  debug_assert(h3.google_done.length() == 1 && h3.google_done[0].1, "GoogleDone ok=true")
+  for b in h3.core_saw {
+    debug_assert(!b.contains("bearer-g3"), "no bearer leaked")
+  }
+
+  // CancelSignIn while /auth/google is in flight quarantines late issued credential and notifies ok=false.
+  let h4 = FakeHost::new(test_host_info())
+  h4.start()
+  h4.cmd(CoreCmd::SignInWithGoogle)
+  let _ = h4.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_4\",\"client_id\":\"cid\",\"nonce\":\"n4\",\"platform\":\"electron\"}")
+  debug_assert(h4.grant_google("code-late"), "granted")
+  h4.cmd(CoreCmd::CancelSignIn)
+  debug_assert(h4.respond("POST", "/v1/comma/auth/google", 200, sa_session_json("s_late", "bearer-late", "u_1", "lin@example.com")), "late response")
+  debug_assert(phase(h4) == "signed_out" && h4.active_bearer().is_none(), "stays signed out")
+  debug_assert(h4.google_done.length() == 1 && !h4.google_done[0].1, "GoogleDone ok=false")
+  match h4.find("POST", "/v1/comma/auth/logout") {
+    Some(r) => debug_assert(r.authorization == Some("Bearer bearer-late"), "late Google bearer revoked")
+    None => debug_assert(false, "revocation expected")
+  }
+}
+
+test "session: email resend, retryable vs terminal verify errors, and conflict while signed in" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  // Resending to same email (case/whitespace variant) reuses attempt without dropping authenticating.
+  h.cmd(CoreCmd::RequestEmailCode("  LIN@EXAMPLE.COM "))
+  debug_assert(phase(h) == "authenticating", "stays authenticating on resend")
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}")
+  // 429 on verify is retryable: keeps attempt and awaiting_code.
+  h.cmd(CoreCmd::VerifyEmailCode("111111"))
+  let _ = h.respond_with("POST", "/v1/comma/auth/email/verify", 429, [("retry-after", "2")], "{\"error\":\"rate_limited\"}")
+  debug_assert(phase(h) == "authenticating" && h.core.auth().awaiting_code && h.core.auth().error == Some("rate_limited"), "429 keeps attempt")
+  // 403 disabled is non-retryable: retires attempt to signed_out.
+  h.cmd(CoreCmd::VerifyEmailCode("222222"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 403, "{\"error\":\"disabled\"}")
+  debug_assert(phase(h) == "signed_out" && h.core.auth().error == Some("account_disabled"), "disabled retires attempt")
+
+  // Requesting email login while already signed in sets conflict error and keeps active session.
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::RequestEmailCode("other@example.com"))
+  debug_assert(phase(h2) == "signed_in" && h2.core.auth().error == Some("conflict"), "signed-in conflict")
+}
+
+test "session: revocation drain treats 401 as revoked, keeps 500 pending, and drains >32 across passes" {
+  let h = FakeHost::new(test_host_info())
+  let origin = h.core.config().api_base_url
+  for i in 0..<3 {
+    h.book.pending.push(BookCred::{
+      ref_: "p_" + i.to_string(),
+      bearer: "b_" + i.to_string(),
+      session_id: "s_" + i.to_string(),
+      user_id: "u_1",
+      email: "lin@example.com",
+      expires_at: 2000000000L,
+      audience: origin,
+    })
+  }
+  h.start()
+  debug_assert(h.pending_revocations() == 3, "three pending")
+  // #0 -> 200 signed_out, #1 -> 401 (already revoked!), #2 -> 500 (still pending).
+  debug_assert(h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}"), "p0 200")
+  debug_assert(h.respond("POST", "/v1/comma/auth/logout", 401, "{\"error\":\"unauthorized\"}"), "p1 401")
+  debug_assert(h.respond("POST", "/v1/comma/auth/logout", 500, "{\"error\":\"boom\"}"), "p2 500")
+  debug_assert(h.pending_revocations() == 1, "only 500 remains pending")
+  debug_assert(comma_protocol::cleanup_eq(h.core.session().cleanup, comma_protocol::Cleanup::Pending(1)), "cleanup pending(1)")
+
+  // Multi-pass drain (> 32 records): 40 pending drained across pass 1 (32) + pass 2 (8).
+  let h2 = FakeHost::new(test_host_info())
+  let o2 = h2.core.config().api_base_url
+  for i in 0..<40 {
+    h2.book.pending.push(BookCred::{
+      ref_: "q_" + i.to_string(),
+      bearer: "qb_" + i.to_string(),
+      session_id: "qs_" + i.to_string(),
+      user_id: "u_1",
+      email: "lin@example.com",
+      expires_at: 2000000000L,
+      audience: o2,
+    })
+  }
+  h2.start()
+  let mut drained = 0
+  while h2.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}") {
+    drained = drained + 1
+  }
+  debug_assert(drained == 40 && h2.pending_revocations() == 0, "all 40 drained across 2 passes: " + drained.to_string())
+  debug_assert(comma_protocol::cleanup_eq(h2.core.session().cleanup, comma_protocol::Cleanup::Idle), "cleanup idle")
+}
+
+test "account isolation and workspace switching: acct keys wiped on sign-out, settings/prefs kept, bootstrap error handling" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::SetTheme(Theme::Dark))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("sound", "off")))
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::SetComposer(CONV, "private draft of u1"))
+  h.cmd(CoreCmd::MarkInboxRead(["g_1:t_review"].to_imm()))
+  debug_assert(h.store.get("acct:u_1:draft:cnv_1") == Some("private draft of u1"), "u1 draft persisted")
+
+  // Sign out wipes all acct:u_1:* keys while preserving device settings & prefs.
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_1:"), "u1 key must be gone: " + k)
+  }
+  debug_assert(h.store.get("comma.client-settings").is_some() && h.store.get(PREFS_KEY).is_some(), "device settings/prefs kept")
+
+  // User u_2 signs in on the same device: zero u_1 state visible.
+  h.cmd(CoreCmd::RequestEmailCode("other@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_u2\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("654321"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_u2", "bearer-u2", "u_2", "other@example.com"))
+  debug_assert(h.core.workspaces().length() == 0 && h.core.chat_view(CONV).is_none(), "clean slate for u2")
+  debug_assert(theme_name(h.core.settings().theme) == "dark", "device theme kept for u2")
+
+  // Multi-workspace switching closes old task stream and fetches new workspace tasks.
+  let two_ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}"
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"other@example.com\",\"name\":\"Other\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, two_ws)
+  // Bootstrap 403 -> Unavailable (no retry timer).
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 403, "{\"error\":\"forbidden\"}")
+  debug_assert(match h.core.bootstrap_status() { BootstrapStatus::Unavailable => true; _ => false }, "bootstrap 403 -> Unavailable")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.current_workspace() == Some("ws_2"), "switched to ws_2")
+  debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/events"), "g_1 stream closed")
+  debug_assert(h.stream_open("/v1/comma/groups/g_2/conversations/events"), "g_2 stream opened")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_2/conversations?archive=include"), "g_2 tasks requested")
+}
+
+test "abuse: 3-send bound (native -> captcha -> cap), expired challenges, mobile native_proof, and Google 428" {
+  // Desktop: native -> unavailable (send 2) -> captcha -> turnstile (send 3) -> 428 again -> provider_unavailable (no 4th send!).
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("native_proof_required", challenge_json("native", true, "")))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h))))
+  h.cmd(CoreCmd::AnswerCaptcha("chal_1", Some("tok-turnstile")))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 428, required_json("captcha_required", challenge_json("captcha", true, own_captcha(h))))
+  debug_assert(sa_count(h, "POST", "/v1/comma/auth/email/login") == 3, "strictly 3 sends max")
+  debug_assert(h.core.auth().error == Some("provider_unavailable"), "cap hit -> provider_unavailable")
+
+  // Expired enforced challenge fails immediately without resending.
+  let h_exp = FakeHost::new(test_host_info())
+  h_exp.start()
+  h_exp.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let expired_enforced = "{\"error\":\"captcha_required\",\"challenge\":{\"id\":\"ch_exp\",\"secret\":\"s\",\"expires_at\":1699999999,\"method\":\"captcha\",\"enforce\":true,\"action\":\"email_login\",\"email\":\"lin@example.com\",\"captcha_url\":\"" + h_exp.core.config().api_base_url + "/v1/comma/auth/captcha?challenge_id=ch_exp&action=email_login\"}}"
+  let _ = h_exp.respond("POST", "/v1/comma/auth/email/login", 428, expired_enforced)
+  debug_assert(h_exp.core.auth().error == Some("provider_unavailable") && sa_count(h_exp, "POST", "/v1/comma/auth/email/login") == 1, "expired enforced fails immediately")
+
+  // Expired non-enforced challenge resends immediately with provider: unavailable.
+  let h_soft = FakeHost::new(test_host_info())
+  h_soft.start()
+  h_soft.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let expired_soft = "{\"error\":\"captcha_required\",\"challenge\":{\"id\":\"ch_soft\",\"secret\":\"s\",\"expires_at\":1699999999,\"method\":\"captcha\",\"enforce\":false,\"action\":\"email_login\",\"email\":\"lin@example.com\"}}"
+  let _ = h_soft.respond("POST", "/v1/comma/auth/email/login", 428, expired_soft)
+  debug_assert(sa_count(h_soft, "POST", "/v1/comma/auth/email/login") == 2, "expired non-enforced resends unavailable")
+
+  // Mobile (iOS) sends native_proof:true on first auth request.
+  let h_ios = FakeHost::new(HostInfo::{ ..test_host_info(), client_kind: comma_protocol::ClientKind::Ios })
+  h_ios.start()
+  h_ios.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  match h_ios.find("POST", "/v1/comma/auth/email/login") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"native_proof\":true"), "iOS sends native_proof")
+    None => debug_assert(false, "ios login request")
+  }
+}

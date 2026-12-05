@@ -162,17 +162,41 @@ export function createTextReveal(maxCharacters: number) {
     },
     commitRoot(root: string, leaves: readonly TextRevealLeaf[]) {
       retiringRoots.delete(root);
-      const content = leaves.map((leaf) => leaf.content).join("");
+      let content = "";
+      let hasEnabledLeaf = false;
+      for (let i = 0; i < leaves.length; i++) {
+        const leaf = leaves[i]!;
+        content += leaf.content;
+        if (leaf.enabled) hasEnabledLeaf = true;
+      }
       const previous = rootText.get(root) ?? "";
       rootText.set(root, content);
-      const priorActive = new Map(
-        active
-          .filter((glyph) => glyph.root === root)
-          .map((glyph) => [glyph.rootOffset, glyph])
-      );
-      active = active.filter((glyph) => glyph.root !== root);
+      let hasPriorActive = false;
+      for (let i = 0; i < active.length; i++) {
+        if (active[i]!.root === root) {
+          hasPriorActive = true;
+          break;
+        }
+      }
+      if (!hasEnabledLeaf && !hasPriorActive) {
+        return;
+      }
+      const priorActive = hasPriorActive
+        ? new Map(
+            active
+              .filter((glyph) => glyph.root === root)
+              .map((glyph) => [glyph.rootOffset, glyph])
+          )
+        : new Map<number, RevealedGrapheme>();
+      if (hasPriorActive) {
+        active = active.filter((glyph) => glyph.root !== root);
+      }
       if (!supported() || reducedMotion() || limit === 0) {
-        paint(uiClock.monotonic(), false);
+        if (hasPriorActive || highlights) paint(uiClock.monotonic(), false);
+        return;
+      }
+      if (!hasEnabledLeaf) {
+        if (hasPriorActive || highlights) paint(uiClock.monotonic(), false);
         return;
       }
       const identity = matchTextIdentity(previous, content);

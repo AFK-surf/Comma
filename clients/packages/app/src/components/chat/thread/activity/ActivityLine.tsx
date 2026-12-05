@@ -83,7 +83,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   workerVendor?: string | undefined;
   /** In a Task the viewer may switch to another model: a way out of its Worker's stops. */
   onSwitchRun?: (() => void) | undefined;
-  /** In a Task: it has started and its Worker has not reported yet (`workerStarting`). */
+  /** In a Task: it reads as working without ParticipantStatus (before first report, or an active sandbox turn; `workerStarting`). */
   workerStarting?: boolean | undefined;
 }) {
   const messages = useCommaMessages();

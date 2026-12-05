@@ -217,7 +217,8 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
              "name" => "Acme",
              "emoji" => "🦊",
              "station" => "mac",
-             "station_count" => 2
+             "station_count" => 2,
+             "stations" => [%{"id" => "s1", "name" => "mac"}, %{"id" => "s2", "name" => "studio"}]
            }
 
     # Said again as it changes (a rename, a station gone), the list follows.
@@ -235,8 +236,33 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
              "name" => "Acme Labs",
              "emoji" => nil,
              "station" => "mac",
-             "station_count" => 1
+             "station_count" => 1,
+             "stations" => []
            }
+
+    # A station is listed once, by its first id, trimmed; what is not one is left out.
+    :ok =
+      metadata.(%{
+        "id" => "ws_one",
+        "name" => "Acme Labs",
+        "station" => "mac",
+        "stations" => [
+          %{"id" => " s1 ", "name" => " mac "},
+          %{"id" => "s1", "name" => "again"},
+          %{"id" => "s3", "name" => " "},
+          "studio"
+        ]
+      })
+
+    settle()
+
+    assert %{"station_count" => 4, "stations" => [%{"id" => "s1", "name" => "mac"}]} =
+             shown.()
+
+    # A station that names no list says no stations.
+    :ok = metadata.(%{"id" => "ws_one", "name" => "Acme Labs", "station" => "mac"})
+    settle()
+    refute Map.has_key?(shown.(), "stations")
   end
 
   test "connected frame reports product, tenant_name, and group_name for CFT and personal Comma" do

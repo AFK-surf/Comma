@@ -41,6 +41,7 @@ defmodule SalixWeb.L4ES do
   require Logger
 
   alias SalixStore.{Ids, TenantConfigs}
+  alias SalixStore.CodingSandboxes, as: CodingSandboxStore
   alias SalixWeb.L4ESRecent, as: Recent
 
   @timeout_ms 15_000
@@ -139,17 +140,42 @@ defmodule SalixWeb.L4ES do
     {:ok, %{"override" => override, "default" => default, "effective" => override || default}}
   end
 
+  @doc "The highest sandbox limit `put_sandbox_limit/3` accepts."
+  def max_sandboxes_ceiling, do: @max_sandboxes_ceiling
+
   @doc """
   Sets a Workspace's own sandbox limit, an integer from 1 to 100, or clears
   it with nil. Returns `sandbox_limit/1`.
+
+  `command_id:` makes it a Comma Admin command's write: under the tenant's
+  sandbox limit lock, it reads the override it replaces (`"previous_override"`
+  in the answer), writes, and keeps the answer as the command's receipt in
+  one transaction (`SalixStore.CodingSandboxes.command_receipt/2`). The same
+  `command_id` answers that receipt again and writes nothing, so a command
+  whose answer was lost converges on retry and never undoes a later write.
   """
-  def put_sandbox_limit(tenant_id, nil) when is_binary(tenant_id) do
+  def put_sandbox_limit(tenant_id, max, opts \\ [])
+
+  def put_sandbox_limit(tenant_id, max, opts)
+      when is_binary(tenant_id) and
+             (is_nil(max) or (is_integer(max) and max in 1..@max_sandboxes_ceiling)) do
+    case Keyword.get(opts, :command_id) do
+      command_id when is_binary(command_id) -> put_limit_once(tenant_id, max, command_id)
+      _ -> put_limit(tenant_id, max)
+    end
+  end
+
+  def put_sandbox_limit(_tenant_id, _max, _opts),
+    do:
+      {:error,
+       {:bad_request, "max_sandboxes must be an integer from 1 to #{@max_sandboxes_ceiling}"}}
+
+  defp put_limit(tenant_id, nil) do
     :ok = TenantConfigs.delete(tenant_id, @limit_config)
     sandbox_limit(tenant_id)
   end
 
-  def put_sandbox_limit(tenant_id, max)
-      when is_binary(tenant_id) and is_integer(max) and max in 1..@max_sandboxes_ceiling do
+  defp put_limit(tenant_id, max) do
     {:ok, _} =
       TenantConfigs.put(%{
         "tenant_id" => tenant_id,
@@ -161,10 +187,23 @@ defmodule SalixWeb.L4ES do
     sandbox_limit(tenant_id)
   end
 
-  def put_sandbox_limit(_tenant_id, _max),
-    do:
-      {:error,
-       {:bad_request, "max_sandboxes must be an integer from 1 to #{@max_sandboxes_ceiling}"}}
+  defp put_limit_once(tenant_id, max, command_id) do
+    SalixStore.Repo.transaction(fn ->
+      CodingSandboxStore.lock_scope(tenant_id, @limit_config)
+
+      case CodingSandboxStore.command_receipt(tenant_id, command_id) do
+        %{} = answer ->
+          answer
+
+        nil ->
+          previous = override(tenant_id)
+          {:ok, view} = put_limit(tenant_id, max)
+          answer = Map.put(view, "previous_override", previous)
+          :ok = CodingSandboxStore.put_command_receipt(tenant_id, command_id, answer)
+          answer
+      end
+    end)
+  end
 
   defp override(tenant_id) do
     case TenantConfigs.get(tenant_id, @limit_config) do

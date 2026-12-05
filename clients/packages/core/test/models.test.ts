@@ -1105,6 +1105,42 @@ describe("Settings › Model & API", () => {
     await expect(waited).resolves.toMatchObject({ id: "profile-codex" });
     expect(shown().profiles?.map((p) => p.id)).toEqual(["profile-codex"]);
   });
+
+  it("reloads lent agent-models after subscription callback and device reauthorization", async () => {
+    const t = setup({ profiles: [structuredClone(codex)] });
+    t.api.on("POST", `${profilesPath}/oauth`, {
+      id: "attempt-reauth",
+      url: "https://example.com/oauth",
+      expires_at: new Date(t.time.now() + 600_000).toISOString(),
+    });
+    t.api.on("POST", `${profilesPath}/oauth/attempt-reauth`, () =>
+      json(200, { ...codex, version: "v2", status: "active" })
+    );
+    t.watch({ topic: "models", prefer: WS });
+    await t.time.pass(100);
+    const beforeComplete = t.api.seen("GET", `${base}/agent-models`).length;
+    const begun = t.client.call("models.signIn.begin", {
+      workspace: WS,
+      provider: "claude",
+      account: "profile-codex",
+      version: "v1",
+    });
+    await t.time.pass(100);
+    await begun;
+    const completed = t.client.call("models.signIn.complete", {
+      workspace: WS,
+      attempt: "attempt-reauth",
+      code: "auth-code-ok",
+    });
+    await t.time.pass(100);
+    await expect(completed).resolves.toMatchObject({
+      id: "profile-codex",
+      status: "active",
+    });
+    expect(t.api.seen("GET", `${base}/agent-models`).length).toBeGreaterThan(
+      beforeComplete
+    );
+  });
 });
 
 describe("Settings › Model & API, recorded", () => {

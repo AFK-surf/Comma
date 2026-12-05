@@ -18,6 +18,14 @@ export * from "./model/inlineElementContract";
 export * from "./model/channelStateChange";
 export { taskActivity, transcriptMessages } from "./model/taskActivity";
 export {
+  CHAT_TASK_LIST_THRESHOLD,
+  messageTaskPresentations,
+  sameMessageTaskPresentation,
+  stripRedundantInlineTaskLists,
+  type MessageTaskPresentation,
+  type PresentedChatTask,
+} from "./model/taskPresentations";
+export {
   STATION_RUNTIME_NAMES,
   STATION_RUNTIME_VENDORS,
   taskRunOptions,

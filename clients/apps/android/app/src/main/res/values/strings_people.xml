@@ -7,6 +7,10 @@
     <string name="people_no_workspace_detail">选择或创建一个工作区来查看你的伙伴。</string>
     <string name="people_empty">还没有伙伴</string>
     <string name="people_empty_detail">把你的邀请链接发给对方，或输入对方发来的链接。</string>
+    <string name="people_empty_team">你所在组织的同事会显示在这里。</string>
+    <string name="people_block">屏蔽 %1$s</string>
+    <string name="people_unblock">取消屏蔽 %1$s</string>
+    <string name="people_blocked_note">已屏蔽：%1$s 无法向你发送请求。</string>
     <string name="people_add">添加</string>
     <string name="people_share_invite">分享我的邀请链接</string>
     <string name="people_enter_invite">输入对方的邀请链接</string>

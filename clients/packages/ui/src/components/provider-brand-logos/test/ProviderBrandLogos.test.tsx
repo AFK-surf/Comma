@@ -54,6 +54,7 @@ describe("ProviderBrandLogos", () => {
     ["pixso", "pixso"],
     ["feishu-project", "feishu-project"],
     ["meegle", "meegle"],
+    ["wecom", "wecom"],
   ])("resolves %s to the %s identity artwork", (provider, expectedLogo) => {
     const Logo = resolveProviderBrandLogo(provider);
     expect(Logo).toBeDefined();

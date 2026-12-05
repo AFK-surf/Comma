@@ -28,7 +28,7 @@ defmodule Comma.EmailChange do
   import Ecto.Query
 
   alias Comma.Accounts.{Email, Repository, User}
-  alias Comma.{Accounts, AuthChallenges, Repo}
+  alias Comma.{Accounts, AuthChallenges, CollaborationGuests, Collaborations, Repo}
 
   @doc "Mails the signed-in User's account email the code that starts the change."
   def request_current_code(user_id, attrs) when is_binary(user_id) and is_map(attrs) do
@@ -164,6 +164,8 @@ defmodule Comma.EmailChange do
 
           case user |> User.changeset(%{email: email}) |> Repo.update() do
             {:ok, updated} ->
+              seat_changes = Collaborations.claim_and_retire_for_email_change!(user_id, replaces)
+
               Repo.insert_all(
                 "comma_released_emails",
                 [
@@ -172,7 +174,7 @@ defmodule Comma.EmailChange do
                 on_conflict: :nothing
               )
 
-              Accounts.public_user(updated)
+              {Accounts.public_user(updated), seat_changes}
 
             {:error, %Ecto.Changeset{errors: [email: _]}} ->
               Repo.rollback(:email_taken)
@@ -183,7 +185,9 @@ defmodule Comma.EmailChange do
       end
     end)
     |> case do
-      {:ok, user} ->
+      {:ok, {user, %{claimed_ids: claimed_ids, retired_ids: retired_ids}}} ->
+        Enum.each(claimed_ids ++ retired_ids, &CollaborationGuests.revoke_sessions/1)
+        if claimed_ids != [], do: Collaborations.broadcast_changed(user_id)
         Comma.Analytics.identify(user_id)
         {:ok, user}
 

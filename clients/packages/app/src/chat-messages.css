@@ -1129,8 +1129,33 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   margin-top: var(--spacing-lg);
 }
 
+.comma-chat-task-cards--pair {
+  display: grid;
+  width: min(688px, 100%);
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  align-items: stretch;
+}
+
+.comma-chat-task-cards--pair > * {
+  display: flex;
+  min-width: 0;
+}
+
+.comma-chat-task-cards--pair .comma-chat-task-card {
+  flex: 1;
+}
+
+.comma-chat-task-cards--pair .comma-chat-task-card > [data-slot="task-card"] {
+  flex: 1;
+  justify-content: space-between;
+}
+
+.comma-chat-task-cards--list {
+  width: min(688px, 100%);
+}
+
 .comma-chat-task-card {
-  display: block;
+  display: flex;
   min-width: 0;
   color: inherit;
   text-align: left;
@@ -1140,6 +1165,42 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 
 .comma-chat-task-card:focus-visible [data-slot="task-card"] {
   box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-task-list-item {
+  min-width: 0;
+}
+
+.comma-chat-task-list-row-link {
+  display: block;
+  min-width: 0;
+  border-radius: var(--radius-md);
+  color: inherit;
+  text-align: left;
+  text-decoration: none;
+  outline: none;
+}
+
+.comma-chat-task-list-row-link:focus-visible [data-slot="task-compact-list-row"] {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-chat-task-list-model {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.comma-chat-task-list-model-mark {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.comma-chat-task-list-avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
 }
 
 /* The cap follows the column through the user row's container query units:

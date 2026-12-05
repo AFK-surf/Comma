@@ -1,33 +1,20 @@
 defmodule CommaWeb.ProactiveNotebook do
   @moduledoc """
-  The owner's proactive notebook: one Markdown file in the Router's VFS,
-  `/Comma/Notebook.md`, that shows what Comma follows for them, what it
-  decided and why, and what it watches. The owner reads it in Drive's System
-  Files (`Comma.SystemFiles`), read-only; it needs no device. It is a
-  projection. The Home Conversation's matters, the member source pool and the
-  owner's watch Loops stay the only state; a lost or edited file is replaced
-  by the next render.
+  The owner's proactive notebook: a read-only on-demand Markdown projection at
+  `/Comma/Notebook.md` showing what Comma follows for them, what it decided and
+  why, and what it watches.
 
-  The server renders the file from those facts. No model writes it, so it
-  cannot invent or drop a matter.
-
-  Every member's Router turn can read the Router's VFS. The notebook holds the
-  owner's private source titles, so it is written only while the owner is the
-  Workspace's only member. Otherwise the render deletes it.
-
-  Matter changes, source collections and proactive checks queue one render.
-  Renders for an owner are at most one per minute, and a render that produces
-  the stored content writes nothing.
+  The Home Conversation's matters, the member source pool, the owner's watch
+  Loops, open threads, and portrait stay the only state. No background worker
+  writes or mirrors this file into S3; Drive's System Files
+  (`CommaWeb.AgentFiles`) and proactive screening (`CommaWeb.ProactiveCheck`)
+  render it lazily on read while the owner is the Workspace's only member.
   """
-  use Oban.Worker, queue: :comma_external, max_attempts: 3
 
-  require Logger
   alias CommaWeb.{HomeMail, Proactive, ProactiveWatch}
-  alias SalixAgent.AgentWorkspace
   alias SalixIM.{Conversations, MailInteraction}
 
   @path "/Comma/Notebook.md"
-  @delay_s 30
 
   # Bounds of each section; the notebook is a summary, not an archive.
   @section_limit 12
@@ -37,44 +24,86 @@ defmodule CommaWeb.ProactiveNotebook do
   @threads_shown 5
   @context_bytes 10_000
 
-  @doc "Queues one render for the owner. Renders queued within a minute merge."
-  def enqueue(group, owner) when is_binary(group) and is_binary(owner) do
-    case %{"group_id" => group, "owner_id" => owner}
-         # A waiting render absorbs later changes; a running one renders what
-         # it read, so a change made meanwhile queues the next render.
-         |> new(
-           schedule_in: @delay_s,
-           unique: [period: 60, fields: [:worker, :args], states: [:available, :scheduled]]
-         )
-         |> then(&Oban.insert(Comma.Oban, &1)) do
-      {:ok, _job} ->
-        :ok
+  @doc "The canonical virtual path of the owner's proactive notebook."
+  def path, do: @path
 
-      {:error, reason} ->
-        Logger.warning("proactive_notebook enqueue failed reason=#{inspect(reason, limit: 3)}")
-        :ok
-    end
+  @doc "Whether the owner is the Workspace's sole active member and may see the private notebook."
+  def private?(workspace, owner) when is_map(workspace) and is_binary(owner) do
+    Enum.map(workspace["members"] || [], & &1["user_id"]) == [owner]
   end
 
-  def enqueue(_group, _owner), do: :ok
+  def private?(_workspace, _owner), do: false
 
-  @doc "The notebook path when the Router's VFS holds it, for `proactive.state`."
-  def locate(ctx) do
-    case AgentWorkspace.entry(ctx.agent_id, @path) do
-      {:ok, _entry} -> @path
-      _ -> nil
-    end
+  @doc "The notebook path when the owner is the Workspace's only member, for `proactive.state`."
+  def locate(workspace, owner) when is_map(workspace) and is_binary(owner) do
+    if private?(workspace, owner), do: @path, else: nil
   end
+
+  def locate(_workspace, _owner), do: nil
+
+  @doc false
+  # Rolling-deploy drain stub: completes any legacy queued `ProactiveNotebook`
+  # Oban jobs cleanly without touching S3.
+  def perform(_job), do: :ok
 
   @doc """
-  The notebook as the proactive screening reads it: the stored file without
-  what Comma did not interrupt the owner about and what is done, cut at a line
-  end within #{@context_bytes} bytes. `nil` when there is no notebook, and
-  while the owner is not the Workspace's only member, even before the next
-  render deletes the file.
+  Renders `/Comma/Notebook.md` on demand for `owner` when they are the
+  Workspace's sole member. Optional `preloaded` map may pass `:ctx`, `:home`,
+  `:conversation`, `:profile`, and `:portrait` to avoid duplicate lookups.
   """
-  def context(workspace, owner, agent_id) do
-    case private?(workspace, owner) && AgentWorkspace.read(agent_id, @path) do
+  def render_for(workspace, owner, preloaded \\ %{})
+
+  def render_for(workspace, owner, preloaded)
+      when is_map(workspace) and is_binary(owner) and is_map(preloaded) do
+    if private?(workspace, owner) do
+      with {:ok, ctx, home} <- resolve_home(workspace, owner, preloaded),
+           {:ok, conversation} <- resolve_conversation(ctx, home, preloaded),
+           {:ok, monitors} <- ProactiveWatch.status(ctx) do
+        now = SystemsClock.system_time(:millisecond)
+        profile = Map.get_lazy(preloaded, :profile, fn -> profile(workspace, owner) end)
+
+        portrait =
+          Map.get_lazy(preloaded, :portrait, fn ->
+            CommaWeb.MemberPortrait.statements(workspace)
+          end)
+
+        facts = %{
+          now: now,
+          locale: Comma.Accounts.locale(owner),
+          timezone: (profile && profile.timezone) || "Etc/UTC",
+          automatic: MailInteraction.enabled?(conversation, owner),
+          notifications: MailInteraction.notification_budget(conversation, owner, now),
+          urgent: MailInteraction.notification_budget(conversation, owner, now, true),
+          matters:
+            MailInteraction.entries(conversation)
+            |> Map.values()
+            |> Enum.filter(&(&1["owner_id"] == owner)),
+          monitors: monitors,
+          sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
+          judged:
+            if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
+          briefing: briefing(workspace, owner, conversation),
+          portrait: portrait,
+          open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
+        }
+
+        {:ok, render(facts)}
+      end
+    else
+      {:error, :not_found}
+    end
+  end
+
+  def render_for(_workspace, _owner, _preloaded), do: {:error, :not_found}
+
+  @doc """
+  The notebook as the proactive screening reads it: rendered on demand without
+  what Comma did not interrupt the owner about and what is done, cut at a line
+  end within #{@context_bytes} bytes. `nil` while the owner is not the
+  Workspace's only member.
+  """
+  def context(workspace, owner, _agent_id, preloaded \\ %{}) do
+    case render_for(workspace, owner, preloaded) do
       {:ok, body} when body != "" ->
         skipped =
           for locale <- ["zh-CN", "en"], t = text(locale), h <- [t.quiet, t.done], do: "## " <> h
@@ -87,6 +116,30 @@ defmodule CommaWeb.ProactiveNotebook do
 
       _ ->
         nil
+    end
+  end
+
+  defp resolve_home(_workspace, _owner, %{ctx: ctx, home: home})
+       when is_map(ctx) and is_binary(home),
+       do: {:ok, ctx, home}
+
+  defp resolve_home(%{"default_group_id" => group}, owner, _preloaded) when is_binary(group) do
+    case HomeMail.context(%{"id" => owner}, %{}, group) do
+      {:ok, _workspace, ctx, home} -> {:ok, ctx, home}
+      error -> error
+    end
+  end
+
+  defp resolve_home(_workspace, _owner, _preloaded), do: {:error, :not_found}
+
+  defp resolve_conversation(_ctx, _home, %{conversation: %{} = conversation}),
+    do: {:ok, conversation}
+
+  defp resolve_conversation(ctx, home, _preloaded) do
+    case Conversations.get_group_conversation_record(ctx.group_id, home) do
+      {:ok, conversation} -> {:ok, conversation}
+      {:error, :not_found} -> {:ok, %{"metadata" => %{}}}
+      error -> error
     end
   end
 
@@ -166,94 +219,6 @@ defmodule CommaWeb.ProactiveNotebook do
     )
   end
 
-  @impl Oban.Worker
-  def timeout(_job), do: 60_000
-
-  @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"group_id" => group, "owner_id" => owner}}) do
-    # Every line of this job names whose notebook it is.
-    Logger.metadata(user_id: owner, group_id: group)
-
-    with {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(owner),
-         {:ok, workspace, ctx, home} <- HomeMail.context(user, %{}, group),
-         true <- workspace["owner_user_id"] == owner do
-      Logger.metadata(workspace_id: workspace["id"])
-
-      result =
-        if private?(workspace, owner),
-          do: publish(workspace, ctx, home, owner),
-          else: withdraw(ctx)
-
-      case result do
-        {:ok, outcome} ->
-          Logger.info("proactive_notebook outcome=#{outcome}")
-          :ok
-
-        # A transport failure retries; the next change renders again anyway.
-        {:error, {:retryable, _}} = error ->
-          Logger.warning("proactive_notebook failed reason=retryable")
-          error
-
-        # A refused write (credits, a gone Router) waits for the next render.
-        {:error, reason} ->
-          Logger.info("proactive_notebook skipped reason=#{inspect(reason, limit: 3)}")
-          :ok
-      end
-    else
-      # The owner left or the workspace is gone: nothing to render.
-      _ -> :ok
-    end
-  end
-
-  defp private?(workspace, owner),
-    do: Enum.map(workspace["members"] || [], & &1["user_id"]) == [owner]
-
-  defp withdraw(ctx) do
-    case AgentWorkspace.entry(ctx.agent_id, @path) do
-      {:ok, _entry} ->
-        with {:ok, _} <- SalixAgent.Workspace.delete(ctx.agent_id, @path, storage(ctx)),
-             do: {:ok, :withdrawn}
-
-      {:error, :not_found} ->
-        {:ok, :absent}
-
-      error ->
-        error
-    end
-  end
-
-  defp publish(workspace, ctx, home, owner) do
-    with {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
-         {:ok, monitors} <- ProactiveWatch.status(ctx) do
-      # The Home Conversation records spends and changes on this clock.
-      now = SystemsClock.system_time(:millisecond)
-      profile = profile(workspace, owner)
-
-      facts = %{
-        now: now,
-        locale: Comma.Accounts.locale(owner),
-        timezone: (profile && profile.timezone) || "Etc/UTC",
-        automatic: MailInteraction.enabled?(conversation, owner),
-        notifications: MailInteraction.notification_budget(conversation, owner, now),
-        urgent: MailInteraction.notification_budget(conversation, owner, now, true),
-        matters:
-          MailInteraction.entries(conversation)
-          |> Map.values()
-          |> Enum.filter(&(&1["owner_id"] == owner)),
-        monitors: monitors,
-        sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
-        judged:
-          if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
-        briefing: briefing(workspace, owner, conversation),
-        portrait: CommaWeb.MemberPortrait.statements(workspace),
-        open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
-      }
-
-      body = render(facts)
-      store(ctx, body)
-    end
-  end
-
   # The items of the owner's latest published Routine briefing, each with the
   # Home matter that follows it, if any. Routine and proactive attention share
   # these matter keys (`CommaWeb.ProactiveRoutine.reference/6`).
@@ -290,36 +255,6 @@ defmodule CommaWeb.ProactiveNotebook do
       _ -> nil
     end
   end
-
-  # A render equal to the stored file writes nothing, so collections that
-  # change nothing leave no new version. The manifest names a blob by the
-  # SHA-256 of its bytes (`SalixStore.Blob`).
-  defp store(ctx, body) do
-    hash = SalixStore.Crypto.hex(body)
-
-    case AgentWorkspace.entry(ctx.agent_id, @path) do
-      {:ok, %{"hash" => ^hash}} ->
-        {:ok, :unchanged}
-
-      {:ok, _other} ->
-        write(ctx, body)
-
-      {:error, :not_found} ->
-        write(ctx, body)
-
-      error ->
-        error
-    end
-  end
-
-  defp write(ctx, body) do
-    with {:ok, _} <- SalixAgent.Workspace.write(ctx.agent_id, @path, body, storage(ctx)),
-         do: {:ok, :written}
-  end
-
-  # Billed to the Home Conversation's account, as Comma's own write.
-  defp storage(ctx),
-    do: [billing_context: ctx.billing_context, entrypoint: "comma_notebook", actor_type: "system"]
 
   @doc """
   Renders the notebook. `facts` holds `:now`, `:locale`, `:timezone`,

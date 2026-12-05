@@ -66,6 +66,36 @@ defmodule CommaWeb.WindowTasksTest do
                Map.put(body, "runs_on", %{"kind" => "station", "device_id" => " "})
              )
 
+    # A Monoid workspace's station is named by a non-empty id, and nothing else rides along.
+    for station <- [" ", 7, String.duplicate("s", 257)] do
+      assert %{status: 400, body: %{"error" => "bad_request"}} =
+               post(
+                 ctx.url,
+                 ctx.owner,
+                 body
+                 |> Map.delete("model")
+                 |> Map.put("runs_on", %{
+                   "kind" => "station",
+                   "device_id" => "dev_1",
+                   "station" => station
+                 })
+               )
+    end
+
+    assert %{status: 400, body: %{"error" => "bad_request"}} =
+             post(
+               ctx.url,
+               ctx.owner,
+               body
+               |> Map.delete("model")
+               |> Map.put("runs_on", %{
+                 "kind" => "station",
+                 "device_id" => "dev_1",
+                 "station" => "st_1",
+                 "extra" => true
+               })
+             )
+
     # Catalog model is mutually exclusive with station runs_on.
     assert %{status: 400, body: %{"error" => "bad_request"}} =
              post(
@@ -110,20 +140,25 @@ defmodule CommaWeb.WindowTasksTest do
                Map.put(base, "runs_on", %{"kind" => "station", "device_id" => other_stillfail})
              )
 
-    # Non-stillfail device in the same group is refused.
-    assert %{status: 409, body: %{"error" => "refused"}} =
-             post(
-               ctx.url,
-               ctx.owner,
-               Map.put(base, "runs_on", %{"kind" => "station", "device_id" => normal_station})
-             )
+    # Non-stillfail device in the same group is refused, with or without a station named.
+    for runs_on <- [
+          %{"kind" => "station", "device_id" => normal_station},
+          %{"kind" => "station", "device_id" => normal_station, "station" => "st_1"}
+        ] do
+      assert %{status: 409, body: %{"error" => "refused"}} =
+               post(ctx.url, ctx.owner, Map.put(base, "runs_on", runs_on))
+    end
 
-    # Offline stillfail device returns 409 machine_offline.
+    # Offline stillfail device returns 409 machine_offline, whichever of its stations is named.
     assert %{status: 409, body: %{"error" => "machine_offline", "message" => message}} =
              post(
                ctx.url,
                ctx.owner,
-               Map.put(base, "runs_on", %{"kind" => "station", "device_id" => offline_stillfail})
+               Map.put(base, "runs_on", %{
+                 "kind" => "station",
+                 "device_id" => offline_stillfail,
+                 "station" => "st_1"
+               })
              )
 
     assert is_binary(message) and message != ""

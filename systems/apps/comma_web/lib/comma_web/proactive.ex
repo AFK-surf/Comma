@@ -37,7 +37,6 @@ defmodule CommaWeb.Proactive do
          {:ok, saved} <-
            ConversationServer.configure_proactive(group, home, user["id"], enabled, request_id) do
       if saved["enabled"], do: resume(saved, workspace, user, session, group)
-      CommaWeb.ProactiveNotebook.enqueue(group, user["id"])
       {:ok, %{"enabled" => saved["enabled"]}}
     else
       false -> {:error, :forbidden}
@@ -110,7 +109,6 @@ defmodule CommaWeb.Proactive do
                level,
                request_id
              ) do
-        CommaWeb.ProactiveNotebook.enqueue(group, user["id"])
         {:ok, %{"level" => saved["level"]}}
       else
         false -> {:error, :forbidden}
@@ -193,7 +191,6 @@ defmodule CommaWeb.Proactive do
          true <- Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]],
          {:ok, profile} <- Comma.Recommendations.get_runtime_profile(workspace["id"], owner),
          {:ok, thread} <- Comma.OpenThreads.set_status(profile.id, id, status) do
-      CommaWeb.ProactiveNotebook.enqueue(ctx.group_id, owner)
       {:ok, %{"id" => thread.id, "status" => thread.status, "summary" => thread.summary}}
     else
       false -> {:error, :open_thread_not_found}
@@ -232,7 +229,6 @@ defmodule CommaWeb.Proactive do
       with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home),
            {:ok, result} <-
              ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command) do
-        CommaWeb.ProactiveNotebook.enqueue(ctx.group_id, owner)
         {:ok, Map.put(result, "key", key)}
       end
     else

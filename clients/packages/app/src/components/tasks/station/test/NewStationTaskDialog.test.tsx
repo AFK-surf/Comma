@@ -1695,19 +1695,26 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
   await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
   await flush();
 
-  // No sandbox repo picker is shown; Workspace default is selected first.
+  // No sandbox repo picker is shown; the first reported model is chosen, by its catalog name.
   expect(screen.queryByRole("button", { name: "Repository" })).toBeNull();
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
-    "Workspace default"
+    "Claude Opus 5.5"
   );
 
-  // Opening the model picker shows Workspace default and reported runtime models.
+  // The model picker lists only what the station reports, each runtime under Runtime: no Workspace default, and
+  // a model the catalog knows by its name there.
   await user().click(screen.getByRole("button", { name: "Model" }));
-  expect(
-    screen.getByRole("menuitemradio", { name: "Workspace default" })
-  ).toBeVisible();
+  expect(screen.queryByRole("menuitemradio", { name: "Workspace default" })).toBeNull();
   expect(screen.getByRole("menuitemradio", { name: "Codex" })).toBeVisible();
-  await user().click(screen.getByRole("menuitemradio", { name: "claude-opus-5-5" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  const claudeMenu = within(screen.getByRole("menu", { name: "Claude Code" }));
+  expect(
+    claudeMenu.getByRole("menuitemradio", { name: "Claude Opus 5.5" })
+  ).toBeVisible();
+  await user().click(
+    claudeMenu.getByRole("menuitemradio", { name: "claude-sonnet-5-5" })
+  );
   await flush();
 
   await user().upload(fileInput(), spec());
@@ -1726,7 +1733,7 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
       stillfail: {
         deviceId: "dev_monoid_online",
         provider: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-sonnet-5-5",
       },
       text: "run smoke tests",
       uploads: [{ name: "spec.pdf", path }],
@@ -1740,7 +1747,7 @@ it("lists Monoid workspaces in the machine picker, runs on workspace default or 
   expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_monoid_1");
 });
 
-it("allows submitting on a Monoid workspace with empty taskModels using Workspace default", async () => {
+it("allows submitting on a Monoid workspace with empty taskModels using Monoid default", async () => {
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "stations"
@@ -1777,6 +1784,9 @@ it("allows submitting on a Monoid workspace with empty taskModels using Workspac
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await user().click(screen.getByRole("menuitemradio", { name: "Solo Workspace" }));
   await flush();
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "Monoid default"
+  );
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "check status"
@@ -2002,7 +2012,14 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   await user().click(screen.getByRole("button", { name: "Machine" }));
   await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
   await user().click(screen.getByRole("button", { name: "Model" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "claude-opus-5-5" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Claude Code" })).getByRole(
+      "menuitemradio",
+      { name: "Claude Opus 5.5" }
+    )
+  );
   await flush();
   cleanup();
 
@@ -2023,7 +2040,7 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
     "Acme Engineering"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
-    "claude-opus-5-5"
+    "Claude Opus 5.5"
   );
 
   await user().type(
@@ -2052,6 +2069,148 @@ it("remembers the chosen Monoid workspace and model across reopening the dialog"
   expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
     "Cloud computer"
   );
+});
+
+/** The machine chip names the Monoid workspace, then its station in grey. */
+function expectChip(stationName: string) {
+  const chip = screen.getByRole("button", { name: "Machine" });
+  expect(chip).toHaveTextContent(`Acme Lab${stationName}`);
+  expect(within(chip).getByText(stationName)).toHaveClass("text-quaternary");
+}
+
+const acmeLab = (stations: { id: string; name: string }[]) => ({
+  stations: [
+    {
+      id: "dev_acme",
+      name: "Acme Lab · Studio Mac",
+      connected: true,
+      connectedAt: "2026-11-25T00:00:00.000Z",
+      workspace: "Acme Lab",
+      emoji: null,
+      station: "Studio Mac",
+      stationCount: stations.length,
+      stations,
+      taskModels: { claude: ["claude-opus-5-5"] },
+    },
+  ],
+  error: null,
+  pending: null,
+});
+
+it("chooses a station of a Monoid workspace in its submenu, keeps the model, and falls back once it is gone", async () => {
+  localStorage.removeItem("comma.newTaskChoice");
+  const studio = { id: "st_studio", name: "Studio Mac" };
+  const linux = { id: "st_linux", name: "Linux Build" };
+  const mini = { id: "st_mini", name: "Office Mini" };
+  const makeCore = (stations: { id: string; name: string }[]) =>
+    createScriptedCore({
+      values: (topic) =>
+        topic.topic === "stations"
+          ? { workspace: topic.workspace, loading: false, stations: [] }
+          : topic.topic === "models"
+            ? workspaceModels
+            : topic.topic === "pluginStations" && topic.plugin === "stillfail"
+              ? acmeLab(stations)
+              : undefined,
+      calls: (name) =>
+        name === "chat.startTask"
+          ? { groupId: "grp_1", conversationId: "cnv_monoid_station" }
+          : null,
+    });
+
+  // The station Comma reaches the workspace through is listed first and marked.
+  renderDialog(makeCore([linux, studio, mini]));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  const root = screen.getByRole("menu", { name: "Machine" });
+  await user().hover(within(root).getByRole("menuitem", { name: "Acme Lab" }));
+  await advance(250);
+  const stationsMenu = screen.getByRole("menu", { name: /^Acme Lab/ });
+  expect(
+    within(stationsMenu)
+      .getAllByRole("menuitemradio")
+      .map((row) => row.textContent)
+  ).toEqual(["Studio MacDefault", "Linux Build", "Office Mini"]);
+  await user().click(
+    within(stationsMenu).getByRole("menuitemradio", { name: "Linux Build" })
+  );
+  await flush();
+  expectChip("Linux Build");
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Claude Code" })).getByRole(
+      "menuitemradio",
+      {
+        name: "Claude Opus 5.5",
+      }
+    )
+  );
+  await flush();
+  cleanup();
+
+  // Reopened, the station and the model stay chosen, and the Task goes to that station.
+  const again = makeCore([linux, studio, mini]);
+  renderDialog(again);
+  await flush();
+  expectChip("Linux Build");
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "Claude Opus 5.5"
+  );
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "build"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(again.sentTo("chat.startTask")).toEqual([
+    {
+      workspaceId: "w1",
+      key: expect.any(String),
+      stillfail: {
+        deviceId: "dev_acme",
+        station: "st_linux",
+        provider: "claude",
+        model: "claude-opus-5-5",
+      },
+      text: "build",
+    },
+  ]);
+  cleanup();
+
+  // Once that station is gone, the workspace stays chosen on its own station, with its model.
+  const gone = makeCore([studio, mini]);
+  renderDialog(gone);
+  await flush();
+  expectChip("Studio Mac");
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "Claude Opus 5.5"
+  );
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "build"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(gone.sentTo("chat.startTask")).toEqual([
+    expect.objectContaining({
+      stillfail: expect.objectContaining({
+        deviceId: "dev_acme",
+        station: "st_studio",
+      }),
+    }),
+  ]);
+  cleanup();
+
+  // With one station it is chosen as a whole, as before.
+  const single = makeCore([studio]);
+  renderDialog(single);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Acme Lab");
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  expect(screen.getByRole("menuitemradio", { name: "Acme Lab" })).toBeVisible();
+  localStorage.removeItem("comma.newTaskChoice");
 });
 
 it("falls back when the remembered Monoid workspace is offline without erasing the preference", async () => {
@@ -2087,7 +2246,7 @@ it("falls back when the remembered Monoid workspace is offline without erasing t
     "Acme Engineering"
   );
   expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
-    "Workspace default"
+    "Claude Opus 5.5"
   );
 });
 
@@ -2521,4 +2680,303 @@ it("explains each place in a tooltip beside its row while the pointer is over it
     screen.getByRole("textbox", { name: "What should it do?", hidden: true })
   );
   expect(screen.queryByRole("tooltip", { hidden: true })).toBeNull();
+});
+
+it("groups Monoid runtime models into submenus with brand sections and virtualizes long submenus", async () => {
+  const sent: [string, unknown][] = [];
+  const agyModels = [
+    ...Array.from({ length: 42 }, (_, index) => `gemini-model-${index + 1}`),
+    "claude-opus-5-5",
+  ];
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : topic.topic === "pluginStations" && topic.plugin === "stillfail"
+            ? {
+                stations: [
+                  {
+                    id: "dev_monoid_many",
+                    name: "Acme · gt1",
+                    connected: true,
+                    connectedAt: "2026-12-01T00:00:00.000Z",
+                    workspace: "Acme Engineering",
+                    emoji: null,
+                    station: "gt1",
+                    stationCount: 1,
+                    taskModels: {
+                      agy: agyModels,
+                      cursor: [
+                        "gemini-4-neon",
+                        "claude-opus-5-5",
+                        "gpt-6.2-astra",
+                        "custom-local-1",
+                      ],
+                      codex: [],
+                    },
+                  },
+                ],
+                error: null,
+                pending: null,
+              }
+            : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask")
+        return { groupId: "grp_1", conversationId: "cnv_many_1" };
+      return null;
+    },
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Acme Engineering" }));
+  await user().click(screen.getByRole("button", { name: "Model" }));
+
+  const rootMenu = screen.getByRole("menu", { name: "Model" });
+  expect(within(rootMenu).getByText("Runtime")).toBeVisible();
+  expect(
+    within(rootMenu).getByRole("menuitem", { name: "Antigravity CLI" })
+  ).toBeVisible();
+  expect(within(rootMenu).getByRole("menuitem", { name: "Cursor" })).toBeVisible();
+  expect(within(rootMenu).getByRole("menuitemradio", { name: "Codex" })).toBeVisible();
+
+  // Multi-brand runtime submenu groups models into brand sections with Other last.
+  await user().hover(within(rootMenu).getByRole("menuitem", { name: "Cursor" }));
+  await advance(250);
+  const cursorMenu = screen.getByRole("menu", { name: "Cursor" });
+  expect(within(cursorMenu).getByText("Gemini")).toBeVisible();
+  expect(within(cursorMenu).getByText("Claude")).toBeVisible();
+  expect(within(cursorMenu).getByText("OpenAI")).toBeVisible();
+  expect(within(cursorMenu).getByText("Other")).toBeVisible();
+
+  // Long single-brand runtime submenu virtualizes its items and selects a model.
+  await user().hover(
+    within(rootMenu).getByRole("menuitem", { name: "Antigravity CLI" })
+  );
+  await advance(250);
+  const agyMenu = screen.getByRole("menu", { name: "Antigravity CLI" });
+  expect(agyMenu.querySelector('[role="presentation"]')).not.toBeNull();
+  await user().click(
+    within(agyMenu).getByRole("menuitemradio", { name: "gemini-model-40" })
+  );
+
+  // Reopening shows the selected model name verbatim on the parent runtime row.
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  const reopened = screen.getByRole("menu", { name: "Model" });
+  expect(
+    within(
+      within(reopened).getByRole("menuitem", { name: "Antigravity CLI" })
+    ).getByText("gemini-model-40")
+  ).toBeVisible();
+  await user().keyboard("{Escape}");
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "Run checks"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
+    stillfail: {
+      deviceId: "dev_monoid_many",
+      provider: "agy",
+      model: "gemini-model-40",
+    },
+  });
+});
+
+it("filters GitHub repositories by search query and organization (defaulting to All) and picks remote search results", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : undefined,
+    calls: (name, params) => {
+      if (name === "coding.repos")
+        return [
+          { owner: "acme", name: "web", defaultBranch: "main", private: true },
+          { owner: "acme", name: "api", defaultBranch: "main", private: true },
+          { owner: "lin", name: "notes", defaultBranch: "main", private: false },
+        ];
+      if (name === "coding.repoOwners")
+        return {
+          owners: [
+            { login: "lin", kind: "user", avatarUrl: null, avatarRef: null },
+            {
+              login: "acme",
+              kind: "organization",
+              avatarUrl: "https://avatars.githubusercontent.com/u/2?v=4",
+              avatarRef: "v1.YQ.Yg",
+            },
+          ],
+          hasMore: false,
+        };
+      if (name === "coding.repoSearch") {
+        const p = params as { owner: string; kind: string; query?: string };
+        if (p.owner === "acme" && p.query === "legacy") {
+          return {
+            repos: [
+              {
+                owner: "acme",
+                name: "legacy-cli",
+                defaultBranch: "develop",
+                private: true,
+              },
+            ],
+            hasMore: false,
+            limited: false,
+          };
+        }
+        if (p.owner === "acme") {
+          return {
+            repos: [
+              { owner: "acme", name: "web", defaultBranch: "main", private: true },
+              {
+                owner: "acme",
+                name: "api",
+                defaultBranch: "main",
+                private: true,
+              },
+            ],
+            hasMore: false,
+            limited: false,
+          };
+        }
+        return { repos: [], hasMore: false, limited: false };
+      }
+      if (name === "coding.branches") return ["develop", "main"];
+      if (name === "coding.start") return { taskId: "cnv_org", groupId: "grp_1" };
+      return null;
+    },
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
+  await flush();
+
+  await user().click(screen.getByRole("button", { name: "Repository" }));
+  await flush();
+
+  const picker = screen.getByTestId("coding-repo-picker");
+  // Organization defaults to All and lists repositories across all owners.
+  expect(within(picker).getByTestId("coding-repo-org-trigger")).toHaveTextContent(
+    "All"
+  );
+  expect(
+    within(picker)
+      .getAllByRole("menuitemradio")
+      .map((el) => el.textContent)
+  ).toEqual(["acme/web", "acme/api", "lin/notes"]);
+
+  // Typing in the top search box filters the All list immediately.
+  const searchBox = within(picker).getByRole("textbox", {
+    name: "Search repositories…",
+  });
+  await user().type(searchBox, "notes");
+  expect(
+    within(picker)
+      .getAllByRole("menuitemradio")
+      .map((el) => el.textContent)
+  ).toEqual(["lin/notes"]);
+
+  // Clearing restores the full list.
+  await user().click(within(picker).getByRole("button", { name: "Clear search" }));
+  expect(within(picker).getAllByRole("menuitemradio")).toHaveLength(3);
+
+  // Choosing a specific organization loads that organization's repositories via coding.repoSearch.
+  await user().click(within(picker).getByTestId("coding-repo-org-trigger"));
+  const orgMenu = screen.getByTestId("coding-repo-org-menu");
+  expect(
+    within(orgMenu)
+      .getAllByRole("menuitemradio")
+      .map((el) => el.textContent)
+  ).toEqual(["All", "lin", "acme"]);
+  // An owner's real avatar is read through the core by the server's reference; none without one.
+  expect(core.sentTo("files.read")).toContainEqual({
+    source: "link-preview-avatar",
+    ref: "v1.YQ.Yg",
+  });
+  await user().click(within(orgMenu).getByRole("menuitemradio", { name: "acme" }));
+  await advance(50);
+
+  expect(within(picker).getByTestId("coding-repo-org-trigger")).toHaveTextContent(
+    "acme"
+  );
+  expect(core.sentTo("coding.repoSearch")).toContainEqual({
+    workspaceId: "w1",
+    owner: "acme",
+    kind: "organization",
+    query: "",
+    page: 1,
+  });
+  expect(
+    within(picker)
+      .getAllByRole("menuitemradio")
+      .map((el) => el.textContent)
+  ).toEqual(["acme/web", "acme/api"]);
+
+  // Typing within a chosen organization runs a debounced server-side search and finds repos outside page 1.
+  await user().type(
+    within(picker).getByRole("textbox", { name: "Search in acme…" }),
+    "legacy"
+  );
+  await advance(300);
+  await flush();
+  expect(core.sentTo("coding.repoSearch")).toContainEqual({
+    workspaceId: "w1",
+    owner: "acme",
+    kind: "organization",
+    query: "legacy",
+    page: 1,
+  });
+
+  await user().click(
+    within(picker).getByRole("menuitemradio", { name: "acme/legacy-cli" })
+  );
+  await flush();
+
+  // The selected repo from remote search stays active, loads its branches, and starts the session.
+  expect(screen.getByRole("button", { name: "Repository" })).toHaveTextContent(
+    "acme/legacy-cli"
+  );
+  expect(core.sentTo("coding.branches")).toContainEqual({
+    workspaceId: "w1",
+    owner: "acme",
+    name: "legacy-cli",
+  });
+
+  // Reopening resets organization back to All and keeps the picked repo visible and checked.
+  await user().click(screen.getByRole("button", { name: "Repository" }));
+  await flush();
+  const reopened = screen.getByTestId("coding-repo-picker");
+  expect(within(reopened).getByTestId("coding-repo-org-trigger")).toHaveTextContent(
+    "All"
+  );
+  expect(
+    within(reopened).getByRole("menuitemradio", { name: "acme/legacy-cli" })
+  ).toHaveAttribute("aria-checked", "true");
+  await user().keyboard("{Escape}");
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "update legacy cli"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(core.sentTo("coding.start")).toEqual([
+    {
+      workspaceId: "w1",
+      key: expect.any(String),
+      text: "update legacy cli",
+      repo: { owner: "acme", name: "legacy-cli", baseRef: "develop" },
+      model: { provider: "codex" },
+    },
+  ]);
 });

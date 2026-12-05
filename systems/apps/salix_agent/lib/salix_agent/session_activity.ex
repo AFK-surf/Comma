@@ -71,7 +71,26 @@ defmodule SalixAgent.SessionActivity do
     |> activity("error", "error: #{message}")
     |> Map.put("issue", issue)
     |> put_optional("issue_detail", issue_detail(issue, session))
+    |> put_optional("subscription_auth_scope", subscription_auth_scope(issue, session))
   end
+
+  defp subscription_auth_scope("subscription_authentication_required", session) do
+    case value(session, "funding") do
+      %{"pinned" => pinned} = funding when is_boolean(pinned) ->
+        %{
+          "pinned" => pinned,
+          "model" => bounded_text(funding["model"]),
+          "catalog_model" => bounded_text(funding["catalog_model"])
+        }
+        |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
+        |> Map.new()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp subscription_auth_scope(_issue, _session), do: nil
 
   # Structured facts for a funding stop, so clients can name what to fix
   # without parsing `status`: the provider source and Profile behind a

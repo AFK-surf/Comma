@@ -69,91 +69,40 @@ defmodule Comma.Collaborations do
   def start(user, session, workspace_id, attrs) when is_map(attrs) do
     with {:ok, workspace} <- authorize_host(user, session, workspace_id),
          open? = team_host?(workspace),
+         limit = member_limit(open?),
          {:ok, emails} <- emails(attrs["emails"], user["email"]),
          :ok <- authorize_external_emails(workspace, emails),
-         {:ok, people} <- people(attrs["people"], user["id"], emails, member_limit(open?)),
+         {:ok, people} <- people_ids(attrs["people"], user["id"], limit),
          emails = emails -- people_emails(people),
-         :ok <- email_daily_quota(user["id"], length(emails)),
+         :ok <- check_recipient_count(people, emails, limit),
          {:ok, content} <- text(attrs["content"], @content_bytes, "content"),
          {:ok, request_id} <- request_id(attrs["client_request_id"]),
+         salix_request_id = "comma-collaboration:" <> user["id"] <> ":" <> request_id,
          :ok <- all_contacts(workspace, user["id"], people),
          title = title(attrs["title"], content),
          task_attrs =
            %{
              "title" => title,
              "content" => content,
-             "client_request_id" => "comma-collaboration:" <> user["id"] <> ":" <> request_id,
+             "client_request_id" => salix_request_id,
              "owner_user_id" => workspace["owner_user_id"],
              "collaboration" => %{"host_user_id" => user["id"], "members" => people}
            }
            |> then(fn map ->
              if attrs["carry_uploads"] == true, do: Map.put(map, "carry_uploads", true), else: map
-           end),
-         {:ok, task} <-
-           Comma.Salix.Client.impl().create_collaborative_task(workspace, task_attrs) do
-      now = now()
-
-      rows =
-        for person <- people do
-          %{
-            id: new_id("tcb_"),
-            workspace_id: workspace_id,
-            group_id: task["group_id"],
-            conversation_id: task["conversation_id"],
-            title: title,
-            host_user_id: user["id"],
-            user_id: person,
-            status: "invited",
-            open_membership: open?,
-            inserted_at: now,
-            updated_at: now
-          }
-        end ++
-          for email <- emails do
-            # A seat for someone not yet on Comma: gets a 7-day direct guest link
-            # and whoever signs in with this address also takes the seat (`claim/1`).
-            %{
-              id: new_id("tcb_"),
-              workspace_id: workspace_id,
-              group_id: task["group_id"],
-              conversation_id: task["conversation_id"],
-              title: title,
-              host_user_id: user["id"],
-              invited_email: email,
-              invite_token: new_invite_token(),
-              invite_expires_at: DateTime.add(now, @invite_ttl_seconds, :second),
-              status: "invited",
-              open_membership: open?,
-              inserted_at: now,
-              updated_at: now
-            }
-          end
-
-      # A retried start finds the Task's rows and adds none: a retry naming
-      # others is refused. With open membership the host may have added people
-      # since, so a retry naming some of its people answers the same Task.
-      existing =
-        from(c in TaskCollaborator,
-          where: c.conversation_id == ^task["conversation_id"],
-          select: {c.user_id, c.invited_email}
-        )
-        |> Repo.all()
-
-      cond do
-        existing == [] ->
-          Repo.insert_all(TaskCollaborator, rows)
-
-          email_sends =
-            for row <- rows, is_nil(row[:user_id]) do
-              %{
-                id: new_id("cis_"),
-                host_user_id: user["id"],
-                collaborator_id: row.id,
-                inserted_at: now
-              }
-            end
-
-          if email_sends != [], do: Repo.insert_all(CollaborationInviteSend, email_sends)
+           end) do
+      case create_and_seat_started(
+             workspace,
+             user["id"],
+             workspace_id,
+             salix_request_id,
+             task_attrs,
+             title,
+             people,
+             emails,
+             open?
+           ) do
+        {:ok, {:inserted, task, rows}} ->
           # Each person hears of it by email and native push too, not only when they open Comma.
           Comma.Workers.CollaborationInvite.enqueue(Enum.map(rows, & &1.id))
 
@@ -162,27 +111,165 @@ defmodule Comma.Collaborations do
           |> Enum.map(& &1.id)
           |> Comma.Workers.CollaborationPush.enqueue_collaboration_invites()
 
-        retried?(existing, people ++ emails, open?) ->
-          :ok
+          Enum.each(people, &changed/1)
+          {:ok, %{"task" => %{"id" => task["conversation_id"], "group_id" => task["group_id"]}}}
 
-        true ->
-          throw(:members_fixed)
+        {:ok, {:retried, task}} ->
+          {:ok, %{"task" => %{"id" => task["conversation_id"], "group_id" => task["group_id"]}}}
+
+        {:error, :members_fixed} ->
+          {:error, :conflict}
+
+        {:error, {:conflict, _reason}} ->
+          {:error, :conflict}
+
+        {:error, _reason} = error ->
+          error
       end
-
-      Enum.each(people, &changed/1)
-      {:ok, %{"task" => %{"id" => task["conversation_id"], "group_id" => task["group_id"]}}}
     else
       # The same start asked again with other people: Salix holds the first
       # Task under this request id, and its members were fixed then.
       {:error, {:conflict, _reason}} -> {:error, :conflict}
       other -> other
     end
-  catch
-    :members_fixed -> {:error, :conflict}
   end
 
   def start(_user, _session, _workspace_id, _attrs),
     do: {:error, {:bad_request, "invalid collaboration"}}
+
+  defp create_and_seat_started(
+         workspace,
+         host_id,
+         workspace_id,
+         _salix_request_id,
+         task_attrs,
+         title,
+         people,
+         [],
+         open?
+       ) do
+    with {:ok, task} <- Comma.Salix.Client.impl().create_collaborative_task(workspace, task_attrs) do
+      Repo.transaction(fn ->
+        seat_started_in_tx!(task, host_id, workspace_id, title, people, [], open?)
+      end)
+    end
+  end
+
+  # External email invites serialize per host before creating the Salix Task so
+  # concurrent starts competing for the last daily quota slot never leave an
+  # orphan Salix group/worker/conversation on a 429 rejection, while retrying an
+  # already-created client_request_id still succeeds idempotently.
+  defp create_and_seat_started(
+         workspace,
+         host_id,
+         workspace_id,
+         salix_request_id,
+         task_attrs,
+         title,
+         people,
+         emails,
+         open?
+       ) do
+    Repo.transaction(fn ->
+      lock_invite_quota!(host_id)
+
+      with {:error, reason} <-
+             precheck_email_daily_quota(workspace, host_id, salix_request_id, length(emails)),
+           do: Repo.rollback(reason)
+
+      task =
+        case Comma.Salix.Client.impl().create_collaborative_task(workspace, task_attrs) do
+          {:ok, task} -> task
+          {:error, reason} -> Repo.rollback(reason)
+        end
+
+      seat_started_in_tx!(task, host_id, workspace_id, title, people, emails, open?)
+    end)
+  end
+
+  defp seat_started_in_tx!(task, host_id, workspace_id, title, people, emails, open?) do
+    now = now()
+
+    # Serialize concurrent retries of the same Task with a transaction-scoped
+    # advisory lock so rows and invite notifications are created at most once.
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "comma_task_collaborators:" <> task["conversation_id"]
+    ])
+
+    existing =
+      from(c in TaskCollaborator,
+        where: c.conversation_id == ^task["conversation_id"],
+        select: {c.user_id, c.invited_email}
+      )
+      |> Repo.all()
+
+    cond do
+      existing == [] ->
+        if emails != [] do
+          # Re-check under the already-held host quota lock for the crash-recovery
+          # case where Salix created the Task earlier before local rows committed.
+          with {:error, reason} <- email_daily_quota(host_id, length(emails)),
+               do: Repo.rollback(reason)
+        end
+
+        rows =
+          for person <- people do
+            %{
+              id: new_id("tcb_"),
+              workspace_id: workspace_id,
+              group_id: task["group_id"],
+              conversation_id: task["conversation_id"],
+              title: title,
+              host_user_id: host_id,
+              user_id: person,
+              status: "invited",
+              open_membership: open?,
+              inserted_at: now,
+              updated_at: now
+            }
+          end ++
+            for email <- emails do
+              # A seat for someone not yet on Comma: gets a 7-day direct guest link
+              # and whoever signs in with this address also takes the seat (`claim/1`).
+              %{
+                id: new_id("tcb_"),
+                workspace_id: workspace_id,
+                group_id: task["group_id"],
+                conversation_id: task["conversation_id"],
+                title: title,
+                host_user_id: host_id,
+                invited_email: email,
+                invite_token: new_invite_token(),
+                invite_expires_at: DateTime.add(now, @invite_ttl_seconds, :second),
+                status: "invited",
+                open_membership: open?,
+                inserted_at: now,
+                updated_at: now
+              }
+            end
+
+        Repo.insert_all(TaskCollaborator, rows)
+
+        email_sends =
+          for row <- rows, is_nil(row[:user_id]) do
+            %{
+              id: new_id("cis_"),
+              host_user_id: host_id,
+              collaborator_id: row.id,
+              inserted_at: now
+            }
+          end
+
+        if email_sends != [], do: Repo.insert_all(CollaborationInviteSend, email_sends)
+        {:inserted, task, rows}
+
+      retried?(existing, people ++ emails, open?) ->
+        {:retried, task}
+
+      true ->
+        Repo.rollback(:members_fixed)
+    end
+  end
 
   defp retried?(existing, named, open?) do
     held = MapSet.new(existing, fn {id, email} -> email || id end)
@@ -249,9 +336,9 @@ defmodule Comma.Collaborations do
          {:ok, people} <- added_people(attrs["people"], user["id"]),
          true <- first.open_membership || {:error, {:conflict, "members_fixed"}},
          {:ok, workspace} <- Workspaces.collaboration_host(workspace_id),
-         :ok <- task_takes_people(workspace, first),
+         {:ok, task_title} <- task_takes_people(workspace, first),
          :ok <- all_contacts(workspace, user["id"], people),
-         {:ok, {invited, at}} <- seat(first, user["id"], people) do
+         {:ok, {invited, at}} <- seat(first, user["id"], people, task_title) do
       if invited != [] do
         nonce = Integer.to_string(DateTime.to_unix(at, :microsecond))
         Comma.Workers.CollaborationInvite.enqueue(invited, nonce)
@@ -302,9 +389,17 @@ defmodule Comma.Collaborations do
 
     with {:ok, resolved} <- client.resolve_workspace_scope(scoped),
          {:ok, task} <- client.get_group_conversation(resolved, row.conversation_id) do
-      if task["status"] in @closed_invite_statuses,
-        do: {:error, {:conflict, "task_closed"}},
-        else: :ok
+      if task["status"] in @closed_invite_statuses do
+        {:error, {:conflict, "task_closed"}}
+      else
+        current_title =
+          case nonblank(task["title"]) do
+            nil -> row.title
+            t -> truncate(t, @title_bytes)
+          end
+
+        {:ok, current_title}
+      end
     else
       {:error, reason} when reason in [:not_found, :workspace_not_found] -> {:error, :not_found}
       {:error, _reason} = error -> error
@@ -314,11 +409,14 @@ defmodule Comma.Collaborations do
 
   # One add at a time per Task (a transaction-scoped advisory lock), so two
   # adds cannot together pass the limit. Answers the rows invited and when.
-  defp seat(%TaskCollaborator{} = first, host_id, people) do
+  defp seat(%TaskCollaborator{} = first, host_id, people, task_title) do
     now = now()
     limit = member_limit(true)
 
     Repo.transaction(fn ->
+      # Acquire host quota lock before conversation lock (global lock order).
+      lock_invite_quota!(host_id)
+
       Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
         "comma_task_collaborators:" <> first.conversation_id
       ])
@@ -341,8 +439,10 @@ defmodule Comma.Collaborations do
 
       # Inviting someone again sends them the invite again: it counts toward
       # the host's daily invite sends.
-      with {:error, reason} <- email_daily_quota(host_id, length(again)),
-           do: Repo.rollback(reason)
+      if again != [] do
+        with {:error, reason} <- email_daily_quota(host_id, length(again)),
+             do: Repo.rollback(reason)
+      end
 
       inserted =
         for person <- fresh do
@@ -351,7 +451,7 @@ defmodule Comma.Collaborations do
             workspace_id: first.workspace_id,
             group_id: first.group_id,
             conversation_id: first.conversation_id,
-            title: first.title,
+            title: task_title,
             host_user_id: host_id,
             user_id: person,
             status: "invited",
@@ -366,7 +466,9 @@ defmodule Comma.Collaborations do
 
       if again_ids != [] do
         from(c in TaskCollaborator, where: c.id in ^again_ids and c.status in @answered)
-        |> Repo.update_all(set: [status: "invited", decided_at: nil, updated_at: now])
+        |> Repo.update_all(
+          set: [status: "invited", title: task_title, decided_at: nil, updated_at: now]
+        )
 
         Repo.insert_all(
           CollaborationInviteSend,
@@ -415,32 +517,45 @@ defmodule Comma.Collaborations do
                    is_nil(c.user_id) and
                    (c.id == ^member_id or c.invited_email == ^member_id)
              )
-           ) || {:error, :not_found},
-         :ok <- email_daily_quota(user["id"], 1) do
+           ) || {:error, :not_found} do
       now = now()
       new_token = new_invite_token()
       expires_at = DateTime.add(now, @invite_ttl_seconds, :second)
 
-      case from(c in TaskCollaborator,
-             where: c.id == ^row.id and is_nil(c.user_id) and c.status in ["invited", "active"]
-           )
-           |> Repo.update_all(
-             set: [
-               invite_token: new_token,
-               invite_expires_at: expires_at,
-               updated_at: now
-             ]
-           ) do
-        {1, _} ->
-          Repo.insert_all(CollaborationInviteSend, [
-            %{
-              id: new_id("cis_"),
-              host_user_id: user["id"],
-              collaborator_id: row.id,
-              inserted_at: now
-            }
-          ])
+      case Repo.transaction(fn ->
+             lock_invite_quota!(user["id"])
 
+             with {:error, reason} <- email_daily_quota(user["id"], 1),
+                  do: Repo.rollback(reason)
+
+             case from(c in TaskCollaborator,
+                    where:
+                      c.id == ^row.id and is_nil(c.user_id) and c.status in ["invited", "active"]
+                  )
+                  |> Repo.update_all(
+                    set: [
+                      invite_token: new_token,
+                      invite_expires_at: expires_at,
+                      updated_at: now
+                    ]
+                  ) do
+               {1, _} ->
+                 Repo.insert_all(CollaborationInviteSend, [
+                   %{
+                     id: new_id("cis_"),
+                     host_user_id: user["id"],
+                     collaborator_id: row.id,
+                     inserted_at: now
+                   }
+                 ])
+
+                 :ok
+
+               _ ->
+                 Repo.rollback(:not_found)
+             end
+           end) do
+        {:ok, :ok} ->
           Comma.Workers.CollaborationInvite.enqueue_resend(row.id, new_token)
 
           {:ok,
@@ -451,8 +566,8 @@ defmodule Comma.Collaborations do
              "invite_expires_at" => DateTime.to_iso8601(expires_at)
            }}
 
-        _ ->
-          {:error, :not_found}
+        {:error, reason} ->
+          {:error, reason}
       end
     else
       {:error, _} = error -> error
@@ -503,18 +618,46 @@ defmodule Comma.Collaborations do
          true <- is_binary(group_id) and is_binary(conversation_id) and is_binary(target_user_id) do
       rows =
         from(c in TaskCollaborator,
+          join: w in Workspace,
+          on: w.id == c.workspace_id and w.status == "active",
           where: c.group_id == ^group_id and c.conversation_id == ^conversation_id,
-          select: {c.host_user_id, c.user_id, c.status}
+          select: {c.host_user_id, c.user_id, c.status, w.kind, w.org_id}
         )
         |> Repo.all()
 
-      caller_allowed? =
-        Enum.any?(rows, fn {host_id, member_id, status} ->
-          host_id == user["id"] or (member_id == user["id"] and status in ["invited", "active"])
+      caller_is_host? = Enum.any?(rows, fn {host_id, _, _, _, _} -> host_id == user["id"] end)
+
+      caller_is_member? =
+        Enum.any?(rows, fn {_, member_id, status, _, _} ->
+          member_id == user["id"] and status in ["invited", "active"]
         end)
 
+      caller_allowed? =
+        cond do
+          caller_is_host? ->
+            true
+
+          caller_is_member? ->
+            case rows do
+              [{_, _, _, "team", org_id} | _] when is_binary(org_id) ->
+                Repo.exists?(
+                  from(w in Workspace,
+                    where:
+                      w.owner_user_id == ^user["id"] and w.kind == "team" and w.org_id == ^org_id and
+                        w.status == "active"
+                  )
+                )
+
+              _ ->
+                true
+            end
+
+          true ->
+            false
+        end
+
       target_in_task? =
-        Enum.any?(rows, fn {host_id, member_id, _status} ->
+        Enum.any?(rows, fn {host_id, member_id, _status, _kind, _org_id} ->
           host_id == target_user_id or member_id == target_user_id
         end)
 
@@ -525,6 +668,47 @@ defmodule Comma.Collaborations do
       false -> {:error, :not_found}
       {:error, _reason} = error -> error
     end
+  end
+
+  @doc false
+  def claim_and_retire_for_email_change!(user_id, email)
+      when is_binary(user_id) and is_binary(email) do
+    email = String.downcase(email)
+    now = now()
+
+    taken =
+      from(c in TaskCollaborator, where: c.user_id == ^user_id, select: c.conversation_id)
+
+    active_personal_workspaces =
+      from(w in Workspace, where: w.kind != "team" and w.status == "active", select: w.id)
+
+    {_claimed_count, claimed_ids} =
+      from(c in TaskCollaborator,
+        where:
+          is_nil(c.user_id) and c.invited_email == ^email and
+            (c.status == "active" or
+               (c.status == "invited" and
+                  (is_nil(c.invite_expires_at) or c.invite_expires_at > ^now))) and
+            c.host_user_id != ^user_id and c.conversation_id not in subquery(taken) and
+            c.workspace_id in subquery(active_personal_workspaces),
+        select: c.id
+      )
+      |> Repo.update_all(set: [user_id: user_id, invite_token: nil, updated_at: now])
+
+    # Retire any remaining unclaimed seats tied to the released email so a future
+    # account registering that address can never inherit them.
+    {_retired_count, retired_ids} =
+      from(c in TaskCollaborator,
+        where:
+          is_nil(c.user_id) and c.invited_email == ^email and
+            c.status in ["invited", "active"],
+        select: c.id
+      )
+      |> Repo.update_all(
+        set: [status: "declined", invite_token: nil, decided_at: now, updated_at: now]
+      )
+
+    %{claimed_ids: claimed_ids, retired_ids: retired_ids}
   end
 
   # The seats invited by the account's own (signed-in, so confirmed) address
@@ -548,22 +732,26 @@ defmodule Comma.Collaborations do
   end
 
   defp take_seats(id, email) do
+    now = now()
+
     taken =
       from(c in TaskCollaborator, where: c.user_id == ^id, select: c.conversation_id)
 
-    team_workspaces =
-      from(w in Comma.Data.Workspace, where: w.kind == "team", select: w.id)
+    active_personal_workspaces =
+      from(w in Workspace, where: w.kind != "team" and w.status == "active", select: w.id)
 
     {_count, claimed_ids} =
       from(c in TaskCollaborator,
         where:
           is_nil(c.user_id) and c.invited_email == ^email and
-            c.status in ["invited", "active"] and
+            (c.status == "active" or
+               (c.status == "invited" and
+                  (is_nil(c.invite_expires_at) or c.invite_expires_at > ^now))) and
             c.host_user_id != ^id and c.conversation_id not in subquery(taken) and
-            c.workspace_id not in subquery(team_workspaces),
+            c.workspace_id in subquery(active_personal_workspaces),
         select: c.id
       )
-      |> Repo.update_all(set: [user_id: id, updated_at: now()])
+      |> Repo.update_all(set: [user_id: id, updated_at: now])
 
     Enum.each(claimed_ids, &CollaborationGuests.revoke_sessions/1)
     :ok
@@ -575,28 +763,39 @@ defmodule Comma.Collaborations do
     do: Workspaces.Capabilities.check(workspace["kind"], :external_collaboration)
 
   defp list_rows(user, domain) do
-    base =
+    domain_scoped =
       from(c in TaskCollaborator,
-        join: w in Comma.Data.Workspace,
-        on: w.id == c.workspace_id,
-        where: c.user_id == ^user["id"] and c.status in ["invited", "active"],
+        join: w in Workspace,
+        on: w.id == c.workspace_id and w.status == "active",
+        where: c.user_id == ^user["id"],
         order_by: [desc: c.inserted_at, desc: c.id],
         limit: 100
       )
+      |> then(fn base ->
+        case domain do
+          {:org, org_id} ->
+            where(base, [_c, w], w.kind == "team" and w.org_id == ^org_id)
 
-    query =
-      case domain do
-        {:org, org_id} ->
-          where(base, [_c, w], w.kind == "team" and w.org_id == ^org_id)
+          :personal ->
+            where(base, [_c, w], w.kind != "team")
+        end
+      end)
 
-        :personal ->
-          where(base, [_c, w], w.kind != "team")
-      end
+    active_rows =
+      domain_scoped
+      |> where([c, _w], c.status == "active")
+      |> Repo.all()
 
-    rows =
-      query
+    invited_rows =
+      domain_scoped
+      |> where([c, _w], c.status == "invited")
       |> Repo.all()
       |> filter_open_invites()
+
+    rows =
+      (active_rows ++ invited_rows)
+      |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
+      |> Enum.take(100)
 
     list_view(rows)
   end
@@ -1010,14 +1209,11 @@ defmodule Comma.Collaborations do
   defp team_host?(%{"kind" => "team", "org_id" => org_id}) when is_binary(org_id), do: true
   defp team_host?(_workspace), do: false
 
-  defp people(people, host_id, emails, limit) when is_list(people) do
+  defp people_ids(people, host_id, limit) when is_list(people) do
     people = Enum.uniq(people)
 
     cond do
-      people == [] and emails == [] ->
-        {:error, {:bad_request, "people is required"}}
-
-      length(people) + length(emails) > limit ->
+      length(people) > limit ->
         {:error, {:bad_request, "at most #{limit} people"}}
 
       Enum.any?(people, &(not is_binary(&1) or &1 == "" or &1 == host_id)) ->
@@ -1028,10 +1224,19 @@ defmodule Comma.Collaborations do
     end
   end
 
-  defp people(nil, _host_id, [_ | _], _limit), do: {:ok, []}
+  defp people_ids(nil, _host_id, _limit), do: {:ok, []}
 
-  defp people(_people, _host_id, _emails, _limit),
+  defp people_ids(_people, _host_id, _limit),
     do: {:error, {:bad_request, "people is required"}}
+
+  defp check_recipient_count([], [], _limit),
+    do: {:error, {:bad_request, "people is required"}}
+
+  defp check_recipient_count(people, emails, limit) do
+    if length(people) + length(emails) > limit,
+      do: {:error, {:bad_request, "at most #{limit} people"}},
+      else: :ok
+  end
 
   # An address of someone already picked from People is that person's seat.
   defp people_emails([]), do: []
@@ -1046,6 +1251,33 @@ defmodule Comma.Collaborations do
 
   # Host daily invite limit: at most 20 sends per 24-hour rolling window, of
   # external email invites (initial and resends) and of people invited again.
+  # Lock ordering across this module: host quota lock -> conversation lock.
+  defp lock_invite_quota!(host_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "comma_collaboration_invite_quota:" <> host_id
+    ])
+  end
+
+  defp precheck_email_daily_quota(_workspace, _host_id, _salix_request_id, 0), do: :ok
+
+  defp precheck_email_daily_quota(workspace, host_id, salix_request_id, incoming_count)
+       when incoming_count > 0 do
+    case lookup_existing_collaborative_task(workspace, salix_request_id) do
+      {:ok, _task} -> :ok
+      _ -> email_daily_quota(host_id, incoming_count)
+    end
+  end
+
+  defp lookup_existing_collaborative_task(workspace, salix_request_id) do
+    client = Comma.Salix.Client.impl()
+
+    if function_exported?(client, :lookup_collaborative_task, 2) do
+      client.lookup_collaborative_task(workspace, salix_request_id)
+    else
+      :not_found
+    end
+  end
+
   defp email_daily_quota(_host_id, 0), do: :ok
 
   defp email_daily_quota(host_id, incoming_count) when incoming_count > 0 do
@@ -1115,51 +1347,65 @@ defmodule Comma.Collaborations do
 
   defp emails(_emails, _host_email), do: {:error, {:bad_request, "emails are addresses"}}
 
-  # Everyone named is in the host's People within the same domain: they hold an
-  # active grant with the host, in either direction, scoped to the host's org
-  # (for team workspaces) or personal domain (`org_id IS NULL` for standard).
-  # In a Team Workspace each of them also has an active Team Workspace of the
-  # org now (not one being set up, suspended or deleted).
-  defp all_contacts(host_workspace, host_id, people) do
-    {ws_query, grant_org_id} =
-      case host_workspace do
-        %{"kind" => "team", "org_id" => org_id} when is_binary(org_id) ->
-          {from(w in Workspace,
-             where:
-               w.kind == "team" and w.org_id == ^org_id and
-                 ((w.owner_user_id == ^host_id and w.status != "deleted") or
-                    (w.owner_user_id in ^people and w.status == "active")),
-             select: {w.id, w.owner_user_id}
-           ), org_id}
+  # Everyone named is in the host's People within the same domain:
+  # - In a Team Workspace: each person has an active Team Workspace in the same
+  #   organization and neither side has blocked the other in that organization.
+  # - In a Personal Workspace: they hold an active personal Task Request grant
+  #   with the host in either direction (`org_id IS NULL`).
+  defp all_contacts(_host_workspace, _host_id, []), do: :ok
 
-        _personal ->
-          {from(w in Workspace,
-             where:
-               w.owner_user_id in ^[host_id | people] and w.kind == "standard" and
-                 w.status != "deleted",
-             select: {w.id, w.owner_user_id}
-           ), nil}
-      end
+  defp all_contacts(%{"kind" => "team", "org_id" => org_id, "id" => host_ws_id}, host_id, people)
+       when is_binary(org_id) do
+    colleague_workspaces =
+      from(w in Workspace,
+        where:
+          w.kind == "team" and w.org_id == ^org_id and w.owner_user_id in ^people and
+            w.status == "active",
+        select: {w.id, w.owner_user_id}
+      )
+      |> Repo.all()
 
-    owned = ws_query |> Repo.all() |> Map.new()
+    active_owners = colleague_workspaces |> Enum.map(&elem(&1, 1)) |> MapSet.new()
 
-    grant_query =
+    if Enum.all?(people, &MapSet.member?(active_owners, &1)) do
+      colleague_ws_ids = Enum.map(colleague_workspaces, &elem(&1, 0))
+
+      blocked? =
+        Repo.exists?(
+          from(g in TaskRequestGrant,
+            where:
+              g.org_id == ^org_id and g.status == "blocked" and
+                ((g.workspace_id == ^host_ws_id and g.grantee_user_id in ^people) or
+                   (g.workspace_id in ^colleague_ws_ids and g.grantee_user_id == ^host_id))
+          )
+        )
+
+      if blocked?,
+        do: {:error, {:bad_request, "everyone must be among your People"}},
+        else: :ok
+    else
+      {:error, {:bad_request, "everyone must be among your People"}}
+    end
+  end
+
+  defp all_contacts(_personal_workspace, host_id, people) do
+    owned =
+      from(w in Workspace,
+        where:
+          w.owner_user_id in ^[host_id | people] and w.kind == "standard" and
+            w.status != "deleted",
+        select: {w.id, w.owner_user_id}
+      )
+      |> Repo.all()
+      |> Map.new()
+
+    linked =
       from(g in TaskRequestGrant,
         where:
-          g.status == "active" and g.workspace_id in ^Map.keys(owned) and
+          g.status == "active" and is_nil(g.org_id) and g.workspace_id in ^Map.keys(owned) and
             g.grantee_user_id in ^[host_id | people],
         select: {g.workspace_id, g.grantee_user_id}
       )
-
-    grant_query =
-      if is_binary(grant_org_id) do
-        from(g in grant_query, where: g.org_id == ^grant_org_id)
-      else
-        from(g in grant_query, where: is_nil(g.org_id))
-      end
-
-    linked =
-      grant_query
       |> Repo.all()
       |> Enum.flat_map(fn {workspace_id, grantee} ->
         owner = owned[workspace_id]

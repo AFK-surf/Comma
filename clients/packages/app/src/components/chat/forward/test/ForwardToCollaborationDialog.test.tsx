@@ -38,29 +38,57 @@ const target = (taskId: string, title: string, memberCount: number) => ({
   workspaceId: "ws_acme",
   title,
   memberCount,
+  people: [{ id: `u_${taskId}`, name: `Host of ${title}`, avatar: null }],
   hosted: false,
   activeAt: 1,
 });
 
-function mount(calls: (name: string, params: unknown) => unknown) {
+const colleague = (id: string, name: string) => ({
+  id,
+  name,
+  email: `${id}@example.com`,
+  avatar: null,
+});
+
+function mount(
+  calls: (name: string, params: unknown) => unknown,
+  kind: "team" | "personal" = "team",
+  // Opened from the person's own Workspace, with Acme's Tasks to send into.
+  fromOwn = false
+) {
   const onClose = vi.fn();
   const core = createScriptedCore({
     values: (topic) =>
       topic.topic === "workspaces"
         ? {
             status: "ready",
-            activeWorkspaceId: "ws_acme",
+            activeWorkspaceId: fromOwn ? "ws_me" : "ws_acme",
             workspaces: [
+              ...(fromOwn
+                ? [{ id: "ws_me", groupId: "g_me", name: "Me", kind: "personal" }]
+                : []),
               {
                 id: "ws_acme",
                 groupId: "g_acme",
                 name: "Acme",
-                kind: "team",
+                kind,
                 orgName: "Acme",
               },
             ],
           }
-        : undefined,
+        : topic.topic === "taskRequests" && topic.prefer === "ws_acme"
+          ? {
+              workspace: "ws_acme",
+              people: [colleague("u_lin", "Lin Chen"), colleague("u_zhao", "Zhao Yi")],
+              grants: [],
+              targets: [],
+              incoming: [],
+              sent: [],
+              links: [],
+              own: "review",
+              error: false,
+            }
+          : undefined,
     calls,
   });
   const root = createRootRoute({
@@ -83,7 +111,7 @@ function mount(calls: (name: string, params: unknown) => unknown) {
 }
 
 describe("Send to collaboration", () => {
-  it("sends the message to the Task picked, without its files when unticked, with the note", async () => {
+  it("sends the message to the Task picked, without its files when unticked", async () => {
     const { core, onClose } = mount((name) =>
       name === "collaborations.forwardTargets"
         ? {
@@ -106,7 +134,6 @@ describe("Send to collaboration", () => {
     await user().click(
       screen.getByRole("checkbox", { name: /Include 2 attached files/ })
     );
-    await user().type(screen.getByRole("textbox"), "For Friday");
     await user().click(screen.getByRole("button", { name: /Send/ }));
     await flush();
 
@@ -117,7 +144,6 @@ describe("Send to collaboration", () => {
         sourceGroup: "g_acme",
         sourceConversation: "cnv_home",
         sourceMessage: "msg_1",
-        note: "For Friday",
         attachments: [],
         key: expect.stringMatching(/^fwd_.+:t_hiring$/),
       },
@@ -128,9 +154,10 @@ describe("Send to collaboration", () => {
     );
   });
 
-  it("with no Task together to send to, says how to start one and cannot send", async () => {
-    mount((name) =>
-      name === "collaborations.forwardTargets" ? { targets: [] } : null
+  it("with no Team Workspace to send into, says how to start one and cannot send", async () => {
+    mount(
+      (name) => (name === "collaborations.forwardTargets" ? { targets: [] } : null),
+      "personal"
     );
     await flush();
     expect(screen.getByTestId("collab-forward-empty").textContent).toContain(
@@ -140,6 +167,85 @@ describe("Send to collaboration", () => {
       "disabled",
       true
     );
+  });
+
+  it("starts a new Task together with the teammates picked, then sends the message with its files into it", async () => {
+    const { core, onClose } = mount((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_new", group_id: "g_new" } };
+      return null;
+    });
+    await flush();
+    // Nothing to send to yet: a new one is picked, and needs someone to start with.
+    expect(screen.getByRole("radio", { name: /New collaboration/ })).toHaveProperty(
+      "checked",
+      true
+    );
+    const send = screen.getByRole("button", { name: /Send/ });
+    expect(send).toHaveProperty("disabled", true);
+
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    expect(core.sentTo("collaborations.start")).toEqual([
+      {
+        workspace: "ws_acme",
+        people: ["u_lin"],
+        content: "Sharing a message with the team:",
+        title: "The launch checklist is ready.",
+        key: expect.stringMatching(/^fwd_[A-Za-z0-9_-]+_new$/),
+      },
+    ]);
+    // A line that leads to it went first; the message follows with its files, as any send.
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      {
+        group: "g_new",
+        task: "t_new",
+        sourceGroup: "g_acme",
+        sourceConversation: "cnv_home",
+        sourceMessage: "msg_1",
+        key: expect.stringMatching(/^fwd_.+:t_new$/),
+      },
+    ]);
+    expect(onClose).toHaveBeenCalled();
+    expect(screen.getByTestId("collab-forward-sent").textContent).toContain(
+      "Started The launch checklist is ready."
+    );
+  });
+
+  it("a new Task without the files starts with the message's words alone", async () => {
+    const { core } = mount((name) => {
+      if (name === "collaborations.forwardTargets")
+        return { targets: [target("t_launch", "Launch week", 4)] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_new", group_id: "g_new" } };
+      return null;
+    });
+    await flush();
+    await user().click(screen.getByRole("radio", { name: /New collaboration/ }));
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Zhao Yi" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(
+      screen.getByRole("checkbox", { name: /Include 2 attached files/ })
+    );
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    expect(core.sentTo("collaborations.start")).toEqual([
+      expect.objectContaining({
+        people: ["u_zhao"],
+        content: "The launch checklist is ready.",
+      }),
+    ]);
+    expect(core.sentTo("collaborations.forward")).toEqual([]);
   });
 
   it("a closed Task says so and keeps the dialog open", async () => {
@@ -157,5 +263,198 @@ describe("Send to collaboration", () => {
     expect(
       await screen.findByText("This task has ended. Pick another one.")
     ).toBeTruthy();
+  });
+
+  it("a new Task started whose send failed takes the message when asked again, without its files", async () => {
+    let forwards = 0;
+    const { core, onClose } = mount((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_new", group_id: "g_new" } };
+      if (name === "collaborations.forward" && forwards++ === 0)
+        throw Object.assign(new Error("too large"), {
+          code: "file_too_large",
+          status: 413,
+        });
+      return null;
+    });
+    await flush();
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await user().click(
+      screen.getByRole("checkbox", { name: /Include 2 attached files/ })
+    );
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    // The Task is not started twice; the message goes into the one started, now without its files.
+    expect(core.sentTo("collaborations.start")).toHaveLength(1);
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      expect.objectContaining({ task: "t_new" }),
+      expect.objectContaining({ task: "t_new", attachments: [] }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("opened from the person's own Workspace, a Task's people are named from its own Workspace", async () => {
+    mount(
+      (name) =>
+        name === "collaborations.forwardTargets"
+          ? {
+              targets: [
+                {
+                  ...target("t_launch", "Launch week", 2),
+                  hosted: true,
+                  people: [{ id: "u_lin", name: null, avatar: null }],
+                },
+              ],
+            }
+          : null,
+      "team",
+      true
+    );
+    await flush();
+    expect(
+      screen.getByRole("radio", { name: /Launch week/ }).closest("label")?.textContent
+    ).toContain("LC");
+  });
+
+  it("drops a selected colleague who becomes blocked while the dialog is open before submitting", async () => {
+    const { core, onClose } = mount((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_unblocked", group_id: "g_unblocked" } };
+      return null;
+    });
+    await flush();
+
+    // Select both colleagues while both are unblocked.
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Zhao Yi" })
+    );
+    await user().keyboard("{Escape}");
+
+    // While the dialog stays open, Zhao Yi gets blocked.
+    core.emit("taskRequests", {
+      workspace: "ws_acme",
+      people: [
+        colleague("u_lin", "Lin Chen"),
+        { ...colleague("u_zhao", "Zhao Yi"), blocked: true },
+      ],
+      grants: [],
+      targets: [],
+      incoming: [],
+      sent: [],
+      links: [],
+      own: "review",
+      error: false,
+    });
+    await flush();
+
+    // Submitting sends only the remaining unblocked colleague (matching the visible selection).
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    expect(core.sentTo("collaborations.start")).toEqual([
+      expect.objectContaining({
+        workspace: "ws_acme",
+        people: ["u_lin"],
+      }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("does not retry forwarding into the old started task when a selected colleague is blocked after a failed forward", async () => {
+    let starts = 0;
+    let forwards = 0;
+    const { core, onClose } = mount((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start") {
+        starts += 1;
+        return {
+          task: {
+            id: starts === 1 ? "t_old" : "t_fresh",
+            group_id: starts === 1 ? "g_old" : "g_fresh",
+          },
+        };
+      }
+      if (name === "collaborations.forward") {
+        forwards += 1;
+        if (forwards === 1)
+          throw Object.assign(new Error("too large"), {
+            code: "file_too_large",
+            status: 413,
+          });
+        return { message: { id: "m_ok" } };
+      }
+      return null;
+    });
+    await flush();
+
+    // Select both colleagues and send with files: start succeeds (t_old), forward fails.
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Zhao Yi" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    expect(core.sentTo("collaborations.start")).toHaveLength(1);
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      expect.objectContaining({ task: "t_old" }),
+    ]);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Zhao Yi becomes blocked while the dialog remains open for retry.
+    core.emit("taskRequests", {
+      workspace: "ws_acme",
+      people: [
+        colleague("u_lin", "Lin Chen"),
+        { ...colleague("u_zhao", "Zhao Yi"), blocked: true },
+      ],
+      grants: [],
+      targets: [],
+      incoming: [],
+      sent: [],
+      links: [],
+      own: "review",
+      error: false,
+    });
+    await flush();
+
+    // Retrying must NOT forward a second time to t_old (which still contains blocked Zhao Yi);
+    // it starts a fresh task for only Lin Chen (with a new idempotency key) and forwards there.
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    const startCalls = core.sentTo("collaborations.start") as Array<{
+      workspace: string;
+      people: string[];
+      key: string;
+    }>;
+    expect(startCalls).toEqual([
+      expect.objectContaining({ workspace: "ws_acme", people: ["u_lin", "u_zhao"] }),
+      expect.objectContaining({ workspace: "ws_acme", people: ["u_lin"] }),
+    ]);
+    expect(startCalls[1]?.key).not.toBe(startCalls[0]?.key);
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      expect.objectContaining({ task: "t_old" }),
+      expect.objectContaining({ task: "t_fresh" }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
   });
 });

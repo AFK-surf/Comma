@@ -16,6 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -465,6 +466,29 @@ class PeopleShellTest {
         marks = marks.clearEntries(listOf("task-request-sent:sent-1" to (now - 1_800) * 1000L, "people-joined:grant-1" to (now - 5_400) * 1000L))
         val afterClear = surf.comma.android.inbox.InboxProjection.entries(emptyList(), people, marks, surf.comma.android.inbox.InboxProjection.DEFAULT_FILTER)
         assertEquals(listOf("collaboration:invite-1", "task-request:req-1"), afterClear.map { it.entryId })
+    }
+
+    @Test fun `blocked person disables Collaborate and hides Request`() = shell { activity, shell, core, _ ->
+        core.topics = { topic ->
+            when (topic.getString("topic")) {
+                "taskRequests" -> taskRequests(topic.optString("prefer"))
+                    .put("people", JSONArray().put(
+                        JSONObject().put("id", "maya").put("name", "Maya Chen").put("email", "maya@example.com")
+                            .put("blocked", true)
+                            .put("receives", JSONArray().put(JSONObject().put("grant", "colleague:maya-w").put("workspace", "Acme").put("full", false)))
+                    ))
+                "collaborations" -> collaborations
+                else -> null
+            }
+        }
+        activity.findViewById<View>(R.id.tab_people).performClick()
+        settle(40)
+        (shell.descendants.filterIsInstance<TextView>().first { it.isShown && it.text == "Maya Chen" }.parent.parent as View).performClick()
+        settle(60)
+        val collaborate = activity.findViewById<View>(R.id.people_collaborate)
+        assertFalse("Blocked person cannot start Collaborate", collaborate.isEnabled)
+        assertFalse("Blocked person cannot click Collaborate", collaborate.isClickable)
+        assertNull("Blocked person hides Send request", activity.findViewById<View>(R.id.people_request))
     }
 
     private fun shell(check: (ComponentActivity, AppShell, TestSessionCore, WorkspaceStore) -> Unit) =

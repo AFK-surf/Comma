@@ -79,6 +79,8 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
   b.sync()
   let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
   comma_app::follow_device_prefs(root, m)
+  // (the window's keys: Tab in a composer takes the turn's follow-up in)
+  let _ = root.keymap(view::Live::Is(comma_app::accept_suggestion_keys()))
   // (what floats, in the window's root itself: over all of it)
   let layer = comma_app::own_layer(root, None)
   root.show(fn() { m.route.get() == comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
@@ -99,20 +101,26 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
   })
 }
 
+fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
+  match key_press_of(code, mods) {
+    None => false
+    Some(k) => {
+      let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+      let (l0, rs0, k0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+      // (a field being typed in keeps its letters: the model reads no sequence then)
+      let typing = ui::focused_editor_in_node(root)
+      b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
+      let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+      let (l1, rs1, k1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1
+    }
+  }
+}
+
 // The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+B, G then C/I/T/D/P, Escape), taken before a page or a field.
 pub fn install_keys(root : view::View, b : Bridge) -> Unit {
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    match key_press_of(code, mods) {
-      None => false
-      Some(k) => {
-        let before = signals::untracked(fn() { (b.model.route.get(), b.model.settings.get(), b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
-        // (a field being typed in keeps its letters: the model reads no sequence then)
-        let typing = ui::focused_editor_in_node(root)
-        b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
-        let after = signals::untracked(fn() { (b.model.route.get(), b.model.settings.get(), b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
-        before != after
-      }
-    }
+    handle_window_key(root, b, code, mods)
   })
   // (the resize's quiet period ends on the clock)
   let _ = ui::on_before_frame(fn() {

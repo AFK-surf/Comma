@@ -419,6 +419,9 @@ fn AppModel::words_with_attachments(self : AppModel, thread : String, words : St
       AttachStage::AttachRefused(_) => ()
     }
   }
+  if words == "" && files.length() == 0 {
+    return None
+  }
   self.ui.attachments.set(keep)
   Some(compose_with_attachments(words, files))
 }

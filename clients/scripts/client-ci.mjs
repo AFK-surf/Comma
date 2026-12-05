@@ -7,6 +7,7 @@ import {
   clientBuildChanged,
   clientCiChanged,
   computerUseCiChanged,
+  electronBuildChanged,
   electronCiChanged,
   gitChangedFiles,
   storybookChanged,
@@ -47,16 +48,21 @@ if (command === "changes") {
   const androidFiles = androidList
     ? (await readFile(androidList, "utf8")).split(/\r?\n/).filter(Boolean)
     : files;
+  const pullRequest = options.get("event") === "pull_request";
   const outputs = {
     client: changed,
-    apple: all || appleCiChanged(files),
+    apple: all || appleCiChanged(files, { pullRequest }),
     android:
-      all || options.get("android-all") === "true" || androidCiChanged(androidFiles),
+      all ||
+      options.get("android-all") === "true" ||
+      androidCiChanged(androidFiles, { pullRequest }),
   };
-  if (options.get("scope") !== "build") {
+  if (options.get("scope") === "build") {
+    outputs.electron = all || electronBuildChanged(files);
+  } else {
     // Pull requests run the mac and cross-platform jobs only for their inputs;
     // main runs them for every client change.
-    const full = options.get("event") !== "pull_request" && changed;
+    const full = !pullRequest && changed;
     outputs.computer_use = full || computerUseCiChanged(files);
     outputs.electron = full || electronCiChanged(files);
     outputs.synch = full || synchCiChanged(files);

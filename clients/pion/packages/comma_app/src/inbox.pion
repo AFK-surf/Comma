@@ -134,12 +134,48 @@ fn open_id(m : comma_app_state::AppModel) -> Option[String] {
 fn open_row(m : comma_app_state::AppModel, id : String) -> Unit {
   m.act(comma_app_state::AppAction::MarkRead(id))
   match signals::untracked(fn() { m.route.get() }) {
-    comma_app_state::Route::InboxOpen(_) => {
-      // (a row opened from an open one replaces it, as the rail's links do)
-      m.act(comma_app_state::AppAction::Back)
-      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
-    }
+    comma_app_state::Route::InboxOpen(cur) =>
+      if cur != id {
+        // (a row opened from an open one replaces it, as the rail's links do)
+        m.act(comma_app_state::AppAction::Back)
+        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
+      }
     _ => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(id)))
+  }
+}
+
+// (sequence rows for the stepper and keyboard arrows: under "Unread only", keep the currently open row in its
+// relative position among the filtered rows so opening an unread row does not drop the count to "0 / N", while
+// never stepping into previously-read hidden rows)
+fn inbox_stepper_rows(m : comma_app_state::AppModel, cur : Option[String]) -> Array[comma_app_state::TaskItem] {
+  if !m.inbox_unread_only.get() {
+    return m.inbox_shown()
+  }
+  let all = comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get())
+  let unread = m.inbox_unread.get()
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in all {
+    let is_cur = match cur { Some(id) => t.id == id; None => false }
+    if is_cur || unread.contains(t.id) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn step_inbox(m : comma_app_state::AppModel, step : Int) -> Unit {
+  if !signals::untracked(fn() { m.inbox_unread_only.get() }) {
+    m.act(comma_app_state::AppAction::InboxStep(step))
+    return
+  }
+  let cur = signals::untracked(fn() { open_id(m) })
+  let rows = signals::untracked(fn() { inbox_stepper_rows(m, cur) })
+  match comma_app_state::inbox_step(rows, cur, step) {
+    Some(target_id) =>
+      if cur != Some(target_id) {
+        open_row(m, target_id)
+      }
+    None => ()
   }
 }
 
@@ -160,20 +196,24 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       let _ = header_title(h, fn() { msg("inbox_title") })
       let _ = h.box(fn(tools : view::View) -> Unit {
         let _ = tools.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-        let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) })
+        let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) })
         comma_ui::menu_node(f.layer, more, actions_open, fn() {
           [
             comma_ui::menu_item(msg("inbox_mark_all_read"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }, icon=ic("InboxMarkUnreadIcon")),
           ]
         }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
-        let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) })
+        let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) }) })
         comma_ui::menu_node(f.layer, filt, filter_open, fn() {
           let now = m.inbox_filter.get()
-          let items : Array[comma_ui::MenuRow] = [comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(None)) }, checked=now == None)]
+          let unread_only = m.inbox_unread_only.get()
+          let items : Array[comma_ui::MenuRow] = [
+            comma_ui::menu_item(msg("tasks_all"), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(None)) }, checked=now == None),
+          ]
           for s in comma_app_state::task_states() {
             let st = s
             items.push(comma_ui::menu_item(status_of(st).label(locale()), fn() { m.act(comma_app_state::AppAction::SetInboxFilter(Some(st))) }, checked=now == Some(st), icon=status_of(st).glyph()))
           }
+          items.push(comma_ui::menu_item(en_zh("Unread only", "仅看未读"), fn() { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!unread_only)) }, checked=unread_only, divided=true))
           items
         }, label=msg("inbox_filters_actions"), width=comma_ui::tw(44.0))
       })
@@ -183,13 +223,13 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       // (the arrows step through the rows while the list has the keys, as a list box does)
       let _ = list.on_key(fn(k : view::Key) -> Bool {
         if k.code == ui::key_code_down || k.code == ui::key_code_up {
-          m.act(comma_app_state::AppAction::InboxStep(if k.code == ui::key_code_down { 1 } else { -1 }))
+          step_inbox(m, if k.code == ui::key_code_down { 1 } else { -1 })
           true
         } else {
           false
         }
       })
-      let rows = fn() { comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get()) }
+      let rows = fn() { m.inbox_shown() }
       list.show(fn() { rows().length() > 0 }, fn(sc : view::View) -> Unit {
         let _ = sc.fill()
         let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
@@ -311,10 +351,15 @@ pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
       })
       pane.show(fn() { open_id(m) != None }, fn(d : view::View) -> Unit {
         let _ = d.fill()
-        let id = match open_id(m) { Some(i) => i; None => "" }
-        let rows = fn() { comma_app_state::inbox_rows(m.inbox_tasks(), m.inbox_filter.get()) }
-        conversation_pane(d, f, id, stepper=fn(h : view::View) {
-          let _ = sequence_stepper(h, fn() { comma_app_state::inbox_position(rows(), match open_id(m) { Some(i) => i; None => "" }) }, fn(step : Int) { m.act(comma_app_state::AppAction::InboxStep(step)) })
+        d.switch_by(fn() { open_id(m) }, fn(dv : view::View, oid : Option[String]) -> Unit {
+          let _ = dv.fill()
+          match oid {
+            Some(id) =>
+              conversation_pane(dv, f, id, stepper=fn(h : view::View) {
+                let _ = sequence_stepper(h, fn() { comma_app_state::inbox_position(inbox_stepper_rows(m, Some(id)), id) }, fn(step : Int) { step_inbox(m, step) })
+              })
+            None => ()
+          }
         })
       })
     })
@@ -349,7 +394,16 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
         let _ = conv.fill()
         conv.switch_by(fn() { m.thread_messages(id) }, fn(t : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
           let _ = t.fill()
-          let _ = thread_node(t, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m)
+          if msgs.length() == 0 {
+            // (a conversation switched to: its history read shows loading, never the empty thread, until it is known)
+            t.show(fn() { m.chat_loading.get() }, fn(l : view::View) -> Unit { let _ = thread_loading(l.fill()) })
+            t.show(fn() { !m.chat_loading.get() }, fn(e : view::View) -> Unit {
+              let _ = e.fill()
+              let _ = thread_node(e, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, thread=id)
+            })
+          } else {
+            let _ = thread_node(t, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, thread=id)
+          }
         })
       })
       outline_rail(th, m, fn() { m.thread_messages(id) })

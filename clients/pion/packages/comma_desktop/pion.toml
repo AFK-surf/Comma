@@ -24,13 +24,13 @@ comma_bridge = { path = "../comma_bridge" }
 comma_host = { path = "../comma_host" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
 # AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/hostapi" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/host" }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/film" }
-updater = { git = "https://github.com/AFK-surf/invar.git", rev = "cf0b83dcb6acc42876749ef2b840340f89d6667a", subdir = "packages/updater" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/ui" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/hostapi" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/host" }
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/film" }
+updater = { git = "https://github.com/AFK-surf/invar.git", rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9", subdir = "packages/updater" }
 
 [link.macos]
 frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

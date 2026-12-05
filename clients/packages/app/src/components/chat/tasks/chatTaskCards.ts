@@ -1,61 +1,29 @@
-import { announcesTasks, type ChatMessage } from "@comma/core/chat";
+import {
+  messageTaskPresentations,
+  sameMessageTaskPresentation,
+  type ChatMessage,
+  type MessageTaskPresentation,
+} from "@comma/core/chat";
 import { createContext, useLayoutEffect, useState } from "react";
 import { MAX_FOCUS_TASK_FEEDS } from "../thread/activity/activityFocus";
 
-/**
- * The messages that created one Task, by message id. A message that names
- * exactly one Task for the first time in this chat, inline, created it; the
- * Task dock uses the same first-mention rule for "created in this chat"
- * (useChatCreatedTasks). A Task reference counts as a naming too. Tasks the
- * chat named before do not count, so a reply that creates one Task beside an
- * earlier one still shows its card. A message that names several new Tasks,
- * whether it created them together or lists them, keeps its inline chips
- * only; a Task first named only as a reference has no inline Task to show as
- * a card; and a later mention of a Task creates nothing. An unavailable chip
- * names no Task the chat can tell is new, so it counts as an earlier one.
- * Only messages that announce Tasks count (`announcesTasks`): an agent's, and
- * a person's Quick Chat, which started its Task. A person's `comma:task`
- * mention is not a creation.
- */
-export function taskAnnouncements(
-  messages: readonly ChatMessage[]
-): Map<string, string> {
-  const announced = new Map<string, string>();
-  const seen = new Set<string>();
-  for (const message of messages) {
-    if (!announcesTasks(message)) continue;
-    const inline = new Set<string>();
-    for (const part of message.parts ?? []) {
-      if (part.kind !== "inline-task") continue;
-      const id = part.task.conversationId;
-      if (id && !part.task.unavailable) inline.add(id);
-    }
-    const named = new Set(inline);
-    for (const ref of message.refs) {
-      if (ref.kind === "agent_task") named.add(ref.conversationId);
-    }
-    const fresh = [...named].filter((id) => !seen.has(id));
-    const [only] = fresh;
-    if (message.messageId && only && fresh.length === 1 && inline.has(only))
-      announced.set(message.messageId, only);
-    for (const id of named) seen.add(id);
-  }
-  return announced;
-}
+export { messageTaskPresentations };
 
 /**
- * The chat's Task cards, shared by its rows. Rows read their own message's
- * Task and whether its card follows the Worker; each answer is a plain value,
- * so one new message re-renders only the rows it affects.
+ * The chat's presented Task cards and Task list views, shared by its rows.
+ * Rows read their own message's presentation (1–2 Tasks as cards, 3+ Tasks as
+ * a compact list view) and whether a card follows its Worker; each answer is a
+ * stable value, so one new message re-renders only the rows it affects.
  *
  * A card follows its Worker's steps only for the MAX_FOCUS_TASK_FEEDS most
- * recently announced running Tasks, as the chat's activity bubble does. Each
- * followed card costs one Participant feed and one Session history stream;
- * every other card shows the Task's status words.
+ * recently announced running Tasks shown as cards, as the chat's activity
+ * bubble does. Each followed card costs one Participant feed and one Session
+ * history stream; list rows and other cards show status and metadata without
+ * opening Worker feeds.
  */
 export class ChatTaskCards {
-  private announced = new Map<string, string>();
-  /** Each announced Task's message, by transcript order. */
+  private presentations = new Map<string, MessageTaskPresentation>();
+  /** Each card-mode Task's latest appearance order in the transcript. */
   private order = new Map<string, number>();
   /** How many cards show each Task running. */
   private running = new Map<string, number>();
@@ -70,8 +38,8 @@ export class ChatTaskCards {
     };
   };
 
-  taskOf(messageId: string | undefined): string | undefined {
-    return messageId ? this.announced.get(messageId) : undefined;
+  presentationOf(messageId: string | undefined): MessageTaskPresentation | undefined {
+    return messageId ? this.presentations.get(messageId) : undefined;
   }
 
   follows(conversationId: string): boolean {
@@ -79,14 +47,30 @@ export class ChatTaskCards {
   }
 
   update(messages: readonly ChatMessage[], enabled: boolean) {
-    const next = taskAnnouncements(messages);
-    const changed =
-      next.size !== this.announced.size ||
-      [...next].some(([messageId, id]) => this.announced.get(messageId) !== id);
+    const nextRaw = messageTaskPresentations(messages);
+    const next = new Map<string, MessageTaskPresentation>();
+    let changed = nextRaw.size !== this.presentations.size;
+    for (const [messageId, candidate] of nextRaw) {
+      const previous = this.presentations.get(messageId);
+      if (sameMessageTaskPresentation(previous, candidate)) {
+        next.set(messageId, previous!);
+      } else {
+        next.set(messageId, candidate);
+        changed = true;
+      }
+    }
     this.enabled = enabled;
     if (changed) {
-      this.announced = next;
-      this.order = new Map([...next.values()].map((id, index) => [id, index] as const));
+      this.presentations = next;
+      const order = new Map<string, number>();
+      let index = 0;
+      for (const presentation of next.values()) {
+        if (presentation.mode !== "cards") continue;
+        for (const task of presentation.tasks) {
+          order.set(task.conversationId, index++);
+        }
+      }
+      this.order = order;
     }
     if (this.refollow() || changed) this.notify();
   }

@@ -22,6 +22,12 @@ pub fn set_dark(dark : Option[Bool]) -> Unit {
 }
 
 ///|
+/// The app's explicit light/dark override (None when following the system's appearance).
+pub fn dark_override() -> Option[Bool] {
+  dark_said.get()
+}
+
+///|
 /// The theme sample from now on (None: Comma's default, the light grey 500's hue).
 pub fn set_theme(t : Option[comma_tokens::Theme]) -> Unit {
   theme_said.set(t)
@@ -39,12 +45,29 @@ pub fn is_dark() -> Bool {
 ///|
 /// Comma's colours as a node is drawn now (light or dark, the theme sample), read where they are drawn so they follow.
 pub fn colors() -> comma_tokens::Colors {
-  let d = is_dark()
+  colors_at(is_dark())
+}
+
+// (Comma's colours light or dark (`d`): the theme sample picked, else the browser's seeds; the components and the
+// framework's own theme (`ui_theme`) both read them)
+fn colors_at(d : Bool) -> comma_tokens::Colors {
   match theme_said.get() {
-    None => if d { comma_tokens::dark } else { comma_tokens::light }
+    None => if d { seeded_dark } else { seeded_light }
     Some(t) => comma_tokens::colors_for(d, t)
   }
 }
+
+// (the theme seeds a browser draws Comma's neutrals with when no sample is picked, packages/app commaAppearance.tsx
+// `resolveCommaThemeSeed`: light is the "default" preference, the light grey 500's hue at chroma 0, so its greys are
+// neutral; dark is the "dark" preference, the dark grey 500's own hue and chroma gain; both at the neutral lightness)
+fn seed_of(grey500 : Int64, chroma~ : Bool) -> comma_tokens::Theme {
+  let t = comma_tokens::theme_from(grey500)
+  comma_tokens::Theme::{ h: t.h, c: if chroma { t.c } else { 0.0 }, l: comma_tokens::theme_lightness_neutral }
+}
+
+let seeded_light : comma_tokens::Colors = comma_tokens::colors_for(false, seed_of(comma_tokens::palette_gray_light_mode_500, chroma=false))
+
+let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_of(comma_tokens::palette_gray_dark_mode_500, chroma=true))
 
 ///|
 /// Words in a role of Comma's type at `weight` (Inter's 450 its regular), on one line unless `wrap`.
@@ -237,6 +260,24 @@ pub fn Eased::go(self : Eased, n : view::View, to : Double, ms : Double, ease : 
 }
 
 ///|
+/// Off to `to` on a spring of `stiffness` per unit mass and damping `ratio` (SwiftUI's and UIKit's springs: a response
+/// `r` is a stiffness of (2π / r)², a damping of `d` a ratio of d / (2 √stiffness)), from where it is and as fast as it
+/// goes at `n`'s cause's moment, at rest within `threshold`; with motion reduced there at once (Eased::go's).
+pub fn Eased::spring(self : Eased, n : view::View, to : Double, stiffness : Double, ratio : Double, threshold~ : Double = 0.001, delay~ : Double = 0.0) -> Unit {
+  if ui::reduced_motion() {
+    self.go(n, to, 1.0, comma_tokens::ease_smooth_out)
+  } else {
+    self.inner.go_by(n, to, motion::spring(ratio~, stiffness~, threshold~, delay~))
+  }
+}
+
+///|
+/// The moment its way ends (a moment of its node's timeline: what is done once it is there is declared at it).
+pub fn Eased::end(self : Eased) -> Double {
+  self.inner.end()
+}
+
+///|
 /// Where it is as `n` is drawn.
 pub fn Eased::shown(self : Eased, n : view::View) -> Double {
   self.inner.shown(n)
@@ -274,10 +315,7 @@ pub fn ui_theme() -> ui::Theme {
     Some(dk) => dk
     None => ui::system_dark_now()
   }
-  let c = match theme_said.get() {
-    None => if d { comma_tokens::dark } else { comma_tokens::light }
-    Some(t) => comma_tokens::colors_for(d, t)
-  }
+  let c = colors_at(d)
   let base = if d { ui::Theme::dark() } else { ui::Theme::light() }
   ui::Theme::{
     dark: d,

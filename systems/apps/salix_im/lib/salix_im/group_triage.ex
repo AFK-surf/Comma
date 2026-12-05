@@ -201,12 +201,27 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
+  defp quoted_line(%{"reply_to" => %{"text" => quoted} = reply_to}) when is_binary(quoted) do
+    case text(quoted) do
+      "" ->
+        ""
+
+      body ->
+        sender = text(reply_to["sender_name"]) |> then(&if(&1 == "", do: "someone", else: &1))
+        "\n  (quoting #{sender}, context only: #{body})"
+    end
+  end
+
+  defp quoted_line(_message), do: ""
+
   defp router_content(batch, adapter) do
     messages =
       batch.messages_json
       |> Enum.map(fn message ->
         sender = text(message["sender_name"]) |> then(&if(&1 == "", do: "someone", else: &1))
-        "- #{sender} (#{text(message["sender_id"])}): #{text(message["text"])}"
+
+        "- #{sender} (#{text(message["sender_id"])}): #{text(message["text"])}" <>
+          quoted_line(message)
       end)
       |> Enum.join("\n")
       |> bounded(@max_prompt_bytes)
@@ -298,11 +313,7 @@ defmodule SalixIM.GroupTriage do
         "in_thread" => batch.thread_key != "",
         "target_message_id" => batch.target_message_id,
         "recent_context" => recent_context,
-        "messages" =>
-          Enum.map(
-            batch.messages_json,
-            &Map.take(&1, ~w(message_id sender_name text sent_at_ms))
-          ),
+        "messages" => Enum.map(batch.messages_json, &evaluator_message/1),
         "allowed_emoji" => @emoji,
         "silence_reasons" => @silence_reasons
       }
@@ -314,6 +325,20 @@ defmodule SalixIM.GroupTriage do
     case evaluator.evaluate(request, identity(batch)) do
       {:ok, %{} = decision} -> {:ok, decision}
       _error -> {:error, "evaluation_failed"}
+    end
+  end
+
+  # A message that quotes an earlier one names it; the quoted text is in
+  # `recent_context` when the adapter has it.
+  defp evaluator_message(message) do
+    taken = Map.take(message, ~w(message_id sender_name text sent_at_ms))
+
+    case message["reply_to"] do
+      %{"message_id" => id} when is_binary(id) and id != "" ->
+        Map.put(taken, "reply_to_message_id", id)
+
+      _none ->
+        taken
     end
   end
 

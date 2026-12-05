@@ -8,6 +8,10 @@ import {
 } from "react-aria";
 import { FocusableProvider } from "react-aria/private/interactions/useFocusable";
 import {
+  useEnterAnimation,
+  useExitAnimation,
+} from "react-aria/private/utils/animation";
+import {
   useCallback,
   useContext,
   useEffect,
@@ -32,6 +36,11 @@ import {
   TooltipTrigger as AriaTooltipTrigger,
   type TooltipProps as AriaTooltipProps,
 } from "react-aria-components";
+import {
+  useBoundaryMaxWidth,
+  useOverlayBoundary,
+  useOverlayBoundaryElement,
+} from "../portal";
 import { cx } from "../utils";
 import { uiClock } from "../../clock";
 import { spacing } from "../../tokens/spacing";
@@ -205,10 +214,15 @@ export function HoverCard({
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") dismiss();
     };
-    document.addEventListener("keydown", handleEscape, true);
-    return () => document.removeEventListener("keydown", handleEscape, true);
+    // Listen on window capture so dismiss() runs before React Aria's document
+    // capture Escape listener closes the tooltip via fadeOut().
+    window.addEventListener("keydown", handleEscape, true);
+    return () => window.removeEventListener("keydown", handleEscape, true);
   }, [dismiss, isOpen]);
 
+  const inheritedBoundaryRef = useOverlayBoundary();
+  const resolvedBoundaryRef = boundaryRef ?? inheritedBoundaryRef;
+  const align = placement.endsWith(" end") ? "end" : undefined;
   const trigger = children as ReactElement<TriggerProps>;
   // A press keeps the card closed until the trigger loses focus. A pointer-only
   // trigger never takes focus, so the pointer leaving it ends the press.
@@ -259,7 +273,8 @@ export function HoverCard({
           "comma-hover-card z-50 w-[320px] rounded-xl border-[0.5px] border-primary bg-popup-primary p-sm shadow-lg outline-none",
           className
         )}
-        boundaryRef={boundaryRef}
+        boundaryRef={resolvedBoundaryRef}
+        data-align={align}
         data-instant={isInstant ? "true" : undefined}
         data-slot="hover-card"
         offset={spacing.md}
@@ -322,6 +337,7 @@ type HoverCardTooltipProps = Omit<
   boundaryRef?: RefObject<Element | null> | undefined;
   children: ReactNode;
   className: string;
+  "data-align"?: "end" | undefined;
   "data-instant"?: string | undefined;
 };
 
@@ -331,7 +347,8 @@ function HoverCardTooltip({ boundaryRef, ...props }: HoverCardTooltipProps) {
 }
 
 // Tooltip does not expose a collision boundary. Use its public hooks for
-// bounded cards so React Aria still owns positioning and tooltip semantics.
+// bounded cards so React Aria still owns positioning, tooltip semantics, and
+// enter/exit transitions.
 function BoundedTooltip({
   boundaryRef,
   ref,
@@ -343,13 +360,15 @@ function BoundedTooltip({
     TooltipContext
   );
   const state = useContext(TooltipTriggerStateContext)!;
-  if (!state.isOpen) return null;
+  const isExiting = useExitAnimation(tooltipRef, state.isOpen);
+  if (!state.isOpen && !isExiting) return null;
   return (
     <OverlayContainer>
       <BoundedTooltipContent
         {...contextProps}
         boundaryRef={boundaryRef}
-        ref={tooltipRef}
+        isExiting={isExiting}
+        tooltipRef={tooltipRef}
       />
     </OverlayContainer>
   );
@@ -357,20 +376,33 @@ function BoundedTooltip({
 
 function BoundedTooltipContent({
   boundaryRef,
-  ref,
+  isExiting,
+  tooltipRef,
   ...props
-}: HoverCardTooltipProps & { boundaryRef: RefObject<Element | null> }) {
-  const overlayRef = useRef<HTMLDivElement>(null);
+}: HoverCardTooltipProps & {
+  boundaryRef: RefObject<Element | null>;
+  isExiting: boolean;
+  tooltipRef: RefObject<HTMLDivElement | null>;
+}) {
   const state = useContext(TooltipTriggerStateContext)!;
-  const { overlayProps, placement } = useOverlayPosition({
-    ...(boundaryRef.current ? { boundaryElement: boundaryRef.current } : {}),
+  const boundaryElement = useOverlayBoundaryElement(boundaryRef, true);
+  const { overlayProps, placement, updatePosition } = useOverlayPosition({
+    ...(boundaryElement ? { boundaryElement } : {}),
     targetRef: props.triggerRef!,
-    overlayRef,
+    overlayRef: tooltipRef,
     placement: props.placement ?? "bottom start",
     offset: props.offset ?? spacing.md,
     isOpen: state.isOpen,
     onClose: () => state.close(true),
   });
+  const boundaryMaxWidth = useBoundaryMaxWidth({
+    active: true,
+    boundaryElement,
+    className: props.className,
+    overlayRef: tooltipRef,
+    updatePosition,
+  });
+  const isEntering = useEnterAnimation(tooltipRef, Boolean(placement));
   const { tooltipProps } = useTooltip(props, state);
   const merged = mergeProps(tooltipProps, cardPressHandlers, {
     onMouseEnter: props.onMouseEnter,
@@ -380,18 +412,17 @@ function BoundedTooltipContent({
     <div
       {...merged}
       className={props.className}
+      data-align={props["data-align"]}
       data-bounded="true"
+      data-entering={isEntering || undefined}
+      data-exiting={isExiting || undefined}
       data-instant={props["data-instant"]}
       data-placement={placement ?? undefined}
       data-slot="hover-card"
-      ref={(element) => {
-        overlayRef.current = element;
-        if (typeof ref === "function") return ref(element);
-        if (ref) ref.current = element;
-      }}
+      ref={tooltipRef}
       style={{
         ...overlayProps.style,
-        maxWidth: Math.max(0, (boundaryRef.current?.clientWidth ?? 344) - 24),
+        ...(boundaryMaxWidth !== undefined ? { maxWidth: boundaryMaxWidth } : {}),
       }}
     >
       {props.children}

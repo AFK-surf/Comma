@@ -315,13 +315,14 @@ test("hover and detail share SSE updates while the mini keeps a real three-minut
       "data-start-ms",
       String(epoch + 5000)
     );
-    // A reader away from the tail keeps the same row when SSE inserts above it.
+    // A reader away from the tail keeps the same row when SSE inserts above it,
+    // staying below the top older-page trigger (`rootMargin: "100% 0px 0px 0px"`).
     await page.getByRole("textbox", { name: "AI prompt" }).click();
     await ledger.evaluate(
       (el) =>
         new Promise<void>((resolve) => {
           el.addEventListener("scroll", () => resolve(), { once: true });
-          el.scrollTop = 400;
+          el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) / 2);
         })
     );
     const anchor = await ledger.evaluate((el) => {

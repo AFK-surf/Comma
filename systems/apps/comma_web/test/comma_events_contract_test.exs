@@ -2601,6 +2601,103 @@ defmodule CommaWeb.CommaEventsContractTest do
     assert Enum.all?(frames, &(&1["source_message_ids"] == [public_source_id]))
   end
 
+  test "Task SSE re-checks subscription_authentication_required and clears it when workspace account is reauthorized" do
+    %{workspace: workspace, session: session} = create_fixture("task-sub-reauth-sse@example.com")
+    tenant_id = workspace["salix_tenant_id"]
+    group_id = workspace["default_group_id"]
+    {:ok, task} = SalixClientFake.create_group_conversation(workspace, %{"kind" => "agent_task"})
+    task_id = task["conversation_id"]
+    worker_id = SalixStore.Ids.new_participant_id()
+    worker_owner = spawn_link(fn -> receive do _ -> :ok end end)
+    account_id = SalixAgent.SubscriptionStore.id()
+
+    {:ok, expired} =
+      SalixAgent.SubscriptionStore.create(tenant_id, %{
+        "id" => account_id,
+        "credential" => "subscription",
+        "source" => "claude",
+        "name" => "Team Claude",
+        "email" => "lin@example.com",
+        "status" => "login",
+        "disabled" => false
+      })
+
+    SalixClientFake.put_task_participants(task_id, [
+      %{
+        "participant_id" => worker_id,
+        "agent_id" => workspace["worker_agent_id"],
+        "name" => "Worker",
+        "owner" => worker_owner
+      }
+    ])
+
+    SalixClientFake.put_task_status(workspace, task_id, worker_id, %{
+      "state" => "error",
+      "status" => "error: the model subscription needs reauthorization in Settings > Model & API",
+      "issue" => "subscription_authentication_required",
+      "issue_detail" => %{
+        "source" => "claude",
+        "profile_id" => account_id,
+        "profile_name" => "Team Claude"
+      },
+      "updated_at" => 10
+    })
+
+    response_task =
+      SystemsRuntime.Task.async(fn ->
+        user_req(
+          session["token"],
+          :get,
+          "/v1/comma/groups/#{group_id}/conversations/events?conversation_id=#{task_id}&wait=400"
+        )
+      end)
+
+    assert eventually(fn ->
+             SalixClientFake.task_list_subscriber_count() > 0
+           end)
+
+    # Reauthorize the subscription account: SubscriptionStore broadcasts profiles_changed,
+    # and the open Task SSE stream immediately re-checks and pushes the cleared status.
+    {:ok, _reauthorized} =
+      SalixAgent.SubscriptionStore.update(
+        tenant_id,
+        Map.put(expired, "status", "ok"),
+        expired["version"]
+      )
+
+    body = settled_await(response_task) |> expect_status(200)
+    snapshots = sse_payloads(body, "task_participant_statuses")
+    assert length(snapshots) >= 2
+
+    assert [
+             %{
+               "participant_id" => ^worker_id,
+               "state" => "error",
+               "issue" => "subscription_authentication_required",
+               "issue_detail" => %{
+                 "source" => "claude",
+                 "profile_id" => ^account_id,
+                 "profile_name" => "Team Claude"
+               }
+             }
+           ] = hd(snapshots)["participants"]
+
+    assert Enum.any?(tl(snapshots), fn snapshot ->
+             match?(
+               [
+                 %{
+                   "participant_id" => ^worker_id,
+                   "state" => "stopped",
+                   "status" => ""
+                 }
+               ],
+               snapshot["participants"]
+             ) and not Map.has_key?(hd(snapshot["participants"]), "issue")
+           end)
+
+    SystemsRuntime.Proc.exit(worker_owner, :kill)
+  end
+
   defp create_fixture(email) do
     user =
       admin_req(:post, "/v1/comma/admin/users", json: %{"email" => email, "name" => "Events"})

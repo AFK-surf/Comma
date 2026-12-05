@@ -37,4 +37,9 @@ defmodule Salix.Bindings.IMSessionActivity do
       SalixWeb.PubSubNotifier.session_activity_topic(agent_id, session_id)
     )
   end
+
+  @impl true
+  def subscription_auth_recovered?(agent_id, activity) do
+    SalixAgent.AccountPool.session_subscription_auth_recovered?(agent_id, activity)
+  end
 end

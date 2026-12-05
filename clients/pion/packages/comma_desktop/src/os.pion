@@ -41,14 +41,15 @@ pub fn desktop_os() -> DesktopOs {
   }
 }
 
-// What the desktop app is, for the core: the Electron client's kind (its sign-in flows), on this system.
-pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_core::HostInfo {
+// What the desktop app is, for the core: the Electron client's kind (its sign-in flows), on this system, at `version`
+// (build.json's, release.pion).
+pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64, version~ : String = "0.1.0") -> comma_core::HostInfo {
   comma_core::HostInfo::{
     channel,
     client: comma_protocol::ClientIdentity::{
       kind: "electron",
       platform: desktop_os().name(),
-      version: Some("0.1.0-pion"),
+      version: Some(version + "-pion"),
     },
     client_kind: comma_protocol::ClientKind::Electron,
     seed,
@@ -56,4 +57,3 @@ pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_
     timezone: None,
   }
 }
-

@@ -9,8 +9,7 @@ defmodule CommaWeb.RecommendationRuntime do
   alias CommaWeb.{
     MemberSourceIngest,
     RecommendationCardAuthor,
-    RecommendationRenderer,
-    RecommendationSourceCollector
+    RecommendationRenderer
   }
 
   alias SalixAgent.AgentControl
@@ -34,6 +33,10 @@ defmodule CommaWeb.RecommendationRuntime do
   def reconcile(user, _session, workspace) do
     with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], user["id"]),
          :ok <- CommaWeb.RecommendationSchedule.reconcile(profile.id) do
+      if Comma.MemberSourceItems.enabled_source_ids(profile) != [] do
+        MemberSourceIngest.wake(workspace["default_group_id"], profile.user_id)
+      end
+
       {:ok, profile}
     end
   end
@@ -67,6 +70,11 @@ defmodule CommaWeb.RecommendationRuntime do
              profile.sources
            ),
          {:ok, updated} <- Recommendations.reconcile_discovered_sources(profile.id, sources) do
+      if updated.source_revision != profile.source_revision and
+           Comma.MemberSourceItems.enabled_source_ids(updated) != [] do
+        MemberSourceIngest.wake(workspace["default_group_id"], profile.user_id)
+      end
+
       case {opts[:refresh_token], updated.source_revision == profile.source_revision} do
         {token, true} when is_binary(token) ->
           Recommendations.begin_confirmation_refresh(profile.id, token)
@@ -133,21 +141,17 @@ defmodule CommaWeb.RecommendationRuntime do
            collection =
              collection
              |> CommaWeb.RecommendationMailTasks.prepare(workspace)
-             |> then(&if(member?(run), do: MemberSourceIngest.keep_mail(&1), else: &1)),
+             |> MemberSourceIngest.keep_mail(),
            collection = alert_identity_failures(collection, run),
            :ok <- usable_sources(collection),
            {:ok, run} <-
              Recommendations.record_source_evidence(run_id, collection.facts, collection.failures),
            # A dismissed item is no reference, so the model cannot select it.
-           evidence = undismissed(profile, run.source_evidence),
+           evidence = undismissed(profile, run.source_evidence, collection.facts),
            context =
-             if(member?(run),
-               do:
-                 collection
-                 |> MemberSourceIngest.context(evidence)
-                 |> CommaWeb.ProactiveRoutine.prioritize_candidates(workspace),
-               else: RecommendationDraft.prepare(collection.facts, evidence)
-             ),
+             collection
+             |> MemberSourceIngest.context(evidence)
+             |> CommaWeb.ProactiveRoutine.prioritize_candidates(workspace),
            remaining = RecommendationGenerate.remaining_ms(run),
            true <- remaining > 0,
            {:ok, draft, metadata} <-
@@ -174,16 +178,13 @@ defmodule CommaWeb.RecommendationRuntime do
            snapshot = CommaWeb.ProactiveRoutine.attach(snapshot, collection.facts),
            snapshot = CommaWeb.RecommendationMailTasks.project(snapshot, collection.facts),
            :ok <- Comma.RecommendationContract.validate(snapshot),
-           {:ok, workspace} <- stage(authorized_workspace(profile), :workspace_unavailable),
+           {:ok, _workspace} <- stage(authorized_workspace(profile), :workspace_unavailable),
            {:ok, {outcome, _}} <-
              Recommendations.publish(
                run_id,
                snapshot,
                generation_metrics(run, collection, context, metadata)
              ) do
-        # The owner's proactive notebook shows the latest briefing.
-        CommaWeb.ProactiveNotebook.enqueue(workspace["default_group_id"], profile.user_id)
-
         Logger.info(
           "routine_generation " <>
             Jason.encode!(
@@ -226,20 +227,14 @@ defmodule CommaWeb.RecommendationRuntime do
     result
   end
 
-  # Member runs read the member source item pool, the only member read path. A
+  # Routine runs read the member source item pool, the only member read path. A
   # scheduled run accepts items the collection chain read within its interval;
   # a run the member asked for, or one after a source change, reads again when
   # the pool is older than a minute.
-  defp collect(workspace, profile, %{relevance_mode: "member"} = run, timeout_ms),
+  defp collect(workspace, profile, run, timeout_ms),
     do:
       MemberSourceIngest.collection(workspace, profile,
         max_age_s: if(run.trigger == "schedule", do: MemberSourceIngest.interval_s(), else: 60),
-        collection_timeout_ms: timeout_ms
-      )
-
-  defp collect(workspace, profile, _run, timeout_ms),
-    do:
-      RecommendationSourceCollector.collect(workspace, profile.sources,
         collection_timeout_ms: timeout_ms
       )
 
@@ -251,12 +246,10 @@ defmodule CommaWeb.RecommendationRuntime do
 
   defp scheduled_billing_ready(_run, _profile), do: :ok
 
-  defp member?(run), do: run.relevance_mode == "member"
-
   defp author_cards(
          workspace,
          profile,
-         %{relevance_mode: "member"} = run,
+         run,
          context,
          %{"selected" => [_ | _] = selected} = draft,
          evidence,
@@ -301,11 +294,22 @@ defmodule CommaWeb.RecommendationRuntime do
   defp author_cards(_workspace, _profile, _run, _context, draft, _evidence, metadata),
     do: {draft, %{}, metadata}
 
-  defp undismissed(profile, evidence),
-    do:
-      Map.new(evidence || %{}, fn {source_id, urls} ->
-        {source_id, Enum.reject(urls, &Recommendations.dismissed?(profile, source_id, &1))}
+  defp undismissed(profile, evidence, facts) do
+    updated_at_by_source =
+      Map.new(facts || [], fn fact ->
+        {fact["sourceId"], fact["itemUpdatedAtMs"] || %{}}
       end)
+
+    Map.new(evidence || %{}, fn {source_id, urls} ->
+      item_timestamps = Map.get(updated_at_by_source, source_id, %{})
+
+      {source_id,
+       Enum.reject(
+         urls,
+         &Recommendations.dismissed?(profile, source_id, &1, Map.get(item_timestamps, &1))
+       )}
+    end)
+  end
 
   # All public envelope paths call this through the existing runtime boundary.
   # No provider request runs here: the live consent/binding records fence reads.
@@ -339,8 +343,7 @@ defmodule CommaWeb.RecommendationRuntime do
       CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) == {:ok, subject}
 
   defp render(workspace, profile, run, collection, context, remaining) do
-    if run.relevance_mode == "member" and
-         Comma.RecommendationMemberSelection.candidates(context) == [] do
+    if Comma.RecommendationMemberSelection.candidates(context) == [] do
       {:ok, %{"selected" => []}, %{"inputBytes" => 0, "modelDurationMs" => 0}}
     else
       with {:ok, model} <-
@@ -423,11 +426,7 @@ defmodule CommaWeb.RecommendationRuntime do
   defp stage({:ok, _} = ok, _reason), do: ok
   defp stage({:error, _}, reason), do: {:error, reason}
 
-  # Legacy Agent capability calls cannot mutate generations after the cutover.
-  # Journals remain readable; background jobs are the only publication owner.
-  def begin_run(_ctx), do: {:error, :recommendation_renderer_retired}
-  def publish(_ctx, _run_id, _snapshot), do: {:error, :recommendation_renderer_retired}
-  def fail(_ctx, _run_id, _reason), do: {:error, :recommendation_renderer_retired}
+  # Legacy hidden `comma_recommendation` agents remain fail-closed.
   def authorize_tool(_ctx, _name, _args), do: {:error, :forbidden}
   def authorize_disclosure(_ctx, _name), do: {:error, :forbidden}
 

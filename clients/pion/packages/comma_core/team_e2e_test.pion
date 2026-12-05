@@ -1,0 +1,232 @@
+// Sharing, Team Workspaces, a Task's always-on sandbox and System Files end to end through `FakeHost` (ported from
+// clients/packages/core/test: task-shares.test.ts, document-shares.test.ts, team-workspace-creation.test.ts,
+// team-workspaces.test.ts's invitations, team-admin.test.ts, coding-keepalive.test.ts; system-files.ts).
+
+import "comma_protocol"
+import "json"
+
+fn tx(c : TeamCmd) -> CoreCmd {
+  CoreCmd::Team(c)
+}
+
+let TX_SHARE : String = "{\"url\":\"https://share.example.com/t/1\",\"created_at\":1700000000,\"shared_at\":1700000000,\"message_count\":4,\"artifact_count\":1,\"has_newer_messages\":false}"
+let TX_SHARE2 : String = "{\"url\":\"https://share.example.com/t/2\",\"created_at\":1700000000,\"shared_at\":1700000100,\"message_count\":6,\"artifact_count\":1,\"has_newer_messages\":false}"
+
+fn share_url(l : Option[ShareLink[comma_protocol::TaskShare]]) -> String {
+  match l {
+    Some(ShareLink::Linked(s)) => s.url
+    Some(ShareLink::NoLink) => "none"
+    Some(ShareLink::LinkReading) => "reading"
+    Some(ShareLink::LinkFailed(c)) => "failed:" + c
+    None => ""
+  }
+}
+
+test "task share: read when the dialog opens (none: 404), each change shows what it answered, a failed change keeps the link" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/conversations/t1/share"
+  h.cmd(tx(TeamCmd::ReadTaskShare("g_1", "t1")))
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "reading", "reading")
+  debug_assert(h.respond("GET", path, 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"none\"}}"), "not shared")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "none", "no link")
+  h.cmd(tx(TeamCmd::PublishTaskShare("g_1", "t1")))
+  debug_assert(h.respond("PUT", path, 200, TX_SHARE), "published")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "https://share.example.com/t/1" && h.core.team_change("task-share:g_1/t1") == Some(SendState::Sent), "the link the server made")
+  h.cmd(tx(TeamCmd::ResetTaskShare("g_1", "t1")))
+  debug_assert(h.respond("POST", path + "/reset", 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"x\"}}"), "failed")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "https://share.example.com/t/1" && h.core.team_change("task-share:g_1/t1") == Some(SendState::SendFailed("unavailable")), "the link kept, the failure said")
+  h.cmd(tx(TeamCmd::ResetTaskShare("g_1", "t1")))
+  debug_assert(h.respond("POST", path + "/reset", 200, TX_SHARE2), "reset")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "https://share.example.com/t/2", "the new link")
+  h.cmd(tx(TeamCmd::RevokeTaskShare("g_1", "t1")))
+  debug_assert(h.respond("DELETE", path, 200, "{\"revoked\":true}"), "revoked")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "none", "gone")
+  // (read again each time the dialog opens)
+  h.cmd(tx(TeamCmd::ReadTaskShare("g_1", "t1")))
+  debug_assert(h.respond("GET", path, 500, "{}"), "a failed read")
+  debug_assert(share_url(h.core.task_share("g_1", "t1")) == "failed:internal_error" || share_url(h.core.task_share("g_1", "t1")).starts_with("failed:"), "said failed")
+}
+
+test "document share: read by its name, published for a message's attachment, listed a page at a time, a revoke leaves the list" {
+  let h = wx_host()
+  let base = "/v1/comma/groups/g_1/conversations/t1/document-share"
+  h.cmd(tx(TeamCmd::ReadDocumentShare("g_1", "t1", "Q3 plan.docx")))
+  debug_assert(h.respond("GET", base + "?file_name=Q3%20plan.docx", 404, "{}"), "none")
+  h.cmd(tx(TeamCmd::PublishDocumentShare("g_1", "t1", "Q3 plan.docx", "m4", 1)))
+  debug_assert(wx_body(h, "PUT", base) == "{\"message_id\":\"m4\",\"index\":1}", "the version it shows")
+  debug_assert(h.respond("PUT", base, 200, "{\"url\":\"https://share.example.com/d/1\",\"file_name\":\"Q3 plan.docx\",\"message_id\":\"m4\",\"index\":1,\"created_at\":1,\"shared_at\":1}"), "published")
+  match h.core.document_share("g_1", "t1", "Q3 plan.docx") {
+    Some(ShareLink::Linked(d)) => debug_assert(d.url == "https://share.example.com/d/1" && d.index == 1L, "the link")
+    _ => debug_assert(false, "linked")
+  }
+  h.cmd(tx(TeamCmd::ListDocumentShares("g_1", false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/document-shares", 200, "{\"data\":[{\"url\":\"https://share.example.com/d/1\",\"file_name\":\"Q3 plan.docx\",\"conversation\":{\"id\":\"t1\",\"title\":\"Planning\"},\"shared_at\":2}],\"has_more\":true,\"next_cursor\":\"c2\"}"), "page 1")
+  h.cmd(tx(TeamCmd::ListDocumentShares("g_1", true)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/document-shares?cursor=c2", 200, "{\"data\":[{\"url\":\"https://share.example.com/d/2\",\"file_name\":\"b.pdf\",\"conversation\":{\"id\":\"t2\",\"title\":\"Other\"},\"shared_at\":1}],\"has_more\":false,\"next_cursor\":null}"), "page 2")
+  let (rows, more) = h.core.document_shares()
+  debug_assert(omo(rows, 0, fn(r : Array[comma_protocol::DocumentShareRow]) { r.length() }) == 2 && !more, "both pages, no more")
+  h.cmd(tx(TeamCmd::RevokeDocumentShare("g_1", "t1", "Q3 plan.docx")))
+  debug_assert(h.respond("DELETE", base + "?file_name=Q3%20plan.docx", 200, "{\"revoked\":true}"), "revoked")
+  debug_assert(omo(h.core.document_shares().0, 0, fn(r : Array[comma_protocol::DocumentShareRow]) { r.length() }) == 1, "left the list")
+}
+
+test "team workspace: a slug suggested from the name, checked when in format, made under one key the server resumes, then selected" {
+  debug_assert(comma_protocol::team_slug_from_name(" Acme  Labs! ") == "acme-labs", "the server's slug for a name")
+  debug_assert(comma_protocol::team_slug_from_name("研究组") == "", "none for another script")
+  debug_assert(comma_protocol::team_slug_input("Acme Labs-") == "acme-labs-", "typing keeps a trailing hyphen")
+  let h = wx_host()
+  h.cmd(tx(TeamCmd::CheckTeamSlug("a--b")))
+  debug_assert(omo(h.core.slug_availability("a--b"), "", fn(a : comma_protocol::SlugAvailability) { a.reason.unwrap_or("") }) == "invalid_format" && !h.has_request("GET", "/v1/comma/me/team-workspaces/slug-availability"), "out of format: no request")
+  h.cmd(tx(TeamCmd::CheckTeamSlug("Acme")))
+  debug_assert(h.respond("GET", "/v1/comma/me/team-workspaces/slug-availability?slug=acme", 200, "{\"slug\":\"acme\",\"available\":false,\"reason\":\"taken\"}"), "checked")
+  debug_assert(omo(h.core.slug_availability("acme"), "", fn(a : comma_protocol::SlugAvailability) { a.reason.unwrap_or("") }) == "taken", "why not free")
+  h.cmd(tx(TeamCmd::CreateTeam(" ", "")))
+  debug_assert(h.core.team_change("create-team") == Some(SendState::SendFailed("invalid")), "a blank name refused")
+  h.cmd(tx(TeamCmd::CreateTeam("Acme Labs", "acme-labs")))
+  let first = wx_body(h, "POST", "/v1/comma/me/team-workspaces")
+  debug_assert(first.starts_with("{\"name\":\"Acme Labs\",\"slug\":\"acme-labs\",\"idempotency_key\":\""), "create body")
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspaces", 502, "{\"error\":{\"code\":\"upstream\",\"message\":\"x\"}}"), "failed")
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "the workspace worked in kept")
+  h.cmd(tx(TeamCmd::CreateTeam("Acme Labs", "acme-labs")))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/team-workspaces") == first, "the same key again for the same name and slug")
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspaces", 201, "{\"workspace\":{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Acme Labs\"},\"organization\":{\"id\":\"org_1\",\"name\":\"Acme Labs\",\"slug\":\"acme-labs\"}}"), "made")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces") && h.core.current_workspace() == Some("ws_t"), "the list read again and the new one worked in")
+  h.cmd(tx(TeamCmd::CreateTeam("Other", "")))
+  debug_assert(!wx_body(h, "POST", "/v1/comma/me/team-workspaces").contains("slug") && !wx_body(h, "POST", "/v1/comma/me/team-workspaces").contains(first.slice(first.length() - 12, first.length())), "no slug: the server's; another key")
+}
+
+test "team workspace: invitations read, accepted (the workspaces read again) and declined" {
+  let h = wx_host()
+  h.cmd(tx(TeamCmd::ReadInvitations))
+  debug_assert(h.respond("GET", "/v1/comma/me/team-workspace-invitations", 200, "{\"invitations\":[{\"binding_id\":\"b1\",\"binding_version\":2,\"org_id\":\"o1\",\"org_name\":\"Acme\",\"comma_email\":\"lin@example.com\",\"invited_by_name\":\"Kai\"},{\"binding_id\":\"b2\",\"binding_version\":1,\"org_id\":\"o2\",\"org_name\":\"Beta\",\"comma_email\":\"lin@example.com\"}],\"degraded\":false}"), "read")
+  debug_assert(omo(h.core.team_invitations().0, 0, fn(l : Array[comma_protocol::TeamInvitation]) { l.length() }) == 2, "two")
+  let n = wx_count(h, "GET", "/v1/comma/workspaces")
+  h.cmd(tx(TeamCmd::AcceptInvitation("b1")))
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/b1/accept", 200, "{\"workspace\":{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Acme\"}}"), "accepted")
+  debug_assert(wx_count(h, "GET", "/v1/comma/workspaces") == n + 1, "the workspaces read again")
+  h.cmd(tx(TeamCmd::DeclineInvitation("b2")))
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/b2/decline", 200, "{\"status\":\"declined\"}"), "declined")
+  debug_assert(omo(h.core.team_invitations().0, 9, fn(l : Array[comma_protocol::TeamInvitation]) { l.length() }) == 0, "none left")
+}
+
+let TX_OVERVIEW : String = "{\"workspace_id\":\"ws_1\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":\"owner\",\"member_count\":3,\"owner_count\":1,\"admin_count\":1,\"billing_tier\":\"self_serve\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":10,\"cft_dashboard_url\":null},\"seats\":{},\"permissions\":{\"my_role\":\"owner\",\"capabilities\":{\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":false,\"is_sole_owner\":true},\"model_policy\":{\"allowed_models\":[{\"key\":\"m1\",\"label\":\"Model 1\",\"choice\":{\"kind\":\"catalog\",\"model\":\"m1\"}}],\"default_router_model\":null,\"default_task_model\":null}},\"security\":{\"sso_enabled\":false},\"usage\":{\"billing_tier\":\"self_serve\",\"upgrade_placeholder\":false,\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":true},\"skills\":{\"available\":true},\"mcp\":{\"available\":true}}"
+let TX_MEMBERS : String = "{\"view\":\"admin\",\"members\":[{\"bft_user_id\":\"bu1\",\"name\":\"Lin\",\"email\":\"lin@example.com\",\"role\":\"owner\",\"joined_at\":null,\"is_self\":true},{\"bft_user_id\":\"bu2\",\"name\":\"Kai\",\"email\":\"kai@example.com\",\"role\":\"member\",\"joined_at\":null,\"is_self\":false,\"usage\":{\"cap_credits\":100,\"cap_is_custom\":true,\"monthly_used_credits\":20,\"remaining_credits\":80}}],\"total\":2,\"limit\":20,\"offset\":0,\"next_offset\":null}"
+
+test "team admin: the overview as the server shaped it; only the fields given saved, then read again; a refusal keeps its code" {
+  let h = wx_host()
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 20, 0, " ki ")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/overview", 200, TX_OVERVIEW), "overview")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=20&query=ki", 200, TX_MEMBERS), "members page")
+  match h.core.team_overview("ws_1") {
+    Some(o) => debug_assert(o.my_role == "owner" && o.capabilities.is_sole_owner && len_of(o.allowed_models) == 1, "as the server shaped it")
+    None => debug_assert(false, "overview")
+  }
+  debug_assert(omo(h.core.team_members("ws_1"), 0, fn(p : comma_protocol::TeamMemberPage) { p.members.length() }) == 2, "members")
+  h.cmd(tx(TeamCmd::SaveTeamName("ws_1", " Acme Inc ")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/general") == "{\"name\":\"Acme Inc\"}", "only the name")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/team-admin/general", 200, "{\"org_id\":\"org_1\",\"name\":\"Acme Inc\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"team_projection_version\":2}"), "saved")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/overview", 200, TX_OVERVIEW) && h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=20&query=ki", 200, TX_MEMBERS), "read again")
+  h.cmd(tx(TeamCmd::SaveTeamLocale("ws_1", None)))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/general") == "{\"default_locale\":null}", "the locale cleared")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/team-admin/general", 403, "{\"error\":{\"code\":\"forbidden_role\",\"message\":\"x\"}}"), "refused")
+  debug_assert(h.core.team_change("admin:ws_1:general") == Some(SendState::SendFailed("forbidden_role")), "its code")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/team-admin/overview"), "what is true read")
+  h.cmd(tx(TeamCmd::SaveTeamModels("ws_1", "[{\"kind\":\"catalog\",\"model\":\"m1\"}]", "", "")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/models") == "{\"allowed_models\":[{\"kind\":\"catalog\",\"model\":\"m1\"}]}", "the allowlist")
+}
+
+test "team admin: members invited, their role and cap changed, unbound and removed; leaving reads the workspaces again" {
+  let h = wx_host()
+  h.cmd(tx(TeamCmd::InviteMember("ws_1", "mia@example.com", "admin", "", 500L)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/workspaces/ws_1/team-admin/members") == "{\"email\":\"mia@example.com\",\"role\":\"admin\",\"cap_credits\":500}", "invite body")
+  h.cmd(tx(TeamCmd::SetMemberRole("ws_1", "bu2", "boss")))
+  debug_assert(h.core.team_change("admin:ws_1:role:bu2") == Some(SendState::SendFailed("invalid")), "owner, admin or member only")
+  h.cmd(tx(TeamCmd::SetMemberRole("ws_1", "bu2", "admin")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/members/bu2/role") == "{\"role\":\"admin\"}", "role")
+  h.cmd(tx(TeamCmd::SetMemberCap("ws_1", "bu2", -1L)))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/workspaces/ws_1/team-admin/members/bu2/cap") == "{\"reset_to_default\":true}", "cap back to the default")
+  h.cmd(tx(TeamCmd::UnbindMember("ws_1", "bu2")))
+  debug_assert(h.has_request("DELETE", "/v1/comma/workspaces/ws_1/team-admin/members/bu2/binding"), "unbind")
+  h.cmd(tx(TeamCmd::LeaveTeam("ws_1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/leave", 409, "{\"error\":{\"code\":\"sole_owner\",\"message\":\"hand over first\"}}"), "the only owner")
+  debug_assert(h.core.team_change("leave:ws_1") == Some(SendState::SendFailed("sole_owner")), "told to hand over first")
+  let n = wx_count(h, "GET", "/v1/comma/workspaces")
+  h.cmd(tx(TeamCmd::LeaveTeam("ws_1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/leave", 200, "{\"status\":\"left\",\"org_id\":\"o1\",\"workspace_id\":\"ws_1\"}"), "left")
+  debug_assert(wx_count(h, "GET", "/v1/comma/workspaces") == n + 1, "the list read again")
+}
+
+test "sandbox: a Task's eligibility and seats read; kept on for 1..30 days; ended" {
+  let h = wx_host()
+  let path = "/v1/comma/workspaces/ws_1/coding/tasks/t1/keepalive"
+  h.cmd(tx(TeamCmd::ReadTaskKeepalive("ws_1", "t1")))
+  debug_assert(h.respond("GET", path, 200, "{\"active\":false,\"keepalive_until\":null,\"sandbox_kind\":\"coding_sandbox\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":1},\"member_cap_credits\":8000,\"member_remaining_credits\":7000}"), "read")
+  match h.core.task_keepalive("ws_1", "t1") {
+    Some(k) => debug_assert(k.eligible && !k.active && quota_limit(k.quota) == 2L && k.member_cap_credits == Some(8000L), "eligible, its seats")
+    None => debug_assert(false, "keepalive")
+  }
+  h.cmd(tx(TeamCmd::SetTaskKeepalive("ws_1", "t1", 31)))
+  debug_assert(h.core.team_change("keepalive:ws_1/t1") == Some(SendState::SendFailed("invalid")) && !h.has_request("PUT", path), "31 days refused")
+  h.cmd(tx(TeamCmd::SetTaskKeepalive("ws_1", "t1", 7)))
+  debug_assert(wx_body(h, "PUT", path) == "{\"days\":7}", "days")
+  debug_assert(h.respond("PUT", path, 200, "{\"keepalive_until\":\"2026-12-12T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":2}}"), "kept on")
+  match h.core.task_keepalive("ws_1", "t1") {
+    Some(k) => debug_assert(k.active && k.until == Some("2026-12-12T00:00:00Z") && quota_occupied(k.quota) == 2L, "on until then")
+    None => debug_assert(false, "set")
+  }
+  h.cmd(tx(TeamCmd::SetTaskKeepalive("ws_1", "t1", 0)))
+  debug_assert(wx_body(h, "PUT", path) == "{}", "the server's default")
+  debug_assert(h.respond("PUT", path, 409, "{\"error\":{\"code\":\"keepalive_limit_reached\",\"message\":\"x\"}}"), "limit")
+  debug_assert(h.core.team_change("keepalive:ws_1/t1") == Some(SendState::SendFailed("keepalive_limit_reached")), "limit said")
+  h.cmd(tx(TeamCmd::EndTaskKeepalive("ws_1", "t1")))
+  debug_assert(h.respond("DELETE", path, 200, "{\"keepalive_until\":null,\"quota\":{\"limit\":2,\"occupied\":1}}"), "ended")
+  debug_assert(omo(h.core.task_keepalive("ws_1", "t1"), true, fn(k : comma_protocol::TaskKeepalive) { k.active }) == false, "off")
+}
+
+test "system files: listed, read, written under the hash read (a change made meanwhile refused), and deleted" {
+  let h = wx_host()
+  let base = "/v1/comma/groups/g_1/system-files"
+  h.cmd(tx(TeamCmd::ListSystemFiles("/memory", "")))
+  debug_assert(h.respond("GET", base + "?path=%2Fmemory", 200, "{\"files\":[{\"path\":\"/memory/a.md\",\"size\":3,\"hash\":\"h1\"},{\"path\":\"/memory/b.md\",\"size\":4}],\"next_cursor\":\"c2\"}"), "page 1")
+  h.cmd(tx(TeamCmd::ListSystemFiles("/memory", "c2")))
+  debug_assert(h.respond("GET", base + "?path=%2Fmemory&cursor=c2", 200, "{\"files\":[{\"path\":\"/memory/c.md\",\"size\":1}],\"next_cursor\":null}"), "page 2")
+  let (dir, files, more) = h.core.system_files()
+  debug_assert(dir == "/memory" && omo(files, 0, fn(f : Array[comma_protocol::SystemFile]) { f.length() }) == 3 && !more, "both pages")
+  h.cmd(tx(TeamCmd::ReadSystemFile("/memory/a.md")))
+  debug_assert(h.respond("GET", base + "/content?path=%2Fmemory%2Fa.md", 200, "{\"path\":\"/memory/a.md\",\"content\":\"abc\",\"size\":3,\"hash\":\"h1\"}"), "read")
+  debug_assert(h.core.system_file("/memory/a.md") == Some(("abc", Some("h1"))), "its text and hash")
+  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/a.md", "abcd", "h1")))
+  debug_assert(wx_body(h, "PUT", base + "/content") == "{\"path\":\"/memory/a.md\",\"content\":\"abcd\",\"expected_hash\":\"h1\"}", "under the hash read")
+  debug_assert(h.respond("PUT", base + "/content", 409, "{\"error\":{\"code\":\"hash_mismatch\",\"message\":\"changed\"}}"), "changed meanwhile")
+  debug_assert(h.core.team_change("system-file:/memory/a.md") == Some(SendState::SendFailed("hash_mismatch")), "refused")
+  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/a.md", "abcd", "h1")))
+  debug_assert(h.respond("PUT", base + "/content", 200, "{\"path\":\"/memory/a.md\",\"size\":4,\"hash\":\"h2\"}"), "written")
+  debug_assert(h.core.system_file("/memory/a.md") == Some(("abcd", Some("h2"))), "the text written, under its new hash")
+  let listed = omo(h.core.system_files().1, [], fn(f : Array[comma_protocol::SystemFile]) { f })
+  debug_assert(listed[0].path == "/memory/a.md" && listed[0].size == 4.0 && listed[0].hash == Some("h2"), "the listing's row too")
+  h.cmd(tx(TeamCmd::DeleteSystemFile("/memory/a.md", "h2")))
+  debug_assert(h.has_request("DELETE", base + "/content?path=%2Fmemory%2Fa.md&expected_hash=h2"), "delete under the hash")
+  debug_assert(h.respond("DELETE", base + "/content", 200, "{\"path\":\"/memory/a.md\",\"deleted\":true}"), "deleted")
+  debug_assert(omo(h.core.system_files().1, 9, fn(f : Array[comma_protocol::SystemFile]) { f.length() }) == 2 && h.core.system_file("/memory/a.md").is_none(), "gone from the list")
+}
+
+fn len_of(o : Option[Array[json::Json]]) -> Int {
+  match o {
+    Some(a) => a.length()
+    None => -1
+  }
+}
+
+fn quota_limit(o : Option[comma_protocol::KeepaliveQuota]) -> Int64 {
+  match o {
+    Some(q) => q.limit
+    None => -1L
+  }
+}
+
+fn quota_occupied(o : Option[comma_protocol::KeepaliveQuota]) -> Int64 {
+  match o {
+    Some(q) => q.occupied
+    None => -1L
+  }
+}

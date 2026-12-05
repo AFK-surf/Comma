@@ -24,16 +24,29 @@ extension CommaStore {
         let preferred = workspacePreferenceKey.flatMap { workspacePreferences.string(forKey: $0) }
         resolving = Task { [weak self] in
             guard let self else { return }
+            defer { if self.boundary == current, !Task.isCancelled { self.resolving = nil } }
             await self.resolve(preferred: preferred, boundary: current)
         }
     }
 
     func chooseWorkspace(_ value: Workspace) async {
-        guard value.id != workspace?.id else { return }
         let current = boundary
+        if value.id == workspace?.id {
+            guard let inFlight = resolving else { return }
+            inFlight.cancel()
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer { if self.boundary == current, !Task.isCancelled { self.resolving = nil } }
+                _ = await self.selectCoreWorkspace(value.id, boundary: current, allowOfflineError: false)
+            }
+            resolving = task
+            await task.value
+            return
+        }
         resolving?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
+            defer { if self.boundary == current, !Task.isCancelled { self.resolving = nil } }
             await self.resolve(preferred: value.id, boundary: current)
         }
         resolving = task
@@ -63,6 +76,20 @@ extension CommaStore {
             case "ready":
                 guard let id = answer.string("workspaceId"), let group = answer.string("groupId"),
                       let chat = answer.string("conversationId") else { return }
+                if workspace?.id != id {
+                    let selected = await selectCoreWorkspace(id, boundary: current, allowOfflineError: workspace == nil)
+                    guard boundary == current, !Task.isCancelled else { return }
+                    guard selected else {
+                        if workspace == nil {
+                            if preferred != nil {
+                                preferred = nil
+                                continue
+                            }
+                            productFailed = true; tasksLoaded = true; taskListFailed = true
+                        }
+                        return
+                    }
+                }
                 let matched = workspaces.first { $0.id == id }
                 install(
                     Workspace(
@@ -131,6 +158,44 @@ extension CommaStore {
             onWorkspaceChanged?(value)
         }
         publishShareSnapshot()
+    }
+
+    /// Requests Core to switch its active Workspace to `id` and waits until Core publishes `activeWorkspaceId == id`
+    /// on the `workspaces` topic before native state and downstream subscribers advance.
+    private func selectCoreWorkspace(_ id: String, boundary current: Int, allowOfflineError: Bool) async -> Bool {
+        do {
+            _ = try await core.call("workspace.select", ["workspace": id])
+        } catch {
+            guard boundary == current, !Task.isCancelled else { return false }
+            // Refresh the Core workspace directory once in case a newly provisioned workspace was not cached yet.
+            _ = try? await core.call("workspace.refresh", [:])
+            guard boundary == current, !Task.isCancelled else { return false }
+            do {
+                _ = try await core.call("workspace.select", ["workspace": id])
+            } catch {
+                guard boundary == current, !Task.isCancelled else { return false }
+                if workspace != nil { present(error, boundary: current) }
+                return false
+            }
+        }
+        guard boundary == current, !Task.isCancelled else { return false }
+        for await update in core.subscribe(["topic": "workspaces"], read: { CoreJSON(value: $0) }) {
+            guard boundary == current, !Task.isCancelled else { return false }
+            guard case .value(let value) = update, let object = value.object else { continue }
+            switch object.string("status") {
+            case "ready":
+                if object.string("activeWorkspaceId") == id { return true }
+                let listed = object.objects("workspaces")
+                if !listed.contains(where: { $0.string("id") == id }) { return false }
+            case "error":
+                // Only during initial/background bootstrap (no workspace installed yet) may an offline directory
+                // error fall through after `workspace.select` succeeded synchronously; interactive switches fail closed.
+                return allowOfflineError
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     /// Opens the Router chat again when it was closed (a sign-in, a Workspace chosen).

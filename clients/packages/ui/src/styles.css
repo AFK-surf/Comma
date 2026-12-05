@@ -795,7 +795,7 @@
   ) {
     --button-press-scale: 1;
 
-    scale: 1 !important;
+    scale: none !important;
     transition: none !important;
   }
 }
@@ -1452,6 +1452,24 @@
 
   .comma-scroll-area[data-edge-end-visible="true"] ~ .comma-selection-reveal-indicator {
     opacity: 1;
+  }
+
+  /* An anchored MenuPopover hosting a surface Menu owns the menu surface chrome
+     outside ScrollArea so an overflowing menu keeps its rounded corners,
+     hairline border, and drop shadow instead of clipping them inside the scroll
+     viewport. The matching unlayered rule at the bottom of this file strips the
+     inner Menu's Tailwind surface utilities. */
+  .comma-anchor-menu-popover:has(
+    > .comma-scroll-area
+      > .comma-scroll-area__viewport
+      > .comma-scroll-area__content
+      > .comma-menu-surface
+  ) {
+    overflow: hidden;
+    border-radius: var(--radius-xl);
+    border: var(--border-width-0-5) solid var(--color-border-primary);
+    background-color: var(--color-bg-popup-secondary);
+    box-shadow: var(--shadow-lg);
   }
 
   .collapse-container {
@@ -2701,4 +2719,26 @@
   white-space: nowrap;
   overflow-wrap: normal;
   word-break: normal;
+}
+
+/* Unlayered on purpose so it overrides the Tailwind `@layer utilities` surface
+   classes (`rounded-xl border bg-popup-secondary shadow-lg`) on `.comma-menu-surface`
+   when `.comma-anchor-menu-popover` owns the outer surface chrome. */
+.comma-anchor-menu-popover
+  > .comma-scroll-area
+  > .comma-scroll-area__viewport
+  > .comma-scroll-area__content
+  > .comma-menu-surface {
+  border-width: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* Virtualizer's ScrollView disables pointer-events on its inner presentation
+   wrapper for 300ms after every scroll; AnchorMenuPopover already suppresses
+   synthetic scroll-hover without blocking clicks, so items stay clickable and
+   hoverable immediately after scrolling. */
+.comma-anchor-menu-popover .comma-menu-surface > [role="presentation"] {
+  pointer-events: auto !important;
 }

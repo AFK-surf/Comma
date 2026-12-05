@@ -12,6 +12,15 @@ pub enum AppLink {
   LinkHome
   LinkTask(String, String, String)
   LinkMiniApp(String)
+  // A channel's connect flow came back (`<scheme>://<telegram|linear>/return`, channel-return.ts): Settings ›
+  // Channels, which reads the canonical binding.
+  LinkChannelReturn(String)
+  // Checkout or the billing portal came back (`<scheme>://billing/return?status=success|cancel|portal|subscription`,
+  // billing-return.ts): Settings › Usage & billing.
+  LinkBillingReturn(String)
+  // A credential's authorization page came back (`<scheme>://authorization/return`, authorization-return.ts): the
+  // window comes up, nothing else.
+  LinkAuthorizationReturn
 }
 
 ///|
@@ -21,6 +30,8 @@ pub fn AppLink::route(self : AppLink, view~ : TasksView = TasksView::Board) -> R
     AppLink::LinkHome => Route::Home
     AppLink::LinkTask(_, _, task) => Route::Tasks(view, None, Some(task))
     AppLink::LinkMiniApp(_) => Route::Place(Nav::Apps)
+    // (these open over the page shown: `AppModel::open_link`)
+    AppLink::LinkChannelReturn(_) | AppLink::LinkBillingReturn(_) | AppLink::LinkAuthorizationReturn => Route::Home
   }
 }
 
@@ -153,6 +164,20 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
   if same_ci(host, "apps") && path.starts_with("/link/") && only([]) {
     let token = path.slice(6, path.length())
     return if link_token(token) { Some(AppLink::LinkMiniApp(token)) } else { None }
+  }
+  // (the return links: a navigation hint only; a query or a fragment on the authorization's is refused, as
+  // `isAuthorizationReturnUrl` refuses them)
+  if path == "/return" {
+    if (same_ci(host, "telegram") || same_ci(host, "linear")) {
+      return Some(AppLink::LinkChannelReturn(if same_ci(host, "telegram") { "telegram" } else { "linear" }))
+    }
+    if same_ci(host, "billing") {
+      let st = param("status")
+      return if st == "success" || st == "cancel" || st == "portal" || st == "subscription" { Some(AppLink::LinkBillingReturn(st)) } else { None }
+    }
+    if same_ci(host, "authorization") && query.is_none() {
+      return Some(AppLink::LinkAuthorizationReturn)
+    }
   }
   None
 }

@@ -1,0 +1,378 @@
+// End-to-end runs of this wave's desk areas through `FakeHost` (the host, its gate, its test clock and the server's
+// scripted answers): follow-up suggestions kept per turn and checked again without a model call, Home's Routines read,
+// polled, refreshed and marked, Tasks' next page, facets and a new Task's place, a reply sent and retried as a reply,
+// the runtime's notes hidden and a chat loading rather than empty. No network, no sleep.
+
+import "comma_protocol"
+
+fn fu_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  h
+}
+
+fn fu_msg(id : String, seq : Int, actor : String, meta : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() +
+  ",\"content\":[{\"type\":\"text\",\"text\":\"words " + id + "\"}]" + meta + "}"
+}
+
+fn fu_page(rows : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"data\":[")
+  for i, r in rows {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(r)
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+let SUG_PATH : String = "/v1/comma/groups/g_1/conversations/c_1/suggestions"
+
+fn sug_items(h : FakeHost) -> String {
+  match h.core.chat_suggestions("g_1", "c_1") {
+    None => "hidden"
+    Some(xs) => {
+      let sb = StringBuilder::new()
+      for i, x in xs {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(x.id)
+      }
+      "[" + sb.to_string() + "]"
+    }
+  }
+}
+
+fn sug_asks(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.starts_with(SUG_PATH) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (the chat with its history: an assistant's reply m1 last)
+fn fu_chat(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("u0", 1, "user", ""), fu_msg("m1", 2, "agent", "")])), "history read")
+}
+
+test "suggestions e2e: asked once per turn; kept while hidden and while busy; a moved tail checked without a model call" {
+  let h = fu_host()
+  fu_chat(h)
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "en"))
+  match h.find("POST", SUG_PATH) {
+    Some(r) => debug_assert(r.req.path == SUG_PATH + "?locale=en&message_id=m1" && r.req.body == Some("{}"), "first ask: no known target")
+    None => debug_assert(false, "no ask")
+  }
+  debug_assert(sug_items(h) == "hidden", "nothing before the answer")
+  debug_assert(h.respond("POST", SUG_PATH, 200, "{\"data\":[{\"id\":\"s1\",\"label\":\"More\",\"prompt\":\"Tell me more\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "answered")
+  debug_assert(sug_items(h) == "[s1]", "shown")
+  // (hidden and shown again with the tail unchanged: no second ask)
+  h.cmd(CoreCmd::HideSuggestions("g_1", "c_1"))
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "en"))
+  debug_assert(sug_asks(h) == 0 && sug_items(h) == "[s1]", "kept: no model call")
+  // (a send under way: hidden, not dropped; it fails: shown again, still no ask)
+  h.cmd(CoreCmd::SetComposer("c_1", "hi"))
+  h.cmd(CoreCmd::Send("c_1"))
+  debug_assert(sug_items(h) == "hidden", "busy hides")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_1/messages", 500, "{\"error\":\"boom\"}"), "send refused")
+  debug_assert(sug_items(h) == "[s1]" && sug_asks(h) == 0, "idle again: shown, no ask")
+  // (the tail moves: a bookkeeping message lands; checked with the known target, `unchanged` keeps the list)
+  h.cmd(CoreCmd::CloseChat("c_1"))
+  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("u0", 1, "user", ""), fu_msg("m1", 2, "agent", ""), fu_msg("n3", 3, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}")])), "history again")
+  debug_assert(sug_items(h) == "hidden", "a moved tail hides at once")
+  match h.find("POST", SUG_PATH) {
+    Some(r) => debug_assert(r.req.path == SUG_PATH + "?locale=en&message_id=m1&known_target_message_id=m1", "checked with the known target")
+    None => debug_assert(false, "no check")
+  }
+  debug_assert(h.respond("POST", SUG_PATH, 200, "{\"data\":[],\"status\":\"unchanged\",\"target_message_id\":\"m1\"}"), "unchanged")
+  debug_assert(sug_items(h) == "[s1]", "the kept list again")
+  // (a sign-out: nothing one account was suggested is kept)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.chat_suggestions("g_1", "c_1") == None, "forgotten")
+}
+
+test "suggestions e2e: deferred asked again once idle; failed shows none; an empty ready list is kept" {
+  let h = fu_host()
+  fu_chat(h)
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "en"))
+  // (a send goes while the ask is under way; deferred; the send fails: idle again, asked once more)
+  h.cmd(CoreCmd::SetComposer("c_1", "hi"))
+  h.cmd(CoreCmd::Send("c_1"))
+  debug_assert(h.respond("POST", SUG_PATH, 200, "{\"data\":[],\"status\":\"deferred\"}"), "deferred")
+  debug_assert(sug_asks(h) == 0 && sug_items(h) == "hidden", "not kept, not asked while busy")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_1/messages", 500, "{\"error\":\"boom\"}"), "send refused")
+  debug_assert(sug_asks(h) == 1, "asked again at idle")
+  debug_assert(h.respond("POST", SUG_PATH, 200, "{\"data\":[],\"status\":\"failed\"}"), "failed")
+  debug_assert(sug_items(h) == "[]", "failed: none shown")
+  // (shown again: asked again; a genuine empty list is kept)
+  h.cmd(CoreCmd::HideSuggestions("g_1", "c_1"))
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "en"))
+  debug_assert(sug_asks(h) == 1, "a failure is asked again when shown")
+  debug_assert(h.respond("POST", SUG_PATH, 200, "{\"data\":[]}"), "empty")
+  h.cmd(CoreCmd::HideSuggestions("g_1", "c_1"))
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "en"))
+  debug_assert(sug_asks(h) == 0 && sug_items(h) == "[]", "empty kept: no second model call")
+  // (a transport error: none shown)
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "c_1", "m1", "zh-CN"))
+  debug_assert(h.fail("POST", SUG_PATH, "offline"), "network")
+  debug_assert(sug_items(h) == "[]", "transport error: none")
+}
+
+test "suggestions e2e: at most 32 turns kept, the least recently shown first" {
+  let h = fu_host()
+  for i in 0..<33 {
+    h.cmd(CoreCmd::ShowSuggestions("g_1", "x" + i.to_string(), "m", "en"))
+    debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/x" + i.to_string() + "/suggestions", 200, "{\"data\":[]}"), "answered " + i.to_string())
+    h.cmd(CoreCmd::HideSuggestions("g_1", "x" + i.to_string()))
+  }
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "x32", "m", "en"))
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_1/conversations/x32/suggestions"), "the newest kept")
+  h.cmd(CoreCmd::ShowSuggestions("g_1", "x0", "m", "en"))
+  debug_assert(h.has_request("POST", "/v1/comma/groups/g_1/conversations/x0/suggestions"), "the oldest went")
+}
+
+let FU_SETTINGS : String = "\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]}"
+
+fn fu_envelope(state : String, generation : Int) -> String {
+  "{\"state\":\"" + state + "\"," + FU_SETTINGS + ",\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":" + generation.to_string() +
+  ",\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two wait.\"}]," +
+  "\"cards\":[{\"id\":\"card_1\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_1\"],\"items\":[" +
+  "{\"id\":\"i1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/1\",\"label\":\"Launch\",\"sourceId\":\"slack:1\"}}],\"action\":{\"type\":\"send_to_comma\",\"label\":\"Reply\",\"requiresConfirmation\":true,\"prompt\":\"Answer Kai\"}}," +
+  "{\"id\":\"i2\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/2\",\"label\":\"Notes\",\"sourceId\":\"slack:2\"}}],\"action\":{\"type\":\"open_url\",\"label\":\"Open\",\"href\":\"https://example.com/t/2\",\"requiresConfirmation\":false}}" +
+  "]}]}}"
+}
+
+let REC_PATH : String = "/v1/comma/workspaces/ws_1/recommendations"
+
+fn rec_rows(h : FakeHost) -> String {
+  match h.core.recommendations().envelope {
+    Some(e) =>
+    match e.snapshot {
+      Some(s) => {
+        let sb = StringBuilder::new()
+        for c in s.cards {
+          for it in c.items {
+            sb.write_string(it.id + ";")
+          }
+        }
+        sb.to_string()
+      }
+      None => "no snapshot"
+    }
+    None => "none"
+  }
+}
+
+test "routines e2e: read on the time zone; polled every 2 s while a run goes; handled and dismissed rows stay gone" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  match h.find("GET", REC_PATH) {
+    Some(r) => debug_assert(r.req.path == REC_PATH + "?timezone=Asia%2FShanghai", "read on the time zone")
+    None => debug_assert(false, "no read")
+  }
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("refreshing", 1)), "a run under way")
+  debug_assert(!h.has_request("GET", REC_PATH), "one read at a time")
+  h.advance(1999L)
+  debug_assert(!h.has_request("GET", REC_PATH), "not before 2 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "polled at 2 s")
+  h.advance(60000L)
+  debug_assert(!h.has_request("GET", REC_PATH), "fresh: no more polling")
+  debug_assert(rec_rows(h) == "i1;i2;", "rows")
+  h.cmd(CoreCmd::HandleRecommendation("slack:1", "https://example.com/t/1"))
+  debug_assert(rec_rows(h) == "i2;", "handled: gone at once")
+  match h.find("POST", REC_PATH + "/dismissals") {
+    Some(r) => debug_assert(r.req.body == Some("{\"sourceId\":\"slack:1\",\"sourceUrl\":\"https://example.com/t/1\",\"reason\":\"handled\"}"), "handled body")
+    None => debug_assert(false, "no mark")
+  }
+  debug_assert(h.respond("POST", REC_PATH + "/dismissals", 500, "{\"error\":\"boom\"}"), "refused")
+  debug_assert(rec_rows(h) == "i2;", "still hidden after a refusal")
+  // (Home left and shown again: the server still lists it; it stays hidden for the generation it was handled in)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "read again")
+  debug_assert(rec_rows(h) == "i2;", "kept hidden on another page")
+  h.cmd(CoreCmd::DismissRecommendation("slack:2", "https://example.com/t/2"))
+  debug_assert(h.respond("POST", REC_PATH + "/dismissals", 200, fu_envelope("fresh", 2)), "dismissed answered")
+  debug_assert(rec_rows(h) == "", "dismissed: gone")
+  // (a new briefing: the handled row came back with new activity; the dismissed one never does)
+  h.cmd(CoreCmd::VisitRecommendations)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 3)), "next generation")
+  debug_assert(rec_rows(h) == "i1;", "handled only up to its generation; dismissed for good")
+}
+
+test "routines e2e: a refused refresh is explained after the read; failed reads end unavailable; the window's revisit" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenRecommendations("ws_1", ""))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "read")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  debug_assert(h.core.recommendations().refreshing, "refreshing")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "refused")
+  debug_assert(!h.has_request("POST", REC_PATH + "/refresh"), "one refresh at a time")
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "read after the refusal")
+  let v = h.core.recommendations()
+  debug_assert(!v.refreshing && v.failure == Some("rate_limited"), "explained")
+  // (the window back within a minute: nothing; after: read)
+  h.advance(30000L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  debug_assert(!h.has_request("GET", REC_PATH), "too soon")
+  h.advance(30000L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  debug_assert(h.fail("GET", REC_PATH, "offline"), "read fails")
+  debug_assert(h.core.recommendations().failure == Some("unavailable"), "unavailable")
+  // (a refresh that starts a run: polled until the run ends)
+  h.cmd(CoreCmd::RefreshRecommendations)
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope("refreshing", 1) + "}"), "run started")
+  h.advance(2000L)
+  debug_assert(h.has_request("GET", REC_PATH), "polled")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.recommendations().envelope == None, "signed out: forgotten")
+}
+
+fn fu_task(id : String, labels : String, origin : String, client : String) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T " + id + "\",\"labels\":[" + labels + "],\"origin\":\"" + origin + "\",\"client_platform\":\"" + client + "\",\"updated_at\":1}"
+}
+
+test "tasks e2e: the next page once; facets narrow the list; a new Task on a station, in a repository; devices listed" {
+  let h = fu_host()
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t1", "\"bug\"", "slack", "macos") + "],\"has_more\":true,\"next_cursor\":\"cur 2\"}"), "first page")
+  debug_assert(h.core.tasks_view().has_more, "a next page")
+  h.cmd(CoreCmd::LoadMoreTasks)
+  h.cmd(CoreCmd::LoadMoreTasks)
+  match h.find("GET", "/v1/comma/groups/g_1/conversations?archive=include") {
+    Some(r) => debug_assert(r.req.path.contains("&cursor=cur%202"), "asked after its cursor")
+    None => debug_assert(false, "no next page")
+  }
+  debug_assert(h.core.tasks_view().loading_more, "loading more")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t2", "\"ui\"", "lark", "ios") + "],\"has_more\":false}"), "second page")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations?archive=include"), "asked once")
+  let v = h.core.tasks_view()
+  debug_assert(v.items.length() == 2 && !v.has_more && !v.loading_more, "appended")
+  h.cmd(CoreCmd::SetTaskFacets(["ui"].to_imm(), [].to_imm(), [].to_imm()))
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].id == "t2", "label facet")
+  h.cmd(CoreCmd::SetTaskFacets([].to_imm(), ["slack"].to_imm(), ["macos"].to_imm()))
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].id == "t1", "origin and client facets")
+  let o = h.core.task_facet_options()
+  debug_assert(o.labels == ["bug", "ui"] && o.origins == ["slack", "lark"] && o.client_platforms == ["macos", "ios"], "options")
+  debug_assert(h.core.tasks_in(None).length() == 2, "the board's list unchanged")
+  // (a new Task on a still.fail station, and one in a repository)
+  h.cmd(CoreCmd::StartTaskAt("key_station", "", "Fix it", comma_protocol::TaskPlace::StationPlace("dev_1", "st_2")))
+  match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"}"), "station body")
+    None => debug_assert(false, "no start")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 200, "{\"task_id\":\"t9\",\"group_id\":\"g_1\"}"), "made")
+  match h.core.started_task("key_station") {
+    Some(StartState::Started(g, t)) => debug_assert(g == "g_1" && t == "t9", "started")
+    _ => debug_assert(false, "not started")
+  }
+  h.cmd(CoreCmd::StartTaskAt("key_repo_1", "", "Fix it", comma_protocol::TaskPlace::RepoPlace("acme", "app", "main")))
+  match h.find("POST", "/v1/comma/workspaces/ws_1/coding/sessions") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"repo\":{\"owner\":\"acme\",\"name\":\"app\",\"base_ref\":\"main\"}"), "repo body")
+    None => debug_assert(false, "no coding start")
+  }
+  h.cmd(CoreCmd::StartTaskAt("key_bad_12", "", "Fix it", comma_protocol::TaskPlace::StationPlace("", "")))
+  match h.core.started_task("key_bad_12") {
+    Some(StartState::StartFailed(code, _)) => debug_assert(code == "invalid", "a device is required")
+    _ => debug_assert(false, "not refused")
+  }
+  h.cmd(CoreCmd::ListTaskDevices("stillfail"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations", 200, "{\"stations\":[{\"id\":\"dev_1\",\"connected\":true,\"workspace\":{\"name\":\"Lab\",\"station\":\"st_1\",\"stations\":[{\"id\":\"st_1\",\"name\":\"gt\"},{\"id\":\"st_2\",\"name\":\"pvg\"}]}}]}"), "devices")
+  debug_assert(h.core.task_devices().devices.length() == 1 && h.core.task_devices().devices[0].stations.length() == 2, "devices listed")
+}
+
+test "chat e2e: a reply's target goes with the send and its retry, once; the runtime's notes hidden; loading is not empty" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
+  match h.core.chat_view("c_1") {
+    Some(v) => debug_assert(!v.history_known && v.rows.length() == 0, "loading, not an empty thread")
+    None => debug_assert(false, "no chat")
+  }
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", ""), fu_msg("n2", 2, "system", ",\"metadata\":{\"message_type\":\"task_manual_status\"}")])), "history")
+  match h.core.chat_view("c_1") {
+    Some(v) => debug_assert(v.history_known && v.rows.length() == 1, "known; the manual status note hidden")
+    None => debug_assert(false, "no chat")
+  }
+  h.cmd(CoreCmd::SetReplyTo("c_1", Some("m1")))
+  h.cmd(CoreCmd::SetComposer("c_1", "Friday"))
+  h.cmd(CoreCmd::Send("c_1"))
+  let body = match h.find("POST", "/v1/comma/groups/g_1/conversations/c_1/messages") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(body.contains("\"reply_to_message_id\":\"m1\""), "sent as the reply")
+  debug_assert(h.fail("POST", "/v1/comma/groups/g_1/conversations/c_1/messages", "offline"), "send failed")
+  let crid = match h.core.chat_view("c_1") {
+    Some(v) =>
+    match v.rows[v.rows.length() - 1] {
+      ChatRow::Outgoing(p) => p.client_request_id
+      _ => ""
+    }
+    None => ""
+  }
+  h.cmd(CoreCmd::RetrySend("c_1", crid))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/c_1/messages") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"reply_to_message_id\":\"m1\""), "the retry is the same reply")
+    None => debug_assert(false, "no retry")
+  }
+  debug_assert(h.fail("POST", "/v1/comma/groups/g_1/conversations/c_1/messages", "offline"), "failed again")
+  h.cmd(CoreCmd::SetComposer("c_1", "Another"))
+  h.cmd(CoreCmd::Send("c_1"))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/c_1/messages") {
+    Some(r) => debug_assert(!r.req.body.unwrap_or("").contains("reply_to_message_id"), "the target used once")
+    None => debug_assert(false, "no send")
+  }
+}
+
+test "chat e2e: a failed history read keeps its error; the stream's snapshot alone makes the history known" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
+  debug_assert(h.fail("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", "offline"), "read fails")
+  match h.core.chat_view("c_1") {
+    Some(v) => debug_assert(!v.history_known && v.error == Some("network"), "the error, not loading forever")
+    None => debug_assert(false, "no chat")
+  }
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/c_1/events", 200, ""), "stream open")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/c_1/events", "data: {\"type\":\"snapshot\",\"messages\":[" + fu_msg("m1", 1, "agent", "") + "]}\n\n"), "snapshot")
+  match h.core.chat_view("c_1") {
+    Some(v) => debug_assert(v.history_known && v.rows.length() == 1, "known from the snapshot")
+    None => debug_assert(false, "no chat")
+  }
+}
+
+test "tasks e2e: the first page read again keeps the pages loaded after it" {
+  let h = fu_host()
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t1", "", "slack", "macos") + "," + fu_task("t2", "", "slack", "macos") + "],\"has_more\":true,\"next_cursor\":\"c2\"}"), "first page")
+  h.cmd(CoreCmd::LoadMoreTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t3", "", "slack", "macos") + "],\"has_more\":true,\"next_cursor\":\"c3\"}"), "second page")
+  h.cmd(CoreCmd::RefreshTasks)
+  // (t3 changed and moved to the first page; t2 went from it)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + fu_task("t3", "", "slack", "macos") + "," + fu_task("t1", "", "slack", "macos") + "],\"has_more\":true,\"next_cursor\":\"c2b\"}"), "first page again")
+  let ids : Array[String] = []
+  for t in h.core.tasks_in(None) {
+    ids.push(t.id)
+  }
+  debug_assert(ids.length() == 2 && ids.contains("t1") && ids.contains("t3"), "each once; the old first page's t2 gone")
+  h.cmd(CoreCmd::LoadMoreTasks)
+  match h.find("GET", "/v1/comma/groups/g_1/conversations?archive=include") {
+    Some(r) => debug_assert(r.req.path.contains("cursor=c3"), "the next page is still after the last one loaded")
+    None => debug_assert(false, "no next page")
+  }
+}

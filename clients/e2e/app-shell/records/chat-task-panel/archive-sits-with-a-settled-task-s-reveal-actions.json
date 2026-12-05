@@ -1554,6 +1554,7 @@
     "call": "chatView.send",
     "params": {
      "text": "创建可归档任务",
+     "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1631,7 +1632,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "2985b728-5e99-4537-b0d6-4d750ec68ac0"
+      "set": "0e71d140-70dd-4acd-8b2e-19b50b39675a"
      },
      {
       "path": [
@@ -1656,11 +1657,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "2985b728-5e99-4537-b0d6-4d750ec68ac0",
+       "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:2985b728-5e99-4537-b0d6-4d750ec68ac0",
+       "messageId": "pending:0e71d140-70dd-4acd-8b2e-19b50b39675a",
        "display": {
         "body": "创建可归档任务",
         "quotes": [],
@@ -1689,7 +1690,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "2985b728-5e99-4537-b0d6-4d750ec68ac0",
+       "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "创建可归档任务"
@@ -1780,7 +1781,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "2985b728-5e99-4537-b0d6-4d750ec68ac0",
+        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1885,7 +1886,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "2985b728-5e99-4537-b0d6-4d750ec68ac0",
+        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {

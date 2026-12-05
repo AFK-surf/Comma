@@ -23,6 +23,7 @@ defmodule SalixIM.Provider.Internal do
 
   @delivery_filter_limit SalixIM.ConversationLimits.delivery_filter_limit()
   @inline_task_ref_limit SalixIM.ConversationLimits.inline_task_ref_limit()
+  @task_list_ref_limit SalixIM.ConversationLimits.task_list_ref_limit()
   @task_list_default_limit 200
   # A Collaborative Task's Worker, of a personal or a Team Workspace's Task
   # (`SalixAgent.CollaborationPolicy`).
@@ -2452,8 +2453,7 @@ defmodule SalixIM.Provider.Internal do
       "conversation_ref" => %{
         "type" => "conversation_ref",
         "conversation_id" => id,
-        "kind" => "agent_task",
-        "presentation" => "inline"
+        "kind" => "agent_task"
       },
       "conversation_kind" => "agent_task",
       "response_delivery" => "ordinary_conversation_message",
@@ -2818,8 +2818,7 @@ defmodule SalixIM.Provider.Internal do
           "conversation_ref" => %{
             "type" => "conversation_ref",
             "conversation_id" => conversation_id,
-            "kind" => "agent_task",
-            "presentation" => "inline"
+            "kind" => "agent_task"
           },
           "conversation_kind" => "agent_task",
           "inserted" => result["inserted"] != false,
@@ -4435,7 +4434,8 @@ defmodule SalixIM.Provider.Internal do
         slot: slot,
         is_primary: false,
         participant_id: participant["participant_id"],
-        person: SalixIM.TaskConversationInput.canonical_person(task)
+        person: SalixIM.TaskConversationInput.canonical_person(task),
+        station: runs_on["station"]
       )
 
     SalixIM.Ports.TaskStations.add_session(%{
@@ -5213,8 +5213,7 @@ defmodule SalixIM.Provider.Internal do
     %{
       "type" => "conversation_ref",
       "conversation_id" => task_id,
-      "kind" => "agent_task",
-      "presentation" => "inline"
+      "kind" => "agent_task"
     }
   end
 
@@ -5235,7 +5234,7 @@ defmodule SalixIM.Provider.Internal do
 
   defp task_list_next_action(has_more) do
     base =
-      "Each tasks[].task_ref is the authoritative locator for that internal IM resource. Only agent_task refs include presentation=inline for rich Task mentions. Choose the candidates relevant to the current decision and follow the current send-message content contract when mentioning them. If the listed facts do not establish whether a resource is the same work, read that conversation before deciding; do not decide from its title alone. Continue the exact existing Task with im_api.internal.send_message and omitted mentions; The responsible Worker and Router subscribe to ordinary Task Messages. An ordinary Message does not reopen an ended Task. Do not create a replacement Task."
+      "Each tasks[].task_ref is the authoritative block-level locator for that internal IM resource. When presenting or listing Tasks to the user in Comma chat (1 or more), send a short intro sentence without inline Task chips in the bubble followed by each Task's block-level tasks[].task_ref, so clients render 1-2 Tasks as cards and 3+ Tasks as a compact list view. Add presentation=\"inline\" only for incidental mid-sentence references in explanatory prose. Choose the candidates relevant to the current decision and follow the current send-message content contract when mentioning them. If the listed facts do not establish whether a resource is the same work, read that conversation before deciding; do not decide from its title alone. Continue the exact existing Task with im_api.internal.send_message and omitted mentions; The responsible Worker and Router subscribe to ordinary Task Messages. An ordinary Message does not reopen an ended Task. Do not create a replacement Task."
 
     if has_more do
       base <>
@@ -5596,13 +5595,32 @@ defmodule SalixIM.Provider.Internal do
 
   defp valid_conversation_update_labels?(_labels), do: false
 
+  defp validate_task_refs(scope, content) do
+    with {:ok, inline_refs} <- validate_inline_task_refs(content),
+         {:ok, block_refs} <- validate_block_task_refs(scope, content) do
+      {:ok, inline_refs ++ block_refs}
+    end
+  end
+
   defp validate_inline_task_refs(content) do
-    inline_refs =
-      content
-      |> List.wrap()
-      |> Enum.filter(&(is_map(&1) and &1["presentation"] == "inline"))
+    blocks = List.wrap(content)
+
+    invalid_presentation =
+      Enum.find(blocks, fn
+        %{"type" => "conversation_ref", "kind" => "agent_task", "presentation" => presentation}
+        when not is_nil(presentation) and presentation != "inline" ->
+          true
+
+        _ ->
+          false
+      end)
+
+    inline_refs = Enum.filter(blocks, &(is_map(&1) and &1["presentation"] == "inline"))
 
     cond do
+      not is_nil(invalid_presentation) ->
+        {:error, "conversation_ref.presentation must be omitted or \"inline\""}
+
       length(inline_refs) > @inline_task_ref_limit ->
         {:error, "content exceeds the #{@inline_task_ref_limit} inline Task reference limit"}
 
@@ -5619,6 +5637,144 @@ defmodule SalixIM.Provider.Internal do
         end
     end
   end
+
+  defp validate_block_task_refs(scope, content) do
+    block_refs =
+      content
+      |> List.wrap()
+      |> Enum.filter(fn
+        %{"type" => "conversation_ref", "kind" => "agent_task"} = block ->
+          is_nil(block["presentation"])
+
+        _ ->
+          false
+      end)
+
+    if length(block_refs) > @task_list_ref_limit do
+      {:error, "content exceeds the #{@task_list_ref_limit} Task reference limit"}
+    else
+      block_refs
+      |> Enum.map(&canonical_block_task_ref/1)
+      |> Enum.reduce_while({:ok, []}, fn
+        {:ok, ref}, {:ok, refs} -> {:cont, {:ok, [ref | refs]}}
+        {:error, reason}, _acc -> {:halt, {:error, reason}}
+      end)
+      |> case do
+        {:ok, refs} ->
+          refs = Enum.reverse(refs)
+
+          case validate_block_task_ref_targets(scope.group_id, refs) do
+            :ok -> {:ok, refs}
+            {:error, _reason} = error -> error
+          end
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
+  defp canonical_block_task_ref(
+         %{
+           "type" => "conversation_ref",
+           "conversation_id" => conversation_id,
+           "kind" => "agent_task"
+         } = ref
+       ) do
+    if Ids.valid_conversation_id?(conversation_id) do
+      base = %{
+        "type" => "conversation_ref",
+        "conversation_id" => conversation_id,
+        "kind" => "agent_task"
+      }
+
+      case ref["group_id"] do
+        nil ->
+          {:ok, base}
+
+        group_id when is_binary(group_id) ->
+          if Ids.valid_group_id?(group_id),
+            do: {:ok, Map.put(base, "group_id", group_id)},
+            else: {:error, "Task conversation_ref.group_id must be canonical"}
+
+        _other ->
+          {:error, "Task conversation_ref.group_id must be canonical"}
+      end
+    else
+      {:error, "Task conversation_ref.conversation_id must be canonical"}
+    end
+  end
+
+  defp canonical_block_task_ref(_block),
+    do: {:error, "Task conversation_ref.conversation_id must be canonical"}
+
+  defp validate_block_task_ref_targets(group_id, refs) do
+    refs
+    |> Enum.uniq_by(&{&1["group_id"], &1["conversation_id"]})
+    |> Enum.reduce_while({:ok, %{}}, fn ref, {:ok, by_group} ->
+      case block_task_ref_group(group_id, ref["group_id"]) do
+        {:ok, target_group} ->
+          {:cont,
+           {:ok, Map.update(by_group, target_group, [ref["conversation_id"]], &[ref["conversation_id"] | &1])}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:error, _reason} = error ->
+        error
+
+      {:ok, by_group} ->
+        Enum.reduce_while(by_group, :ok, fn {target_group, ids}, :ok ->
+          unique_ids = ids |> Enum.reverse() |> Enum.uniq()
+
+          case Conversations.get_group_conversation_records(target_group, unique_ids) do
+            {:ok, found} ->
+              validate_loaded_block_task_refs(unique_ids, found)
+
+            {:error, :not_found} ->
+              {:halt, {:error, "Task conversation_ref is unavailable"}}
+
+            {:error, reason} ->
+              {:halt, {:error, control_error(reason)}}
+          end
+        end)
+    end
+  end
+
+  defp validate_loaded_block_task_refs(ids, found) do
+    Enum.reduce_while(ids, :ok, fn id, :ok ->
+      case Map.fetch(found, id) do
+        {:ok, %{"kind" => "agent_task"}} ->
+          {:cont, :ok}
+
+        {:ok, _conversation} ->
+          {:halt, {:error, "Task conversation_ref must target an agent_task"}}
+
+        :error ->
+          {:halt, {:error, "Task conversation_ref is unavailable"}}
+      end
+    end)
+    |> case do
+      :ok -> {:cont, :ok}
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
+
+  defp block_task_ref_group(group_id, nil), do: {:ok, group_id}
+
+  defp block_task_ref_group(group_id, ref_group_id)
+       when is_binary(ref_group_id) and ref_group_id != "" do
+    if Ids.valid_group_id?(ref_group_id) and Ids.valid_group_id?(group_id) and
+         Ids.tenant_id_from_group!(ref_group_id) == Ids.tenant_id_from_group!(group_id) do
+      {:ok, ref_group_id}
+    else
+      {:error, "Task conversation_ref is unavailable"}
+    end
+  end
+
+  defp block_task_ref_group(group_id, _ref_group_id), do: {:ok, group_id}
 
   defp canonical_inline_task_ref(%{
          "type" => "conversation_ref",
@@ -5680,7 +5836,7 @@ defmodule SalixIM.Provider.Internal do
                        activation_provenance,
                        destination_provenance
                      ]),
-                   {:ok, _inline_task_refs} <- validate_inline_task_refs(params["content"]) do
+                   {:ok, _task_refs} <- validate_task_refs(scope, params["content"]) do
                 internal_send(
                   scope,
                   conversation,

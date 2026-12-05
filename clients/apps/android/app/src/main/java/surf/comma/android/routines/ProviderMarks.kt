@@ -76,6 +76,7 @@ object ProviderMarks {
         "tencentdocs" to R.drawable.provider_tencentdocs,
         "tencentmaps" to R.drawable.provider_tencentmaps,
         "wechat" to R.drawable.provider_wechat,
+        "wecom" to R.drawable.provider_wecom,
         "x" to R.drawable.provider_x,
         "zhipusearch" to R.drawable.provider_zhipusearch,
     )

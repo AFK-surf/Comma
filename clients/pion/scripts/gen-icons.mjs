@@ -1,6 +1,6 @@
 // Writes packages/comma_icons/src/icons_made.pion: every Central Icons glyph Comma's clients use (each
 // `@central-icons-react/<package>/<Icon>` that clients/ imports, and every entry of
-// clients/packages/ui/src/components/icons/iconRegistry.ts) as Pion path data, and Comma's product mark
+// clients/packages/ui/src/components/icons/iconRegistry.ts) as SVG documents, and Comma's product mark
 // (clients/packages/config `commaProductMarkPathData`).
 //
 //   node clients/pion/scripts/gen-icons.mjs [--central <node_modules dir>] [--check]
@@ -87,44 +87,46 @@ const glyph = async (pkg, name) => {
   return tree;
 };
 
-// ---- the drawn layers of a rendered glyph (inside clip paths and groups; defs and titles left out)
-const circlePath = (cx, cy, r) => `M${cx - r} ${cy}A${r} ${r} 0 1 0 ${cx + r} ${cy}A${r} ${r} 0 1 0 ${cx - r} ${cy}Z`;
-const layersOf = (tree, where) => {
-  const out = [];
-  const visit = (n, inherited) => {
-    if (n.tag === "defs" || n.tag === "title" || n.tag === "mask" || n.tag === "clipPath") return;
-    const p = { ...inherited, ...n.props };
-    let d = null;
-    if (n.tag === "path") d = n.props.d;
-    else if (n.tag === "circle") d = circlePath(Number(n.props.cx), Number(n.props.cy), Number(n.props.r));
-    else if (n.tag === "rect" && n.props.fill !== "#000") {
-      const x = Number(n.props.x ?? 0), y = Number(n.props.y ?? 0), w = Number(n.props.width), h = Number(n.props.height);
-      const rx = Math.min(Number(n.props.rx ?? n.props.ry ?? 0), w / 2);
-      const ry = Math.min(Number(n.props.ry ?? n.props.rx ?? 0), h / 2);
-      d = rx > 0 && ry > 0
-        ? `M${x + rx} ${y}H${x + w - rx}A${rx} ${ry} 0 0 1 ${x + w} ${y + ry}V${y + h - ry}A${rx} ${ry} 0 0 1 ${x + w - rx} ${y + h}` +
-          `H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + h - ry}V${y + ry}A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`
-        : `M${x} ${y}H${x + w}V${y + h}H${x}Z`;
-    } else if (n.tag !== "svg" && n.tag !== "g") throw new Error(`gen-icons: ${where}: unknown element ${n.tag}`);
-    if (d !== null) {
-      for (const c of [p.fill, p.stroke]) {
-        if (c && c !== "none" && c !== "currentColor") throw new Error(`gen-icons: ${where}: colour ${c}`);
+// ---- a rendered glyph as one SVG document, element for element (React's camelCase props as SVG attributes; the
+// React-only props, the svg's size and its accessibility props left out: comma_ui sizes and names the node). Every
+// colour must be currentColor (or the clip path's white), so the glyph draws as an alpha mask in the icon's ink.
+const attrName = (k) => (k === "viewBox" ? k : k === "clipPath" ? "clip-path" : k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`));
+const skipped = new Set(["ref", "style", "role", "aria-hidden", "aria-label", "xmlns", "children", "key"]);
+const xmlEscape = (v) => String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+const svgOf = (tree, where) => {
+  let out = "";
+  let drawn = 0;
+  const visit = (n, inClip) => {
+    if (n.tag === "title") return;
+    if (!["svg", "g", "path", "circle", "rect", "defs", "clipPath"].includes(n.tag)) throw new Error(`gen-icons: ${where}: unknown element ${n.tag}`);
+    const attrs = [];
+    if (n.tag === "svg") attrs.push(`xmlns="http://www.w3.org/2000/svg"`);
+    for (const [k, v] of Object.entries(n.props)) {
+      if (skipped.has(k) || v === undefined || v === null || v === false) continue;
+      if (n.tag === "svg" && (k === "width" || k === "height")) continue;
+      if ((k === "fill" || k === "stroke") && v !== "none" && v !== "currentColor" && !(inClip && v === "white")) {
+        throw new Error(`gen-icons: ${where}: colour ${v}`);
       }
-      const stroked = p.stroke === "currentColor";
-      const filled = p.fill === "currentColor";
-      const opacity = Number(p.opacity ?? 1);
-      if (filled) out.push({ d, fill: true, width: 0, square: false, evenOdd: p.fillRule === "evenodd", opacity });
-      if (stroked) {
-        out.push({ d, fill: false, width: Number(p.strokeWidth ?? 1), square: p.strokeLinecap === "square", evenOdd: false, opacity });
-      }
+      attrs.push(`${attrName(k)}="${xmlEscape(v)}"`);
     }
-    const pass = { fill: p.fill, stroke: p.stroke, strokeWidth: p.strokeWidth, strokeLinecap: p.strokeLinecap, fillRule: p.fillRule, opacity: p.opacity };
-    if (n.tag === "svg") pass.fill = undefined; // (the svg's fill="none" is the default, not a layer's say)
-    for (const k of n.kids) visit(k, pass);
+    if (!inClip && n.tag !== "svg" && n.tag !== "g" && n.tag !== "defs" && n.tag !== "clipPath") drawn++;
+    out += `<${n.tag}${attrs.length ? " " + attrs.join(" ") : ""}`;
+    if (n.kids.length === 0) {
+      out += "/>";
+      return;
+    }
+    out += ">";
+    for (const k of n.kids) visit(k, inClip || n.tag === "clipPath");
+    out += `</${n.tag}>`;
   };
-  for (const n of tree) visit(n, {});
-  return out;
+  if (tree.length !== 1 || tree[0].tag !== "svg") throw new Error(`gen-icons: ${where}: not one svg`);
+  if (tree[0].props.viewBox !== "0 0 24 24") throw new Error(`gen-icons: ${where}: view box ${tree[0].props.viewBox}`);
+  visit(tree[0], false);
+  return { svg: out, drawn };
 };
+// (a filled path of Comma's own marks in a `side` view box, as an SVG document)
+const filledSvg = (side, d) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${side} ${side}" fill="none"><path d="${xmlEscape(d)}" fill="currentColor"/></svg>`;
 
 const variantName = (pkg) =>
   ({
@@ -141,27 +143,23 @@ say("// iconRegistry.ts), clients/packages/config's product mark and the chat bu
 say("// script again.");
 const keys = [...used.keys()].sort();
 const versions = new Set();
-let layerCount = 0;
+let drawnCount = 0;
 for (const k of keys) {
   const [pkg, g] = k.split("/");
   versions.add(`${pkg}@${JSON.parse(readFileSync(resolve(packageDir(pkg), "package.json"), "utf8")).version}`);
-  const ls = layersOf(await glyph(pkg, g), k);
-  if (ls.length === 0) throw new Error(`gen-icons: ${k} draws nothing`);
-  layerCount += ls.length;
+  const { svg, drawn } = svgOf(await glyph(pkg, g), k);
+  if (drawn === 0) throw new Error(`gen-icons: ${k} draws nothing`);
+  drawnCount += drawn;
   say();
   say("///|");
   say(`/// ${scope}/${k} (used by ${[...used.get(k)].sort().slice(0, 3).join(", ")}${used.get(k).size > 3 ? ", …" : ""}).`);
-  say(`pub let ${identOf(pkg, g)} : Icon = Icon::{ view: 24.0, layers: [`);
-  for (const l of ls) {
-    say(`  IconLayer::{ d: ${str(l.d)}, fill: ${l.fill}, width: ${dbl(l.width)}, square: ${l.square}, even_odd: ${l.evenOdd}, opacity: ${dbl(l.opacity)} },`);
-  }
-  say("] }");
+  say(`pub let ${identOf(pkg, g)} : Icon = Icon::{ view: 24.0, svg: ${str(svg)} }`);
 }
 const { commaProductMarkPathData } = await importClient("packages/config/src/index.ts");
 say();
 say("///|");
 say("/// Comma's product mark (clients/packages/config commaProductMarkPathData, a 20 × 20 view), filled.");
-say(`pub let comma_product_mark : Icon = Icon::{ view: 20.0, layers: [IconLayer::{ d: ${str(commaProductMarkPathData)}, fill: true, width: 0.0, square: false, even_odd: false, opacity: 1.0 }] }`);
+say(`pub let comma_product_mark : Icon = Icon::{ view: 20.0, svg: ${str(filledSvg(20, commaProductMarkPathData))} }`);
 // (the chat bubble's tail: packages/app's message-tail.svg, one filled path in its own view box, drawn by
 // chat-messages.css as a mask `16px 10px` under the bubble's corner)
 const tailSvg = readFileSync(resolve(clientsDir, "packages/app/src/components/chat/assets/message-tail.svg"), "utf8");
@@ -187,7 +185,7 @@ const commaMarkView = Number(/viewBox="0 0 ([0-9.]+) /.exec(commaMark)[1]);
 say();
 say("///|");
 say(`/// The login's Comma mark (packages/ui login/BrandMarks.tsx CommaMark, a ${commaMarkView} × ${commaMarkView} view), filled.`);
-say(`pub let brand_comma_mark : Icon = Icon::{ view: ${dbl(commaMarkView)}, layers: [IconLayer::{ d: ${str(commaMarkD)}, fill: true, width: 0.0, square: false, even_odd: false, opacity: 1.0 }] }`);
+say(`pub let brand_comma_mark : Icon = Icon::{ view: ${dbl(commaMarkView)}, svg: ${str(filledSvg(commaMarkView, commaMarkD))} }`);
 const google = [...brandBlock("GoogleBrandMark").matchAll(/<g transform="translate\(([0-9.]+)(?: ([0-9.]+))?\)">\s*<path\s+d="([^"]+)"\s+fill="#([0-9A-Fa-f]{6})"/g)];
 if (google.length !== 4) throw new Error(`gen-icons: GoogleBrandMark is no longer four translated paths (${google.length})`);
 say();
@@ -210,4 +208,4 @@ say("///|");
 say("/// Central packages the glyphs came from.");
 say(`pub let central_versions : Array[String] = [${[...versions].sort().map(str).join(", ")}]`);
 say();
-emit("packages/comma_icons/src/icons_made.pion", lines.join("\n").trimEnd() + "\n", `${keys.length} Central glyphs (${layerCount} layers), ${registry.length} registry names, product mark, message tail, brand marks`);
+emit("packages/comma_icons/src/icons_made.pion", lines.join("\n").trimEnd() + "\n", `${keys.length} Central glyphs (${drawnCount} drawn elements), ${registry.length} registry names, product mark, message tail, brand marks`);

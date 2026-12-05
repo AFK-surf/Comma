@@ -1,0 +1,506 @@
+// Home's Routines: the workspace's daily briefing as Home's rail shows it, 1:1 with
+// `clients/packages/core/src/recommendations.ts`. While Home shows it (`OpenRecommendations`) the core reads it, then
+// again:
+// - every 2 s while the server runs a generation (a read that fails is tried again every 2 s, at most 45 times in a
+//   row; after that the briefing is called unavailable),
+// - every 1.5 s while the sources are still being found or a first briefing is being prepared, at most 10 times per
+//   showing (`VisitRecommendations` starts the count over),
+// - when the window comes back after a minute or more (`RevisitRecommendations`).
+// (The read shortly after the next daily delivery needs the schedule's own wall clock, a time zone database this core
+// does not carry: a Home shown then reads it on its revisit.)
+//
+// A row handled (acted on from Home) or dismissed is marked on the server by its source (`POST …/dismissals`, #6497:
+// `handled` hides what came before it, `dismissed` for good) and hidden at once. The mark is also kept on this device
+// for the account (`acct:<user>:rec_hidden:<workspace>`, at most 200, the oldest dropped), so the row does not come
+// back on another page or before the server's answer: a handled row is hidden only up to the briefing's generation it
+// was handled in, a dismissed row always.
+//
+// Bounds: one read in flight per showing; the reads above; a refresh or a mark is one request.
+
+import "comma_protocol"
+import "json"
+
+pub let REC_RUN_POLL_MS : Int64 = 2000L
+pub let REC_DISCOVERY_MS : Int64 = 1500L
+pub let REC_MAX_DISCOVERY : Int = 10
+pub let REC_REVISIT_MS : Int64 = 60000L
+pub let REC_READ_FAILURES : Int = 45
+pub let REC_HIDDEN_MAX : Int = 200
+
+// A row marked on this device: its source, its URL, handled (else dismissed), and the generation it was marked in.
+struct RecMark {
+  source_id : String
+  source_url : String
+  handled : Bool
+  generation : Int64
+}
+
+struct RecState {
+  mut open : Bool
+  mut workspace : String
+  mut timezone : String
+  mut envelope : Option[comma_protocol::RecommendationEnvelope]
+  mut failure : Option[String]
+  mut discovering : Bool
+  mut discovery_wait : Bool
+  mut refreshing : Bool
+  mut server_refreshing : Bool
+  mut discoveries : Int
+  mut poll_failures : Int
+  mut last_loaded_at : Int64
+  mut generation : Option[Int64]
+  mut reading : Bool
+  // Bumped at each open, close and restart: a timer or an answer of another epoch is dropped.
+  mut epoch : Int
+  // A refused refresh's failure, said once the read it asks for is answered.
+  mut after_read : Option[Option[String]]
+  mut marks : Array[RecMark]
+  mut marks_for : String
+  mut ver : Int
+}
+
+fn new_rec_state() -> RecState {
+  RecState::{
+    open: false,
+    workspace: "",
+    timezone: "",
+    envelope: None,
+    failure: None,
+    discovering: false,
+    discovery_wait: false,
+    refreshing: false,
+    server_refreshing: false,
+    discoveries: 0,
+    poll_failures: 0,
+    last_loaded_at: 0L,
+    generation: None,
+    reading: false,
+    epoch: 0,
+    after_read: None,
+    marks: [],
+    marks_for: "",
+    ver: 0,
+  }
+}
+
+// Home's Routines as a UI shows them (`RecommendationsValue`): the rows marked on this device left out.
+pub struct RecommendationsView {
+  pub workspace : String
+  pub envelope : Option[comma_protocol::RecommendationEnvelope]
+  // unavailable | rate_limited
+  pub failure : Option[String]
+  pub discovering : Bool
+  pub refreshing : Bool
+}
+
+pub fn Core::version_recommendations(self : Core) -> Int {
+  self.rec.ver
+}
+
+fn Core::bump_rec(self : Core) -> Unit {
+  self.rec.ver = self.rec.ver + 1
+}
+
+fn RecState::marked(self : RecState, item : comma_protocol::RecommendationItem, generation : Int64) -> Bool {
+  match item.dismiss_source() {
+    Some((src, url)) => {
+      for m in self.marks {
+        if m.source_id == src && m.source_url == url && (!m.handled || generation <= m.generation) {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+pub fn Core::recommendations(self : Core) -> RecommendationsView {
+  let r = self.rec
+  let envelope = match r.envelope {
+    Some(e) =>
+    match e.snapshot {
+      Some(s) => {
+        let cards : Array[comma_protocol::RecommendationCard] = []
+        for c in s.cards {
+          let items : Array[comma_protocol::RecommendationItem] = []
+          for it in c.items {
+            if !r.marked(it, s.generation) {
+              items.push(it)
+            }
+          }
+          if items.length() > 0 || c.items.length() == 0 {
+            cards.push(comma_protocol::RecommendationCard::{ ..c, items })
+          }
+        }
+        Some(comma_protocol::RecommendationEnvelope::{ ..e, snapshot: Some(comma_protocol::RecommendationSnapshot::{ ..s, cards }) })
+      }
+      None => Some(e)
+    }
+    None => None
+  }
+  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.refreshing }
+}
+
+// The workspace a showing reads ("" asked: the current one).
+fn Core::rec_workspace(self : Core) -> String {
+  if self.rec.workspace != "" {
+    return self.rec.workspace
+  }
+  self.current_workspace.unwrap_or("")
+}
+
+fn Core::open_recommendations(self : Core, workspace : String, timezone : String) -> Unit {
+  let ws = if workspace != "" { workspace } else { self.current_workspace.unwrap_or("") }
+  // (no time zone named: this device's own)
+  let timezone = if timezone != "" { timezone } else { self.info.timezone.unwrap_or("") }
+  if self.rec.open && self.rec.workspace == ws && self.rec.timezone == timezone {
+    return
+  }
+  let marks = self.rec.marks
+  let marks_for = self.rec.marks_for
+  let ver = self.rec.ver
+  let epoch = self.rec.epoch
+  self.rec = new_rec_state()
+  self.rec.ver = ver + 1
+  self.rec.epoch = epoch + 1
+  self.rec.open = true
+  self.rec.workspace = ws
+  self.rec.timezone = timezone
+  if marks_for == ws {
+    self.rec.marks = marks
+    self.rec.marks_for = marks_for
+  } else {
+    self.restore_rec_marks(ws)
+  }
+  if ws == "" {
+    self.rec.failure = Some("unavailable")
+    return
+  }
+  self.read_recommendations()
+}
+
+fn Core::close_recommendations(self : Core) -> Unit {
+  self.rec.open = false
+  self.rec.reading = false
+  self.rec.epoch = self.rec.epoch + 1
+  self.bump_rec()
+}
+
+// Home shown again: the discovery checks start over, and the briefing is read at once.
+fn Core::visit_recommendations(self : Core) -> Unit {
+  if !self.rec.open {
+    return
+  }
+  self.rec.discoveries = 0
+  self.restart_recommendations()
+}
+
+// The window came back: read again when the last read is a minute old or more.
+fn Core::revisit_recommendations(self : Core) -> Unit {
+  if self.rec.open && self.now - self.rec.last_loaded_at >= REC_REVISIT_MS {
+    self.restart_recommendations()
+  }
+}
+
+fn Core::restart_recommendations(self : Core) -> Unit {
+  self.rec.epoch = self.rec.epoch + 1
+  self.rec.reading = false
+  self.read_recommendations()
+}
+
+fn Core::read_recommendations(self : Core) -> Unit {
+  let r = self.rec
+  if !r.open || r.reading || r.workspace == "" {
+    return
+  }
+  r.last_loaded_at = self.now
+  let path = comma_protocol::recommendations_read_path(r.workspace, r.timezone)
+  if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch)) {
+    r.reading = true
+  }
+}
+
+// How long until the next read (`#nextWait`), or None.
+fn Core::rec_next_wait(self : Core) -> Option[Int64] {
+  let r = self.rec
+  if !r.open {
+    return None
+  }
+  if r.server_refreshing && r.failure != Some("unavailable") {
+    return Some(REC_RUN_POLL_MS)
+  }
+  if r.discovery_wait {
+    return Some(REC_DISCOVERY_MS)
+  }
+  None
+}
+
+fn Core::schedule_recommendations(self : Core) -> Unit {
+  match self.rec_next_wait() {
+    Some(ms) => self.set_live_timer(LiveTimer::RecPoll(self.rec.epoch), ms)
+    None => ()
+  }
+}
+
+fn Core::on_rec_timer(self : Core, epoch : Int) -> Unit {
+  if epoch == self.rec.epoch && self.rec.open {
+    self.read_recommendations()
+  }
+}
+
+fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open {
+    return
+  }
+  if gen != self.lease_gen() {
+    self.rec.reading = false
+    return
+  }
+  self.rec.reading = false
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) => self.rec_adopt_read(e)
+      Err(_) => self.rec_read_failed()
+    }
+  }, fn(_e : comma_protocol::ApiError) { self.rec_read_failed() })
+  match self.rec.after_read {
+    Some(f) => {
+      self.rec.after_read = None
+      self.rec.refreshing = false
+      self.rec.failure = f
+    }
+    None => ()
+  }
+  self.bump_rec()
+  self.schedule_recommendations()
+}
+
+fn Core::rec_adopt_read(self : Core, next : comma_protocol::RecommendationEnvelope) -> Unit {
+  let r = self.rec
+  r.poll_failures = 0
+  let generation = match next.snapshot {
+    Some(s) => Some(s.generation)
+    None => None
+  }
+  let changed = generation != r.generation
+  r.generation = generation
+  r.envelope = Some(next)
+  r.server_refreshing = next.state == "refreshing"
+  // (a refused refresh stays explained until a run starts or a new briefing comes)
+  r.failure = if r.failure == Some("rate_limited") && next.state != "refreshing" && !changed { Some("rate_limited") } else { None }
+  // (a failed generation is final until a refresh; the checks are for a briefing still being prepared)
+  let checking = r.discoveries < REC_MAX_DISCOVERY && next.state != "refreshing" && next.state != "error" &&
+    (next.sources_checked_at.is_none() || (next.snapshot.is_none() && next.any_source_enabled()))
+  if checking {
+    r.discoveries = r.discoveries + 1
+  }
+  r.discovery_wait = checking
+  r.discovering = checking && next.sources_checked_at.is_none()
+}
+
+fn Core::rec_read_failed(self : Core) -> Unit {
+  let r = self.rec
+  r.discovery_wait = false
+  r.poll_failures = r.poll_failures + 1
+  if !r.server_refreshing || r.poll_failures > REC_READ_FAILURES {
+    r.server_refreshing = false
+    r.failure = Some("unavailable")
+  }
+}
+
+// A refresh asked for: the run it starts is followed by the reads; a refusal is explained.
+fn Core::refresh_recommendations(self : Core) -> Unit {
+  let r = self.rec
+  if !r.open || r.refreshing || r.workspace == "" {
+    return
+  }
+  r.refreshing = true
+  r.failure = None
+  r.discovering = false
+  r.discovery_wait = false
+  r.epoch = r.epoch + 1
+  r.reading = false
+  if !self.live_request("POST", comma_protocol::recommendations_refresh_path(r.workspace), Some(comma_protocol::jobj([])), LiveReq::RecRefresh(r.workspace, r.epoch)) {
+    r.refreshing = false
+    r.failure = Some("unavailable")
+  }
+  self.bump_rec()
+}
+
+fn Core::on_rec_refresh(self : Core, gen : Int, ws : String, epoch : Int, res : HttpResult, timed_out : Bool) -> Unit {
+  if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open || gen != self.lease_gen() {
+    if ws == self.rec.workspace {
+      self.rec.refreshing = false
+      self.bump_rec()
+    }
+    return
+  }
+  let r = self.rec
+  self.on_product(gen, res, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_recommendation_refresh(v, "$") {
+      Ok(e) => {
+        r.last_loaded_at = self.now
+        r.server_refreshing = e.state == "refreshing"
+        match e.snapshot {
+          Some(s) => r.generation = Some(s.generation)
+          None => ()
+        }
+        r.envelope = Some(e)
+        r.refreshing = false
+        // (the reads go on from here, none at once)
+        r.epoch = r.epoch + 1
+        self.schedule_recommendations()
+      }
+      Err(_) => self.rec_refresh_refused(false)
+    }
+  }, fn(e : comma_protocol::ApiError) { self.rec_refresh_refused(e.status == Some(429)) })
+  self.bump_rec()
+}
+
+fn Core::rec_refresh_refused(self : Core, rate_limited : Bool) -> Unit {
+  let r = self.rec
+  let failure = if rate_limited {
+    Some("rate_limited")
+  } else {
+    match r.envelope {
+      None => Some("unavailable")
+      Some(e) => if e.any_source_enabled() { Some("unavailable") } else { None }
+    }
+  }
+  // (the briefing is read first, then the refusal said over it)
+  r.after_read = Some(failure)
+  r.epoch = r.epoch + 1
+  r.reading = false
+  self.read_recommendations()
+  if !r.reading {
+    r.after_read = None
+    r.refreshing = false
+    r.failure = failure
+  }
+}
+
+// --- Rows marked handled or dismissed ----------------------------------------------------------------------------------
+
+fn Core::restore_rec_marks(self : Core, ws : String) -> Unit {
+  self.rec.marks = []
+  self.rec.marks_for = ws
+  if ws == "" || self.account_key == "" {
+    return
+  }
+  match self.kept_json("rec_hidden:" + ws) {
+    Some(json::Json::Array(rows)) => {
+      for row in rows {
+        let s = row.get_str("sourceId").unwrap_or("")
+        let u = row.get_str("sourceUrl").unwrap_or("")
+        let reason = row.get_str("reason").unwrap_or("")
+        let g = row.get_i64("generation").unwrap_or(0L)
+        if s != "" && u != "" && (reason == "handled" || reason == "dismissed") {
+          self.rec.marks.push(RecMark::{ source_id: s, source_url: u, handled: reason == "handled", generation: g })
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn Core::keep_rec_marks(self : Core) -> Unit {
+  if self.account_key == "" || self.rec.marks_for == "" {
+    return
+  }
+  let rows : Array[json::Json] = []
+  for m in self.rec.marks {
+    rows.push(comma_protocol::jobj([
+      ("sourceId", comma_protocol::jstr(m.source_id)),
+      ("sourceUrl", comma_protocol::jstr(m.source_url)),
+      ("reason", comma_protocol::jstr(if m.handled { "handled" } else { "dismissed" })),
+      ("generation", comma_protocol::jint(m.generation)),
+    ]))
+  }
+  self.put_kept("rec_hidden:" + self.rec.marks_for, json::Json::Array(rows))
+}
+
+// A row handled or dismissed by its source: hidden at once, kept on this device, marked on the server.
+fn Core::mark_recommendation(self : Core, source_id : String, source_url : String, handled : Bool) -> Unit {
+  let ws = self.rec_workspace()
+  if source_id == "" || source_url == "" || source_id.length() > 256 || ws == "" {
+    return
+  }
+  if self.rec.marks_for != ws {
+    self.restore_rec_marks(ws)
+  }
+  let generation = self.rec.generation.unwrap_or(0L)
+  let next : Array[RecMark] = []
+  for m in self.rec.marks {
+    if m.source_id != source_id || m.source_url != source_url {
+      next.push(m)
+    }
+  }
+  next.push(RecMark::{ source_id, source_url, handled, generation })
+  let drop = if next.length() > REC_HIDDEN_MAX { next.length() - REC_HIDDEN_MAX } else { 0 }
+  let kept : Array[RecMark] = []
+  for i, m in next {
+    if i >= drop {
+      kept.push(m)
+    }
+  }
+  self.rec.marks = kept
+  self.keep_rec_marks()
+  let reason = if handled { comma_protocol::DismissReason::Handled } else { comma_protocol::DismissReason::Dismissed }
+  let _ = self.live_request(
+    "POST",
+    comma_protocol::recommendations_dismiss_path(ws),
+    Some(comma_protocol::recommendation_dismiss_body(source_id, source_url, reason)),
+    LiveReq::RecDismiss(ws),
+  )
+  self.bump_rec()
+}
+
+// The server's answer to a mark: the briefing without that row, taken by the showing of that workspace.
+fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) =>
+      if self.rec.open && self.rec.workspace == ws {
+        self.rec.envelope = Some(e)
+        match e.snapshot {
+          Some(s) => self.rec.generation = Some(s.generation)
+          None => ()
+        }
+        self.bump_rec()
+      }
+      Err(_) => ()
+    }
+    // (a refusal keeps the mark on this device: the row stays hidden, as Home's optimistic completion does)
+  }, fn(_e : comma_protocol::ApiError) { () })
+}
+
+// The lease closed: the read under way is dropped.
+fn Core::close_recommendations_reads(self : Core) -> Unit {
+  self.rec.reading = false
+  self.rec.refreshing = false
+  self.rec.after_read = None
+  self.rec.epoch = self.rec.epoch + 1
+}
+
+// A lease opened: a shown briefing is read again.
+fn Core::reopen_recommendations(self : Core) -> Unit {
+  if self.rec.open {
+    if self.rec.workspace == "" {
+      self.rec.workspace = self.current_workspace.unwrap_or("")
+    }
+    if self.rec.marks_for != self.rec.workspace {
+      self.restore_rec_marks(self.rec.workspace)
+    }
+    self.read_recommendations()
+  }
+}
+
+// Another account (or none): nothing of the one before.
+fn Core::forget_recommendations(self : Core) -> Unit {
+  let ver = self.rec.ver
+  let epoch = self.rec.epoch
+  self.rec = new_rec_state()
+  self.rec.ver = ver + 1
+  self.rec.epoch = epoch + 1
+}

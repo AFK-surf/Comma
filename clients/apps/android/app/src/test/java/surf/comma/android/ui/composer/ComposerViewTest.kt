@@ -31,19 +31,24 @@ import surf.comma.android.R
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w400dp-h800dp")
 class ComposerViewTest {
-    @Test fun `a physical keyboard's Tab goes to its hook while the field has focus`() = withComposer { _, _, composer ->
+    @Test fun `a physical keyboard's Tab or Right Arrow goes to its hook while the field has focus`() = withComposer { _, _, composer ->
         var taken = 0
-        composer.onTabKey = { taken++; true }
-        fun press(meta: Int = 0) = composer.dispatchKeyEvent(android.view.KeyEvent(0, 0, android.view.KeyEvent.ACTION_DOWN,
-            android.view.KeyEvent.KEYCODE_TAB, 0, meta))
+        composer.onAcceptSuggestionKey = { taken++; true }
+        fun press(keyCode: Int, meta: Int = 0) = composer.dispatchKeyEvent(android.view.KeyEvent(0, 0, android.view.KeyEvent.ACTION_DOWN,
+            keyCode, 0, meta))
         composer.field.requestFocus()
-        assertTrue(press())
+        assertTrue(press(android.view.KeyEvent.KEYCODE_TAB))
         assertEquals(1, taken)
-        press(android.view.KeyEvent.META_SHIFT_ON)
-        assertEquals("Shift-Tab is not for the hook", 1, taken)
+        assertTrue(press(android.view.KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals(2, taken)
+        press(android.view.KeyEvent.KEYCODE_TAB, android.view.KeyEvent.META_SHIFT_ON)
+        press(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.META_SHIFT_ON)
+        press(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, android.view.KeyEvent.META_CTRL_ON)
+        assertEquals("modified Tab or Right Arrow is not for the hook", 2, taken)
         composer.field.clearFocus()
-        press()
-        assertEquals("without focus in the field the hook hears nothing", 1, taken)
+        press(android.view.KeyEvent.KEYCODE_TAB)
+        press(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("without focus in the field the hook hears nothing", 2, taken)
     }
 
     @Test fun `failed and active uploads give different send guidance`() = withComposer { activity, _, composer ->

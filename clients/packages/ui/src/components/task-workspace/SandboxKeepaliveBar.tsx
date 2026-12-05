@@ -8,6 +8,10 @@ export interface SandboxKeepaliveBarProps {
   until: string;
   onStop: () => void;
   stopping?: boolean;
+  /** Renews the keepalive lease (Team Workspace managers). */
+  onRenew?: (() => void) | undefined;
+  renewing?: boolean | undefined;
+  renewDisabled?: boolean | undefined;
 }
 
 /** The expiry as a short month and day in the viewer's language and time zone, or null when it is no date. */
@@ -26,6 +30,9 @@ export function SandboxKeepaliveBar({
   until,
   onStop,
   stopping = false,
+  onRenew,
+  renewing = false,
+  renewDisabled = false,
 }: SandboxKeepaliveBarProps) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
@@ -42,15 +49,28 @@ export function SandboxKeepaliveBar({
           <Indicator className="shrink-0" color="success" size="sm" />
           <span className="min-w-0 text-sm text-secondary">{label}</span>
         </span>
-        <Button
-          className="shrink-0"
-          hierarchy="secondary-gray"
-          isDisabled={stopping}
-          onPress={onStop}
-          size="xs"
-        >
-          {messages.sandbox_keepalive_stop()}
-        </Button>
+        <span className="flex shrink-0 items-center gap-xs">
+          {onRenew ? (
+            <Button
+              className="shrink-0"
+              hierarchy="secondary-gray"
+              isDisabled={renewing || stopping || renewDisabled}
+              onPress={onRenew}
+              size="xs"
+            >
+              {messages.sandbox_keepalive_renew()}
+            </Button>
+          ) : null}
+          <Button
+            className="shrink-0"
+            hierarchy="secondary-gray"
+            isDisabled={stopping || renewing}
+            onPress={onStop}
+            size="xs"
+          >
+            {messages.sandbox_keepalive_stop()}
+          </Button>
+        </span>
       </output>
     </div>
   );

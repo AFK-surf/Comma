@@ -5,42 +5,7 @@ defmodule CommaWeb.ProactivePeriodicRetry do
   `ProactiveWebRadar`).
   """
 
-  alias CommaWeb.ProactiveCheck
-  alias SalixAgent.BillingAvailability
-
-  @permanent_provider_reasons ~w(
-    http_401
-    http_402
-    http_403
-    http_404
-    provider_quota_exhausted
-    subscription_authentication_required
-    quota_exhausted
-  )
-
-  @permanent_source_reasons [
-    :member_identity_unavailable,
-    :member_identity_or_source_unavailable,
-    :member_source_identity_mismatch,
-    :member_source_unsupported,
-    :missing_oauth,
-    :reauthorization_required
-  ]
-
-  @reconnect_codes ~w(
-    missing_scope
-    invalid_auth
-    not_authed
-    token_revoked
-    token_expired
-    account_inactive
-  )
-
-  @reconnect_credential_errors [
-    "requires reauthorization",
-    "is revoked",
-    "is missing required scopes"
-  ]
+  alias CommaWeb.{ProactiveCheck, ProactiveSourceError}
 
   @doc """
   Spaced backoff for transient periodic worker retries so a brief upstream
@@ -82,7 +47,7 @@ defmodule CommaWeb.ProactivePeriodicRetry do
       billing_denied?(reason) ->
         {:cancel, reason}
 
-      permanent_provider_error?(reason) ->
+      ProactiveSourceError.permanent_provider_error?(reason) ->
         {:cancel, reason}
 
       match?({:provider_unavailable, _, _}, reason) ->
@@ -94,7 +59,7 @@ defmodule CommaWeb.ProactivePeriodicRetry do
           {:cancel, reason}
         end
 
-      cancel_source_errors? and permanent_source_error?(reason) ->
+      cancel_source_errors? and ProactiveSourceError.permanent_source_error?(reason) ->
         {:cancel, reason}
 
       true ->
@@ -103,40 +68,5 @@ defmodule CommaWeb.ProactivePeriodicRetry do
   end
 
   @doc false
-  def billing_denied?(:insufficient_credits), do: true
-
-  def billing_denied?({:billing_unavailable, decision}) when is_map(decision),
-    do: BillingAvailability.denied?({:billing_unavailable, decision})
-
-  def billing_denied?({:billing_unavailable, code}) when is_binary(code),
-    do: BillingAvailability.denied?({:billing_unavailable, %{reason: code}})
-
-  def billing_denied?({:provider_unavailable, code, _retry_after_ms}) when is_binary(code),
-    do: BillingAvailability.denied?({:billing_unavailable, %{reason: code}})
-
-  def billing_denied?(_reason), do: false
-
-  defp permanent_provider_error?({:provider_unavailable, reason, nil})
-       when reason in @permanent_provider_reasons,
-       do: true
-
-  defp permanent_provider_error?({:model_error, "permanent_provider_error"}), do: true
-  defp permanent_provider_error?(_reason), do: false
-
-  defp permanent_source_error?(reason) when reason in @permanent_source_reasons, do: true
-
-  defp permanent_source_error?({:member_provider_error, code}) when code in @reconnect_codes,
-    do: true
-
-  defp permanent_source_error?({kind, 401})
-       when kind in [:member_provider_http, :oauth_provider_http],
-       do: true
-
-  defp permanent_source_error?({:missing_oauth, reason}) when is_binary(reason),
-    do: permanent_source_error?(reason)
-
-  defp permanent_source_error?(reason) when is_binary(reason),
-    do: String.contains?(reason, @reconnect_credential_errors)
-
-  defp permanent_source_error?(_reason), do: false
+  defdelegate billing_denied?(reason), to: ProactiveSourceError
 end

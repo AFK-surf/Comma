@@ -32,6 +32,35 @@ const CommaSettingsOverlayContext = createContext<CommaSettingsOverlayValue>({
   closeSettings: () => {},
 });
 
+/** Back and forward through the pages one open Settings has shown. */
+export type SettingsPageHistory = {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  goBack: () => void;
+  goForward: () => void;
+};
+
+// Its own contexts, so a page change re-renders only the history's readers
+// (the window bar and the app shortcuts), not every reader of the overlay.
+const SettingsPageHistoryContext = createContext<SettingsPageHistory | undefined>(
+  undefined
+);
+const PublishSettingsPageHistoryContext = createContext<
+  (history: SettingsPageHistory | undefined) => void
+>(() => {});
+
+/** The pages open Settings can step through, while it shows. */
+export function useSettingsPageHistory() {
+  return useContext(SettingsPageHistoryContext);
+}
+
+/** Settings hands the window's back and forward its own pages while it shows. */
+export function usePublishSettingsPageHistory(history: SettingsPageHistory) {
+  const publish = useContext(PublishSettingsPageHistoryContext);
+  useEffect(() => publish(history), [history, publish]);
+  useEffect(() => () => publish(undefined), [publish]);
+}
+
 /**
  * Settings is a modal, not a place: opening it leaves the product route (and
  * everything it has in flight) exactly where it was. `/settings` stays a
@@ -45,6 +74,7 @@ export function CommaSettingsOverlayProvider({ children }: { children: ReactNode
   const router = useRouter();
   const [requested, setRequested] = useState(false);
   const [category, setCategory] = useState<string | undefined>(undefined);
+  const [pageHistory, setPageHistory] = useState<SettingsPageHistory | undefined>();
   const routed = isSettingsPath(pathname);
   const openSettings = useCallback((next?: string) => {
     setCategory(next);
@@ -79,7 +109,11 @@ export function CommaSettingsOverlayProvider({ children }: { children: ReactNode
 
   return (
     <CommaSettingsOverlayContext.Provider value={value}>
-      {children}
+      <PublishSettingsPageHistoryContext.Provider value={setPageHistory}>
+        <SettingsPageHistoryContext.Provider value={pageHistory}>
+          {children}
+        </SettingsPageHistoryContext.Provider>
+      </PublishSettingsPageHistoryContext.Provider>
     </CommaSettingsOverlayContext.Provider>
   );
 }

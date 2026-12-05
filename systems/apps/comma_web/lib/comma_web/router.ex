@@ -1924,6 +1924,57 @@ defmodule CommaWeb.Router do
     end
   end
 
+  # The Organization's always-on seats and live sandbox limit
+  # (CommaWeb.AdminOrganizationCommands): a human Comma admin only; each
+  # write is receipted and audited on the Organization.
+  get "/v1/comma/admin/organizations/:org_id/sandboxes" do
+    case CommaWeb.AdminOrganizationCommands.sandboxes(conn, org_id) do
+      {:ok, view} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> send_json(200, view)
+
+      {:error, reason} ->
+        admin_organization_error(conn, reason)
+    end
+  end
+
+  put "/v1/comma/admin/organizations/:org_id/sandboxes/always-on-limit" do
+    result =
+      observe_admin_command(CommaWeb.AdminOrganizationCommands.set_always_on_action(), fn ->
+        CommaWeb.AdminOrganizationCommands.set_always_on_limit(conn, org_id)
+      end)
+
+    case result do
+      {:ok, applied} -> send_json(conn, 200, applied)
+      {:error, reason} -> admin_organization_error(conn, reason)
+    end
+  end
+
+  put "/v1/comma/admin/organizations/:org_id/sandboxes/max-sandboxes" do
+    result =
+      observe_admin_command(CommaWeb.AdminOrganizationCommands.set_max_sandboxes_action(), fn ->
+        CommaWeb.AdminOrganizationCommands.set_max_sandboxes(conn, org_id)
+      end)
+
+    case result do
+      {:ok, applied} -> send_json(conn, 200, applied)
+      {:error, reason} -> admin_organization_error(conn, reason)
+    end
+  end
+
+  post "/v1/comma/admin/organizations/:org_id/sandboxes/always-on/:workload_id/release" do
+    result =
+      observe_admin_command(CommaWeb.AdminOrganizationCommands.release_always_on_action(), fn ->
+        CommaWeb.AdminOrganizationCommands.release_always_on(conn, org_id, workload_id)
+      end)
+
+    case result do
+      {:ok, released} -> send_json(conn, 200, released)
+      {:error, reason} -> admin_organization_error(conn, reason)
+    end
+  end
+
   # OAuth IdP client lifecycle (docs/identity-security.md, PR 8/10).
   # Named admin commands with reason/confirmation/idempotency + durable
   # audit via run_admin_command; the client secret appears exactly once,
@@ -3204,6 +3255,21 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/coding/sandbox/keepalive/release",
     workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.release_keepalive(conn, workspace_id)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/coding/tasks/:task_id/keepalive",
+    workspace_policy: :operation do
+    CommaWeb.Coding.Endpoints.task_keepalive(conn, workspace_id, task_id)
+  end
+
+  put "/v1/comma/workspaces/:workspace_id/coding/tasks/:task_id/keepalive",
+    workspace_policy: :operation do
+    CommaWeb.Coding.Endpoints.set_task_keepalive(conn, workspace_id, task_id)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/coding/tasks/:task_id/keepalive",
+    workspace_policy: :operation do
+    CommaWeb.Coding.Endpoints.delete_task_keepalive(conn, workspace_id, task_id)
   end
 
   post "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id/terminal",
@@ -5450,8 +5516,8 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  # The avatar of a person on a link preview card, by the signed reference the
-  # preview carries (CommaWeb.LinkPreviewAvatar).
+  # The avatar of a person on a link preview card or of a GitHub repository
+  # owner, by the reference this server signed (CommaWeb.LinkPreviewAvatar).
   get "/v1/comma/link-preview-avatars/:ref" do
     with_user(conn, fn _user, session ->
       with :ok <- full_workspace_session(session),
@@ -5488,6 +5554,8 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       body = conn.body_params || %{}
 
+      reason = if body["reason"] == "handled", do: "handled", else: "dismissed"
+
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, envelope} <-
@@ -5496,7 +5564,8 @@ defmodule CommaWeb.Router do
                session,
                workspace_id,
                body["sourceId"],
-               body["sourceUrl"]
+               body["sourceUrl"],
+               reason: reason
              ) do
         send_json(conn, 200, CommaWeb.ProactiveRoutine.project(envelope, workspace))
       else
@@ -7482,6 +7551,19 @@ defmodule CommaWeb.Router do
 
   defp admin_organization_error(conn, reason) when reason in [:invalid_cursor, :invalid_filter],
     do: send_error(conn, 400, reason)
+
+  # The always-on seats changed since the operator read them: the current
+  # limit and revision, to read again.
+  defp admin_organization_error(
+         conn,
+         {:revision_conflict, %{"limit" => limit, "revision" => rev}}
+       ),
+       do:
+         send_json(conn, 409, %{
+           error: "revision_conflict",
+           always_on_limit: limit,
+           always_on_revision: rev
+         })
 
   defp admin_organization_error(conn, reason) do
     case CommaWeb.AdminOrganizationCommands.http_status(reason) do
@@ -9909,6 +9991,13 @@ defmodule CommaWeb.Router do
        ) do
     started = SystemsClock.monotonic_time()
     stream_context = monitor_stream_owners(stream_context)
+
+    if is_binary(stream_context[:participant_id]) do
+      SalixStore.Stations.Events.subscribe_profiles(
+        get_in(stream_context, [:workspace, "salix_tenant_id"])
+      )
+    end
+
     participant_status = stream_context[:participant_status] || %{}
 
     initial_draft =
@@ -9934,14 +10023,22 @@ defmodule CommaWeb.Router do
         snapshot
       end
 
+    initial_public_status =
+      Comma.Conversations.public_participant_status(
+        participant_status["activity"],
+        stream_context
+      )
+
     snapshot =
-      case Comma.Conversations.public_participant_status(
-             participant_status["activity"],
-             stream_context
-           ) do
+      case initial_public_status do
         %{} = status -> Map.put(snapshot, "participant_status", status)
         nil -> snapshot
       end
+
+    stream_context =
+      stream_context
+      |> Map.put(:participant_activity, participant_status["activity"])
+      |> Map.put(:participant_public_status, initial_public_status)
 
     conn =
       conn
@@ -9967,7 +10064,7 @@ defmodule CommaWeb.Router do
           )
 
           with {:ok, conn} <- chunk_events(conn, events),
-               {:ok, conn, nil} <-
+               {:ok, conn, nil, initial_display_status} <-
                  chunk_participant_status(
                    conn,
                    Map.delete(participant_status, "draft"),
@@ -9977,6 +10074,9 @@ defmodule CommaWeb.Router do
                {:ok, conn, draft_state} <-
                  chunk_started_participant_draft(conn, initial_draft, stream_context) do
             now_ms = SystemsClock.monotonic_time(:millisecond)
+
+            stream_context =
+              Map.put(stream_context, :participant_public_status, initial_display_status)
 
             comma_sse_loop(
               conn,
@@ -10028,6 +10128,12 @@ defmodule CommaWeb.Router do
 
     now_ms = SystemsClock.monotonic_time(:millisecond)
 
+    if is_binary(stream_context[:conversation_id]) do
+      SalixStore.Stations.Events.subscribe_profiles(
+        get_in(stream_context, [:workspace, "salix_tenant_id"])
+      )
+    end
+
     stream_context =
       stream_context
       |> Map.put(:task_participants, participants)
@@ -10052,7 +10158,7 @@ defmodule CommaWeb.Router do
       |> send_chunked(200)
 
     with {:ok, conn} <- chunk_task_list_resync(conn, stream_context),
-         {:ok, conn} <- chunk_task_participant_statuses(conn, stream_context) do
+         {:ok, conn, stream_context} <- chunk_task_participant_statuses(conn, stream_context) do
       deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
 
       task_list_sse_loop(
@@ -10159,14 +10265,16 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp chunk_task_participant_statuses(conn, %{conversation_id: nil}), do: {:ok, conn}
+  defp chunk_task_participant_statuses(conn, %{conversation_id: nil} = context),
+    do: {:ok, conn, context}
 
   defp chunk_task_participant_statuses(conn, context) do
-    chunk_event(
-      conn,
-      "task_participant_statuses",
-      Comma.Conversations.task_participant_statuses(context)
-    )
+    {payload, next_context} = Comma.Conversations.task_participant_statuses_with_state(context)
+
+    case chunk_event(conn, "task_participant_statuses", payload) do
+      {:ok, conn} -> {:ok, conn, next_context}
+      error -> error
+    end
   end
 
   # Exact invalidations re-read only the named Participant; owner loss clears
@@ -10665,6 +10773,23 @@ defmodule CommaWeb.Router do
               task_list_sse_loop(conn, deadline_ms, stream_context, owner_ref, heartbeat_at_ms)
             end
 
+          # Workspace accounts changed (for example after subscription reauthorization):
+          # re-check any subscription auth errors on this Task immediately.
+          {:comma_station_profiles, :changed} ->
+            case Comma.Conversations.recheck_subscription_auth(stream_context) do
+              {next, true} ->
+                continue_task_participant_stream(
+                  conn,
+                  deadline_ms,
+                  next,
+                  owner_ref,
+                  heartbeat_at_ms
+                )
+
+              {next, false} ->
+                task_list_sse_loop(conn, deadline_ms, next, owner_ref, heartbeat_at_ms)
+            end
+
           _unrelated ->
             task_list_sse_loop(
               conn,
@@ -10688,8 +10813,11 @@ defmodule CommaWeb.Router do
 
   defp continue_task_participant_stream(conn, deadline, context, owner_ref, heartbeat) do
     case chunk_task_participant_statuses(conn, context) do
-      {:ok, conn} -> task_list_sse_loop(conn, deadline, context, owner_ref, heartbeat)
-      _ -> conn
+      {:ok, conn, next_context} ->
+        task_list_sse_loop(conn, deadline, next_context, owner_ref, heartbeat)
+
+      _ ->
+        conn
     end
   end
 
@@ -10773,7 +10901,9 @@ defmodule CommaWeb.Router do
                       Map.drop(stream_context, [
                         :participant_owner_pid,
                         :participant_owner_ref,
-                        :participant_status
+                        :participant_status,
+                        :participant_activity,
+                        :participant_public_status
                       ])
 
                     comma_sse_loop(conn, deadline_ms, stream_context, nil, heartbeat_at_ms)
@@ -10799,11 +10929,16 @@ defmodule CommaWeb.Router do
                          stream_context,
                          draft_state
                        ) do
-                    {:ok, conn, next_draft_state} ->
+                    {:ok, conn, next_draft_state, next_public_status} ->
+                      next_stream_context =
+                        stream_context
+                        |> Map.put(:participant_activity, participant_status["activity"])
+                        |> Map.put(:participant_public_status, next_public_status)
+
                       comma_sse_loop(
                         conn,
                         deadline_ms,
-                        stream_context,
+                        next_stream_context,
                         next_draft_state,
                         heartbeat_at_ms
                       )
@@ -10817,6 +10952,35 @@ defmodule CommaWeb.Router do
               end
             else
               comma_sse_loop(conn, deadline_ms, stream_context, draft_state, heartbeat_at_ms)
+            end
+
+          {:comma_station_profiles, :changed} ->
+            case stream_context[:participant_activity] do
+              %{"state" => "error", "issue" => "subscription_authentication_required"} = activity ->
+                next_public_status =
+                  Comma.Conversations.public_participant_status(activity, stream_context)
+
+                if next_public_status != nil and
+                     next_public_status != stream_context[:participant_public_status] do
+                  case chunk_event(conn, "participant_status", next_public_status) do
+                    {:ok, conn} ->
+                      comma_sse_loop(
+                        conn,
+                        deadline_ms,
+                        Map.put(stream_context, :participant_public_status, next_public_status),
+                        draft_state,
+                        heartbeat_at_ms
+                      )
+
+                    _error ->
+                      conn
+                  end
+                else
+                  comma_sse_loop(conn, deadline_ms, stream_context, draft_state, heartbeat_at_ms)
+                end
+
+              _other ->
+                comma_sse_loop(conn, deadline_ms, stream_context, draft_state, heartbeat_at_ms)
             end
         after
           timeout ->
@@ -10864,7 +11028,7 @@ defmodule CommaWeb.Router do
 
   defp chunk_participant_status(conn, participant_status, stream_context, draft_state)
        when is_map(participant_status) do
-    with {:ok, conn} <-
+    with {:ok, conn, public_status} <-
            chunk_participant_display_status(
              conn,
              participant_status["activity"],
@@ -10883,12 +11047,12 @@ defmodule CommaWeb.Router do
              stream_context,
              draft_state
            ) do
-      {:ok, conn, draft_state}
+      {:ok, conn, draft_state, public_status}
     end
   end
 
   defp chunk_participant_status(conn, _participant_status, _stream_context, draft_state),
-    do: {:ok, conn, draft_state}
+    do: {:ok, conn, draft_state, nil}
 
   defp chunk_participant_owner_unavailable(conn, stream_context, draft_state) do
     event = %{
@@ -10908,12 +11072,18 @@ defmodule CommaWeb.Router do
   defp chunk_participant_display_status(conn, activity, stream_context)
        when is_map(activity) do
     case Comma.Conversations.public_participant_status(activity, stream_context) do
-      nil -> {:ok, conn}
-      public_status -> chunk_event(conn, "participant_status", public_status)
+      nil ->
+        {:ok, conn, nil}
+
+      public_status ->
+        case chunk_event(conn, "participant_status", public_status) do
+          {:ok, conn} -> {:ok, conn, public_status}
+          error -> error
+        end
     end
   end
 
-  defp chunk_participant_display_status(conn, _activity, _stream_context), do: {:ok, conn}
+  defp chunk_participant_display_status(conn, _activity, _stream_context), do: {:ok, conn, nil}
 
   defp chunk_participant_activity(conn, activity, stream_context) when is_map(activity) do
     case Comma.Conversations.public_activity(activity, stream_context) do

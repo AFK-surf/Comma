@@ -13,7 +13,8 @@ defmodule Comma.RecommendationDraftTest do
     assert snapshot["generation"] == 9
     assert snapshot["sourceRevision"] == 4
     assert snapshot["generatedAt"] == 1_000
-    assert hd(snapshot["summary"])["text"] == "Good morning\n\nReview "
+    assert hd(snapshot["summary"])["text"] =~ "Your briefing\n\n"
+    assert hd(snapshot["summary"])["text"] =~ "Review PR \\#1"
 
     assert get_in(snapshot, [
              "cards",
@@ -33,9 +34,9 @@ defmodule Comma.RecommendationDraftTest do
 
   test "unknown references and model-authored protocol fields cannot become public output" do
     {draft, context} = fixture()
-    bad = put_in(draft, ["paragraphs", Access.at(0), Access.at(1), "reference"], "invented")
+    bad = put_in(draft, ["selected", Access.at(0), "id"], "invented")
 
-    assert {:error, :unknown_briefing_reference} =
+    assert {:error, :invalid_briefing_content} =
              RecommendationDraft.compile(bad, context, %{generation: 1, source_revision: 1}, [])
 
     assert {:error, :invalid_briefing_content} =
@@ -473,34 +474,24 @@ defmodule Comma.RecommendationDraftTest do
 
     context =
       RecommendationDraft.prepare(
-        [%{"sourceId" => "account", "toolkit" => "github", "appName" => "GitHub", "data" => %{}}],
+        [
+          %{
+            "sourceId" => "account",
+            "toolkit" => "slack",
+            "appName" => "Slack",
+            "data" => %{
+              "messages" => %{
+                "matches" => [%{"text" => "Fix release blocker", "permalink" => url}]
+              }
+            }
+          }
+        ],
         %{"account" => [url]}
       )
 
-    parts = [
-      %{"text" => "Review "},
-      %{"reference" => "s1r1", "label" => "#1"},
-      %{"text" => " before release."}
-    ]
-
     draft = %{
-      "title" => "Good morning",
-      "paragraphs" => [parts],
-      "routines" => [
-        %{
-          "source" => "s1",
-          "layout" => "text",
-          "items" => [
-            %{
-              "parts" => parts,
-              "action" => %{
-                "type" => "send_to_comma",
-                "label" => "Review PR #1",
-                "prompt" => "Review PR #1 before release."
-              }
-            }
-          ]
-        }
+      "selected" => [
+        %{"id" => "s1r1", "recommendation" => "Review PR #1 before release"}
       ]
     }
 

@@ -190,6 +190,10 @@ export const pluginStationsSchema = lazySchema(() =>
                 emoji: z.string().nullable().optional(),
                 station: z.string().nullable().optional(),
                 station_count: z.number().nullable().optional(),
+                // Each station of the workspace, as the station said; none from a station from before.
+                stations: z
+                  .array(z.object({ id: z.string(), name: z.string() }).strip())
+                  .optional(),
               })
               .strip()
               .nullable()
@@ -331,6 +335,29 @@ export const taskRunsOnSchema = lazySchema(() =>
     .catch(undefined)
 );
 
+/**
+ * The model a Task runs on as its summary and list carry it. Decorates list rows,
+ * so an unreadable value leaves the Task without and never fails its list.
+ */
+export const taskModelSummarySchema = lazySchema(() =>
+  z
+    .object({
+      kind: z.enum(["platform", "catalog", "runtime"]),
+      name: z.string().min(1).max(256).nullable().optional(),
+      provider: z.string().min(1).max(128).nullable().optional(),
+      vendor: z.string().min(1).max(128).nullable().optional(),
+    })
+    .strip()
+    .transform((value) => ({
+      kind: value.kind,
+      ...(value.name ? { name: value.name } : {}),
+      ...(value.provider ? { provider: value.provider } : {}),
+      ...(value.vendor ? { vendor: value.vendor } : {}),
+    }))
+    .optional()
+    .catch(undefined)
+);
+
 /** A conversation as the task list reads it; what else the server sends is dropped. */
 export const taskConversationSchema = lazySchema(() =>
   z
@@ -378,6 +405,8 @@ export const taskConversationSchema = lazySchema(() =>
       review_version: z.number().int().nonnegative().nullish(),
       /** A Loop Task's Loop, as `taskLoop` reads it. */
       loop: z.unknown().optional(),
+      /** The model the Task runs on, when known. */
+      model: taskModelSummarySchema,
       /** When the Task's latest run started (Unix milliseconds). */
       run_started_at: z.number().int().positive().optional(),
       /** The text of the Task's latest Agent Message; an unreadable value leaves the Task without. */
@@ -534,6 +563,8 @@ export const taskSummarySchema = lazySchema(() =>
       origin: z.string().max(256).optional(),
       runs_on: taskRunsOnSchema,
       loop: z.unknown().transform(taskLoop).optional(),
+      /** The model the Task runs on, when known. */
+      model: taskModelSummarySchema,
       run_started_at: z.number().int().positive().optional(),
       status: z.string().min(1).max(256),
       title: z.string().max(2_048),

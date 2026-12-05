@@ -1,0 +1,732 @@
+// Sharing, Team Workspaces and the workspace's files beside Drive, 1:1 with `clients/packages/core/src`:
+// - a Task's public link (`task-shares.ts` :133-:160, `taskShareSchema` comma/schemas.ts:581) and a document's
+//   (`document-shares.ts`, `documentShareSchema` :595, `documentSharePageSchema` :608);
+// - Team Workspaces: a new one (`team-workspaces.ts` :353, `team-workspace-slug.ts`), the invitations (:244-:320), and
+//   Settings › Team Workspace (`team-admin.ts`: the overview, members, writes and leaving);
+// - a Task's always-on sandbox (`coding.ts` :695-:750, Cue #6434);
+// - Drive's System Files (`system-files.ts`, schemas :1751-:1792).
+
+import "json"
+
+// --- A Task's and a document's public links ---------------------------------------------------------------------------
+
+pub fn task_share_link_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/share"
+}
+
+pub struct TaskShare {
+  pub url : String
+  pub created_at : Double
+  pub shared_at : Double
+  pub message_count : Int64
+  pub artifact_count : Int64
+  // The Task went on after the link was made: a reset shows the rest.
+  pub has_newer_messages : Bool
+}
+
+fn web_url(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  let u = req_str_bounded(v, key, path, 1, 1000000)?
+  if u.starts_with("https://") || u.starts_with("http://") {
+    Ok(u)
+  } else {
+    Err(DecodeError::new(path + "." + key, "expected a URL"))
+  }
+}
+
+fn count_of(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  let n = req_int(v, key, path)?
+  if n < 0L {
+    Err(DecodeError::new(path + "." + key, "expected a count"))
+  } else {
+    Ok(n)
+  }
+}
+
+pub fn decode_task_share(v : json::Json, path : String) -> Result[TaskShare, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(TaskShare::{
+    url: web_url(v, "url", path)?,
+    created_at: req_num(v, "created_at", path)?,
+    shared_at: req_num(v, "shared_at", path)?,
+    message_count: count_of(v, "message_count", path)?,
+    artifact_count: count_of(v, "artifact_count", path)?,
+    has_newer_messages: req_bool(v, "has_newer_messages", path)?,
+  })
+}
+
+// A revoke's answer (`{ revoked: true }`).
+pub fn decode_revoked(v : json::Json, path : String) -> Result[Bool, DecodeError] {
+  let _ = obj_of(v, path)?
+  if req_bool(v, "revoked", path)? {
+    Ok(true)
+  } else {
+    Err(DecodeError::new(path + ".revoked", "expected true"))
+  }
+}
+
+pub fn document_share_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/document-share"
+}
+
+// The link of one document of a Task, by its file name.
+pub fn document_share_named_path(group : String, conversation : String, file_name : String, suffix : String) -> String {
+  document_share_path(group, conversation) + suffix + "?file_name=" + enc(file_name)
+}
+
+pub fn document_shares_path(group : String, cursor : Option[String]) -> String {
+  "/v1/comma/groups/" + enc(group) + "/document-shares" + match cursor { Some(c) => if c == "" { "" } else { "?cursor=" + enc(c) }; None => "" }
+}
+
+pub struct DocumentShare {
+  pub url : String
+  pub file_name : String
+  // The version it shows: a Message's attachment.
+  pub message_id : String
+  pub index : Int64
+  pub created_at : Double
+  pub shared_at : Double
+}
+
+pub fn decode_document_share(v : json::Json, path : String) -> Result[DocumentShare, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(DocumentShare::{
+    url: web_url(v, "url", path)?,
+    file_name: req_str_bounded(v, "file_name", path, 1, 1024)?,
+    message_id: req_str_bounded(v, "message_id", path, 1, 256)?,
+    index: count_of(v, "index", path)?,
+    created_at: req_num(v, "created_at", path)?,
+    shared_at: req_num(v, "shared_at", path)?,
+  })
+}
+
+pub fn document_publish_body(message : String, index : Int) -> json::Json {
+  jobj([("message_id", jstr(message)), ("index", jint(index.to_int64()))])
+}
+
+pub struct DocumentShareRow {
+  pub url : String
+  pub file_name : String
+  pub conversation : String
+  pub task : String
+  pub shared_at : Double
+}
+
+// A page of a Group's document links (at most 50) and the next page's cursor when there is one.
+pub fn decode_document_shares(v : json::Json, path : String) -> Result[(Array[DocumentShareRow], Option[String]), DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  if rows.length() > 50 {
+    return Err(DecodeError::new(path + ".data", "at most 50"))
+  }
+  let out : Array[DocumentShareRow] = []
+  for i, r in rows {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let c = match r.get("conversation") {
+      Some(c) => c
+      None => return Err(DecodeError::new(p + ".conversation", "expected object"))
+    }
+    out.push(DocumentShareRow::{
+      url: web_url(r, "url", p)?,
+      file_name: req_str_bounded(r, "file_name", p, 1, 1024)?,
+      conversation: req_str_bounded(c, "id", p + ".conversation", 1, 256)?,
+      task: req_str_bounded(c, "title", p + ".conversation", 0, 2048)?,
+      shared_at: req_num(r, "shared_at", p)?,
+    })
+  }
+  let more = req_bool(v, "has_more", path)?
+  let next = nullish_str(v, "next_cursor", path)?
+  Ok((out, if more { next } else { None }))
+}
+
+// --- A new Team Workspace -----------------------------------------------------------------------------------------------
+
+// `TEAM_SLUG_MIN`, `TEAM_SLUG_MAX`, `TEAM_NAME_MIN`, `TEAM_NAME_MAX` (team-workspace-slug.ts).
+pub let TEAM_SLUG_MIN : Int = 3
+pub let TEAM_SLUG_MAX : Int = 40
+pub let TEAM_NAME_MIN : Int = 2
+pub let TEAM_NAME_MAX : Int = 80
+
+fn slug_unit(c : Int) -> Bool {
+  (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)
+}
+
+// `teamSlugFormatValid` (`/^[a-z0-9](?:[a-z0-9]|-(?!-)){1,38}[a-z0-9]$/`): 3..40 of a-z 0-9 and single inner hyphens.
+pub fn team_slug_valid(slug : String) -> Bool {
+  let n = slug.length()
+  if n < TEAM_SLUG_MIN || n > TEAM_SLUG_MAX {
+    return false
+  }
+  if !slug_unit(slug.code_unit_at(0)) || !slug_unit(slug.code_unit_at(n - 1)) {
+    return false
+  }
+  for i in 1..<(n - 1) {
+    let c = slug.code_unit_at(i)
+    if c == 0x2D {
+      if slug.code_unit_at(i + 1) == 0x2D {
+        return false
+      }
+    } else if !slug_unit(c) {
+      return false
+    }
+  }
+  true
+}
+
+// Lowercase, each run of other characters one hyphen.
+fn slug_runs(raw : String) -> String {
+  let l = ascii_lower(raw)
+  let sb = StringBuilder::new()
+  let mut dash = false
+  for i in 0..<l.length() {
+    let c = l.code_unit_at(i)
+    if slug_unit(c) {
+      sb.write_byte(c.to_byte())
+      dash = false
+    } else if !dash {
+      sb.write_byte(0x2D.to_byte())
+      dash = true
+    }
+  }
+  sb.to_string()
+}
+
+fn trim_hyphens(s : String, front : Bool, back : Bool) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while front && a < b && s.code_unit_at(a) == 0x2D {
+    a = a + 1
+  }
+  while back && b > a && s.code_unit_at(b - 1) == 0x2D {
+    b = b - 1
+  }
+  s.slice(a, b)
+}
+
+fn cap(s : String, n : Int) -> String {
+  if s.length() > n { s.slice(0, n) } else { s }
+}
+
+// `teamSlugInput`: what the slug field keeps while typing (a trailing hyphen stays).
+pub fn team_slug_input(raw : String) -> String {
+  cap(trim_hyphens(slug_runs(raw), true, false), TEAM_SLUG_MAX)
+}
+
+// `teamSlugFromName`: the slug a name suggests, "" when that is no valid slug (the server picks one).
+pub fn team_slug_from_name(name : String) -> String {
+  let s = trim_hyphens(cap(trim_hyphens(slug_runs(name), true, true), TEAM_SLUG_MAX), false, true)
+  if team_slug_valid(s) { s } else { "" }
+}
+
+pub let TEAM_WORKSPACES_PATH : String = "/v1/comma/me/team-workspaces"
+
+pub fn slug_availability_path(slug : String) -> String {
+  TEAM_WORKSPACES_PATH + "/slug-availability?slug=" + enc(slug)
+}
+
+pub struct SlugAvailability {
+  pub slug : String
+  pub available : Bool
+  // invalid_format | reserved | taken
+  pub reason : Option[String]
+}
+
+pub fn decode_slug_availability(v : json::Json, path : String) -> Result[SlugAvailability, DecodeError] {
+  let _ = obj_of(v, path)?
+  let reason = match v.get("reason") {
+    Some(json::Json::Str(r)) => if r == "invalid_format" || r == "reserved" || r == "taken" { Some(r) } else { None }
+    _ => None
+  }
+  Ok(SlugAvailability::{ slug: req_str(v, "slug", path)?, available: req_bool(v, "available", path)?, reason })
+}
+
+// `teamWorkspaces.create`: the name (2..80 after trimming), the slug when one is given, and the attempt's key (a
+// repeat of a create that did not succeed sends the same key, so the server resumes it).
+pub fn create_team_body(name : String, slug : String, key : String) -> Result[json::Json, String] {
+  let n = name.trim()
+  if n.length() < TEAM_NAME_MIN || n.length() > TEAM_NAME_MAX {
+    return Err("name is required")
+  }
+  let s = ascii_lower(slug.trim())
+  if s.length() > TEAM_SLUG_MAX {
+    return Err("slug is too long")
+  }
+  let pairs : Array[(String, json::Json)] = [("name", jstr(n))]
+  if s != "" {
+    pairs.push(("slug", jstr(s)))
+  }
+  pairs.push(("idempotency_key", jstr(key)))
+  Ok(jobj(pairs))
+}
+
+pub struct TeamOrg {
+  pub id : String
+  pub name : String
+  pub slug : String
+}
+
+pub fn decode_created_team(v : json::Json, path : String) -> Result[(Workspace, TeamOrg), DecodeError] {
+  let _ = obj_of(v, path)?
+  let w = match v.get("workspace") {
+    Some(w) => decode_workspace(w, path + ".workspace")?
+    None => return Err(DecodeError::new(path + ".workspace", "expected object"))
+  }
+  let o = match v.get("organization") {
+    Some(o) => o
+    None => return Err(DecodeError::new(path + ".organization", "expected object"))
+  }
+  let op = path + ".organization"
+  let _ = obj_of(o, op)?
+  Ok((w, TeamOrg::{ id: req_str(o, "id", op)?, name: req_str(o, "name", op)?, slug: req_str(o, "slug", op)? }))
+}
+
+pub let TEAM_INVITATIONS_PATH : String = "/v1/comma/me/team-workspace-invitations"
+
+pub fn team_invitation_path(binding : String, answer : String) -> String {
+  TEAM_INVITATIONS_PATH + "/" + enc(binding) + "/" + answer
+}
+
+pub struct TeamInvitation {
+  pub binding_id : String
+  pub binding_version : Int64
+  pub org_id : String
+  pub org_name : String
+  pub comma_email : String
+  pub invited_by_name : Option[String]
+  pub invited_by_email : Option[String]
+}
+
+// The invitations, and whether the server read them in part (`degraded`).
+pub fn decode_team_invitations(v : json::Json, path : String) -> Result[(Array[TeamInvitation], Bool), DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[TeamInvitation] = []
+  for i, r in req_array(v, "invitations", path)? {
+    let p = path + ".invitations[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(TeamInvitation::{
+      binding_id: req_str(r, "binding_id", p)?,
+      binding_version: count_of(r, "binding_version", p)?,
+      org_id: req_str(r, "org_id", p)?,
+      org_name: req_str(r, "org_name", p)?,
+      comma_email: req_str(r, "comma_email", p)?,
+      invited_by_name: nullish_str(r, "invited_by_name", p)?,
+      invited_by_email: nullish_str(r, "invited_by_email", p)?,
+    })
+  }
+  Ok((out, opt_bool(v, "degraded", path)?.unwrap_or(false)))
+}
+
+// --- Settings › Team Workspace -----------------------------------------------------------------------------------------
+
+pub fn team_admin_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/team-admin"
+}
+
+pub fn team_member_path(workspace : String, member : String) -> String {
+  team_admin_path(workspace) + "/members/" + enc(member)
+}
+
+pub fn team_leave_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/leave"
+}
+
+// `pageQuery` (team-admin.ts:386): limit 1..100 (else 50), an offset past 0, a query of at most 100 characters.
+pub fn team_members_path(workspace : String, limit : Int, offset : Int, query : String) -> String {
+  let l = if limit >= 1 && limit <= 100 { limit } else { 50 }
+  let sb = StringBuilder::new()
+  sb.write_string(team_admin_path(workspace) + "/members?limit=" + l.to_string())
+  if offset > 0 {
+    sb.write_string("&offset=" + offset.to_string())
+  }
+  let q = query.trim()
+  if q != "" {
+    sb.write_string("&query=" + enc(cap(q, 100)))
+  }
+  sb.to_string()
+}
+
+pub let TEAM_ROLES : Array[String] = ["owner", "admin", "member"]
+
+pub struct TeamCapabilities {
+  pub can_update_org : Bool
+  pub can_manage_members : Bool
+  pub can_manage_models : Bool
+  pub can_leave_org : Bool
+  pub is_sole_owner : Bool
+}
+
+// The overview's parts Settings shows; the whole answer is kept in `raw`. The server shapes it by the viewer's role:
+// the client never derives a role or a capability itself.
+pub struct TeamOverview {
+  pub workspace_id : String
+  pub org_id : String
+  pub name : String
+  pub slug : String
+  pub default_locale : Option[String]
+  pub icon_hash : Option[String]
+  pub my_role : String
+  pub member_count : Int64
+  pub seat_limit : Option[Int64]
+  pub capabilities : TeamCapabilities
+  // The model policy (None: not the viewer's to see): allowed models, default Router and Task models, as given.
+  pub allowed_models : Option[Array[json::Json]]
+  pub default_router_model : Option[json::Json]
+  pub default_task_model : Option[json::Json]
+  pub sso_enabled : Bool
+  // none | team_pool_exhausted | member_cap_exhausted
+  pub exhaustion_state : Option[String]
+  pub raw : json::Json
+}
+
+fn sub(v : json::Json, key : String, path : String) -> Result[json::Json, DecodeError] {
+  match v.get(key) {
+    Some(o) => {
+      let _ = obj_of(o, path + "." + key)?
+      Ok(o)
+    }
+    None => Err(DecodeError::new(path + "." + key, "expected object"))
+  }
+}
+
+pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOverview, DecodeError] {
+  let _ = obj_of(v, path)?
+  let g = sub(v, "general", path)?
+  let gp = path + ".general"
+  let perms = sub(v, "permissions", path)?
+  let pp = path + ".permissions"
+  let caps = sub(perms, "capabilities", pp)?
+  let cp = pp + ".capabilities"
+  let security = sub(v, "security", path)?
+  let usage = sub(v, "usage", path)?
+  let (allowed, router, task) = match perms.get("model_policy") {
+    None | Some(json::Json::Null) => (None, None, None)
+    Some(mp) => {
+      let mpp = pp + ".model_policy"
+      let _ = obj_of(mp, mpp)?
+      let allowed = req_array(mp, "allowed_models", mpp)?
+      let pick = fn(k : String) -> Option[json::Json] {
+        match mp.get(k) {
+          None | Some(json::Json::Null) => None
+          Some(x) => Some(x)
+        }
+      }
+      (Some(allowed), pick("default_router_model"), pick("default_task_model"))
+    }
+  }
+  Ok(TeamOverview::{
+    workspace_id: req_str(v, "workspace_id", path)?,
+    org_id: req_str(g, "org_id", gp)?,
+    name: req_str(g, "name", gp)?,
+    slug: req_str(g, "slug", gp)?,
+    default_locale: nullish_str(g, "default_locale", gp)?,
+    icon_hash: nullish_str(g, "icon_hash", gp)?,
+    my_role: req_enum(g, "my_role", gp, TEAM_ROLES)?,
+    member_count: req_int(g, "member_count", gp)?,
+    seat_limit: nullish_int(g, "seat_limit", gp)?,
+    capabilities: TeamCapabilities::{
+      can_update_org: req_bool(caps, "can_update_org", cp)?,
+      can_manage_members: req_bool(caps, "can_manage_members", cp)?,
+      can_manage_models: req_bool(caps, "can_manage_models", cp)?,
+      can_leave_org: req_bool(caps, "can_leave_org", cp)?,
+      is_sole_owner: req_bool(caps, "is_sole_owner", cp)?,
+    },
+    allowed_models: allowed,
+    default_router_model: router,
+    default_task_model: task,
+    sso_enabled: req_bool(security, "sso_enabled", path + ".security")?,
+    exhaustion_state: nullish_str(usage, "exhaustion_state", path + ".usage")?,
+    raw: v,
+  })
+}
+
+pub struct TeamMember {
+  pub bft_user_id : String
+  pub name : Option[String]
+  pub email : Option[String]
+  pub role : String
+  pub is_self : Bool
+  pub binding_id : Option[String]
+  pub binding_status : Option[String]
+  pub cap_credits : Option[Int64]
+  pub monthly_used_credits : Option[Int64]
+}
+
+pub struct TeamMemberPage {
+  // admin | directory
+  pub view : String
+  pub members : Array[TeamMember]
+  pub total : Int64
+  pub next_offset : Option[Int64]
+}
+
+pub fn decode_team_members(v : json::Json, path : String) -> Result[TeamMemberPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[TeamMember] = []
+  for i, r in req_array(v, "members", path)? {
+    let p = path + ".members[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let (binding_id, binding_status) = match r.get("binding") {
+      None | Some(json::Json::Null) => (None, None)
+      Some(b) => (Some(req_str(b, "binding_id", p + ".binding")?), Some(req_str(b, "binding_status", p + ".binding")?))
+    }
+    let (cap_credits, used) = match r.get("usage") {
+      None | Some(json::Json::Null) => (None, None)
+      Some(u) => (nullish_int(u, "cap_credits", p + ".usage")?, Some(req_int(u, "monthly_used_credits", p + ".usage")?))
+    }
+    out.push(TeamMember::{
+      bft_user_id: req_str(r, "bft_user_id", p)?,
+      name: nullish_str(r, "name", p)?,
+      email: nullish_str(r, "email", p)?,
+      role: req_enum(r, "role", p, TEAM_ROLES)?,
+      is_self: req_bool(r, "is_self", p)?,
+      binding_id,
+      binding_status,
+      cap_credits,
+      monthly_used_credits: used,
+    })
+  }
+  Ok(TeamMemberPage::{
+    view: req_enum(v, "view", path, ["admin", "directory"])?,
+    members: out,
+    total: req_int(v, "total", path)?,
+    next_offset: nullish_int(v, "next_offset", path)?,
+  })
+}
+
+// `generalBody`: only what is given, in the server's names; nothing given is no write.
+pub fn team_general_body(name : Option[String], slug : Option[String], default_locale : Option[Option[String]]) -> Result[json::Json, String] {
+  let pairs : Array[(String, json::Json)] = []
+  match name {
+    Some(n) => {
+      let t = n.trim()
+      if t == "" || n.length() > 200 {
+        return Err("name is required")
+      }
+      pairs.push(("name", jstr(t)))
+    }
+    None => ()
+  }
+  match slug {
+    Some(s) => {
+      let t = s.trim()
+      if t == "" || s.length() > 256 {
+        return Err("slug is required")
+      }
+      pairs.push(("slug", jstr(ascii_lower(t))))
+    }
+    None => ()
+  }
+  match default_locale {
+    Some(Some(l)) => pairs.push(("default_locale", jstr(l)))
+    Some(None) => pairs.push(("default_locale", json::Json::Null))
+    None => ()
+  }
+  if pairs.length() == 0 {
+    return Err("nothing to save")
+  }
+  Ok(jobj(pairs))
+}
+
+// `modelsBody`: the allowed models and the defaults, as the overview gave them (each `choice` the server's own).
+pub fn team_models_body(allowed : Option[Array[json::Json]], router : Option[json::Json], task : Option[json::Json]) -> Result[json::Json, String] {
+  let pairs : Array[(String, json::Json)] = []
+  match allowed {
+    Some(a) => pairs.push(("allowed_models", json::Json::Array(a)))
+    None => ()
+  }
+  match router {
+    Some(r) => pairs.push(("default_router_model", r))
+    None => ()
+  }
+  match task {
+    Some(t) => pairs.push(("default_task_model", t))
+    None => ()
+  }
+  if pairs.length() == 0 {
+    return Err("nothing to save")
+  }
+  Ok(jobj(pairs))
+}
+
+// `teamAdmin.inviteMember`: the email, and the role, Comma email and cap when given.
+pub fn team_invite_body(email : String, role : Option[String], comma_email : Option[String], cap_credits : Option[Int64]) -> Result[json::Json, String] {
+  let e = email.trim()
+  if e == "" || email.length() > 320 {
+    return Err("email is required")
+  }
+  let pairs : Array[(String, json::Json)] = [("email", jstr(e))]
+  match role {
+    Some(r) => {
+      if !TEAM_ROLES.contains(r) {
+        return Err("role is owner, admin or member")
+      }
+      pairs.push(("role", jstr(r)))
+    }
+    None => ()
+  }
+  match comma_email {
+    Some(c) => {
+      let t = c.trim()
+      if t == "" || c.length() > 320 {
+        return Err("commaEmail is required")
+      }
+      pairs.push(("comma_email", jstr(t)))
+    }
+    None => ()
+  }
+  match cap_credits {
+    Some(n) => {
+      if n < 0L {
+        return Err("capCredits is a whole number of credits")
+      }
+      pairs.push(("cap_credits", jint(n)))
+    }
+    None => ()
+  }
+  Ok(jobj(pairs))
+}
+
+pub fn team_role_body(role : String) -> Result[json::Json, String] {
+  if TEAM_ROLES.contains(role) { Ok(jobj([("role", jstr(role))])) } else { Err("role is owner, admin or member") }
+}
+
+// A member's monthly cap, or (None) back to the default.
+pub fn team_cap_body(cap_credits : Option[Int64]) -> Result[json::Json, String] {
+  match cap_credits {
+    None => Ok(jobj([("reset_to_default", json::Json::Bool(true))]))
+    Some(n) => if n < 0L { Err("capCredits is a whole number of credits") } else { Ok(jobj([("cap_credits", jint(n))])) }
+  }
+}
+
+// --- A Task's always-on sandbox ------------------------------------------------------------------------------------------
+
+pub fn coding_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/coding"
+}
+
+pub fn sandbox_keepalive_path(workspace : String) -> String {
+  coding_path(workspace) + "/sandbox/keepalive"
+}
+
+pub fn task_keepalive_path(workspace : String, task : String) -> String {
+  coding_path(workspace) + "/tasks/" + enc(task) + "/keepalive"
+}
+
+pub struct KeepaliveQuota {
+  pub limit : Int64
+  pub occupied : Int64
+}
+
+// `taskKeepaliveStatusSchema`: whether the Task's sandbox stays on, until when, and the seats it takes from.
+pub struct TaskKeepalive {
+  pub active : Bool
+  pub until : Option[String]
+  // member_coding_sandbox | coding_sandbox
+  pub sandbox_kind : Option[String]
+  pub eligible : Bool
+  pub quota : Option[KeepaliveQuota]
+  pub member_cap_credits : Option[Int64]
+  pub member_remaining_credits : Option[Int64]
+}
+
+fn decode_quota(v : json::Json, path : String) -> Result[Option[KeepaliveQuota], DecodeError] {
+  match v.get("quota") {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(q) => {
+      let p = path + ".quota"
+      let _ = obj_of(q, p)?
+      Ok(Some(KeepaliveQuota::{ limit: count_of(q, "limit", p)?, occupied: count_of(q, "occupied", p)? }))
+    }
+  }
+}
+
+pub fn decode_task_keepalive(v : json::Json, path : String) -> Result[TaskKeepalive, DecodeError] {
+  let _ = obj_of(v, path)?
+  let kind = match v.get("sandbox_kind") {
+    None | Some(json::Json::Null) => None
+    Some(_) => Some(req_enum(v, "sandbox_kind", path, ["member_coding_sandbox", "coding_sandbox"])?)
+  }
+  Ok(TaskKeepalive::{
+    active: req_bool(v, "active", path)?,
+    until: nullish_str(v, "keepalive_until", path)?,
+    sandbox_kind: kind,
+    eligible: req_bool(v, "eligible", path)?,
+    quota: decode_quota(v, path)?,
+    member_cap_credits: nullish_int(v, "member_cap_credits", path)?,
+    member_remaining_credits: nullish_int(v, "member_remaining_credits", path)?,
+  })
+}
+
+// A set or ended keepalive's answer (`taskKeepaliveSchema`): until when (None: ended) and the seats now.
+pub fn decode_keepalive_set(v : json::Json, path : String) -> Result[(Option[String], Option[KeepaliveQuota]), DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("keepalive_until") {
+    None => Err(DecodeError::new(path + ".keepalive_until", "expected string or null"))
+    Some(_) => Ok((nullish_str(v, "keepalive_until", path)?, decode_quota(v, path)?))
+  }
+}
+
+// `coding.setTaskKeepalive`: 1..30 days, or none (the server's 7).
+pub fn keepalive_body(days : Option[Int]) -> Result[json::Json, String] {
+  match days {
+    None => Ok(jobj([]))
+    Some(d) => if d < 1 || d > 30 { Err("days must be an integer between 1 and 30") } else { Ok(jobj([("days", jint(d.to_int64()))])) }
+  }
+}
+
+// --- System Files ---------------------------------------------------------------------------------------------------------
+
+pub fn system_files_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/system-files"
+}
+
+pub fn system_files_list_path(group : String, dir : String, cursor : Option[String]) -> String {
+  system_files_path(group) + "?path=" + enc(dir) + match cursor { Some(c) => if c == "" { "" } else { "&cursor=" + enc(c) }; None => "" }
+}
+
+pub fn system_file_content_path(group : String, file : String, expected_hash : Option[String]) -> String {
+  system_files_path(group) + "/content?path=" + enc(file) + match expected_hash { Some(h) => if h == "" { "" } else { "&expected_hash=" + enc(h) }; None => "" }
+}
+
+pub struct SystemFile {
+  pub path : String
+  pub size : Double
+  pub hash : Option[String]
+  pub modified_at : Option[Double]
+}
+
+pub fn decode_system_files(v : json::Json, path : String) -> Result[(Array[SystemFile], Option[String]), DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[SystemFile] = []
+  for i, r in req_array(v, "files", path)? {
+    let p = path + ".files[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(SystemFile::{
+      path: req_str(r, "path", p)?,
+      size: req_num(r, "size", p)?,
+      hash: nullish_str(r, "hash", p)?,
+      modified_at: nullish_num(r, "modified_at", p)?,
+    })
+  }
+  Ok((out, nullish_str(v, "next_cursor", path)?))
+}
+
+// A file read whole: its text and hash (the hash a write or delete names, so a change made meanwhile is refused).
+pub fn decode_system_file(v : json::Json, path : String) -> Result[(String, String, Option[String]), DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok((req_str(v, "path", path)?, req_str(v, "content", path)?, nullish_str(v, "hash", path)?))
+}
+
+pub fn system_file_write_body(file : String, content : String, expected_hash : Option[String]) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("path", jstr(file)), ("content", jstr(content))]
+  match expected_hash {
+    Some(h) => if h != "" { pairs.push(("expected_hash", jstr(h))) }
+    None => ()
+  }
+  jobj(pairs)
+}
+
+pub fn decode_system_file_written(v : json::Json, path : String) -> Result[SystemFile, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(SystemFile::{ path: req_str(v, "path", path)?, size: req_num(v, "size", path)?, hash: nullish_str(v, "hash", path)?, modified_at: None })
+}

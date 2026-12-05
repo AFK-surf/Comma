@@ -1,0 +1,297 @@
+// Web host security & lifecycle regressions:
+// - PR #6492 security fix: WebApp::send strips caller-supplied Authorization & Cookie headers
+//   case-insensitively on both unleased auth requests and leased product requests.
+// - Header deduplication: preserves custom multipart Content-Type and deduplicates stream Accept.
+// - Lifecycle: GoogleSignIn unsupported, Abort/CloseStream cancel & drop late events,
+//   http_open refusal, refused stream & stream error, StoreDeletePrefix safe deletion,
+//   deterministic timers, non-zero payload RESPONSE_MAX overflow, start_live & start_app palette.
+// Ported from connect-core.test.tsx, world-http.chromium.test.ts, web-chat.chromium.test.ts,
+// and web-smoke.spec.ts.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "hostapi"
+import "json"
+
+struct CapFetch {
+  urls : Array[String]
+  headers : Array[String]
+  wires : Array[Int]
+  cancelled : Array[Int]
+  mut open_code : Int
+}
+
+fn cap_fetch(open_code~ : Int = hostapi::http_started) -> CapFetch {
+  let c = CapFetch::{ urls: [], headers: [], wires: [], cancelled: [], open_code }
+  for i in 1..<512 {
+    let _ = hostapi::http_cancel(i)
+  }
+  hostapi::set_http_host(hostapi::HttpHost::{
+    open: fn(wire : Int, method : String, url : String, headers : String, _body : Bytes) -> Int {
+      c.wires.push(wire)
+      c.urls.push(method + " " + url)
+      c.headers.push(headers)
+      c.open_code
+    },
+    cancel: fn(wire : Int) -> Unit { c.cancelled.push(wire) },
+  })
+  c
+}
+
+fn reset_fetch() -> Unit {
+  for i in 1..<512 {
+    let _ = hostapi::http_cancel(i)
+  }
+  hostapi::set_http_host(hostapi::HttpHost::{
+    open: fn(_w : Int, _m : String, _u : String, _h : String, _b : Bytes) -> Int { hostapi::http_unsupported },
+    cancel: fn(_w : Int) -> Unit { () },
+  })
+}
+
+fn count_header_ci(headers_json : String, target_lower : String) -> Int {
+  let mut n = 0
+  match json::parse(headers_json) {
+    Ok(v) =>
+      match v.as_obj() {
+        Some(o) => {
+          for kv in o.entries() {
+            if comma_protocol::ascii_lower(kv.0) == target_lower {
+              n = n + 1
+            }
+          }
+        }
+        None => ()
+      }
+    Err(_) => ()
+  }
+  n
+}
+
+test "web host security (PR #6492): WebApp::send strips caller Authorization and Cookie headers case-insensitively" {
+  let f = cap_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+
+  // 1) Unleased auth request carrying hostile uppercase/mixed Authorization & Cookie headers.
+  let auth_req = comma_core::HttpRequest::{
+    method: "POST",
+    path: "/v1/comma/auth/email/login",
+    headers: [
+      ("Authorization", "Bearer evil-upper"),
+      ("aUtHoRiZaTiOn", "Bearer evil-mixed"),
+      ("authorization", "Bearer evil-lower"),
+      ("Cookie", "comma_session=evil"),
+      ("COOKIE", "x=y"),
+      ("x-request-id", "req-safe-1"),
+    ],
+    body: Some("{\"email\":\"lin@example.com\"}"),
+    lease: None,
+    credential: None,
+  }
+  app.send(101, auth_req, false)
+  debug_assert(f.headers.length() == 1, "auth request sent")
+  let h1 = f.headers[0]
+  debug_assert(count_header_ci(h1, "authorization") == 0, "zero authorization headers on unleased request: " + h1)
+  debug_assert(count_header_ci(h1, "cookie") == 0, "zero cookie headers on unleased request: " + h1)
+  debug_assert(!h1.contains("evil") && h1.contains("\"x-request-id\":\"req-safe-1\""), "safe header kept, hostile values absent")
+  app.run(comma_core::Effect::Abort(101))
+
+  // 2) Sign in so vault holds a real bearer and active lease, then send leased request with hostile headers.
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "code sent")
+  app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"vault-bearer-99\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verified")
+  let active_lease = app.gate
+  debug_assert(active_lease.is_some(), "active lease installed")
+
+  let before_n = f.headers.length()
+  let prod_req = comma_core::HttpRequest::{
+    method: "GET",
+    path: "/v1/comma/me/profile",
+    headers: [
+      ("Authorization", "Bearer attacker-override"),
+      ("Cookie", "sid=attacker"),
+      ("x-trace", "ok"),
+    ],
+    body: None,
+    lease: active_lease,
+    credential: None,
+  }
+  app.send(102, prod_req, false)
+  debug_assert(f.headers.length() == before_n + 1, "leased request sent")
+  let h2 = f.headers[before_n]
+  debug_assert(count_header_ci(h2, "authorization") == 1, "exactly one authorization header: " + h2)
+  debug_assert(count_header_ci(h2, "cookie") == 0, "zero cookie headers on leased request: " + h2)
+  debug_assert(h2.contains("\"authorization\":\"Bearer vault-bearer-99\"") && !h2.contains("attacker"), "only vault bearer attached")
+  debug_assert(h2.contains("\"x-trace\":\"ok\""), "non-credential header preserved")
+
+  // 3) Stale/mismatched lease is refused by gate before http_open is called.
+  let stale_lease = Some(comma_protocol::SessionLease::{
+    audience: "https://api.example.test",
+    authority_instance_id: "auth-1",
+    generation: 999,
+    session_id: "s_stale",
+  })
+  let before_stale = f.headers.length()
+  let inputs_before = app.inputs.length()
+  app.send(103, comma_core::HttpRequest::{ ..prod_req, lease: stale_lease }, false)
+  debug_assert(f.headers.length() == before_stale, "stale lease never reaches http_open")
+  debug_assert(app.inputs.length() == inputs_before + 1, "stale lease queued failure input")
+  reset_fetch()
+}
+
+test "web host headers: preserves custom multipart Content-Type and deduplicates stream Accept" {
+  let f = cap_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+
+  // Multipart upload keeps its exact content-type without appending application/json.
+  let upload_req = comma_core::HttpRequest::{
+    method: "POST",
+    path: "/v1/comma/groups/g_1/files",
+    headers: [("Content-Type", "multipart/form-data; boundary=bound123")],
+    body: Some("--bound123--\r\n"),
+    lease: None,
+    credential: None,
+  }
+  app.send(201, upload_req, false)
+  let h_up = f.headers[0]
+  debug_assert(count_header_ci(h_up, "content-type") == 1, "single content-type: " + h_up)
+  debug_assert(h_up.contains("multipart/form-data; boundary=bound123") && !h_up.contains("application/json"), "multipart preserved")
+
+  // Body without content-type still gets default application/json.
+  let json_req = comma_core::HttpRequest::{
+    method: "POST",
+    path: "/v1/comma/auth/email/login",
+    headers: [],
+    body: Some("{}"),
+    lease: None,
+    credential: None,
+  }
+  app.send(202, json_req, false)
+  debug_assert(count_header_ci(f.headers[1], "content-type") == 1 && f.headers[1].contains("application/json"), "default json content-type added")
+
+  // Stream with caller Accept deduplicates to a single text/event-stream header.
+  let stream_req = comma_core::HttpRequest::{
+    method: "GET",
+    path: "/v1/comma/events",
+    headers: [("Accept", "application/json")],
+    body: None,
+    lease: None,
+    credential: None,
+  }
+  app.send(203, stream_req, true)
+  let h_st = f.headers[2]
+  debug_assert(count_header_ci(h_st, "accept") == 1 && h_st.contains("\"accept\":\"text/event-stream\""), "single stream accept: " + h_st)
+  reset_fetch()
+}
+
+test "web host lifecycle: GoogleSignIn unsupported, Abort cancels & drops late events, http_open refusal, streams" {
+  let f = cap_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+
+  // GoogleSignIn effect answers Err("unsupported") immediately.
+  app.run(comma_core::Effect::GoogleSignIn(1, "https://api.example.test/google", "state_1"))
+  debug_assert(app.inputs.length() == 1, "google answered synchronously")
+  match app.inputs[0] {
+    comma_core::Input::GoogleGranted(1, Err(why)) => debug_assert(why == "unsupported", "unsupported error")
+    _ => debug_assert(false, "expected GoogleGranted Err")
+  }
+  app.inputs.clear()
+
+  // Abort cancels in hostapi, removes req, and late HttpEvent for that id is ignored.
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let mut req_id = -1
+  for id in app.reqs.keys() {
+    req_id = id
+  }
+  debug_assert(req_id > 0 && f.wires.length() > 0, "request opened")
+  let opened_wire = f.wires[f.wires.length() - 1]
+  app.run(comma_core::Effect::Abort(req_id))
+  debug_assert(f.cancelled.contains(opened_wire) && app.reqs.get(req_id).is_none(), "aborted and removed")
+  let steps_before = app.steps
+  app.on_http(hostapi::HttpEvent::Meta(req_id, 200, "{}"))
+  app.on_http(hostapi::HttpEvent::Chunk(req_id, "{\"challenge_id\":\"late\",\"expires_in\":600}".to_bytes()))
+  app.on_http(hostapi::HttpEvent::End(req_id))
+  debug_assert(app.steps == steps_before, "late events after Abort ignored")
+
+  // Refused stream (non-2xx) delivers StreamOpened(id, status, body) on End; stream Error delivers StreamEnded.
+  app.send(301, comma_core::HttpRequest::{ method: "GET", path: "/v1/stream", headers: [], body: None, lease: None, credential: None }, true)
+  app.on_http(hostapi::HttpEvent::Meta(301, 401, "{}"))
+  app.on_http(hostapi::HttpEvent::Chunk(301, "{\"error\":\"expired\"}".to_bytes()))
+  app.on_http(hostapi::HttpEvent::End(301))
+  debug_assert(app.reqs.get(301).is_none(), "refused stream closed on End")
+
+  app.send(302, comma_core::HttpRequest::{ method: "GET", path: "/v1/stream", headers: [], body: None, lease: None, credential: None }, true)
+  app.on_http(hostapi::HttpEvent::Meta(302, 200, "{\"content-type\":\"text/event-stream\"}"))
+  app.on_http(hostapi::HttpEvent::Error(302, "network reset"))
+  debug_assert(app.reqs.get(302).is_none(), "errored stream removed")
+
+  // http_open returning http_unsupported removes req and queues Failed.
+  let _ = cap_fetch(open_code=hostapi::http_unsupported)
+  app.inputs.clear()
+  app.send(303, comma_core::HttpRequest::{ method: "GET", path: "/v1/ping", headers: [], body: None, lease: None, credential: None }, false)
+  debug_assert(app.reqs.get(303).is_none() && app.inputs.length() == 1, "unsupported open failed cleanly")
+  match app.inputs[0] {
+    comma_core::Input::HttpDone(303, comma_core::HttpResult::Failed(why)) => debug_assert(why == "no HTTP in this host", "exact message")
+    _ => debug_assert(false, "expected Failed")
+  }
+  reset_fetch()
+}
+
+test "web host storage, timers, non-zero payload overflow bound, and start_live/start_app smoke" {
+  let _ = cap_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () })
+  app.start()
+
+  // StorePut / StoreDelete / StoreDeletePrefix safely removes only matching keys.
+  app.run(comma_core::Effect::StorePut("acct:u1:profile", "p1"))
+  app.run(comma_core::Effect::StorePut("acct:u1:tasks", "t1"))
+  app.run(comma_core::Effect::StorePut("acct:u2:profile", "p2"))
+  app.run(comma_core::Effect::StorePut("settings", "s1"))
+  app.run(comma_core::Effect::StoreDeletePrefix("acct:u1:"))
+  debug_assert(app.store.get("acct:u1:profile").is_none() && app.store.get("acct:u1:tasks").is_none(), "u1 keys deleted")
+  debug_assert(app.store.get("acct:u2:profile") == Some("p2") && app.store.get("settings") == Some("s1"), "other keys untouched")
+  app.run(comma_core::Effect::StoreDelete("settings"))
+  debug_assert(app.store.get("settings").is_none(), "single delete works")
+
+  // SetTimer / CancelTimer / fire_due.
+  app.run(comma_core::Effect::SetTimer(11, 0L))
+  app.run(comma_core::Effect::SetTimer(12, 0L))
+  app.run(comma_core::Effect::CancelTimer(12))
+  let steps_before = app.steps
+  app.fire_due()
+  debug_assert(app.steps == steps_before + 1 && app.timers.get(11).is_none() && app.timers.get(12).is_none(), "due timer fired, cancelled skipped")
+
+  // Non-zero ASCII chunks exceeding RESPONSE_MAX fail with "response too large" (never truncated).
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let mut oid = -1
+  for k in app.reqs.keys() {
+    oid = k
+  }
+  debug_assert(oid > 0, "overflow request started")
+  app.on_http(hostapi::HttpEvent::Meta(oid, 200, "{\"content-type\":\"application/json\"}"))
+  app.on_http(hostapi::HttpEvent::Chunk(oid, "{\"challenge_id\":\"ch_big\",\"expires_in\":600}".to_bytes()))
+  let sb = StringBuilder::new()
+  for _ in 0..<65536 {
+    sb.write_string(" ")
+  }
+  let chunk64k = sb.to_string().to_bytes()
+  // 161 * 64 KB = 10,551,296 bytes > RESPONSE_MAX (10,485,760), all non-zero ASCII spaces (0x20).
+  for _ in 0..<161 {
+    app.on_http(hostapi::HttpEvent::Chunk(oid, chunk64k))
+  }
+  app.on_http(hostapi::HttpEvent::End(oid))
+  debug_assert(!app.core.auth().awaiting_code && app.core.auth().error.is_some(), "non-zero overflow failed cleanly")
+
+  // start_live & start_app(palette=true) smoke.
+  let live = start_live("https://api.example.test", Some(true))
+  debug_assert(live.model.route.get() == comma_app_state::Route::Login, "start_live begins signed out")
+  let pal = start_app("home", Some(false), true)
+  debug_assert(pal.model.palette.get().is_some(), "start_app with palette=true opens palette")
+  comma_ui::set_dark(None)
+  reset_fetch()
+}

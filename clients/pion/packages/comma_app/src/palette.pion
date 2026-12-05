@@ -7,6 +7,7 @@
 // the footer's hints. The arrows move the lit row (round past either end), Enter or a press opens it, Escape closes.
 
 import "comma_app_state"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "signals"
@@ -47,11 +48,18 @@ pub fn shortcut_title(s : comma_app_state::Shortcut) -> String {
   msg(s.title_key())
 }
 
+fn shortcut_english(s : comma_app_state::Shortcut) -> String {
+  match comma_i18n::key_named(s.title_key()) {
+    Some(k) => comma_i18n::format(comma_i18n::Locale::En, k, [])
+    None => ""
+  }
+}
+
 ///|
 /// The palette's groups for the model now.
 pub fn palette_groups_now(m : comma_app_state::AppModel) -> Array[comma_app_state::PaletteGroup] {
   let q = match m.palette.get() { Some(p) => p.query; None => "" }
-  comma_app_state::palette_groups(q, m.tasks.get(), m.files.get(), shortcut_title)
+  comma_app_state::palette_groups(q, m.tasks.get(), m.files.get(), shortcut_title, english=shortcut_english)
 }
 
 // (keycaps: footer `h-xl min-w-xl rounded-xs bg-quaternary px-xxs text-micro font-medium text-tertiary`; item `h-2xl
@@ -132,15 +140,25 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
         let _ = sc.over(view::Live::Is(true)).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
       })
       let _ = o.box(fn(d : view::View) -> Unit {
-        let (ww, wh) = m.window.get()
-        let w = { let cap = comma_tokens::width_xl + comma_tokens::space_7xl; let room = ww - comma_tokens::space_4xl; if room < cap { room } else { cap } }
-        let h = { let room = wh - comma_tokens::space_4xl; if room < palette_max_height { room } else { palette_max_height } }
+        let w = fn() { let cap = comma_tokens::width_xl + comma_tokens::space_7xl; let room = m.window.get().0 - comma_tokens::space_4xl; if room < cap { room } else { cap } }
+        let h = fn() { let room = m.window.get().1 - comma_tokens::space_4xl; if room < palette_max_height { room } else { palette_max_height } }
         let bg_alpha = fn(s : Double) -> Double { let a = s * 3.0; if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }
         let fg_alpha = fn(s : Double) -> Double { let a = (s - 0.34) / 0.66; if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }
-        let _ = d.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true))
+        // (its scale its own (command-palette.css `.comma-command-palette-modal`): in from `--motion-scale-menu-enter`
+        // over spatial-move on surface-smooth-out, out to `--motion-scale-command-palette-exit` over menu-exit on
+        // sharp-in)
+        let grown = comma_ui::Eased::new(if ui::reduced_motion() { 1.0 } else { comma_tokens::motion_scale_menu_enter })
+        d.reacts(open, fn(now : Bool) {
+          if now {
+            grown.go(d, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+          } else {
+            grown.go(d, comma_tokens::motion_scale_command_palette_exit, comma_tokens::ms_menu_exit, comma_tokens::ease_sharp_in)
+          }
+        })
+        let _ = d.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) })).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true))
         .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("search_palette_label")))))
         .alpha(view::Live::By(fn() { bg_alpha(e.shown(d)) }))
-        .scale(view::Live::By(fn() { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * e.shown(d) }))
+        .scale(view::Live::By(fn() { grown.shown(d) }))
         comma_ui::face(d, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
         let rows = fn() { comma_app_state::palette_flat(palette_groups_now(m)) }
         let _ = d.on_key_first(fn(k : view::Key) -> Bool {

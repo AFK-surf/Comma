@@ -12068,10 +12068,11 @@ defmodule SalixIM.ProviderTest do
                "task_ref" => %{
                  "type" => "conversation_ref",
                  "conversation_id" => task_id,
-                 "kind" => "agent_task",
-                 "presentation" => "inline"
+                 "kind" => "agent_task"
                }
              } = by_id[task["conversation_id"]]
+
+      refute Map.has_key?(by_id[task["conversation_id"]]["task_ref"], "presentation")
 
       assert is_integer(created_at)
       assert is_integer(updated_at)
@@ -12762,6 +12763,117 @@ defmodule SalixIM.ProviderTest do
                  group_id,
                  parent["conversation_id"]
                )
+    end
+
+    test "send_message validates block-level agent_task refs for Task lists",
+         %{group_id: group_id, agent_id: agent_id} do
+      parent = seed_group_conversation(group_id, agent_id, %{"title" => "Parent chat"})
+      non_task = seed_group_conversation(group_id, agent_id, %{"title" => "Not a Task"})
+
+      tasks =
+        for index <- 1..10 do
+          seed_group_conversation(group_id, agent_id, %{
+            "kind" => "agent_task",
+            "title" => "Task #{index}"
+          })
+        end
+
+      block_refs =
+        Enum.map(tasks, fn task ->
+          %{
+            "type" => "conversation_ref",
+            "conversation_id" => task["conversation_id"],
+            "kind" => "agent_task"
+          }
+        end)
+
+      count_conv_reads = fn refs ->
+        owner = self()
+        handler = {__MODULE__, make_ref()}
+
+        :ok =
+          :telemetry.attach(
+            handler,
+            [:salix_store, :repo, :query],
+            fn _, _, metadata, _ ->
+              if self() == owner and is_binary(metadata.query) and
+                   String.contains?(metadata.query, "FROM salix_conversations") do
+                send(owner, {:conv_read, metadata.query})
+              end
+            end,
+            nil
+          )
+
+        try do
+          assert {:ok, %{"sent" => true}} =
+                   call(agent_id, "internal", "internal.send_message", "internal", %{
+                     "conversation_id" => parent["conversation_id"],
+                     "content" => [
+                       %{"type" => "text", "text" => "Here are the #{length(refs)} recent tasks:"}
+                       | refs
+                     ]
+                   })
+        after
+          :telemetry.detach(handler)
+        end
+
+        Stream.repeatedly(fn ->
+          receive do
+            {:conv_read, q} -> q
+          after
+            0 -> nil
+          end
+        end)
+        |> Enum.take_while(&(&1 != nil))
+        |> length()
+      end
+
+      reads_3 = count_conv_reads.(Enum.take(block_refs, 3))
+      reads_10 = count_conv_reads.(block_refs)
+      assert reads_3 == reads_10
+
+      assert {:error, "conversation_ref.presentation must be omitted or \"inline\""} =
+               call(agent_id, "internal", "internal.send_message", "internal", %{
+                 "conversation_id" => parent["conversation_id"],
+                 "content" => [
+                   %{
+                     "type" => "conversation_ref",
+                     "conversation_id" => hd(tasks)["conversation_id"],
+                     "kind" => "agent_task",
+                     "presentation" => "list"
+                   }
+                 ]
+               })
+
+      assert {:error, "Task conversation_ref must target an agent_task"} =
+               call(agent_id, "internal", "internal.send_message", "internal", %{
+                 "conversation_id" => parent["conversation_id"],
+                 "content" => [
+                   %{
+                     "type" => "conversation_ref",
+                     "conversation_id" => non_task["conversation_id"],
+                     "kind" => "agent_task"
+                   }
+                 ]
+               })
+
+      assert {:error, "Task conversation_ref is unavailable"} =
+               call(agent_id, "internal", "internal.send_message", "internal", %{
+                 "conversation_id" => parent["conversation_id"],
+                 "content" => [
+                   %{
+                     "type" => "conversation_ref",
+                     "conversation_id" => Ids.new_conversation_id(),
+                     "kind" => "agent_task"
+                   }
+                 ]
+               })
+
+      assert {:error, "content exceeds the 24 Task reference limit"} =
+               call(agent_id, "internal", "internal.send_message", "internal", %{
+                 "conversation_id" => parent["conversation_id"],
+                 "content" => List.duplicate(hd(block_refs), 25)
+               })
     end
 
     test "update_conversation changes Task status without a control Message", %{

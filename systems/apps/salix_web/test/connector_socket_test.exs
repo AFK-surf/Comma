@@ -258,6 +258,7 @@ defmodule SalixWeb.ConnectorSocketTest do
 
           response = SystemsRuntime.Task.await(switch, :infinity)
           assert response.status == 200
+          refute_received {:runtime_probe_request, ^pid, _, _}
           refute response.resp_body =~ secret
           current = Jason.decode!(response.resp_body)
           assert current["binding"]["account_id"] == selected["id"]
@@ -388,6 +389,59 @@ defmodule SalixWeb.ConnectorSocketTest do
     )
 
     assert {:noreply, _} = settled_await(background)
+    settle_receive({:runtime_probe_request, ^pid, _woken_probe_id, _})
+
+    # Steady periodic delivery on an already-ready binding does not trigger a probe.
+    steady_delivery =
+      SystemsRuntime.Task.async(fn ->
+        SubscriptionRuntimeAuth.deliver([tenant, group, device, runtime])
+      end)
+
+    settle_receive(
+      {:runtime_auth_request, ^pid, steady_id, "runtime_auth_subscription", _steady_access}
+    )
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame,
+       %{
+         "id" => steady_id,
+         "type" => "response",
+         "result" => %{"auth" => %{snapshot | "status" => "authenticated"}}
+       }}
+    )
+
+    assert {:ok, %{"auth" => %{"status" => "authenticated"}}} = settled_await(steady_delivery)
+    refute_received {:runtime_probe_request, ^pid, _, _}
+
+    # If a binding was ready when claimed, then reauthorization woke it to pending with a new
+    # revision before deliver ran, deliver delivers the fresh revision and triggers probe_runtime.
+    assert {:ok, %{num_rows: 1}} = SubscriptionStore.wake_runtime_bindings(tenant, account)
+
+    reauth_delivery =
+      SystemsRuntime.Task.async(fn ->
+        SubscriptionRuntimeAuth.deliver([tenant, group, device, runtime])
+      end)
+
+    settle_receive(
+      {:runtime_auth_request, ^pid, reauth_id, "runtime_auth_subscription", _reauth_access}
+    )
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:send_frame,
+       %{
+         "id" => reauth_id,
+         "type" => "response",
+         "result" => %{"auth" => %{snapshot | "status" => "authenticated"}}
+       }}
+    )
+
+    assert {:ok, %{"auth" => %{"status" => "authenticated"}}} = settled_await(reauth_delivery)
+    settle_receive({:runtime_probe_request, ^pid, _reauth_probe_id, _})
+
+    assert {:ok, %{status: "ready"}} =
+             SubscriptionRuntimeAuth.status(tenant, group, device, runtime)
 
     SystemsRuntime.Proc.send(
       pid,

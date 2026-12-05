@@ -993,16 +993,17 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
 
   const handleOpenReference = useCallback(
     (item: HomeReviewItem, explicitUrl?: string) => {
-      if (explicitUrl && onOpenUrl) {
-        onOpenUrl(explicitUrl);
-        return;
-      }
-      if (onOpenSource && (item.task || item.sourceUrl)) {
+      const targetUrl = explicitUrl ?? item.sourceUrl;
+      if (
+        onOpenSource &&
+        (item.task ||
+          (item.sourceUrl && (!explicitUrl || explicitUrl === item.sourceUrl)))
+      ) {
         onOpenSource(item);
         return;
       }
-      if (item.sourceUrl && onOpenUrl) {
-        onOpenUrl(item.sourceUrl);
+      if (targetUrl && onOpenUrl) {
+        onOpenUrl(targetUrl);
       }
     },
     [onOpenSource, onOpenUrl]

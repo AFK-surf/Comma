@@ -1065,7 +1065,7 @@ fn Core::on_mini_open(self : Core, key : String, r : Result[json::Json, comma_pr
           comma_protocol::MiniAppVia::ViaWorkspace(_) => ()
           _ => {
             for g in self.mini.link_grants.get(session.account + "\u{0}" + session.app_id).unwrap_or([]) {
-              if !grants.contains(g) {
+              if o.app.capabilities.contains(g) && !grants.contains(g) {
                 grants.push(g)
               }
             }
@@ -1868,7 +1868,8 @@ fn Core::device_put(self : Core, session : MiniSession, key : String, value : js
     Some(w) => utf8_len(key) + utf8_len(comma_protocol::encode(w.get("value").unwrap_or(json::Json::Null)))
     None => 0
   }
-  let bytes = store.get_i64("bytes").unwrap_or(0L).to_int() - was_size + utf8_len(key) + size
+  let raw_base = store.get_i64("bytes").unwrap_or(0L).to_int() - was_size
+  let bytes = (if raw_base < 0 { 0 } else { raw_base }) + utf8_len(key) + size
   if bytes > comma_protocol::MINI_APP_DEVICE_MAX_BYTES {
     return refused("quota_exceeded", "Device storage is at most 1 MiB per app.")
   }
@@ -1903,7 +1904,8 @@ fn Core::device_delete(self : Core, session : MiniSession, key : String) -> comm
   if !found {
     return comma_protocol::MiniAppAnswer::Done(json::Json::Null)
   }
-  let bytes = store.get_i64("bytes").unwrap_or(0L).to_int() - gone
+  let raw_bytes = store.get_i64("bytes").unwrap_or(0L).to_int() - gone
+  let bytes = if raw_bytes < 0 { 0 } else { raw_bytes }
   if !self.device_save(session, comma_protocol::jobj([("entries", comma_protocol::jobj(next)), ("bytes", comma_protocol::jint(bytes.to_int64()))])) {
     return refused("unavailable", "Signed out.")
   }

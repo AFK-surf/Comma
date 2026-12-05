@@ -40,6 +40,12 @@ type LocalRow = {
 
 type Receipt = { revision: number; draftEpoch?: number | undefined };
 
+const loadingConversationChannelState: ConversationChannelState = {
+  ...idleConversationChannelState,
+  connection: "connecting",
+  status: "loading",
+};
+
 /**
  * A window's channel on one conversation: the core's view of it (`chatView`), which retains it while subscribed, and
  * the `chatView.*` calls. The window keeps only what is under way: its draft edits (shown before the core has them)
@@ -135,6 +141,18 @@ export class CoreConversationChannel implements ChatChannel {
     if (this.#unsubscribe) return;
     this.#previews.replace();
     this.#leased = new Promise((resolve) => (this.#onLeased = resolve));
+    // An unseeded channel waiting for the core's first `chatView` snapshot is
+    // loading, not idle: reporting `idle` lets route views treat an opening
+    // conversation as an empty ready thread for the IPC round trip.
+    if (
+      !this.#seeded &&
+      !this.#value?.state &&
+      !this.#state.conversation &&
+      this.#state.status === "idle"
+    ) {
+      this.#state = loadingConversationChannelState;
+      this.#emit();
+    }
     // A core that forgot this window holds its view again once the subscription comes back: calls it lost run then.
     this.#stopRejoin = this.#client.onRejoin(() => {
       this.#restarts += 1;
@@ -212,6 +230,8 @@ export class CoreConversationChannel implements ChatChannel {
       "chatView.send",
       {
         text,
+        // Kept across a core restart (#survivingRestart) so a retried send deduplicates on the server.
+        clientRequestId: createClientRequestId(),
         ...(options.consumeDraft === false ? { consumeDraft: false } : {}),
         ...(options.replyToMessageId
           ? { replyToMessageId: options.replyToMessageId }
@@ -699,6 +719,13 @@ export function overlaySeededTranscript(
 }
 
 function noop() {}
+
+function createClientRequestId(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid;
+  const raw = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(raw, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** A file's bytes, as a core call carries them. */
 const bytes = async (file: AttachmentUploadInput) =>

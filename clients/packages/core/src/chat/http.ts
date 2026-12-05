@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { Account } from "../account.ts";
 import { REQUEST_TIMEOUT_MS, route } from "../api.ts";
 import {
+  type CommaConversationEvent,
   commaConversationEventSchema,
   commaConversationListEventSchema,
   commaConversationSchema,
@@ -111,6 +112,65 @@ const parsed = <S extends z.ZodType>(schema: S, body: Uint8Array) => {
 const at = (path: string | (() => string)) =>
   typeof path === "string" ? path : path();
 
+const DRAFT_DELTA_KEYS = new Set([
+  "type",
+  "conversation_id",
+  "draft_id",
+  "response_key",
+  "revision",
+  "status",
+  "text",
+  "delta",
+  "source_message_ids",
+]);
+
+/**
+ * Fast-path validation for high-frequency `message_draft_delta` frames. Enforces
+ * the exact same constraints as `commaConversationEventSchema` and falls back to
+ * the full Zod schema for any non-standard shape or extra keys.
+ */
+export function parseConversationEvent(value: unknown): CommaConversationEvent {
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    (value as Record<string, unknown>).type === "message_draft_delta"
+  ) {
+    const raw = value as Record<string, unknown>;
+    let fastOk = true;
+    for (const key in raw) {
+      if (!DRAFT_DELTA_KEYS.has(key)) {
+        fastOk = false;
+        break;
+      }
+    }
+    if (
+      fastOk &&
+      (raw.conversation_id === undefined || typeof raw.conversation_id === "string") &&
+      (raw.draft_id === undefined || typeof raw.draft_id === "string") &&
+      (raw.response_key === undefined ||
+        (typeof raw.response_key === "string" &&
+          raw.response_key.length >= 1 &&
+          raw.response_key.length <= 128)) &&
+      (raw.revision === undefined ||
+        (typeof raw.revision === "number" &&
+          Number.isSafeInteger(raw.revision) &&
+          raw.revision >= 0)) &&
+      (raw.status === undefined || typeof raw.status === "string") &&
+      (raw.text === undefined || typeof raw.text === "string") &&
+      (raw.delta === undefined || typeof raw.delta === "string") &&
+      (raw.source_message_ids === undefined ||
+        (Array.isArray(raw.source_message_ids) &&
+          raw.source_message_ids.every(
+            (id) => typeof id === "string" && id.length >= 1
+          )))
+    ) {
+      return raw as CommaConversationEvent;
+    }
+  }
+  return commaConversationEventSchema.parse(value);
+}
+
 export function createChatApi(
   ctx: Ctx,
   account: Account,
@@ -129,7 +189,9 @@ export function createChatApi(
         })
       : Effect.void;
   };
-  // Every request first knows the account's memberships, so its path is the right one.
+  const mapErr = <A>(effect: Effect.Effect<A, CoreError>): Effect.Effect<A, Error> =>
+    effect.pipe(Effect.mapError(asApiError));
+  // Conversation requests first know the account's memberships, so their path is the right one.
   const lift = <A>(effect: Effect.Effect<A, CoreError>): Effect.Effect<A, Error> =>
     membershipsKnown(ctx).pipe(Effect.andThen(effect), Effect.mapError(asApiError));
   const json = <S extends z.ZodType>(
@@ -137,15 +199,15 @@ export function createChatApi(
     path: string | (() => string),
     schema: S,
     body?: unknown
-  ) =>
-    lift(
-      Effect.suspend(() => {
-        const named = at(path);
-        return ctx.api
-          .request(account, method, named, schema, body)
-          .pipe(Effect.tapError((error) => memberGone(named, error)));
-      })
-    );
+  ) => {
+    const request = Effect.suspend(() => {
+      const named = at(path);
+      return ctx.api
+        .request(account, method, named, schema, body)
+        .pipe(Effect.tapError((error) => memberGone(named, error)));
+    });
+    return typeof path === "function" ? lift(request) : mapErr(request);
+  };
   const bytes = (method: "GET" | "POST", path: string, body?: unknown) =>
     lift(
       ctx.api
@@ -528,7 +590,7 @@ export function createChatApi(
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
       return stream(
         () => `${conversationPath(task)}/events?${query}`,
-        (value, name) => opts.onEvent(commaConversationEventSchema.parse(value), name)
+        (value, name) => opts.onEvent(parseConversationEvent(value), name)
       );
     },
     streamConversationListEvents: (task, opts) => {

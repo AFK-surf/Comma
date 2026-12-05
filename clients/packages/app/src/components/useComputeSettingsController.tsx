@@ -16,6 +16,7 @@ import {
   useComputeWorkloadsSection,
   type ComputeWorkloadDevices,
 } from "./useComputeWorkloadsSection";
+import { useSettingsSubpage } from "./settingsPageTrail";
 
 export function useComputeSettingsController(
   /** Whether this app reaches the Comma cloud (a local-only login entry does not). */
@@ -213,6 +214,9 @@ export function useComputeSettingsController(
         : action === "resume_maintenance" || action === "reinstall_reset"
           ? !local.maintenance.pending
           : eligible && !node.pending;
+  // This computer's Settings and Authorization pages, in Devices.
+  useSettingsSubpage("devices", "devices.compute", detail, detail, setDetail);
+
   return {
     node,
     local,

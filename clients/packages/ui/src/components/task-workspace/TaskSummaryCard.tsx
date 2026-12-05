@@ -261,14 +261,22 @@ export function taskStatusLabel(bucket: TaskStatusBucket, locale: CommaLocale): 
   return taskStatusBucketLabel(bucket, locale);
 }
 
-export function taskUpdatedAtLabel(timestamp: number, locale: CommaLocale): string {
-  if (!timestamp) {
-    return messages.tasks_updated_recently(undefined, { locale });
-  }
+export function taskShortDateLabel(
+  timestamp: number,
+  locale: CommaLocale
+): string | undefined {
+  if (!timestamp) return undefined;
   const milliseconds = timestamp < 10_000_000_000 ? timestamp * 1_000 : timestamp;
-  const date = formatDate(milliseconds, locale, {
+  return formatDate(milliseconds, locale, {
     month: "short",
     day: "numeric",
   });
+}
+
+export function taskUpdatedAtLabel(timestamp: number, locale: CommaLocale): string {
+  const date = taskShortDateLabel(timestamp, locale);
+  if (!date) {
+    return messages.tasks_updated_recently(undefined, { locale });
+  }
   return messages.tasks_updated_date({ date }, { locale });
 }

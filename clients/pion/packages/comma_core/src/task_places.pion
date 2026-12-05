@@ -1,0 +1,244 @@
+// Where a new Task runs and Tasks' next page and facets (the New task window, tasks.ts `#more`, TasksRoute.tsx):
+//
+// - `StartTaskAt`: a Task in Comma's cloud (`chat.startTask`), on a still.fail device's station (`runs_on {kind:
+//   station, device_id, station?}`, #6533), or in a coding sandbox with a repository checked out (`coding.start`).
+//   Made once under its key, as `StartTask` (start.pion); `StartTask(key, text)` is `StartTaskAt(key, "", text,
+//   CloudPlace)`.
+// - `ListTaskDevices(plugin)`: the still.fail devices a plugin connected with their workspaces' stations
+//   (`/stillfail-stations`), read when the New task window opens.
+// - `LoadMoreTasks`: the list's next page after the one kept (one read at a time; dropped when the list was read again
+//   from its start meanwhile).
+// - `SetTaskFacets`: labels, origins and client platforms the Task list is narrowed to (`TasksView`).
+
+import "comma_protocol"
+import "json"
+
+struct DevicesState {
+  mut workspace : String
+  mut devices : Array[comma_protocol::TaskDevice]
+  mut loading : Bool
+  mut error : Option[String]
+  mut ver : Int
+}
+
+fn new_devices_state() -> DevicesState {
+  DevicesState::{ workspace: "", devices: [], loading: false, error: None, ver: 0 }
+}
+
+pub struct TaskDevicesView {
+  pub devices : Array[comma_protocol::TaskDevice]
+  pub loading : Bool
+  pub error : Option[String]
+}
+
+pub fn Core::task_devices(self : Core) -> TaskDevicesView {
+  TaskDevicesView::{ devices: self.devices.devices, loading: self.devices.loading, error: self.devices.error }
+}
+
+pub fn Core::version_task_devices(self : Core) -> Int {
+  self.devices.ver
+}
+
+fn Core::list_task_devices(self : Core, plugin : String) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  if plugin == "" || self.devices.loading {
+    return
+  }
+  if self.devices.workspace != ws {
+    self.devices.devices = []
+  }
+  self.devices.workspace = ws
+  if self.live_request("GET", comma_protocol::plugin_stations_path(ws, plugin), None, LiveReq::TaskDevices(ws)) {
+    self.devices.loading = true
+    self.devices.error = None
+  }
+  self.devices.ver = self.devices.ver + 1
+}
+
+fn Core::on_task_devices(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
+  if ws != self.devices.workspace {
+    return
+  }
+  self.devices.loading = false
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_task_devices(v, "$") {
+      Ok(ds) => {
+        self.devices.devices = ds
+        self.devices.error = None
+      }
+      Err(_) => self.devices.error = Some("bad_response")
+    }
+  }, fn(e : comma_protocol::ApiError) { self.devices.error = Some(e.code) })
+  self.devices.ver = self.devices.ver + 1
+}
+
+fn Core::forget_task_devices(self : Core) -> Unit {
+  let ver = self.devices.ver
+  self.devices = new_devices_state()
+  self.devices.ver = ver + 1
+}
+
+// A new Task at `place` in `workspace` ("" the current one).
+fn Core::start_task_at(self : Core, key : String, workspace : String, text : String, place : comma_protocol::TaskPlace) -> Unit {
+  if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
+    return
+  }
+  match self.live.starts.get(key) {
+    Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
+    _ => ()
+  }
+  if text.trim() == "" || comma_protocol::task_place_problem(place).is_some() {
+    self.live.starts.set(key, StartState::StartFailed("invalid", ""))
+    self.bump_starts()
+    return
+  }
+  let ws = if workspace != "" {
+    workspace
+  } else {
+    match self.current_workspace {
+      Some(w) => w
+      None => {
+        self.live.starts.set(key, StartState::StartFailed("no_workspace", ""))
+        self.bump_starts()
+        return
+      }
+    }
+  }
+  let crid = match self.live.start_ids.get(key) {
+    Some(c) => c
+    None => {
+      let c = self.random_id("task")
+      self.live.start_ids.set(key, c)
+      c
+    }
+  }
+  let (path, body) = match place {
+    comma_protocol::TaskPlace::RepoPlace(owner, name, base) =>
+    (comma_protocol::coding_sessions_path(ws), comma_protocol::coding_start_body(crid, text, owner, name, base))
+    _ => (comma_protocol::workspace_tasks_path(ws), comma_protocol::start_task_body_at(crid, text, place))
+  }
+  let sent = self.live_request("POST", path, Some(body), LiveReq::StartTask(key))
+  self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
+  self.bump_starts()
+}
+
+// --- Tasks' next page and facets -----------------------------------------------------------------------------------
+
+fn Core::load_more_tasks(self : Core) -> Unit {
+  let cursor = match self.tasks.next_cursor {
+    Some(c) => c
+    None => return
+  }
+  if self.tasks.loading_more {
+    return
+  }
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let w = match self.workspace(ws) {
+    Some(w) => w
+    None => return
+  }
+  if self.live_request("GET", comma_protocol::task_list_path(w.group_id, Some(cursor)), None, LiveReq::TasksMore(ws, cursor)) {
+    self.tasks.loading_more = true
+    self.ver_tasks = self.ver_tasks + 1
+  }
+}
+
+fn Core::on_tasks_more(self : Core, gen : Int, ws : String, cursor : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.tasks.loading_more = false
+  self.ver_tasks = self.ver_tasks + 1
+  // (the list moved on meanwhile, read again from its start: this page is not its next one any more)
+  if self.current_workspace != Some(ws) || self.tasks.next_cursor != Some(cursor) {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
+      Ok(page) => {
+        if page.has_more && page.next_cursor.is_none() {
+          self.tasks.error = Some("bad_response: a next page without its cursor")
+          return
+        }
+        for t in page.data {
+          let mut replaced = false
+          for i, x in self.tasks.items {
+            if x.id == t.id {
+              self.tasks.items[i] = t
+              replaced = true
+              break
+            }
+          }
+          if !replaced {
+            self.tasks.items.push(t)
+          }
+        }
+        self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+        self.tasks.paged = true
+      }
+      Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
+    }
+  }, fn(e : comma_protocol::ApiError) { self.tasks.error = Some(e.code) })
+}
+
+fn Core::set_task_facets(self : Core, labels : Array[String], origins : Array[String], clients : Array[String]) -> Unit {
+  self.tasks.facets = comma_protocol::task_facets(labels, origins, clients)
+  self.ver_tasks = self.ver_tasks + 1
+}
+
+// Tasks in `bucket` (as `tasks_in`) that the facets let through.
+pub fn Core::tasks_matching(self : Core, bucket : Option[comma_protocol::TaskBucket]) -> Array[comma_protocol::TaskConversation] {
+  let all = self.tasks_in(bucket)
+  if self.tasks.facets.is_empty() {
+    return all
+  }
+  let out : Array[comma_protocol::TaskConversation] = []
+  for t in all {
+    if comma_protocol::task_matches_facets(t, self.tasks.facets) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+// The facets' choices the list offers (each label, origin and client platform of its visible Tasks once, the chosen
+// ones included), for the filter menu.
+pub struct TaskFacetOptions {
+  pub labels : Array[String]
+  pub origins : Array[String]
+  pub client_platforms : Array[String]
+}
+
+pub fn Core::task_facet_options(self : Core) -> TaskFacetOptions {
+  let labels : Array[String] = []
+  let origins : Array[String] = []
+  let clients : Array[String] = []
+  let add = fn(xs : Array[String], x : String) { if x != "" && !xs.contains(x) { xs.push(x) } }
+  for t in self.tasks_in(None) {
+    for l in t.labels {
+      add(labels, l)
+    }
+    match t.origin {
+      Some(o) => add(origins, o)
+      None => ()
+    }
+    match t.client_platform {
+      Some(p) => add(clients, p)
+      None => ()
+    }
+  }
+  let f = self.tasks.facets
+  for l in f.labels {
+    add(labels, l)
+  }
+  for o in f.origins {
+    add(origins, o)
+  }
+  for p in f.client_platforms {
+    add(clients, p)
+  }
+  TaskFacetOptions::{ labels, origins, client_platforms: clients }
+}

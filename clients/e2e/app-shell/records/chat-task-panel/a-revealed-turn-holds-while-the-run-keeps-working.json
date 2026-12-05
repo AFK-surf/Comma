@@ -1597,6 +1597,7 @@
     "call": "chatView.send",
     "params": {
      "text": "请完成冒烟任务",
+     "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1674,7 +1675,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "645e8307-1608-493a-b9b6-69d780705ac9"
+      "set": "5f1c4033-bc75-4cd7-ae52-0272053b9bab"
      },
      {
       "path": [
@@ -1699,11 +1700,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "645e8307-1608-493a-b9b6-69d780705ac9",
+       "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:645e8307-1608-493a-b9b6-69d780705ac9",
+       "messageId": "pending:5f1c4033-bc75-4cd7-ae52-0272053b9bab",
        "display": {
         "body": "请完成冒烟任务",
         "quotes": [],
@@ -1732,7 +1733,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "645e8307-1608-493a-b9b6-69d780705ac9",
+       "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "请完成冒烟任务"
@@ -1797,7 +1798,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"请完成冒烟任务\"}]",
-        "clientRequestId": "645e8307-1608-493a-b9b6-69d780705ac9",
+        "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -5130,7 +5131,7 @@
       "key": [
        "clientRequestId"
       ],
-      "drop": "645e8307-1608-493a-b9b6-69d780705ac9"
+      "drop": "5f1c4033-bc75-4cd7-ae52-0272053b9bab"
      },
      {
       "path": [
@@ -5142,7 +5143,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"请完成冒烟任务\"}]",
-        "clientRequestId": "645e8307-1608-493a-b9b6-69d780705ac9",
+        "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {

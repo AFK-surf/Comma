@@ -3,9 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import type {
   AdminApiShape,
+  AdminCommandMetadata,
   AdminOrganization,
   AdminOrganizationDetail,
+  AdminOrganizationSandboxes,
   GrantOrganizationPoolInput,
+  SetOrganizationAlwaysOnLimitInput,
+  SetOrganizationMaxSandboxesInput,
 } from "../src/adminApi";
 import { makeOrganizationsModel } from "../src/OrganizationsModel";
 import { OrganizationsView } from "../src/OrganizationsView";
@@ -150,6 +154,41 @@ const acmeDetail: AdminOrganizationDetail = {
   monthly_pool_grant_eligibility: { allowed: true, blocked_reason: null },
 };
 
+const acmeSandboxes: AdminOrganizationSandboxes = {
+  org_id: "org_acme",
+  salix_tenant_id: "tnt_acme",
+  legacy_unlimited: false,
+  always_on_limit: 3,
+  always_on_revision: 4,
+  always_on_max: 1000,
+  occupied: 2,
+  max_sandboxes: 5,
+  max_sandboxes_override: null,
+  max_sandboxes_default: 5,
+  max_sandboxes_ceiling: 100,
+  estimated_monthly_credits_per_seat: 85_824_000,
+  workloads: [
+    {
+      workload_id: "wl_acme_isolated",
+      kind: "coding_sandbox",
+      group_id: "grp_acme_swarm",
+      state: "ready",
+      keepalive_until: "2026-12-11T12:00:00Z",
+      started_at: "2026-12-04T08:00:00Z",
+      task_count: 1,
+    },
+    {
+      workload_id: "wl_acme_member",
+      kind: "member_coding_sandbox",
+      group_id: "grp_acme_tw",
+      state: "ready",
+      keepalive_until: "2026-12-06T12:00:00Z",
+      started_at: "2026-12-03T08:00:00Z",
+      task_count: 2,
+    },
+  ],
+};
+
 const pageOf = <T,>(data: T[], nextCursor?: string) =>
   ok({ data, hasMore: Boolean(nextCursor), ...(nextCursor ? { nextCursor } : {}) });
 
@@ -161,7 +200,11 @@ beforeEach(() => {
 
 async function mountOrganizations(api: Partial<AdminApiShape>) {
   const view = mountModel(makeOrganizationsModel, {
-    api: { listAuditEvents: vi.fn(noAudit), ...api },
+    api: {
+      getOrganizationSandboxes: vi.fn(() => ok(acmeSandboxes)),
+      listAuditEvents: vi.fn(noAudit),
+      ...api,
+    },
   });
   view.render(<OrganizationsView model={view.model} />);
   await settle();
@@ -237,7 +280,11 @@ it("shows identity, read-only Team Workspace visibility, the pool and its grants
   expect(within(page).getByRole("heading", { name: "Acme Robotics" })).toBeTruthy();
   expect(within(page).getByText("Org allowlisted")).toBeTruthy();
   expect(within(page).getByText(/Set in config\.json/)).toBeTruthy();
-  expect(within(page).getByText("$315.75")).toBeTruthy();
+  expect(
+    within(within(page).getByRole("region", { name: "Shared pool" })).getByText(
+      "$315.75"
+    )
+  ).toBeTruthy();
   // No current-window usage reads as a dash, not as zero.
   const windowUsed = within(page).getByText("Used in this window").closest("div");
   expect(windowUsed?.textContent).toContain("—");
@@ -717,3 +764,324 @@ const okGrantValue = {
 async function okGrant() {
   return okGrantValue;
 }
+
+const sandboxesSection = (page: HTMLElement) =>
+  within(page).getByRole("region", { name: "Sandboxes" });
+
+it("shows the always-on seats, their monthly exposure next to the pool, and sandboxes without Task content", async () => {
+  const { page } = await openDetail(acmeDetail);
+  const section = sandboxesSection(page);
+  expect(within(section).getByText("2 of 3")).toBeTruthy();
+  // 3 seats × $85.824 a month, beside the pool's $315.75 left.
+  expect(within(section).getByText("$257.47")).toBeTruthy();
+  expect(within(section).getByText("$315.75")).toBeTruthy();
+  expect(within(section).queryByRole("note")).toBeNull();
+
+  const table = within(section).getByRole("list", {
+    name: "Sandboxes holding a seat",
+  });
+  expect(within(table).getByText("wl_acme_isolated")).toBeTruthy();
+  expect(within(table).getByText("Isolated")).toBeTruthy();
+  expect(within(table).getByText("Shared (member)")).toBeTruthy();
+  // Each sandbox names its Group, so an operator tells Swarms and Team Workspaces apart.
+  expect(within(table).getByText("grp_acme_swarm")).toBeTruthy();
+});
+
+it("tells a legacy unlimited Organization its Swarms need the pool cutover", async () => {
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes: vi.fn(() =>
+      ok({ ...acmeSandboxes, legacy_unlimited: true, workloads: [], occupied: 0 })
+    ),
+  });
+  const section = sandboxesSection(page);
+  expect(within(section).getByRole("note").textContent).toContain(
+    "mix cue.org_pool_cutover"
+  );
+  expect(within(section).getByText("No sandbox holds an always-on seat.")).toBeTruthy();
+});
+
+it("sets the always-on seats at the revision read, previews the exposure, and reads the Activity again", async () => {
+  const setOrganizationAlwaysOnLimit = vi.fn(
+    (_orgId: string, input: SetOrganizationAlwaysOnLimitInput) =>
+      ok({
+        command_id: "cmd_seats",
+        org_id: "org_acme",
+        always_on_limit: input.limit,
+        always_on_revision: 5,
+        previous_limit: 3,
+      })
+  );
+  const getOrganizationSandboxes = vi.fn(() => ok(acmeSandboxes));
+  const listAuditEvents = vi.fn(noAudit);
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes,
+    listAuditEvents,
+    setOrganizationAlwaysOnLimit,
+  });
+  const section = sandboxesSection(page);
+  const user = userEvent.setup({ delay: null });
+  await user.click(
+    within(section).getByRole("button", { name: "Change always-on seats" })
+  );
+  await settle();
+  const field = within(section).getByRole("textbox", { name: /^Always-on seats/ });
+  await user.clear(field);
+  await user.type(field, "10");
+  await settle();
+  expect(within(section).getByRole("status").textContent).toBe(
+    "10 seats: up to $858.24 a month if every seat runs all month."
+  );
+  await user.click(within(section).getByRole("button", { name: "Review…" }));
+  await settle();
+
+  const dialog = screen.getByRole("dialog", { name: "Set always-on seats?" });
+  expect(dialog.textContent).toContain("$858.24");
+  expect(dialog.textContent).toContain("$315.75");
+  await review(user, "Set always-on seats?", "Acme pilot", "ALWAYS-ON org_acme 10");
+
+  expect(setOrganizationAlwaysOnLimit).toHaveBeenCalledTimes(1);
+  const [orgId, input] = setOrganizationAlwaysOnLimit.mock.calls[0]!;
+  expect(orgId).toBe("org_acme");
+  expect(input).toMatchObject({
+    confirmation: "ALWAYS-ON org_acme 10",
+    expectedRevision: 4,
+    limit: 10,
+    reason: "Acme pilot",
+  });
+  expect(within(page).getByText("Always-on seats set to 10.")).toBeTruthy();
+  expect(getOrganizationSandboxes).toHaveBeenCalledTimes(2);
+  expect(listAuditEvents).toHaveBeenCalledTimes(2);
+});
+
+it("closes a review whose seats another operator changed first, and the next review sends the new revision", async () => {
+  const setOrganizationAlwaysOnLimit = vi
+    .fn((_orgId: string, input: SetOrganizationAlwaysOnLimitInput) =>
+      ok({
+        command_id: "cmd_seats",
+        org_id: "org_acme",
+        always_on_limit: input.limit,
+        always_on_revision: 6,
+        previous_limit: 6,
+      })
+    )
+    .mockReturnValueOnce(refuse(409, "revision_conflict"));
+  const getOrganizationSandboxes = vi
+    .fn()
+    .mockReturnValueOnce(ok(acmeSandboxes))
+    .mockReturnValue(
+      ok({ ...acmeSandboxes, always_on_limit: 6, always_on_revision: 5 })
+    );
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes,
+    setOrganizationAlwaysOnLimit,
+  });
+  const section = sandboxesSection(page);
+  const user = userEvent.setup({ delay: null });
+  await user.click(
+    within(section).getByRole("button", { name: "Change always-on seats" })
+  );
+  await settle();
+  const field = within(section).getByRole("textbox", { name: /^Always-on seats/ });
+  await user.clear(field);
+  await user.type(field, "10");
+  await user.click(within(section).getByRole("button", { name: "Review…" }));
+  await settle();
+  await review(user, "Set always-on seats?", "Acme pilot", "ALWAYS-ON org_acme 10");
+
+  // The stale review closes by itself; the page says why and shows the seats as they are now.
+  expect(screen.queryByRole("dialog", { name: "Set always-on seats?" })).toBeNull();
+  expect(
+    within(page).getByText(
+      "Someone changed the always-on seats first. The page shows the current value. Review again."
+    )
+  ).toBeTruthy();
+  expect(within(section).getByText("2 of 6")).toBeTruthy();
+
+  await user.click(within(section).getByRole("button", { name: "Review…" }));
+  await settle();
+  await review(user, "Set always-on seats?", "Acme pilot", "ALWAYS-ON org_acme 10");
+  const [first, second] = setOrganizationAlwaysOnLimit.mock.calls.map(
+    ([, input]) => input
+  );
+  expect(first!.expectedRevision).toBe(4);
+  expect(second!.expectedRevision).toBe(5);
+  expect(second!.idempotencyKey).not.toBe(first!.idempotencyKey);
+  expect(within(page).getByText("Always-on seats set to 10.")).toBeTruthy();
+});
+
+it("puts the deployment default live sandbox limit back with its exact phrase", async () => {
+  const setOrganizationMaxSandboxes = vi.fn(
+    (_orgId: string, _input: SetOrganizationMaxSandboxesInput) =>
+      ok({
+        command_id: "cmd_max",
+        org_id: "org_acme",
+        max_sandboxes: 5,
+        max_sandboxes_override: null,
+        max_sandboxes_default: 5,
+        previous_override: 8,
+      })
+  );
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes: vi.fn(() =>
+      ok({ ...acmeSandboxes, max_sandboxes: 8, max_sandboxes_override: 8 })
+    ),
+    setOrganizationMaxSandboxes,
+  });
+  const section = sandboxesSection(page);
+  const user = userEvent.setup({ delay: null });
+  await user.click(
+    within(section).getByRole("button", { name: "Change live sandbox limit" })
+  );
+  await settle();
+  await user.clear(
+    within(section).getByRole("textbox", { name: /^Live sandboxes per Group/ })
+  );
+  await user.click(within(section).getByRole("button", { name: "Review…" }));
+  await settle();
+  await review(
+    user,
+    "Set the live sandbox limit?",
+    "Back to default",
+    "MAX-SANDBOXES org_acme default"
+  );
+  expect(setOrganizationMaxSandboxes.mock.calls[0]![1]).toMatchObject({
+    confirmation: "MAX-SANDBOXES org_acme default",
+    limit: null,
+  });
+  expect(
+    within(page).getByText(
+      "The Organization now uses the deployment default sandbox limit."
+    )
+  ).toBeTruthy();
+});
+
+it("releases a sandbox's leases only after its exact phrase", async () => {
+  const releaseOrganizationAlwaysOnSandbox = vi.fn(
+    (_orgId: string, _workloadId: string, _metadata: AdminCommandMetadata) =>
+      ok({
+        command_id: "cmd_release",
+        org_id: "org_acme",
+        workload_id: "wl_acme_isolated",
+        released: 1,
+      })
+  );
+  const { page } = await openDetail(acmeDetail, { releaseOrganizationAlwaysOnSandbox });
+  const user = userEvent.setup({ delay: null });
+  await user.click(
+    within(sandboxesSection(page)).getByRole("button", {
+      name: "Release always-on sandbox wl_acme_isolated",
+    })
+  );
+  await settle();
+  const dialog = screen.getByRole("dialog", { name: "Release always-on sandbox?" });
+  expect(dialog.textContent).toContain("keeps running");
+  await user.click(within(dialog).getByRole("textbox", { name: "Reason" }));
+  await user.paste("Runaway cost");
+  // Another sandbox's phrase does not release this one.
+  const typed = within(dialog).getByRole("textbox", {
+    name: "Type “RELEASE wl_acme_isolated” to confirm",
+  });
+  await user.click(typed);
+  await user.paste("RELEASE wl_acme_member");
+  await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  await settle();
+  expect(releaseOrganizationAlwaysOnSandbox).not.toHaveBeenCalled();
+
+  await user.clear(typed);
+  await user.paste("RELEASE wl_acme_isolated");
+  await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  await settle();
+  expect(releaseOrganizationAlwaysOnSandbox).toHaveBeenCalledWith(
+    "org_acme",
+    "wl_acme_isolated",
+    expect.objectContaining({
+      confirmation: "RELEASE wl_acme_isolated",
+      reason: "Runaway cost",
+    })
+  );
+  expect(
+    within(page).getByText("Released 1 lease. The sandbox stops by its idle rules.")
+  ).toBeTruthy();
+});
+
+it("says when a release found no lease left, and names the sandbox only when a release finds none", async () => {
+  const releaseOrganizationAlwaysOnSandbox = vi
+    .fn((_orgId: string, workloadId: string, _metadata: AdminCommandMetadata) =>
+      ok({
+        command_id: "cmd_release",
+        org_id: "org_acme",
+        workload_id: workloadId,
+        released: 0,
+      })
+    )
+    .mockReturnValueOnce(refuse(404, "not_found"));
+  const { page } = await openDetail(acmeDetail, { releaseOrganizationAlwaysOnSandbox });
+  const section = sandboxesSection(page);
+  // The Group and its Tasks, never what the Tasks are.
+  expect(within(section).getByText("grp_acme_tw")).toBeTruthy();
+  expect(within(section).getByText(/^2 Tasks, lease ends /)).toBeTruthy();
+
+  const user = userEvent.setup({ delay: null });
+  const open = async () => {
+    await user.click(
+      within(section).getByRole("button", {
+        name: "Release always-on sandbox wl_acme_member",
+      })
+    );
+    await settle();
+  };
+  await open();
+  await review(
+    user,
+    "Release always-on sandbox?",
+    "Runaway cost",
+    "RELEASE wl_acme_member"
+  );
+  const dialog = screen.getByRole("dialog", { name: "Release always-on sandbox?" });
+  expect(within(dialog).getByRole("alert").textContent).toBe(
+    "This sandbox holds no always-on seat of this Organization any more. Refresh the page."
+  );
+  await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  await settle();
+  expect(
+    within(page).getByText("No unexpired always-on lease was left on this sandbox.")
+  ).toBeTruthy();
+});
+
+it("reads a missing Organization's sandboxes as the Organization missing, not a sandbox", async () => {
+  const gone = await openDetail(acmeDetail, {
+    getOrganizationSandboxes: vi.fn(() => refuse(404, "not_found")),
+  });
+  expect(
+    within(sandboxesSection(gone.page)).getByText(
+      "This Organization or grant doesn’t exist."
+    )
+  ).toBeTruthy();
+});
+
+it("says billing is unread instead of hiding the legacy note", async () => {
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes: vi.fn(() =>
+      ok({ ...acmeSandboxes, legacy_unlimited: null })
+    ),
+  });
+  expect(within(sandboxesSection(page)).getByRole("note").textContent).toContain(
+    "Billing status is unavailable"
+  );
+});
+
+it("leaves out the Group line of a sandbox Salix names no Group for", async () => {
+  const [first, second] = acmeSandboxes.workloads;
+  const { page } = await openDetail(acmeDetail, {
+    getOrganizationSandboxes: vi.fn(() =>
+      ok({ ...acmeSandboxes, workloads: [{ ...first!, group_id: null }, second!] })
+    ),
+  });
+  const rows = within(
+    within(sandboxesSection(page)).getByRole("list", {
+      name: "Sandboxes holding a seat",
+    })
+  ).getAllByRole("listitem");
+  expect(within(rows[0]!).queryByText("Group")).toBeNull();
+  expect(within(rows[1]!).getByText("Group")).toBeTruthy();
+});

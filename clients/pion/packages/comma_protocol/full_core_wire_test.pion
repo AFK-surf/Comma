@@ -1,0 +1,221 @@
+// Wire contracts of the channels, the chat's files and mentions, sharing and Team Workspaces (connectors.pion,
+// chat_more.pion, team.pion), ported from clients/packages/core/test (imessage, line, telegram, linear, tailnet,
+// router-keys, files, search, collaborations, collaboration-forwards, task-shares, document-shares,
+// team-workspace-creation, team-admin, coding-keepalive) and clients/packages/app/src/components/chat/composer/test/
+// mentions.test.ts: what decodes, what is refused, and the bodies and routes sent.
+
+import "json"
+
+fn fj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn sk(id : String, name : String, d : String) -> Skill {
+  Skill::{ skill_id: id, name, description: Some(d), location: "/.runtime/skills/" + id + "/SKILL.md", source: None }
+}
+
+test "mentions: a slash trigger only at a token boundary; ranked, excluded and capped; inserted; each skill derived once" {
+  let skills = [
+    sk("weekly-summary", "Weekly Summary", "Summarize meetings"),
+    sk("code-review", "Code Review", "Review pull requests"),
+    sk("code_review", "Code Review Underscore", "Underscore ids"),
+    sk("task-cleanup", "Task Cleanup", "Clean old tasks"),
+  ]
+  debug_assert(detect_mention_trigger("/", 1) == Some(MentionTrigger::{ query: "", start: 0 }), "alone")
+  debug_assert(detect_mention_trigger("hello /cod", 10) == Some(MentionTrigger::{ query: "cod", start: 6 }), "after a space")
+  debug_assert(detect_mention_trigger("a/b", 3).is_none() && detect_mention_trigger("https://", 8).is_none(), "inside a word")
+  debug_assert(detect_mention_trigger("hello /code review", 18).is_none(), "a space after it ends it")
+  debug_assert(detect_mention_trigger("hello /code then", 11) == Some(MentionTrigger::{ query: "code", start: 6 }), "at the caret")
+  let ids = fn(xs : Array[Skill]) -> Array[String] {
+    let out : Array[String] = []
+    for x in xs {
+      out.push(x.skill_id)
+    }
+    out
+  }
+  debug_assert(ids(filter_skills("co", skills, [])) == ["code-review", "code_review"], "prefix")
+  debug_assert(ids(filter_skills("pull", skills, [])) == ["code-review"], "in the description")
+  debug_assert(ids(filter_skills("summary", skills, [skills[0].location])) == [], "excluded once mentioned")
+  let many : Array[Skill] = []
+  for i in 0..<12 {
+    many.push(sk("skill-" + i.to_string(), "Skill " + i.to_string(), "many"))
+  }
+  debug_assert(filter_skills("skill", many, []).length() == 8, "at most 8")
+  match detect_mention_trigger("please /cod soon", 11) {
+    Some(t) => debug_assert(insert_mention("please /cod soon", t, 11, skills[1]) == ("please /code-review  soon", 20), "inserted")
+    None => debug_assert(false, "trigger")
+  }
+  debug_assert(
+    derive_mentioned_skills("/weekly-summary, then /CODE-REVIEW and /code_review /unknown /weekly-summary", skills) ==
+    ["/.runtime/skills/weekly-summary/SKILL.md", "/.runtime/skills/code-review/SKILL.md", "/.runtime/skills/code_review/SKILL.md"],
+    "derived once each",
+  )
+}
+
+test "files: each source's route; an upload's and a Task folder's paths checked; the Range and Content-Range" {
+  debug_assert(file_source_path(FileSource::Attachment("g", "c", "m", 2), false) == Some("/v1/comma/groups/g/conversations/c/messages/m/attachments/2"), "attachment")
+  debug_assert(file_source_path(FileSource::Attachment("g", "c", "m", 2), true) == Some("/v1/comma/collaborations/g/c/messages/m/attachments/2"), "a member's route")
+  debug_assert(file_source_path(FileSource::Avatar("r1"), false) == Some("/v1/comma/me/avatar/r1"), "avatar")
+  debug_assert(file_source_path(FileSource::OrgIcon("ws", "h 1"), false) == Some("/v1/comma/workspaces/ws/org-icon?v=h%201"), "org icon by revision")
+  debug_assert(file_source_path(FileSource::TeamIcon("ws", "h1"), false) == Some("/v1/comma/workspaces/ws/team-admin/icon?v=h1"), "team icon")
+  debug_assert(file_source_path(FileSource::CollaborationAvatar("g", "t", "u", "r"), false) == Some("/v1/comma/collaborations/g/t/members/u/avatar/r"), "a member's face")
+  debug_assert(is_group_upload_path("/uploads/AAAAAAAAAAAAAAAAAAAAAA-a.pdf") && !is_group_upload_path("/uploads/short-a.pdf"), "an upload has a 22-character id")
+  debug_assert(is_task_file_path("/task/t1/notes/a.md") && !is_task_file_path("/task/t1/../x") && !is_task_file_path("/task/"), "a Task folder's path")
+  debug_assert(task_file_task("/task/t1/uploads/abc-a.txt") == Some("t1") && task_file_task("/task/t1/notes/a.md").is_none(), "the Task an upload names")
+  debug_assert(is_group_image_preview_path("/uploads/AAAAAAAAAAAAAAAAAAAAAA-a.PNG") && !is_group_image_preview_path("/uploads/AAAAAAAAAAAAAAAAAAAAAA-a.pdf"), "images only")
+  debug_assert(file_source_path(FileSource::GroupFile("g", "", "/uploads/AAAAAAAAAAAAAAAAAAAAAA-a.pdf"), false) == Some("/v1/comma/groups/g/uploads/AAAAAAAAAAAAAAAAAAAAAA-a.pdf"), "an upload at its own path")
+  debug_assert(file_source_path(FileSource::GroupFile("g", "", "/etc/passwd"), false).is_none(), "nothing else")
+  debug_assert(range_header(0L, 10L) == "bytes=0-9", "range")
+  debug_assert(content_range_total("bytes 0-9/100") == Some(100L) && content_range_total("bytes */42") == Some(42L), "whole size")
+  debug_assert(content_range_total("bytes 0-9").is_none() && content_range_total("items 0-9/100").is_none(), "malformed")
+  match span_of(200, [], "0123456789".to_bytes(), -4L, 2L) {
+    Ok(sp) => debug_assert(sp.bytes.to_string() == "01", "a negative offset is the start")
+    Err(e) => debug_assert(false, e)
+  }
+  match span_of(200, [("content-type", "text/plain")], "0123456789".to_bytes(), 8L, 5L) {
+    Ok(s) => debug_assert(s.bytes.to_string() == "89" && s.size == 10L && s.media_type == "text/plain", "cut, to the end")
+    Err(e) => debug_assert(false, e)
+  }
+  match whole_of(206, [("content-range", "bytes 0-10000000/10000001")], "x".to_bytes()) {
+    Err(e) => debug_assert(e == "too_large", "over 10 MB from the size named")
+    Ok(_) => debug_assert(false, "too large")
+  }
+  match media_link_path(FileSource::Avatar("r"), false) {
+    Some(_) => debug_assert(false, "an avatar has no media link")
+    None => ()
+  }
+  match decode_media_link(fj("{\"url\":\"https://blob.example.com/x\",\"expires_at\":1}"), "$") {
+    Ok(l) => debug_assert(l.url == "https://blob.example.com/x" && l.expires_at == 1L, "media link")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "search and mentions: the query's bounds; hits in order; a Task list made mention Tasks" {
+  debug_assert(!search_query_ok("") && search_query_ok("猫") && search_query_ok("😀"), "1 code point")
+  let long = StringBuilder::new()
+  for _ in 0..<129 {
+    long.write_string("a")
+  }
+  debug_assert(!search_query_ok(long.to_string()), "at most 128")
+  debug_assert(conversation_search_path("g", "c", "a b&c") == "/v1/comma/groups/g/conversations/c/search?q=a%20b%26c", "encoded")
+  match decode_search_hits(fj("{\"data\":[{\"message_id\":\"m1\"},{\"message_id\":\"m2\"}]}"), "$") {
+    Ok(ids) => debug_assert(ids == ["m1", "m2"], "hits")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_search_hits(fj("{\"data\":[{\"message_id\":\"\"}]}"), "$").is_err(), "an empty id refused")
+}
+
+test "tasks together: 1 to 20 people; the forward's key bound and its files; targets merged newest first, each Task once" {
+  debug_assert(add_people_body([]).is_err(), "none")
+  let many : Array[String] = []
+  for i in 0..<21 {
+    many.push("u" + i.to_string())
+  }
+  debug_assert(add_people_body(many).is_err(), "21")
+  debug_assert(collaboration_answer_path("c1", "leave") == Some("/v1/comma/collaborations/c1/leave") && collaboration_answer_path("c1", "join").is_none(), "accept, decline or leave")
+  let key129 = StringBuilder::new()
+  for _ in 0..<129 {
+    key129.write_string("k")
+  }
+  debug_assert(forward_body("g", "c", "m", key129.to_string(), None).is_err(), "a key over 128 bytes")
+  let files : Array[Int] = []
+  for i in 0..<21 {
+    files.push(i)
+  }
+  debug_assert(forward_body("g", "c", "m", "k", Some(files)).is_err(), "over 20 files")
+  match forward_body("g", "c", "m", "k", None) {
+    Ok(b) => debug_assert(encode(b) == "{\"source_group_id\":\"g\",\"source_conversation_id\":\"c\",\"source_message_id\":\"m\",\"client_request_id\":\"k\"}", "every file goes")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(epoch_ms(Some(1700000000.0)) == 1700000000000L && epoch_ms(Some(1700000000000.0)) == 1700000000000L && epoch_ms(None) == 0L, "seconds or ms")
+  let t = fn(id : String, at : Int64) -> ForwardTarget {
+    ForwardTarget::{ group_id: "g", task_id: id, workspace_id: "w", title: id, member_count: 1L, people: [], hosted: false, active_at: at }
+  }
+  let merged = merge_targets([[t("a", 1L), t("b", 3L)], [t("a", 2L), t("c", 2L)]])
+  let order : Array[String] = []
+  for m in merged {
+    order.push(m.task_id + "@" + m.active_at.to_string())
+  }
+  debug_assert(order == ["b@3", "a@2", "c@2"], "newest first, each once")
+}
+
+test "channels: the attempt shapes decode, a state this client does not know reads as an error, the bodies sent" {
+  match decode_imessage(fj("{\"connection_active\":false,\"pending_claim\":{\"code\":\"X\",\"expires_at\":5},\"link\":null}"), "$") {
+    Ok(i) => debug_assert(!i.photon_configured && i.pending.is_some() && i.link.is_none(), "defaults: relay, not configured")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_imessage(fj("{\"connection_active\":false,\"pending_claim\":{\"code\":\"\",\"expires_at\":5},\"link\":null}"), "$").is_err(), "an empty code refused")
+  debug_assert(encode(imessage_start_body(None)) == "{\"transport\":\"photon\"}" && encode(imessage_start_body(Some(" +1555 "))) == "{\"handle\":\"+1555\"}", "start bodies")
+  match decode_tailnet_status(fj("{\"enabled\":true,\"state\":\"quantum\",\"approved\":\"yes\",\"settings\":{\"tags\":[],\"accept_routes\":false}}"), "$") {
+    Ok(t) => debug_assert(t.state == "error" && !t.approved && t.addresses.length() == 0, "unknown state is an error, a bad flag false")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(tailnet_waiting("needs_approval") && !tailnet_waiting("running"), "waiting")
+  debug_assert(tailnet_settings_body(["tag:a-1"], false, "").is_ok() && tailnet_settings_body(["tag:1a"], false, "").is_err() && tailnet_settings_body(["a"], false, "").is_err(), "tag format")
+  let nine : Array[String] = []
+  for i in 0..<9 {
+    nine.push("tag:t" + i.to_string())
+  }
+  debug_assert(tailnet_settings_body(nine, false, "").is_err(), "at most 8 tags")
+  debug_assert(url_param("https://x.example.com/a?b=1&state=s%2B1+x%E7%8C%AB#frag", "state") == Some("s+1 x猫") && url_param("https://x.example.com/a", "state").is_none(), "the state of a sign-in page")
+  debug_assert(percent_decode("a%2", false) == "a%2" && percent_decode("a%zz+b", false) == "a%zz+b", "a stray % and + kept")
+  debug_assert(decode_authorization_url(fj("{\"authorization_url\":\"javascript:alert(1)\"}"), "$").is_err(), "only a web page")
+  debug_assert(linear_disconnect_path("w", true) == "/v1/comma/workspaces/w/integrations/linear?scope=organization", "organization scope")
+  debug_assert(router_key_name("  ") == None && router_key_name(" CI ") == Some("CI"), "a key's name")
+  debug_assert(decode_router_keys(fj("[{\"key_id\":\"k\",\"name\":\"n\",\"prefix\":\"p\",\"status\":\"paused\"}]"), "$").is_err(), "active or disabled")
+  match decode_router_key_created(fj("{\"key_id\":\"k\",\"name\":\"n\",\"prefix\":\"p\",\"status\":\"active\",\"key\":\"secret\",\"post_message_url\":\"https://x.example.com\"}"), "$") {
+    Ok(k) => debug_assert(k.secret == "secret" && k.key.key_id == "k", "the key once")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_mcp_answer(fj("{\"servers\":[],\"authorizationUrl\":\"https://a.example.com\"}"), "$") {
+    Ok(a) => debug_assert(a.organization.is_none() && a.authorization_url == Some("https://a.example.com"), "an older write: no organization list")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "team: slugs as the server makes them, the create body, member and cap bodies, keepalive days, document pages" {
+  debug_assert(team_slug_valid("acme") && team_slug_valid("a-b-c") && !team_slug_valid("ab") && !team_slug_valid("a--b") && !team_slug_valid("-ab") && !team_slug_valid("Acme"), "format")
+  debug_assert(team_slug_from_name("--Acme--") == "acme" && team_slug_input("-Acme Labs") == "acme-labs", "from a name, as typed")
+  debug_assert(create_team_body("A", "", "k").is_err(), "a name of at least 2")
+  match create_team_body(" Acme ", " ACME ", "k1") {
+    Ok(b) => debug_assert(encode(b) == "{\"name\":\"Acme\",\"slug\":\"acme\",\"idempotency_key\":\"k1\"}", "trimmed, lowercased")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(team_general_body(None, None, None).is_err(), "nothing to save")
+  debug_assert(team_invite_body("a@example.com", Some("boss"), None, None).is_err() && team_invite_body("a@example.com", None, None, Some(-1L)).is_err(), "a role and a cap checked")
+  debug_assert(enc_ok(team_cap_body(None)) == "{\"reset_to_default\":true}", "back to the default")
+  debug_assert(team_members_path("w", 500, 0, "  ") == "/v1/comma/workspaces/w/team-admin/members?limit=50", "limit 1..100, else 50")
+  debug_assert(keepalive_body(Some(0)).is_err() && keepalive_body(Some(30)).is_ok() && enc_ok(keepalive_body(None)) == "{}", "1..30 days")
+  match decode_task_keepalive(fj("{\"active\":true,\"keepalive_until\":\"2026-12-12\",\"sandbox_kind\":\"pod\",\"eligible\":true}"), "$") {
+    Ok(_) => debug_assert(false, "an unknown sandbox kind refused")
+    Err(_) => ()
+  }
+  debug_assert(decode_task_share(fj("{\"url\":\"ftp://x\",\"created_at\":1,\"shared_at\":1,\"message_count\":1,\"artifact_count\":0,\"has_newer_messages\":false}"), "$").is_err(), "a web link only")
+  debug_assert(decode_task_share(fj("{\"url\":\"https://x.example.com\",\"created_at\":1,\"shared_at\":1,\"message_count\":-1,\"artifact_count\":0,\"has_newer_messages\":false}"), "$").is_err(), "a count is not negative")
+  let rows = StringBuilder::new()
+  for i in 0..<51 {
+    if i > 0 {
+      rows.write_string(",")
+    }
+    rows.write_string("{\"url\":\"https://x.example.com\",\"file_name\":\"f\",\"conversation\":{\"id\":\"c\",\"title\":\"\"},\"shared_at\":1}")
+  }
+  debug_assert(decode_document_shares(fj("{\"data\":[" + rows.to_string() + "],\"has_more\":false,\"next_cursor\":null}"), "$").is_err(), "at most 50 a page")
+  match decode_document_shares(fj("{\"data\":[],\"has_more\":false,\"next_cursor\":\"c9\"}"), "$") {
+    Ok((_, next)) => debug_assert(next.is_none(), "no more: no cursor")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(document_share_named_path("g", "c", "a b.md", "/reset") == "/v1/comma/groups/g/conversations/c/document-share/reset?file_name=a%20b.md", "by its name")
+}
+
+fn enc_ok(r : Result[json::Json, String]) -> String {
+  match r {
+    Ok(v) => encode(v)
+    Err(e) => "error: " + e
+  }
+}

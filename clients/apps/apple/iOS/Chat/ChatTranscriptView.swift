@@ -47,6 +47,8 @@ struct ChatTranscriptView: View {
 
     /// Names and faces of the other people writing in a Task together, read once one of them has written.
     @State var people: PeopleModel?
+    /// Summaries subscribed directly for referenced Tasks that are not in `store.tasks` (e.g. older/archived/collab Tasks).
+    @State var referencedTaskSummaries: [String: TaskSummary] = [:]
 
     @State var dynamicUI: PhoneDynamicUI?
     /// A screen a message's card opened (`comma:screen/…`), live in a sheet.
@@ -88,8 +90,31 @@ struct ChatTranscriptView: View {
             NavigationStack { ScreenLinkPage(scope: WorkspaceSettingsScope(store: store, workspace: pane.workspace), link: link) }
         }
         .background { ChatMediaPresentation(gallery: images, store: store) }
-        .task(id: rows.contains { $0.otherWriter != nil }) {
-            guard rows.contains(where: { $0.otherWriter != nil }) else { return }
+        .task(id: Self.taskSummaryRequests(for: rows, defaultGroupID: pane.workspace.groupID)) {
+            let requests = Self.taskSummaryRequests(for: rows, defaultGroupID: pane.workspace.groupID)
+            let wantedIDs = Set(requests.flatMap(\.ids))
+            if wantedIDs.isEmpty {
+                if !referencedTaskSummaries.isEmpty { referencedTaskSummaries = [:] }
+                return
+            }
+            referencedTaskSummaries = referencedTaskSummaries.filter { wantedIDs.contains($0.key) }
+            let streams = requests.map { store.followSummaries($0.ids, group: $0.groupID) }
+            await withTaskGroup(of: Void.self) { group in
+                for stream in streams {
+                    group.addTask {
+                        for await found in stream {
+                            await MainActor.run {
+                                for summary in found {
+                                    referencedTaskSummaries[summary.id] = summary
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: needsPeopleModel) {
+            guard needsPeopleModel else { return }
             let model = people ?? PeopleModel(store: store, workspace: pane.workspace)
             people = model
             await model.follow()
@@ -436,8 +461,65 @@ struct ChatTranscriptView: View {
         Task { await pane.retry(clientRequestID) }
     }
 
+    struct TaskSummaryGroupRequest: Equatable, Sendable {
+        let groupID: String
+        let ids: [String]
+    }
+
+    /// Groups all referenced Task IDs across `rows` by their target Group so uncached Tasks can be subscribed in batches.
+    static func taskSummaryRequests(for rows: [ChatRow], defaultGroupID: String) -> [TaskSummaryGroupRequest] {
+        var byGroup: [String: Set<String>] = [:]
+        for row in rows {
+            if let tasks = row.taskPresentation?.tasks {
+                for task in tasks where !task.conversationID.isEmpty {
+                    let group = (task.groupID?.isEmpty == false ? task.groupID : nil) ?? defaultGroupID
+                    if !group.isEmpty { byGroup[group, default: []].insert(task.conversationID) }
+                }
+            }
+            if let message = row.message {
+                for ref in message.refs where ref.kind == "agent_task" && !ref.conversationID.isEmpty {
+                    let group = (ref.groupID?.isEmpty == false ? ref.groupID : nil) ?? defaultGroupID
+                    if !group.isEmpty { byGroup[group, default: []].insert(ref.conversationID) }
+                }
+            }
+        }
+        return byGroup.keys.sorted().map { groupID in
+            TaskSummaryGroupRequest(groupID: groupID, ids: byGroup[groupID, default: []].sorted())
+        }
+    }
+
+    /// Picks the fresher TaskSummary between the sidebar list and the per-chat `taskSummaries`
+    /// subscription, matching Core's `task-summaries.ts` freshness rule (`listed >= summary`).
+    static func preferFresherTaskSummary(listed: TaskSummary?, summary: TaskSummary?) -> TaskSummary? {
+        guard let listed else { return summary }
+        guard let summary else { return listed }
+        if let listedVersion = listed.archiveVersion, let summaryVersion = summary.archiveVersion {
+            return listedVersion >= summaryVersion ? listed : summary
+        }
+        let listedTime = listed.updatedDate?.timeIntervalSince1970 ?? 0
+        let summaryTime = summary.updatedDate?.timeIntervalSince1970 ?? 0
+        return listedTime >= summaryTime ? listed : summary
+    }
+
+    func resolvedTaskSummary(id: String) -> TaskSummary? {
+        Self.preferFresherTaskSummary(listed: store.taskSummary(id: id), summary: referencedTaskSummaries[id])
+    }
+
+    private var needsPeopleModel: Bool {
+        if rows.contains(where: { $0.otherWriter != nil }) { return true }
+        for row in rows {
+            guard let presentation = row.taskPresentation, presentation.mode == .list else { continue }
+            for task in presentation.tasks {
+                if let summary = resolvedTaskSummary(id: task.conversationID), !summary.together.isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     func openTask(_ id: String) {
-        let known = store.taskSummary(id: id)?.groupID
+        let known = resolvedTaskSummary(id: id)?.groupID
         let referenced = referencedTaskGroup(id: id)
         let group = (known?.isEmpty == false ? known : nil)
             ?? (referenced?.isEmpty == false ? referenced : nil)

@@ -19,12 +19,22 @@ import {
   type ChatMessage,
 } from "./model/conversationChannel.ts";
 import { transcriptMessages } from "./model/taskActivity.ts";
+import { readKeptPreparedConversation } from "./persist.ts";
 
 const MESSAGE_LIMIT = 24;
+const MAX_PEEK_KEPT_TARGETS = 6;
 const id = lazySchema(() => z.string().min(1).max(256));
 
 export const prepareInputSchema = lazySchema(() =>
   z.object({ groupId: id, conversationId: id })
+);
+
+export const peekKeptInputSchema = lazySchema(() =>
+  z.object({
+    targets: z
+      .array(z.object({ groupId: id, conversationId: id }))
+      .max(MAX_PEEK_KEPT_TARGETS),
+  })
 );
 
 /** A conversation's canonical fields (without its messages) and its last messages, as a window shows them. */
@@ -53,5 +63,30 @@ export function readPreparedConversation(
     if (messages.length === 0 && (conversation.message_count ?? raw.length) > 0)
       return null;
     return { conversation: { ...conversation, messages: [] }, messages };
+  });
+}
+
+/**
+ * Reads already-persisted local snapshots for up to six conversations (`chat.peekKept`)
+ * without making any network request. Leaves server reconciliation to `chat.prepare`
+ * and live conversation channels.
+ */
+export function readKeptPreparedConversations(
+  ctx: Ctx,
+  input: z.output<typeof peekKeptInputSchema>
+): Effect.Effect<PreparedConversation[], CoreError> {
+  return Effect.gen(function* () {
+    if (input.targets.length === 0) return [];
+    const account = yield* ctx.session.account();
+    const seen = new Set<string>();
+    const results: PreparedConversation[] = [];
+    for (const target of input.targets) {
+      const key = `${target.groupId}\u0000${target.conversationId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const kept = readKeptPreparedConversation(account, target, MESSAGE_LIMIT);
+      if (kept) results.push(kept);
+    }
+    return results;
   });
 }

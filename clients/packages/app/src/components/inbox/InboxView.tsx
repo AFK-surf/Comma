@@ -1,4 +1,3 @@
-import { usePeopleEnabled } from "../activeWorkspace";
 import { InboxInvitationRowView } from "../people/Invitations";
 import { countTaskLoopRules } from "@comma/core/task-loop-filter";
 import { useTaskLoopRuleFilter } from "../tasks/useTaskLoopRuleFilter";
@@ -94,7 +93,6 @@ export function InboxView({
 }: InboxViewProps) {
   const locale = useCommaLocale();
   const messages = useCommaMessages();
-  const peopleEnabled = usePeopleEnabled();
   // The reader may widen the list up to half the window; its divider resets it.
   const railRef = useRef<HTMLElement | null>(null);
   const { width: railWidth, setWidth: setRailWidth } = useRailWidth(
@@ -134,8 +132,8 @@ export function InboxView({
   useEffect(() => {
     void call("taskRequests.refresh", {}).catch(() => undefined);
     // Invitations to Tasks together come the same way: read again on opening.
-    if (peopleEnabled) void call("collaborations.refresh", {}).catch(() => undefined);
-  }, [call, peopleEnabled]);
+    void call("collaborations.refresh", {}).catch(() => undefined);
+  }, [call]);
   // Archived conversations and deleted notifications leave the rail; filters
   // only hide rows, and the footer reports how many.
   const items = useMemo(

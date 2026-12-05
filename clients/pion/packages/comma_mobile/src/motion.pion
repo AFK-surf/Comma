@@ -1,0 +1,202 @@
+// The phone's motion, as the iOS app moves (Shared/Design/CommaTheme.swift `CommaMotion`, the Shell's springs): a
+// choice settling where a tap put it (the tab bar's and the status switcher's pill), a Task's sheet rising on the
+// shell's card spring, a sheet or a pushed page on the iOS drawer curve, the bar's menu growing out of the bar. Each
+// runs on comma_ui's `Eased`, so with Reduce motion it is at its end at once.
+
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The stiffness of a SwiftUI spring of `response` seconds (`Spring(response:)`: (2π / response)²).
+pub fn stiffness_of(response : Double) -> Double {
+  let w = 2.0 * 3.141592653589793 / response
+  w * w
+}
+
+///|
+/// `CommaMotion.settle`'s response (`spring(response: 0.32, dampingFraction: 1)`): a choice or a row settling where a
+/// tap put it, the tab bar's and the status switcher's pill. Critically damped.
+pub let settle_response : Double = 0.32
+
+///|
+/// The Shell card's spring (AppCardHost.swift, `CommaMotion.railFold`: stiffness 275, damping 30, unit mass): a Task's
+/// sheet opening and closing.
+pub let card_stiffness : Double = 275.0
+
+///|
+/// The Shell card spring's damping (per unit mass).
+pub let card_damping : Double = 30.0
+
+///|
+/// `CommaMotion.drawer`'s duration (`timingCurve(0.32, 0.72, 0, 1, duration: 0.42)`, the iOS drawer curve
+/// `comma_tokens::ease_drawer`): a sheet presented or a page pushed.
+pub let drawer_ms : Double = 420.0
+
+///|
+/// The bar's menu growing out of the bar (GlassTabBar.Metrics `morphDuration` 0.46, `morphBounce` 0.3: SwiftUI's
+/// `spring(duration:bounce:)`, a damping ratio of 1 − bounce) and folding back (`closeDuration` 0.3, no bounce).
+pub let menu_morph_response : Double = 0.46
+
+///|
+/// The menu's growth's bounce.
+pub let menu_morph_bounce : Double = 0.3
+
+///|
+/// The menu folding back into the bar.
+pub let menu_close_response : Double = 0.3
+
+///|
+/// Each of the menu's rows rising `menu_row_rise` from below (GlassTabBar.Metrics `rowRise` 14), one after another
+/// from the bar's (`rowDelay` 0.08 s, then `rowStagger` 0.05 s apart) on `rowSpring` (`spring(duration: 0.5,
+/// bounce: 0.45)`), showing as it rises.
+pub let menu_row_rise : Double = 14.0
+
+///|
+/// The first row's delay (ms).
+pub let menu_row_delay : Double = 80.0
+
+///|
+/// Each next row's delay after the one before (ms).
+pub let menu_row_stagger : Double = 50.0
+
+///|
+/// The rows' spring's response.
+pub let menu_row_response : Double = 0.5
+
+///|
+/// The rows' spring's bounce.
+pub let menu_row_bounce : Double = 0.45
+
+///|
+/// A Settings page pushed onto the stack slides in from the trailing edge over `drawer_ms`; the one under it moves
+/// back by this share of the screen's width (UINavigationController's parallax) and dims by `push_dim`.
+pub let push_parallax : Double = 0.3
+
+///|
+/// How dark the page under a pushed one goes at most (UIKit's navigation dimming).
+pub let push_dim : Double = 0.1
+
+///|
+/// A number that settles on `CommaMotion.settle` as `target` changes, from where it is (at rest within `threshold`):
+/// made in `n`, at `target`'s first value still.
+pub fn settled_by(n : view::View, target : () -> Double, threshold~ : Double = 0.01) -> comma_ui::Eased {
+  let e = comma_ui::Eased::new(signals::untracked(target))
+  n.reacts(target, fn(to : Double) { e.spring(n, to, stiffness_of(settle_response), 1.0, threshold~) })
+  e
+}
+
+///|
+/// How far a sheet presented in `n` is (0 down off the screen, 1 up), going up while `open` holds and down while not:
+/// on the Shell card's spring (`card` true: a Task's sheet) or the iOS drawer curve over `drawer_ms` (a sheet the
+/// system presents: New task, a Mini App's run). `up` is set once it is all the way up and cleared as it starts down
+/// (what it covers is drawn only while it does not cover it whole).
+pub fn sheet_rise(n : view::View, open : () -> Bool, up : signals::Signal[Bool], card~ : Bool = false) -> comma_ui::Eased {
+  let e = comma_ui::Eased::new(0.0)
+  let mut due : () -> Unit = fn() { () }
+  n.reacts(open, fn(now : Bool) {
+    due()
+    due = fn() { () }
+    let to = if now { 1.0 } else { 0.0 }
+    if card {
+      e.spring(n, to, card_stiffness, card_damping / (2.0 * card_stiffness.sqrt()))
+    } else {
+      e.go(n, to, drawer_ms, comma_tokens::ease_drawer)
+    }
+    // (up only once this rise is: one left set by a sheet let go at once is cleared as the next sets out)
+    if signals::untracked(fn() { up.get() }) {
+      up.set(false)
+    }
+    if now {
+      due = n.at_moment(e.end(), fn() { up.set(true) })
+    }
+  })
+  e
+}
+
+///|
+/// How long a sheet takes to go down (what its `show` keeps it for as it leaves): the drawer's duration, or the card
+/// spring's settling (its time to rest within a thousandth, 6.9 / (ζω) at its damping, a frame more).
+pub fn sheet_leave(card~ : Bool = false) -> Double {
+  if card {
+    let w = card_stiffness.sqrt()
+    let z = card_damping / (2.0 * w)
+    6.9 / (z * w) * 1000.0 + 17.0
+  } else {
+    drawer_ms
+  }
+}
+
+///|
+/// A sheet's look on `sheet` as `rise` goes: off the foot of a screen `screen()` tall at 0, in its place at 1.
+pub fn sheet_slides(sheet : view::View, rise : comma_ui::Eased, screen : () -> Double) -> Unit {
+  let _ = sheet.offset(view::Live::By(fn() { (0.0, screen() * (1.0 - rise.shown(sheet))) }))
+}
+
+///|
+/// How long a spring of `response` seconds and damping `ratio` takes to come within a thousandth of where it goes
+/// (ms): 6.9 / (ζω) under critical damping, 9.2 / ω at it or over (the slowest term's decay), a frame more. What a
+/// `show` keeps a part for as it springs away.
+pub fn spring_settle_ms(response : Double, ratio : Double) -> Double {
+  let w = 2.0 * 3.141592653589793 / response
+  let s = if ratio < 1.0 { 6.9 / (ratio * w) } else { 9.2 / w }
+  s * 1000.0 + 17.0
+}
+
+///|
+/// The scale a menu grown out of what opened it starts from (and folds back to): half, where what grows by its scale
+/// is not yet seen (comma_ui `seen_at`, clients/AGENTS.md Client UI 5).
+pub let menu_from : Double = 0.5
+
+///|
+/// A sheet presented in `parent` (over everything) while `open` holds: what it covers dimmed by `dim` (the dialog
+/// scrim, `comma-dialog-scrim`, as the system dims under a sheet) as it rises, the sheet (`body` makes it in a box filling
+/// the screen) sliding up from the screen's foot, and down and away as it closes (`sheet_rise`); `up` as `sheet_rise`
+/// says. When `shown` is given, it stays true from the moment `open` turns true until the closing `leave` finishes
+/// (or at once under Reduce motion), so underlying glass stays hidden through the whole exit animation. `screen()` the
+/// screen's height.
+pub fn sheet_node(parent : view::View, open : () -> Bool, up : signals::Signal[Bool], screen : () -> Double, body : (view::View) -> Unit, card~ : Bool = false, dim~ : () -> Int64 = dialog_scrim, shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
+  let leave = sheet_leave(card~)
+  match shown {
+    Some(s) => {
+      let mut due : () -> Unit = fn() { () }
+      parent.reacts(open, fn(now : Bool) {
+        due()
+        due = fn() { () }
+        if now {
+          if !signals::untracked(fn() { s.get() }) {
+            s.set(true)
+          }
+        } else if signals::untracked(fn() { s.get() }) {
+          if ui::reduced_motion() {
+            s.set(false)
+          } else {
+            due = parent.at_moment(parent.cause_at() + leave, fn() { s.set(false) })
+          }
+        }
+      })
+    }
+    None => ()
+  }
+  parent.show(open, leave~, fn(holder : view::View) -> Unit {
+    let _ = holder.over(view::Live::Is(true))
+    let rise = sheet_rise(holder, open, up, card~)
+    let _ = holder.box(fn(d : view::View) -> Unit {
+      let _ = d.over(view::Live::Is(true)).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { let a = rise.shown(d); comma_ui::alpha(dim(), if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }) }))
+    })
+    let _ = holder.box(fn(s : view::View) -> Unit {
+      let _ = s.over(view::Live::Is(true))
+      sheet_slides(s, rise, screen)
+      body(s)
+    })
+  })
+}
+
+///|
+/// The dialog scrim (`comma-dialog-scrim`: alpha-black-10, dark alpha-black-30): what a presented sheet dims.
+pub fn dialog_scrim() -> Int64 {
+  if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 }
+}

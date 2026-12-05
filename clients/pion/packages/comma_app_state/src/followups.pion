@@ -1,0 +1,527 @@
+// The desk's follow-ups as the app's state, with no platform in them (the desktop, the browser and the phone read the
+// same signals and send the same actions; comma_bridge keeps them in step with comma_core):
+//
+// - a settled turn's follow-up suggestions (`suggestions`, chat-suggestions.ts / useChatSuggestions.ts): a chip chosen
+//   sends its prompt (`ChooseSuggestion`), Tab or Right-Arrow in an empty composer puts the first one there
+//   (`AcceptSuggestion`, Composer.tsx); either hides that turn's suggestions until another turn settles;
+// - the message a reply quotes (`reply_target`): the next send of that thread goes as its reply;
+// - Home's Routines (`recommendations`, recommendations.ts): refreshed, a row handled or dismissed (#6497);
+// - Tasks' facets (labels, origin, client platform), its next page, and the open thread's loading (a task switched
+//   to shows loading, never an empty thread, until its history is known: #6541);
+// - where a new Task runs (Comma's cloud, a station of a still.fail workspace remembered per device with the device's
+//   own station when it is gone: #6533, or a repository);
+// - the OAuth resume handle (oauth-resume.ts) and the links a channel's, billing's or an authorization's flow returns
+//   by (`<scheme>://<channel>/return`, `<scheme>://billing/return?status=`, `<scheme>://authorization/return`).
+
+///|
+/// A follow-up for the turn shown (`ChatSuggestion`, contract.ts).
+#derive(Eq, Debug)
+pub struct ChatSuggestion {
+  id : String
+  label : String
+  prompt : String
+}
+
+///|
+/// The message a reply quotes: its id, the thread it is in, who wrote it and the words shown above the composer.
+#derive(Eq, Debug)
+pub struct ReplyTarget {
+  message_id : String
+  thread : String
+  from : String
+  excerpt : String
+}
+
+///|
+/// What a Routines row does: `open_url` (`href`), `open_task_form` or `send_to_comma` (`prompt`).
+#derive(Eq, Debug)
+pub struct RoutineAction {
+  kind : String
+  label : String
+  prompt : String
+  href : String
+}
+
+///|
+/// One row of a Routines card; `source_id` and `source_url` ("" none) are what it is marked handled or dismissed by.
+#derive(Eq, Debug)
+pub struct RoutineItem {
+  id : String
+  title : String
+  text : String
+  action : Option[RoutineAction]
+  source_id : String
+  source_url : String
+  image_url : String
+}
+
+///|
+/// A Routines card (`text-list@1`, `media-list@1`; another template shows its `fallback_text` only).
+#derive(Eq, Debug)
+pub struct RoutineCard {
+  id : String
+  title : String
+  template : String
+  fallback_text : String
+  items : Array[RoutineItem]
+}
+
+///|
+/// Home's Routines as the core reads them: the workspace, the briefing's state (`empty`, `fresh`, `refreshing`,
+/// `stale`, `error`, "" not read yet) and last error, its summary and cards, why it cannot be shown (`unavailable`,
+/// `rate_limited`, "" none), and whether the sources are still being found or a refresh is under way.
+#derive(Eq, Debug)
+pub struct RoutinesFeed {
+  workspace : String
+  state : String
+  last_error : String
+  summary : String
+  cards : Array[RoutineCard]
+  failure : String
+  discovering : Bool
+  refreshing : Bool
+}
+
+///|
+/// Nothing read yet.
+pub let routines_none : RoutinesFeed = RoutinesFeed::{
+  workspace: "",
+  state: "",
+  last_error: "",
+  summary: "",
+  cards: [],
+  failure: "",
+  discovering: false,
+  refreshing: false,
+}
+
+///|
+/// What Tasks narrows its list to besides the status: labels, origins (the filter menu's "platform") and client
+/// platforms; an empty set narrows nothing.
+#derive(Eq, Debug)
+pub struct TaskFacetChoice {
+  labels : Array[String]
+  origins : Array[String]
+  client_platforms : Array[String]
+}
+
+///|
+/// No facet chosen.
+pub let task_facets_none : TaskFacetChoice = TaskFacetChoice::{ labels: [], origins: [], client_platforms: [] }
+
+///|
+/// What the Tasks filter offers (comma_core `task_facet_options`): each label, origin and client platform of the
+/// workspace's Tasks once, the chosen ones included.
+#derive(Eq, Debug)
+pub struct TaskFacetOptions {
+  labels : Array[String]
+  origins : Array[String]
+  client_platforms : Array[String]
+}
+
+///|
+/// Nothing on offer.
+pub let task_facet_options_none : TaskFacetOptions = TaskFacetOptions::{ labels: [], origins: [], client_platforms: [] }
+
+///|
+/// Nothing on offer, in any facet.
+pub fn TaskFacetOptions::is_empty(self : TaskFacetOptions) -> Bool {
+  self.labels.length() == 0 && self.origins.length() == 0 && self.client_platforms.length() == 0
+}
+
+///|
+/// A workspace's MCP server (`McpServer`, comma/schemas.ts): its id, name, address ("" none), status (`connected`,
+/// `needs_authorization`, `failed`) and how many tools it gives.
+#derive(Eq, Debug)
+pub struct McpServerItem {
+  id : String
+  name : String
+  url : String
+  status : String
+  tools : Int
+}
+
+///|
+/// Tasks' paging: a next page there, and one being read.
+#derive(Eq, Debug)
+pub struct TaskPaging {
+  has_more : Bool
+  loading_more : Bool
+}
+
+///|
+/// Where a new Task runs: Comma's cloud; a still.fail device's station (device, station: "" the device's own); or a
+/// repository checked out in a coding sandbox (owner, name, base ref: "" the default branch).
+#derive(Eq, Debug)
+pub enum NewTaskTarget {
+  TargetCloud
+  TargetStation(String, String)
+  TargetRepo(String, String, String)
+}
+
+///|
+/// A still.fail device a new Task can be sent to, with its workspace's own station and its stations (id, name).
+#derive(Eq, Debug)
+pub struct NewTaskDevice {
+  id : String
+  name : String
+  own_station : String
+  stations : Array[(String, String)]
+}
+
+///|
+/// How many devices' station choices are kept (newTaskChoice.ts `MAX_WORKSPACES`).
+pub let station_choices_kept : Int = 32
+
+///|
+/// A UUID, any case (oauth-resume.ts `uuidPattern`).
+pub fn oauth_handle_shaped(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 0x2D {
+        return false
+      }
+    } else if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46)) {
+      return false
+    }
+  }
+  true
+}
+
+fn lower_ascii(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// The station a new Task on `device` goes to: the one chosen for it before while the device still lists it, else the
+/// device's own ("" when it says none).
+pub fn AppModel::station_for(self : AppModel, device : NewTaskDevice) -> String {
+  for c in self.station_choices {
+    if c.0 == device.id {
+      for s in device.stations {
+        if s.0 == c.1 {
+          return c.1
+        }
+      }
+    }
+  }
+  device.own_station
+}
+
+fn AppModel::remember_station(self : AppModel, device : String, station : String) -> Unit {
+  let next : Array[(String, String)] = []
+  for c in self.station_choices {
+    if c.0 != device {
+      next.push(c)
+    }
+  }
+  next.push((device, station))
+  let drop = if next.length() > station_choices_kept { next.length() - station_choices_kept } else { 0 }
+  self.station_choices.clear()
+  for i, c in next {
+    if i >= drop {
+      self.station_choices.push(c)
+    }
+  }
+}
+
+fn AppModel::find_routine(self : AppModel, id : String) -> Option[RoutineItem] {
+  for c in signals::untracked(fn() { self.recommendations.get() }).cards {
+    for it in c.items {
+      if it.id == id {
+        return Some(it)
+      }
+    }
+  }
+  None
+}
+
+// The feed without the rows hidden on this device (a row with no source of its own, dismissed here).
+fn AppModel::without_hidden(self : AppModel, f : RoutinesFeed) -> RoutinesFeed {
+  if self.routines_hidden.length() == 0 {
+    return f
+  }
+  let cards : Array[RoutineCard] = []
+  for c in f.cards {
+    let items : Array[RoutineItem] = []
+    for it in c.items {
+      if !self.routines_hidden.contains(it.id) {
+        items.push(it)
+      }
+    }
+    // (a card whose rows all went goes too; one never with rows stays: its fallback text)
+    if items.length() > 0 || c.items.length() == 0 {
+      cards.push(RoutineCard::{ ..c, items })
+    }
+  }
+  RoutinesFeed::{ ..f, cards }
+}
+
+// A row taken off Home at once (the core's answer confirms it).
+fn AppModel::drop_routine(self : AppModel, id : String) -> Unit {
+  let f = signals::untracked(fn() { self.recommendations.get() })
+  let cards : Array[RoutineCard] = []
+  for c in f.cards {
+    let items : Array[RoutineItem] = []
+    for it in c.items {
+      if it.id != id {
+        items.push(it)
+      }
+    }
+    if items.length() > 0 || c.items.length() == 0 {
+      cards.push(RoutineCard::{ ..c, items })
+    }
+  }
+  self.recommendations.set(RoutinesFeed::{ ..f, cards })
+}
+
+fn AppModel::suggestion(self : AppModel, id : String) -> Option[ChatSuggestion] {
+  for s in signals::untracked(fn() { self.suggestions.get() }) {
+    if s.id == id {
+      return Some(s)
+    }
+  }
+  None
+}
+
+// The turn's suggestions hidden until another turn's come.
+fn AppModel::clear_suggestions(self : AppModel) -> Unit {
+  self.suggestions_hidden = self.suggestions_turn
+  self.suggestions.set([])
+}
+
+// The follow-ups' part of `apply`.
+fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match a {
+    AppAction::SuggestionsLoaded(thread, turn, items) => {
+      self.suggestions_for.set(thread)
+      self.suggestions_turn = turn
+      let shown = if turn == "" || turn == self.suggestions_hidden { [] } else { items }
+      if signals::untracked(fn() { self.suggestions.get() }) != shown {
+        self.suggestions.set(shown)
+      }
+      none
+    }
+    AppAction::AcceptSuggestion(id) => {
+      // (Tab or Right-Arrow in an empty composer: the first suggestion's words, "" its id, put in the composer)
+      let items = signals::untracked(fn() { self.suggestions.get() })
+      let pick = if id == "" { if items.length() > 0 { Some(items[0]) } else { None } } else { self.suggestion(id) }
+      match pick {
+        Some(s) => {
+          let thread = signals::untracked(fn() { self.suggestions_for.get() })
+          self.composer_fill.set((self.next_fill(), thread, s.prompt))
+          if thread == "home" {
+            self.ui.draft.set((self.ui.next(), s.prompt))
+          }
+          self.clear_suggestions()
+        }
+        None => ()
+      }
+      none
+    }
+    AppAction::ChooseSuggestion(id) =>
+      match self.suggestion(id) {
+        Some(s) => {
+          let thread = signals::untracked(fn() { self.suggestions_for.get() })
+          self.clear_suggestions()
+          [Effect::SendMessage(thread, s.prompt)]
+        }
+        None => none
+      }
+    AppAction::SetReplyTarget(t) => {
+      if t.message_id != "" && t.thread != "" {
+        self.reply_target.set(Some(t))
+      }
+      none
+    }
+    AppAction::ClearReplyTarget => {
+      self.reply_target.set(None)
+      none
+    }
+    AppAction::RecommendationsLoaded(f) => {
+      self.recommendations.set(self.without_hidden(f))
+      none
+    }
+    AppAction::RefreshRecommendations => {
+      let f = signals::untracked(fn() { self.recommendations.get() })
+      if f.refreshing {
+        return none
+      }
+      self.recommendations.set(RoutinesFeed::{ ..f, refreshing: true, failure: "" })
+      [Effect::RefreshRecommendations]
+    }
+    AppAction::HandleRecommendation(id) => self.mark_routine(id, true)
+    AppAction::DismissRecommendation(id) => self.mark_routine(id, false)
+    AppAction::RevisitRecommendations => [Effect::RevisitRecommendations]
+    AppAction::SetTaskFacets(f) => {
+      if signals::untracked(fn() { self.task_facets.get() }) == f {
+        return none
+      }
+      self.task_facets.set(f)
+      [Effect::SetTaskFacets(f)]
+    }
+    AppAction::TaskFacetHits(ids) => {
+      self.task_facet_hits.set(ids)
+      none
+    }
+    AppAction::TaskFacetOptionsLoaded(o) => {
+      if signals::untracked(fn() { self.task_facet_options.get() }) != o {
+        self.task_facet_options.set(o)
+      }
+      none
+    }
+    AppAction::McpServersLoaded(xs) => {
+      if signals::untracked(fn() { self.mcp_servers.get() }) != xs {
+        self.mcp_servers.set(xs)
+      }
+      none
+    }
+    AppAction::TasksPaging(p) => {
+      if signals::untracked(fn() { self.task_paging.get() }) != p {
+        self.task_paging.set(p)
+      }
+      none
+    }
+    AppAction::LoadMoreTasks => {
+      let p = signals::untracked(fn() { self.task_paging.get() })
+      if !p.has_more || p.loading_more {
+        return none
+      }
+      self.task_paging.set(TaskPaging::{ ..p, loading_more: true })
+      [Effect::LoadMoreTasks]
+    }
+    AppAction::ChatLoading(on) => {
+      if signals::untracked(fn() { self.chat_loading.get() }) != on {
+        self.chat_loading.set(on)
+      }
+      none
+    }
+    AppAction::NewTaskSetTarget(t) =>
+      match signals::untracked(fn() { self.new_task.get() }) {
+        Some(d) =>
+          if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" {
+            match t {
+              NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
+              _ => ()
+            }
+            self.new_task.set(Some(NewTaskDraft::{ ..d, target: t, stage: NewTaskStage::NewTaskEditing }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskDevicesLoaded(ds) => {
+      self.new_task_devices.set(ds)
+      // (a station chosen that its device no longer lists falls back to the device's own)
+      match signals::untracked(fn() { self.new_task.get() }) {
+        Some(d) =>
+          match d.target {
+            NewTaskTarget::TargetStation(device, station) => {
+              let mut found = false
+              for dv in ds {
+                if dv.id == device {
+                  found = true
+                  let s = self.station_for(dv)
+                  if s != station {
+                    self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetStation(device, s) }))
+                  }
+                }
+              }
+              if !found {
+                self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetCloud }))
+              }
+            }
+            _ => ()
+          }
+        None => ()
+      }
+      none
+    }
+    AppAction::OauthHandleCaptured(h) => {
+      if !oauth_handle_shaped(h) {
+        return none
+      }
+      let handle = lower_ascii(h)
+      if signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
+        self.oauth_held = None
+        [Effect::OauthResume(handle)]
+      } else {
+        self.oauth_held = Some(handle)
+        none
+      }
+    }
+    _ => none
+  }
+}
+
+// A row handled (acted on) or dismissed: off Home at once; marked on the server by its source, else hidden here.
+fn AppModel::mark_routine(self : AppModel, id : String, handled : Bool) -> Array[Effect] {
+  match self.find_routine(id) {
+    Some(it) => {
+      self.drop_routine(id)
+      if it.source_id != "" && it.source_url != "" {
+        if handled {
+          [Effect::HandleRecommendation(it.source_id, it.source_url)]
+        } else {
+          [Effect::DismissRecommendation(it.source_id, it.source_url)]
+        }
+      } else {
+        // (nothing on the server to mark: hidden on this device while signed in to this workspace)
+        if !self.routines_hidden.contains(id) {
+          self.routines_hidden.push(id)
+        }
+        []
+      }
+    }
+    None => []
+  }
+}
+
+fn AppModel::next_fill(self : AppModel) -> Int {
+  let (n, _, _) = signals::untracked(fn() { self.composer_fill.get() })
+  n + 1
+}
+
+// What the follow-ups drop when the account or the workspace changes.
+fn AppModel::forget_followups(self : AppModel) -> Unit {
+  self.suggestions.set([])
+  self.suggestions_for.set("")
+  self.suggestions_turn = ""
+  self.suggestions_hidden = ""
+  self.reply_target.set(None)
+  self.recommendations.set(routines_none)
+  self.routines_hidden.clear()
+  self.task_facets.set(task_facets_none)
+  self.task_facet_hits.set(None)
+  self.task_facet_options.set(task_facet_options_none)
+  self.mcp_servers.set([])
+  self.task_paging.set(TaskPaging::{ has_more: false, loading_more: false })
+  self.chat_loading.set(false)
+  self.new_task_devices.set([])
+}
+
+// A held OAuth handle resumed once signed in (single use).
+fn AppModel::take_oauth(self : AppModel) -> Array[Effect] {
+  match self.oauth_held {
+    Some(h) => {
+      self.oauth_held = None
+      [Effect::OauthResume(h)]
+    }
+    None => []
+  }
+}

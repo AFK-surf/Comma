@@ -3,7 +3,7 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
 
   use SystemsClock.Case, async: false
 
-  use SystemsClock.Test, scope: ["Elixir.Salix"]
+  use SystemsClock.Test, scope: ["Elixir.SalixIM.LarkSuiteProgressCard"]
 
   alias SalixIM.LarkSuiteProgressCardActor
   alias SalixIM.LarkSuiteProgressCardView, as: View
@@ -197,12 +197,12 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
 
     for step <- 1..60 do
       Activity.put(working([@source], tool("env.exec", "call-#{step}", "")))
-      SystemsClock.run_for(6_000)
+      advance_and_settle(6_000)
     end
 
     SystemsRuntime.Server.cast(c.pid, :answered)
     Activity.put(%{"state" => "stopped"})
-    SystemsClock.run_for(10_000)
+    advance_and_settle(10_000)
 
     patches = drain_patches([])
     assert length(patches) <= 17
@@ -217,8 +217,9 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     # Over an hour of work, past the 30 minutes a source used to be kept:
     # the Router reports a step every 5 minutes.
     for step <- 1..13 do
-      SystemsClock.run_for(5 * 60_000)
+      advance_and_settle(5 * 60_000)
       Activity.put(working([@source], tool("env.exec", "call-#{step}", "")))
+      SystemsClock.settle()
     end
 
     patches = drain_patches([])
@@ -234,19 +235,20 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     Activity.put(working([@source], tool("env.exec", "call-0", "")))
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
     settle_receive({:post, _, _, _, _})
-    SystemsClock.run_for(5 * 60_000)
+    advance_and_settle(5 * 60_000)
 
     # From here on no read shows the Router live.
     Activity.put(%{"state" => "starting"})
-    SystemsClock.run_for(29 * 60_000)
+    advance_and_settle(29 * 60_000)
     refute Enum.any?(drain_patches([]), &(&1 =~ "已停止刷新"))
 
-    SystemsClock.run_for(2 * 60_000)
+    advance_and_settle(2 * 60_000)
     patches = drain_patches([])
     assert List.last(patches) =~ "已停止刷新"
     assert List.last(patches) =~ "一段时间没有收到进度"
 
-    settle_refute_receive({:patch, _, _}, 10 * 60_000)
+    advance_and_settle(10 * 60_000)
+    refute_received {:patch, _, _}
   end
 
   test "an error shows its reason", c do
@@ -345,9 +347,16 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     }
   end
 
+  # Jump a long span in one clock step so node-wide 1 s analytics timers
+  # do not run thousands of settle cycles during an hour-long turn test.
+  defp advance_and_settle(ms) do
+    SystemsClock.advance(ms)
+    SystemsClock.settle()
+  end
+
   # The last card written once the actor settles.
   defp last_patch do
-    SystemsClock.run_for(30_000)
+    advance_and_settle(10_000)
 
     case drain_patches([]) do
       [] -> flunk("no card was written")

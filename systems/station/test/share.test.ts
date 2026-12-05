@@ -35,7 +35,7 @@ class FakeCloud {
   }
 }
 
-type Station = { data: string; config: ConfigFile; sharing: Sharing; lent: string[]; changedCount: number; profilesChangedCount: number };
+type Station = { data: string; config: ConfigFile; sharing: Sharing; lent: string[]; changedCount: number; profilesChangedCount: number; events: string[] };
 
 function station(cloud: FakeCloud, id: string, others: () => Map<string, Station>, profiles: any[] = []): Station {
   const data = mkdtempSync(join(tmpdir(), "share-"));
@@ -45,6 +45,7 @@ function station(cloud: FakeCloud, id: string, others: () => Map<string, Station
   mkdirSync(join(data, "agent", "skills"), { recursive: true });
   const lent: string[] = [];
   const state = { changedCount: 0, profilesChangedCount: 0 };
+  const events: string[] = [];
   const sharing = new Sharing({
     data, config, cloud: cloud.cloudFor(id),
     ask: async (to, request) => {
@@ -57,11 +58,12 @@ function station(cloud: FakeCloud, id: string, others: () => Map<string, Station
     claudeToken: async (p) => (lent.push(p.id), { token: `token-of-${p.id}`, expiresAt: Date.now() + 3600_000 }),
     codexRunning: () => false,
     status: (pid) => ({ check: { state: "ok", detail: `checked ${pid}`, models: null, checkedAt: 1 }, quota: null }),
-    changed: () => { state.changedCount++; },
-    profilesChanged: () => { state.profilesChangedCount++; },
+    changed: () => { state.changedCount++; events.push("changed"); },
+    profilesChanged: () => { state.profilesChangedCount++; events.push("profilesChanged"); },
+    recheck: (ids) => { events.push(ids ? `recheck:${ids.join(",")}` : "recheck"); },
   });
   return {
-    data, config, sharing, lent,
+    data, config, sharing, lent, events,
     get changedCount() { return state.changedCount; },
     get profilesChangedCount() { return state.profilesChangedCount; },
   };
@@ -361,4 +363,117 @@ test("profilesChanged fires only when borrowed profiles change, never on lend fa
   assert.equal(b.profilesChangedCount, 2);
   b.sharing.hostProfiles("salix", []);
   assert.equal(b.profilesChangedCount, 3);
+});
+
+test("hostProfiles clears unreachable host, drops stale Codex lentRevision, and rechecks before changed", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all);
+  all.set(B, b);
+  const idA = "sh-dddddddddd0123456789";
+  const idB = "sh-eeeeeeeeee0123456789";
+  const shareA = (version: number) => ({ id: idA, version, name: "ChatGPT Pro A", profile: { name: "ChatGPT Pro A", runtime: "codex", credential: "subscription", source: "codex" } });
+  const shareB = (version: number) => ({ id: idB, version, name: "ChatGPT Pro B", profile: { name: "ChatGPT Pro B", runtime: "codex", credential: "subscription", source: "codex" } });
+  b.sharing.hostProfiles("salix", [shareA(1), shareB(1)]);
+  const copy = b.config.raw().profiles.find((p: any) => p.share?.id === idA);
+  const home = join(b.data, copy.home);
+  const asked: any[] = [];
+  let fail = false;
+  b.sharing.attachHost("salix", async (request) => {
+    asked.push(request);
+    if (fail) throw new Error("the subscription was signed out");
+    return { runtime: "codex", tokens: { id_token: "id", access_token: "tok-1", account_id: "acct" }, expiresAt: 42, revision: "rev-1" };
+  });
+  await b.sharing.lendCodex({ ...copy, home });
+  fail = true;
+  await assert.rejects(b.sharing.lendCodex({ ...copy, home }, true), /signed out/);
+  assert.equal(b.sharing.profileView(copy)!.reachable, false);
+
+  // Host recovers from unreachable with profile A bumped to v2 and B at v1: clears unreachable + lentRevision and rechecks all borrowed subscriptions from that recovered host before changed and profilesChanged.
+  fail = false;
+  b.events.length = 0;
+  asked.length = 0;
+  b.sharing.hostProfiles("salix", [shareA(2), shareB(1)]);
+  const updated = b.config.raw().profiles.find((p: any) => p.share?.id === idA);
+  assert.equal(b.sharing.profileView(updated)!.reachable, true);
+  assert.deepEqual(b.events, [`recheck:${idA},${idB}`, "changed", "profilesChanged"]);
+  await b.sharing.lendCodex({ ...updated, home }, true);
+  assert.deepEqual(asked, [{ method: "share.lend", id: idA }]);
+
+  // Once reachable, bumping only profile A to v3 rechecks ONLY A (leaving B untouched).
+  b.events.length = 0;
+  b.sharing.hostProfiles("salix", [shareA(3), shareB(1)]);
+  assert.deepEqual(b.events, [`recheck:${idA}`, "changed", "profilesChanged"]);
+});
+
+test("reconcileOnce host recovery rechecks only borrowed subscriptions from the recovered host", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all);
+  all.set(B, b);
+  const idA = "sh-aaaa1111110123456789";
+  const idB = "sh-bbbb2222220123456789";
+  b.sharing.hostProfiles("host-1", [
+    { id: idA, version: 1, name: "Sub H1", profile: { name: "Sub H1", runtime: "codex", credential: "subscription", source: "codex" } },
+  ]);
+  b.sharing.hostProfiles("host-2", [
+    { id: idB, version: 1, name: "Sub H2", profile: { name: "Sub H2", runtime: "codex", credential: "subscription", source: "codex" } },
+  ]);
+  const copyA = b.config.raw().profiles.find((p: any) => p.share?.id === idA);
+  const homeA = join(b.data, copyA.home);
+  let h1Down = true;
+  b.sharing.attachHost("host-1", async (req: any) => {
+    if (h1Down) throw new Error("host-1 unreachable");
+    if (req.method === "share.status") return { check: { state: "ok" } };
+    return { runtime: "codex", tokens: { id_token: "id", access_token: "tok", account_id: "acct" }, expiresAt: 42, revision: "rev-1" };
+  });
+  b.sharing.attachHost("host-2", async () => ({ check: { state: "ok" } }));
+
+  await assert.rejects(b.sharing.lendCodex({ ...copyA, home: homeA }), /unreachable/);
+  assert.equal(b.sharing.profileView(copyA)!.reachable, false);
+
+  h1Down = false;
+  b.events.length = 0;
+  await (b.sharing as any).reconcileOnce();
+  assert.equal(b.sharing.profileView(copyA)!.reachable, true);
+  assert.ok(b.events.includes(`recheck:${idA}`), `expected recheck only for ${idA}, got ${JSON.stringify(b.events)}`);
+  assert.ok(!b.events.includes("recheck"), `unexpected unscoped recheck in ${JSON.stringify(b.events)}`);
+});
+
+test("hostProfiles on an unreachable host with unchanged versions rechecks all borrowed subscriptions of that host only", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const b = station(cloud, B, () => all);
+  all.set(B, b);
+  const idA1 = "sh-aaaa1111110123456789";
+  const idA2 = "sh-aaaa2222220123456789";
+  const idB1 = "sh-bbbb1111110123456789";
+  const h1Manifest = [
+    { id: idA1, version: 1, name: "Sub H1-1", profile: { name: "Sub H1-1", runtime: "codex", credential: "subscription", source: "codex" } },
+    { id: idA2, version: 1, name: "Sub H1-2", profile: { name: "Sub H1-2", runtime: "codex", credential: "subscription", source: "codex" } },
+  ];
+  b.sharing.hostProfiles("host-1", h1Manifest);
+  b.sharing.hostProfiles("host-2", [
+    { id: idB1, version: 1, name: "Sub H2-1", profile: { name: "Sub H2-1", runtime: "codex", credential: "subscription", source: "codex" } },
+  ]);
+  const copyA1 = b.config.raw().profiles.find((p: any) => p.share?.id === idA1);
+  const homeA1 = join(b.data, copyA1.home);
+  b.sharing.attachHost("host-1", async () => {
+    throw new Error("host-1 unreachable");
+  });
+  b.sharing.attachHost("host-2", async () => ({ check: { state: "ok" } }));
+
+  await assert.rejects(b.sharing.lendCodex({ ...copyA1, home: homeA1 }), /unreachable/);
+  assert.equal(b.sharing.profileView(copyA1)!.reachable, false);
+
+  b.events.length = 0;
+  // Host reconnects and pushes the exact same manifest versions before reconcileOnce runs.
+  b.sharing.hostProfiles("host-1", h1Manifest);
+  assert.equal(b.sharing.profileView(copyA1)!.reachable, true);
+  assert.ok(
+    b.events.includes(`recheck:${idA1},${idA2}`) || b.events.includes(`recheck:${idA2},${idA1}`),
+    `expected recheck for both host-1 accounts (${idA1}, ${idA2}), got ${JSON.stringify(b.events)}`,
+  );
+  assert.ok(!b.events.some((e) => e.includes(idB1)), `must not recheck host-2 account ${idB1}: ${JSON.stringify(b.events)}`);
+  assert.ok(!b.events.includes("recheck"), `unexpected unscoped recheck in ${JSON.stringify(b.events)}`);
 });

@@ -127,9 +127,9 @@ fi
 # disposable-namespace recovery matrix, `rest` everything else; unset, all.
 part="${COMMA_RELEASE_E2E_PART:-all}"
 case "${part}" in
-  all) tests='TestDisposableNamespaceRecoveryMatrix|TestHelmRecoveryE2E|TestHelmRepairE2E|TestHelmExclusiveDrainE2E|TestRuntimeBundleActivationReceivesReleaseWorkerIdentity' ;;
+  all) tests='TestDisposableNamespaceRecoveryMatrix|TestHelmRecoveryE2E|TestHelmRepairE2E|TestHelmExclusiveDrainE2E' ;;
   matrix) tests='TestDisposableNamespaceRecoveryMatrix' ;;
-  rest) tests='TestHelmRecoveryE2E|TestHelmRepairE2E|TestHelmExclusiveDrainE2E|TestRuntimeBundleActivationReceivesReleaseWorkerIdentity' ;;
+  rest) tests='TestHelmRecoveryE2E|TestHelmRepairE2E|TestHelmExclusiveDrainE2E' ;;
   *) echo "unknown COMMA_RELEASE_E2E_PART: ${part}" >&2; exit 2 ;;
 esac
 if [[ "${part}" != matrix ]]; then

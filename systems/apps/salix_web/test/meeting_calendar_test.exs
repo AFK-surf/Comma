@@ -97,7 +97,13 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     use Agent
 
     def start_link(_ \\ []), do: Agent.start_link(fn -> [] end, name: __MODULE__)
-    def join(doc), do: Agent.update(__MODULE__, &[doc | &1])
+
+    def join(doc) do
+      # A runtime may need a clock tick before replying to the join.
+      SystemsClock.sleep(1)
+      Agent.update(__MODULE__, &[doc | &1])
+    end
+
     def leave(_doc), do: :ok
     def stop(_doc), do: :ok
     def calls, do: Agent.get(__MODULE__, &Enum.reverse/1)
@@ -1656,13 +1662,28 @@ defmodule Salix.Bindings.MeetingCalendarTest do
 
     joined = fn -> JoinRecorder.calls() |> Enum.map(& &1["state"]["meet_url"]) end
 
+    join = fn ->
+      barrier =
+        SystemsRuntime.Task.async(fn ->
+          SystemsRuntime.Proc.send(worker, :join_tick)
+          :sys.get_state(worker, :infinity)
+        end)
+
+      # The system call can block while the worker waits on the test clock.
+      assert {:ok, _state} =
+               SystemsClock.settle(
+                 until: fn -> SystemsRuntime.Task.yield(barrier, 0) end,
+                 ignore: [barrier.pid]
+               )
+    end
+
     SystemsClock.advance(at.(-60_000) - SystemsClock.system_time(:millisecond))
-    tick.(:join_tick)
+    join.()
     assert joined.() == ["https://meet.google.com/sta-ndup-all"]
 
     SystemsClock.advance(at.(3_600_000 - 60_000) - SystemsClock.system_time(:millisecond))
 
-    tick.(:join_tick)
+    join.()
     one_on_ones = joined.() |> Enum.filter(&String.contains?(&1, "one-oone-"))
     assert one_on_ones |> Enum.uniq() |> length() == length(ids)
   end

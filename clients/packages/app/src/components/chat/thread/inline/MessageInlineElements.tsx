@@ -1,4 +1,8 @@
-import { resolveTaskRef, type TaskRef } from "@comma/core/chat";
+import {
+  resolveTaskRef,
+  stripRedundantInlineTaskLists,
+  type TaskRef,
+} from "@comma/core/chat";
 import { DynamicUiWidget } from "../../dynamic-ui/DynamicUiWidget";
 import { useTaskSummary, useArchiveAction } from "../../../tasks/useTaskArchive";
 import { taskOriginKey } from "../../../tasks/taskOrigin";
@@ -170,6 +174,8 @@ type InlineElementRenderContext = {
   workspaceId: string;
   /** A link to a screen, alone on its line, is the screen's card, where the mesh is on (`useScreenDevicesEnabled`). */
   screenCards?: boolean | undefined;
+  /** Task IDs shown in the message's Task list view below the prose, used to suppress duplicate bare bullet lists. */
+  listedTaskIds?: ReadonlySet<string> | undefined;
 };
 
 type InlineElementRendererAdapter<Kind extends ChatInlineMessagePartKind> = {
@@ -292,10 +298,13 @@ export function messageMarkdownElements(
     if (part.kind !== "markdown" && shown.has(elementKey(index)))
       inlineElements.set(elementKey(index), renderInlineMessagePart(part, context));
   });
-  const tree = withoutAttachedImages(
+  const rawTree = withoutAttachedImages(
     message.markdown as MarkdownTree,
     message.attachments
   );
+  const tree = context.listedTaskIds
+    ? stripRedundantInlineTaskLists(rawTree, message.parts, context.listedTaskIds)
+    : rawTree;
   const cards = context.screenCards ? screenLinkCards(tree) : undefined;
   for (const [key, link] of cards?.links ?? [])
     inlineElements.set(

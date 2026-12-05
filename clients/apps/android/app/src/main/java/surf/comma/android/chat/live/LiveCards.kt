@@ -153,3 +153,89 @@ internal class TaskRefRow(context: Context) : FrameLayout(context) {
         const val BODY_TEXT_SP = 16f
     }
 }
+
+/**
+ * Compact bordered list view card for a message outputting more than two Tasks (3+).
+ * Title, status, model and user avatar come from [TaskRefDirectory]; tapping any row opens that Task.
+ */
+internal class TaskListCardRenderer(override val viewType: Int) : ChatCardRenderer {
+    override val kind = LiveRowKinds.TASK_LIST
+
+    override fun bodyHeightDp(message: ChatMessage, cardWidthDp: Float): Float {
+        val count = LiveRowKinds.decodeTaskList(message.cardPayload).size.coerceAtLeast(1)
+        return 8f + count * 40f
+    }
+
+    override fun create(context: Context): View = TaskListRow(context)
+
+    override fun bind(view: View, item: PreparedChatMessage) = (view as TaskListRow).bind(item)
+}
+
+internal class TaskListRow(context: Context) : FrameLayout(context) {
+    val card = surf.comma.android.tasks.ui.TaskListCardView(context).apply {
+        onOpenTask = { id -> directory?.open(id) }
+    }
+    private var item: PreparedChatMessage? = null
+    private var directory: TaskRefDirectory? = null
+    private val refresh: () -> Unit = { render() }
+
+    init {
+        addView(card)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        directory = TaskRefDirectory.find(this)?.also { it.addListener(refresh) }
+        render()
+    }
+
+    override fun onDetachedFromWindow() {
+        directory?.removeListener(refresh)
+        directory = null
+        super.onDetachedFromWindow()
+    }
+
+    fun bind(item: PreparedChatMessage) {
+        this.item = item
+        render()
+        requestLayout()
+    }
+
+    private fun render() {
+        val current = item ?: return
+        val items = LiveRowKinds.decodeTaskList(current.message.cardPayload)
+        card.bind(
+            items = items,
+            known = directory?.known,
+            userAvatar = directory?.userAvatar,
+            peopleFaces = directory?.peopleFaces.orEmpty(),
+            selfUserId = directory?.selfUserId,
+            avatarCore = directory?.avatarCore,
+        )
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val current = item
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val height = current?.cellHeightPx ?: 0
+        setMeasuredDimension(width, height)
+        val side = current?.sideMarginPx ?: 0
+        val cardWidth = (width - side * 2).coerceAtLeast(0)
+        val cardHeight = (height - (current?.topMarginPx ?: 0)).coerceAtLeast(0)
+        card.measure(
+            MeasureSpec.makeMeasureSpec(cardWidth, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(cardHeight, MeasureSpec.EXACTLY),
+        )
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val current = item ?: return
+        val top = current.topMarginPx
+        val left = if (current.message.role == ChatRole.USER) {
+            width - current.sideMarginPx - card.measuredWidth
+        } else {
+            current.sideMarginPx
+        }
+        card.layout(left, top, left + card.measuredWidth, top + card.measuredHeight)
+    }
+}

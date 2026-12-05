@@ -4,7 +4,7 @@ import { getNativeBridge, type NearbyState } from "@comma/native-bridge";
 import { uiClock } from "@comma/ui/clock";
 import { toast } from "@comma/ui/components/toast";
 import { useEffect, useRef, useState } from "react";
-import { useWorkspacePreference } from "../activeWorkspace";
+import { useActiveWorkspace, useWorkspaces } from "../activeWorkspace";
 import {
   NearbyConnectCard,
   type NearbyInviteRead,
@@ -66,16 +66,29 @@ export function NearbyInvites() {
   );
   const offerId = offer?.requestId;
   // The workspace is read only while an offer waits, so a window without one asks the core nothing.
-  const prefer = useWorkspacePreference(offerId !== undefined);
+  // Nearby invites are personal-only: resolve a Personal Workspace rather than sending a Team Workspace ID.
+  const active = useActiveWorkspace(offerId !== undefined);
+  const workspaces = useWorkspaces(offerId !== undefined)?.workspaces;
+  const prefer =
+    !active || active.status === "loading" ? undefined : (active.workspace?.id ?? "");
+  const activeIsTeam =
+    active?.workspace?.kind === "team" ||
+    (prefer ? workspaces?.some((w) => w.id === prefer && w.kind === "team") : false);
+  const personalWorkspace =
+    prefer === undefined
+      ? undefined
+      : (activeIsTeam
+          ? workspaces?.find((w) => w.kind !== "team" && w.kind !== "guest")?.id
+          : prefer) || "";
   const invite = offer?.invite;
   const senderName = offer?.senderName;
 
   useEffect(() => {
-    if (!offerId || !invite || prefer === undefined) return undefined;
+    if (!offerId || !invite || personalWorkspace === undefined) return undefined;
     let live = true;
     call("taskRequests.invitePreview", {
       invite,
-      ...(prefer ? { workspace: prefer } : {}),
+      ...(personalWorkspace ? { workspace: personalWorkspace } : {}),
     }).then(
       (from) => {
         if (!live) return;
@@ -108,7 +121,7 @@ export function NearbyInvites() {
     return () => {
       live = false;
     };
-  }, [bridge, call, invite, offerId, prefer, senderName]);
+  }, [bridge, call, invite, offerId, personalWorkspace, senderName]);
 
   const current = read && read.requestId === offerId ? read : undefined;
   const shown = current && !("unreadable" in current) ? current : undefined;

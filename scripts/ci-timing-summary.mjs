@@ -68,7 +68,7 @@ export function flakyTitles(annotations) {
   return titles;
 }
 
-async function main() {
+export async function main() {
   const { GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_TOKEN, GITHUB_STEP_SUMMARY } =
     process.env;
   if (!GITHUB_REPOSITORY || !GITHUB_RUN_ID || !GITHUB_TOKEN || !GITHUB_STEP_SUMMARY) {

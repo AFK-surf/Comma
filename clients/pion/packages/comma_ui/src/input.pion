@@ -99,8 +99,8 @@ pub fn input_node(
         min_lines=lines,
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
-        edited=edited,
-        submitted=submitted,
+        edited=fn(s : String) { if !disabled() { edited(s) } },
+        submitted=fn(s : String) { if !disabled() { submitted(s) } },
         size_by=fn() { comma_tokens::type_small.size },
         line=comma_tokens::type_small.line,
         colors_by=fn() {
@@ -108,7 +108,10 @@ pub fn input_node(
           (if disabled() { c.text_disabled } else { c.text_primary }, c.text_placeholder, c.fg_brand_primary)
         },
       )
-      let _ = t.grow(view::Live::Is(1.0))
+      let _ = t
+      .grow(view::Live::Is(1.0))
+      .presses(view::Live::By(fn() { !disabled() }))
+      .focusable(view::Live::By(fn() { !disabled() }), keys=0)
       typed.v = Some(t)
     })
   })
@@ -122,4 +125,30 @@ pub fn input_node(
 /// A text area in Comma's field look: `input_node` of `lines` lines (3 by default), its words wrapping.
 pub fn text_area_node(parent : view::View, field : ui::Field, placeholder~ : String = "", label~ : String = "", lines~ : Int = 3, invalid~ : () -> Bool = fn() { false }, disabled~ : () -> Bool = fn() { false }) -> view::View {
   input_node(parent, field, placeholder=placeholder, label=label, lines=lines, invalid=invalid, disabled=disabled)
+}
+
+///|
+/// Comma's InputField (components/input/InputField.tsx) in `parent`: `flex w-80 max-w-full flex-col gap-1.5`, its
+/// `label` shown over the input (form/label.tsx `text-sm font-medium text-secondary`) and its `hint` under it
+/// (form/hint-text.tsx `text-sm text-tertiary`), `width` wide. The input's node.
+pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String = "", hint~ : String = "", placeholder~ : String = "", width~ : Double = tw(80.0), disabled~ : () -> Bool = fn() { false }, invalid~ : () -> Bool = fn() { false }) -> view::View {
+  let made : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c.width(view::Live::Is(Some(width))).gap(view::Live::Is(tw(1.5)))
+    if label != "" {
+      let _ = c.box(fn(l : view::View) -> Unit {
+        let _ = l.words(view::Live::Is(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_secondary }))
+      })
+    }
+    made.v = Some(input_node(c, field, placeholder~, label~, disabled~, invalid~))
+    if hint != "" {
+      let _ = c.box(fn(h : view::View) -> Unit {
+        let _ = h.words(view::Live::Is(hint), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { let k = colors(); if invalid() { k.text_error_primary } else { k.text_tertiary } }))
+      })
+    }
+  })
+  match made.v {
+    Some(t) => t
+    None => halt::saying("comma_ui.input_field_node: its input was not made")
+  }
 }

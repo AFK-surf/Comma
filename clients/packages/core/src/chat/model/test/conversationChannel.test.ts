@@ -66,7 +66,7 @@ describe("a guest's message in a Task together", () => {
 });
 
 describe("the runtime's watch notes in a Task", () => {
-  it("hides task_status_pending, task_worker_nudge, and task_worker_stopped from people", () => {
+  it("hides task_status_pending, task_worker_nudge, task_worker_stopped, task_cancelled, and task_manual_status from people", () => {
     const shown = normalizeServerMessages(
       [
         {
@@ -121,6 +121,46 @@ describe("the runtime's watch notes in a Task", () => {
             {
               type: "text",
               text: "The Router cancelled this Task. Stop work now.",
+            },
+          ],
+        },
+        {
+          message_id: "manual_done_note",
+          actor_type: "system",
+          role_label: "runtime",
+          kind: "message",
+          metadata: {
+            message_type: "task_manual_status",
+            task_manual_status: {
+              status: "completed",
+              from_status: "ready_for_review",
+              user_id: "usr1_demo",
+            },
+          },
+          content: [
+            {
+              type: "text",
+              text: "A user accepted this Task from review and marked it Done. This is a normal acceptance: do not send a message about it and do not ask why.",
+            },
+          ],
+        },
+        {
+          message_id: "manual_cancel_worker_note",
+          actor_type: "system",
+          role_label: "runtime",
+          kind: "message",
+          metadata: {
+            message_type: "task_manual_status",
+            task_manual_status: {
+              status: "cancelled",
+              from_status: "active",
+              user_id: "usr1_demo",
+            },
+          },
+          content: [
+            {
+              type: "text",
+              text: "A user cancelled this Task. Stop work now.",
             },
           ],
         },
@@ -410,13 +450,20 @@ describe("ConversationChannel", () => {
     expect(messages[0]!.display).toBeUndefined();
   });
 
-  it("marks a station Worker's message that ends its turn, and no update it posts before that", () => {
+  it("marks a station Worker's message that ends its turn, and mid-turn updates that continue it", () => {
     const messages = normalizeServerMessages(
       [
         taskMessage("update", stationPost()),
         taskMessage("waiting", stationPost("waiting")),
         taskMessage("result", stationPost("all_done")),
         taskMessage("asks", stationPost("need_help")),
+        taskMessage("blocked", {
+          metadata: {
+            kind: "station_task",
+            message_type: "task_run_blocked",
+            task_run_blocked: { error: "quota" },
+          },
+        }),
         taskMessage("other", { metadata: { declared: "all_done" } }),
       ],
       [],
@@ -428,6 +475,15 @@ describe("ConversationChannel", () => {
       false,
       true,
       true,
+      false,
+      false,
+    ]);
+    expect(messages.map((each) => each.continuesTurn === true)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
       false,
     ]);
   });
@@ -6322,6 +6378,35 @@ describe("ConversationChannel", () => {
 
     expect(api.streams).toHaveLength(1);
     expect(channel.getSnapshot().connection).toBe("connecting");
+  });
+
+  it("transitions synchronously from idle to loading on start even when fibers are deferred", () => {
+    const api = createConversationApi();
+    const deferredRunner = new Runner();
+    const channel = new ConversationChannel({
+      api: promiseChatApi(api.client),
+      conversationId: "cnv_async",
+      groupId: "grp_1",
+      initialKind: "agent_task",
+      env: {
+        now: () => 1_700_000_000_000,
+        runner: deferredRunner,
+        visibility: undefined,
+        createClientRequestId: () => "req_1",
+        jitterMs: () => 0,
+        transcodeAttachment: undefined,
+      },
+      workspaceId: "wsp_1",
+    });
+
+    expect(channel.getSnapshot().status).toBe("idle");
+    channel.start();
+    expect(channel.getSnapshot()).toMatchObject({
+      connection: "connecting",
+      status: "loading",
+    });
+    channel.stop();
+    deferredRunner.shutdown();
   });
 });
 

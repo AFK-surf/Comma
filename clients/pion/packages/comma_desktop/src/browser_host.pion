@@ -58,7 +58,7 @@ pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host:
       page.close()
       return false
     }
-    let _ = ui::native(slot, page, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }).fill()
+    let _ = ui::native(slot, page, corners=fn() { (0.0, 0.0, comma_tokens::radius_md, comma_tokens::radius_md) }).fill().fills_across(view::Live::Is(true))
     true
   }))
 }

@@ -24,6 +24,7 @@ defmodule SalixIM.ReplyPreview do
                                  "task_worker_nudge",
                                  "task_worker_stopped",
                                  "task_cancelled",
+                                 "task_manual_status",
                                  "station_task_watch",
                                  "task_worker_watch"
                                ])

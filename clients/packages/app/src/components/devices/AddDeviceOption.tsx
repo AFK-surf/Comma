@@ -20,7 +20,11 @@ export function AddDeviceOption({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-md px-lg py-md" data-slot={slot}>
+    <div
+      className="flex flex-col gap-md px-lg py-md"
+      data-add-device-option=""
+      data-slot={slot}
+    >
       <div className="flex items-center gap-lg">
         <div className="flex min-w-0 flex-1 flex-col gap-xxs">
           <p className="m-0 text-sm font-medium text-primary">{title}</p>
@@ -38,7 +42,7 @@ export function AddDeviceOption({
 /** The folded list's card: its rows parted by hairlines. */
 export function AddDeviceOptions({ children }: { children: ReactNode }) {
   return (
-    <div className="flex flex-col overflow-hidden rounded-lg border-[0.5px] border-primary [&>*+*]:border-t-[0.5px] [&>*+*]:border-primary">
+    <div className="flex flex-col overflow-hidden rounded-lg border-[0.5px] border-primary [&>[data-add-device-option]+[data-add-device-option]]:border-t-[0.5px] [&>[data-add-device-option]+[data-add-device-option]]:border-primary">
       {children}
     </div>
   );

@@ -359,7 +359,7 @@ struct InboxView: View {
 
     private func withdrawRequest(_ id: String) {
         guard let people = inbox.people else { return }
-        Task { _ = await people.scope.perform("taskRequests.withdraw", ["request": id], workspaceParameter: false) }
+        Task { _ = await people.scope.perform("taskRequests.withdraw", ["request": id]) }
     }
 
     /// Today, Yesterday, then the date; the year only when it is not this year's.

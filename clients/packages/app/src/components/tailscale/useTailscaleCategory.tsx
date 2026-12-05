@@ -19,6 +19,7 @@ import {
   nativePlatformClipboard,
   openNativePlatformExternalUrl,
 } from "../../nativePlatformActions";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 type Messages = ReturnType<typeof useCommaMessages>;
 type Draft = { tags: string; expected: string; acceptRoutes: boolean };
@@ -352,6 +353,15 @@ export function useTailscaleCategory(active: boolean): SettingsCategoryDefinitio
         ),
       }
     : undefined;
+
+  // The connection settings are a page of their own: a step back and forward go through.
+  useSettingsSubpage(
+    "tailscale",
+    "tailscale.settings",
+    draft ? "settings" : undefined,
+    draft,
+    setDraft
+  );
 
   return {
     id: "tailscale",

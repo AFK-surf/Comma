@@ -1,14 +1,10 @@
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, renderHook } from "@comma/test-utils/render";
 import { beforeEach, expect, it, vi } from "vitest";
 
-const mock = vi.hoisted(() => ({ candidates: vi.fn(), recover: vi.fn() }));
-vi.mock("@comma/native-bridge", async (original) => ({
-  ...(await original<object>()),
-  getNativeBridge: () => ({
-    computeNode: { recoveryCandidates: mock.candidates, recover: mock.recover },
-  }),
-}));
 import { useComputeRecoverySection } from "../useComputeRecoverySection";
+
+const mock = { candidates: vi.fn(), recover: vi.fn() };
 
 const candidate = {
   key: "installation-a",
@@ -17,8 +13,11 @@ const candidate = {
   endpoint: "https://service.example",
 };
 beforeEach(() => {
-  vi.resetAllMocks();
-  mock.recover.mockResolvedValue(undefined);
+  mock.candidates.mockReset();
+  mock.recover.mockReset().mockResolvedValue(undefined);
+  installNativeBridgeMock({
+    computeNode: { recoveryCandidates: mock.candidates, recover: mock.recover },
+  });
 });
 
 it("selects a unique candidate for inline confirmation and recovers only on confirm", async () => {

@@ -124,6 +124,7 @@ describe("team workspaces core contracts", () => {
     await t.time.pass(100);
     expect(list()?.status).toBe("ready");
     expect(list()?.workspaces).toHaveLength(3);
+    expect(list()?.workspaces[0]?.status).toBeUndefined();
     expect(list()?.workspaces[1]).toEqual({
       id: "ws_team",
       groupId: "grp_t",
@@ -131,9 +132,11 @@ describe("team workspaces core contracts", () => {
       kind: "team",
       orgId: "org_acme",
       orgName: "Acme Robotics",
+      status: "suspended",
       cftConnected: true,
     });
     expect(list()?.workspaces[2]?.kind).toBeUndefined();
+    expect(list()?.workspaces[2]?.status).toBeUndefined();
   });
 
   it("rejects bindingVersion 0 and refreshes workspaces on invitation accept", async () => {

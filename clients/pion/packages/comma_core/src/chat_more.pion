@@ -1,0 +1,907 @@
+// The chat's remaining capabilities, over comma_protocol's chat_more.pion:
+// - a chat file's bytes for the session (the bearer never leaves the host): whole (at most 10 MB) and kept in a bounded
+//   least-recently-used cache, a span by `Range` for a large attachment that plays or downloads in parts, and a media
+//   link (`files.ts`);
+// - the Messages of a Task that match a query, and which match is shown (`search.ts` `search.taskMessages`);
+// - the workspace's skills for the `/` menu (`skills.ts`), the Tasks a message can mention (`mention-tasks.ts`) and the
+//   hosted Drive's files for the `@` menu;
+// - a Task together: its people added, removed, sent a fresh link; an invitation answered; one Message sent into one,
+//   and the Tasks it can go to (`collaborations.ts`, `collaboration-forwards.ts`, Cue #6411).
+//
+// Bounds: one request per file source in flight (a second ask joins it); at most 64 files and 48 MB kept; one search per
+// conversation (a newer query drops the older's answer); one skills read per workspace, fresh for five minutes; one
+// mention list read per Group, kept a minute, at most 128 Groups; a forward's targets read two lists per Team Workspace.
+
+import "comma_protocol"
+import "json"
+
+pub let MEDIA_CACHE_ENTRIES : Int = 64
+pub let MEDIA_CACHE_BYTES : Int = 48000000
+
+///|
+/// What the chat asks of the core beyond sending.
+pub enum ChatMoreCmd {
+  // A file whole (kept), a span of it (offset, length), its media link; the cache emptied.
+  LoadMedia(comma_protocol::FileSource)
+  LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
+  MediaLink(comma_protocol::FileSource)
+  ClearMedia
+  // A Task searched: group, conversation, query; the next (+1) or previous (-1) match shown; the search let go.
+  Search(String, String, String)
+  SearchStep(String, Int)
+  ClearSearch(String)
+  // The workspace's skills shown ("" the current workspace); read again.
+  OpenSkills(String)
+  RefreshSkills
+  // The Tasks a message in Group `group` can mention.
+  MentionTasks(String)
+  // Tasks together: the Tasks a Message of workspace `source` can go to; the Message sent (group, task, source group,
+  // conversation, message, key, the attachments that go: None all, an empty list none).
+  ForwardTargets(String)
+  Forward(String, String, String, String, String, String, Option[ImmArray[Int]])
+  // A Task together's people (workspace, task): read; added; one removed; a seat sent a fresh link.
+  ReadMembers(String, String)
+  AddPeople(String, String, ImmArray[String])
+  RemoveMember(String, String, String)
+  ResendInvite(String, String, String)
+  // An invitation (its id) answered: accept | decline | leave.
+  AnswerCollaboration(String, String)
+}
+
+#derive(Eq)
+enum ChatXReq {
+  // (source key, whole)
+  Media(String, Bool)
+  // (source key, offset, length)
+  Span(String, Int64, Int64)
+  Link(String)
+  // (conversation, query)
+  Search(String, String)
+  Skills(String)
+  Mentions(String)
+  // (epoch, workspace, memberships | hosted)
+  Targets(Int, String, Bool)
+  Forward(String)
+  // (workspace/task)
+  Roster(String)
+  Removed(String)
+  Resend(String)
+  Answer(String)
+}
+
+///|
+/// A file's bytes as the chat asks for them.
+pub enum MediaRead {
+  MediaNone
+  MediaLoading
+  MediaReady(comma_protocol::FileSpan)
+  MediaFailed(String)
+}
+
+pub enum SearchStatus {
+  Searching
+  SearchReady
+  // the query is too short or too long, or the server refused it
+  SearchInvalid
+  SearchError
+}
+
+pub struct ConversationSearch {
+  pub query : String
+  pub status : SearchStatus
+  // The matching Messages, in the server's order, and the one shown (-1 none).
+  pub ids : Array[String]
+  pub at : Int
+}
+
+pub struct SkillsView {
+  pub workspace : String
+  pub skills : Option[Array[comma_protocol::Skill]]
+  pub loading : Bool
+  pub error : Bool
+}
+
+#derive(Eq, Debug)
+pub enum SendState {
+  Sending
+  Sent
+  SendFailed(String)
+}
+
+struct ChatXState {
+  mut epoch : Int
+  // The cache, least recently used first: key, span.
+  cache : Array[(String, comma_protocol::FileSpan)]
+  mut cache_bytes : Int
+  loading : Array[String]
+  failed : Map[String, String]
+  spans : Map[String, comma_protocol::FileSpan]
+  links : Map[String, comma_protocol::MediaLink]
+  searches : Map[String, ConversationSearch]
+  mut skills_ws : String
+  mut skills : Option[Array[comma_protocol::Skill]]
+  mut skills_at : Int64
+  mut skills_loading : Bool
+  mut skills_error : Bool
+  // Mention lists by Group, least recently shown first: group, until, tasks.
+  mentions : Array[(String, Int64, Array[comma_protocol::MentionTask])]
+  mentions_reading : Array[String]
+  mut targets : Option[Array[comma_protocol::ForwardTarget]]
+  // The forward targets' read under way (a newer one drops an older's answers).
+  mut targets_epoch : Int
+  mut targets_waiting : Int
+  targets_lists : Array[Array[comma_protocol::ForwardTarget]]
+  mut targets_error : Bool
+  forwards : Map[String, SendState]
+  rosters : Map[String, comma_protocol::Roster]
+  changes : Map[String, SendState]
+  mut ver : Int
+}
+
+fn new_chatx_state() -> ChatXState {
+  ChatXState::{
+    epoch: 0,
+    cache: [],
+    cache_bytes: 0,
+    loading: [],
+    failed: Map::new(),
+    spans: Map::new(),
+    links: Map::new(),
+    searches: Map::new(),
+    skills_ws: "",
+    skills: None,
+    skills_at: 0L,
+    skills_loading: false,
+    skills_error: false,
+    mentions: [],
+    mentions_reading: [],
+    targets: None,
+    targets_epoch: 0,
+    targets_waiting: 0,
+    targets_lists: [],
+    targets_error: false,
+    forwards: Map::new(),
+    rosters: Map::new(),
+    changes: Map::new(),
+    ver: 0,
+  }
+}
+
+pub fn Core::version_chat_more(self : Core) -> Int {
+  self.chatx.ver
+}
+
+fn Core::bump_chatx(self : Core) -> Unit {
+  self.chatx.ver = self.chatx.ver + 1
+}
+
+// Another account (or none): nothing of the one before is shown, its answers dropped.
+fn Core::forget_chat_more(self : Core) -> Unit {
+  let e = self.chatx.epoch
+  let v = self.chatx.ver
+  self.chatx = new_chatx_state()
+  self.chatx.epoch = e + 1
+  self.chatx.ver = v + 1
+}
+
+// The lease closed: what was under way stops (the cache stays: it is this account's).
+fn Core::close_chat_more(self : Core) -> Unit {
+  let x = self.chatx
+  x.loading.clear()
+  x.mentions_reading.clear()
+  x.skills_loading = false
+  x.targets_waiting = 0
+  self.bump_chatx()
+}
+
+// --- Files ------------------------------------------------------------------------------------------------------------
+
+///|
+/// What is known of a source's bytes (whole).
+pub fn Core::media(self : Core, src : comma_protocol::FileSource) -> MediaRead {
+  let key = comma_protocol::file_source_key(src)
+  let x = self.chatx
+  for e in x.cache {
+    if e.0 == key {
+      return MediaRead::MediaReady(e.1)
+    }
+  }
+  if x.loading.contains(key) {
+    return MediaRead::MediaLoading
+  }
+  match x.failed.get(key) {
+    Some(c) => MediaRead::MediaFailed(c)
+    None => MediaRead::MediaNone
+  }
+}
+
+///|
+/// The last span read of a source at `offset`.
+pub fn Core::media_span(self : Core, src : comma_protocol::FileSource, offset : Int64) -> Option[comma_protocol::FileSpan] {
+  self.chatx.spans.get(comma_protocol::file_source_key(src) + "@" + offset.to_string())
+}
+
+pub fn Core::media_link(self : Core, src : comma_protocol::FileSource) -> Option[comma_protocol::MediaLink] {
+  self.chatx.links.get(comma_protocol::file_source_key(src))
+}
+
+///|
+/// The files kept: how many and their bytes.
+pub fn Core::media_cache_size(self : Core) -> (Int, Int) {
+  (self.chatx.cache.length(), self.chatx.cache_bytes)
+}
+
+fn Core::own_group(self : Core, group : String) -> Bool {
+  for w in self.workspaces {
+    if w.group_id == group {
+      return true
+    }
+  }
+  false
+}
+
+// The route of a source; a conversation of a Group the account does not have is read as a member's.
+fn Core::source_path(self : Core, src : comma_protocol::FileSource) -> Option[String] {
+  let member = match src {
+    comma_protocol::FileSource::Attachment(g, _, _, _) => !self.own_group(g)
+    _ => false
+  }
+  comma_protocol::file_source_path(src, member)
+}
+
+// A product request with headers of its own (`Range`), given up after `timeout`.
+fn Core::chatx_request(self : Core, method : String, path : String, extra : Array[(String, String)], body : Option[json::Json], req : ChatXReq, timeout : Int64) -> Bool {
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return false
+  }
+  let id = self.fresh_id()
+  let headers = self.base_headers()
+  for h in extra {
+    headers.push(h)
+  }
+  let b = match body {
+    Some(j) => {
+      headers.push(("content-type", "application/json"))
+      Some(comma_protocol::encode(j))
+    }
+    None => None
+  }
+  self.pending.set(id, Pending::ChatX(self.lease_gen(), self.chatx.epoch, req))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  self.emit(Effect::Http(id, HttpRequest::{ method, path, headers, body: b, lease: Some(lease), credential: None }, timeout))
+  true
+}
+
+fn Core::chatx_json(self : Core, method : String, path : String, body : Option[json::Json], req : ChatXReq) -> Bool {
+  self.chatx_request(method, path, [], body, req, comma_protocol::REQUEST_TIMEOUT_MS)
+}
+
+fn Core::cache_touch(self : Core, key : String) -> Option[comma_protocol::FileSpan] {
+  let x = self.chatx
+  let mut found : Option[comma_protocol::FileSpan] = None
+  let keep : Array[(String, comma_protocol::FileSpan)] = []
+  for e in x.cache {
+    if e.0 == key {
+      found = Some(e.1)
+    } else {
+      keep.push(e)
+    }
+  }
+  match found {
+    Some(s) => {
+      keep.push((key, s))
+      x.cache.clear()
+      for e in keep {
+        x.cache.push(e)
+      }
+    }
+    None => ()
+  }
+  found
+}
+
+// Kept as the most recently used; the least recently used go past 64 files or 48 MB.
+fn Core::cache_put(self : Core, key : String, s : comma_protocol::FileSpan) -> Unit {
+  let x = self.chatx
+  let _ = self.cache_touch(key)
+  let keep : Array[(String, comma_protocol::FileSpan)] = []
+  for e in x.cache {
+    if e.0 != key {
+      keep.push(e)
+    }
+  }
+  keep.push((key, s))
+  let mut total = 0
+  for e in keep {
+    total = total + e.1.bytes.length()
+  }
+  let mut drop = 0
+  while drop < keep.length() - 1 && (keep.length() - drop > MEDIA_CACHE_ENTRIES || total > MEDIA_CACHE_BYTES) {
+    total = total - keep[drop].1.bytes.length()
+    drop = drop + 1
+  }
+  x.cache.clear()
+  for i in drop..<keep.length() {
+    x.cache.push(keep[i])
+  }
+  x.cache_bytes = total
+}
+
+fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
+  let key = comma_protocol::file_source_key(src)
+  let x = self.chatx
+  match self.cache_touch(key) {
+    Some(_) => return self.bump_chatx()
+    None => ()
+  }
+  if x.loading.contains(key) {
+    return
+  }
+  match self.source_path(src) {
+    None => x.failed.set(key, "invalid")
+    Some(p) => {
+      // (asked as its span to one byte past the bound: a larger one fails without the rest)
+      let range = [("range", comma_protocol::range_header(0L, (comma_protocol::FILE_READ_MAX + 1).to_int64()))]
+      if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, true), comma_protocol::FILE_READ_TIMEOUT_MS) {
+        x.loading.push(key)
+        x.failed.remove(key)
+      } else {
+        x.failed.set(key, "signed_out")
+      }
+    }
+  }
+  self.bump_chatx()
+}
+
+fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64, length : Int64) -> Unit {
+  let key = comma_protocol::file_source_key(src)
+  if offset < 0L || length <= 0L || length > comma_protocol::FILE_READ_MAX.to_int64() {
+    self.chatx.failed.set(key + "@" + offset.to_string(), "invalid")
+    return self.bump_chatx()
+  }
+  match self.source_path(src) {
+    None => self.chatx.failed.set(key + "@" + offset.to_string(), "invalid")
+    Some(p) => {
+      let _ = self.chatx_request("GET", p, [("range", comma_protocol::range_header(offset, length))], None, ChatXReq::Span(key, offset, length), comma_protocol::FILE_READ_TIMEOUT_MS)
+    }
+  }
+  self.bump_chatx()
+}
+
+fn Core::media_link_ask(self : Core, src : comma_protocol::FileSource) -> Unit {
+  let key = comma_protocol::file_source_key(src)
+  let member = match src {
+    comma_protocol::FileSource::Attachment(g, _, _, _) => !self.own_group(g)
+    _ => false
+  }
+  match comma_protocol::media_link_path(src, member) {
+    Some(p) => {
+      let _ = self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Link(key))
+    }
+    None => self.chatx.failed.set(key + "#link", "no_link")
+  }
+  self.bump_chatx()
+}
+
+// --- Search ------------------------------------------------------------------------------------------------------------
+
+///|
+/// The search of a conversation, if one is shown.
+pub fn Core::conversation_search(self : Core, conv : String) -> Option[ConversationSearch] {
+  self.chatx.searches.get(conv)
+}
+
+fn Core::search_conversation(self : Core, group : String, conv : String, query : String) -> Unit {
+  let x = self.chatx
+  if !comma_protocol::search_query_ok(query) {
+    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::SearchInvalid, ids: [], at: -1 })
+    return self.bump_chatx()
+  }
+  if self.chatx_json("GET", comma_protocol::conversation_search_path(group, conv, query), None, ChatXReq::Search(conv, query)) {
+    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::Searching, ids: [], at: -1 })
+  } else {
+    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::SearchError, ids: [], at: -1 })
+  }
+  self.bump_chatx()
+}
+
+fn Core::search_step(self : Core, conv : String, by : Int) -> Unit {
+  match self.chatx.searches.get(conv) {
+    Some(s) => {
+      let n = s.ids.length()
+      if n == 0 {
+        return
+      }
+      // (it wraps around, as stepping through matches does)
+      let at = ((s.at + by) % n + n) % n
+      self.chatx.searches.set(conv, ConversationSearch::{ ..s, at })
+      self.bump_chatx()
+    }
+    None => ()
+  }
+}
+
+// --- Skills, mentions and the `@` menu -----------------------------------------------------------------------------------
+
+pub fn Core::skills(self : Core) -> SkillsView {
+  let x = self.chatx
+  SkillsView::{ workspace: x.skills_ws, skills: x.skills, loading: x.skills_loading, error: x.skills_error }
+}
+
+fn Core::open_skills(self : Core, ws : String, force : Bool) -> Unit {
+  let w = if ws != "" { ws } else { self.current_workspace.unwrap_or("") }
+  if w == "" {
+    return
+  }
+  let x = self.chatx
+  if w != x.skills_ws {
+    x.skills_ws = w
+    x.skills = None
+    x.skills_at = 0L
+    x.skills_error = false
+    x.skills_loading = false
+    // (what this device kept of it shows at once)
+    match self.kept_json("skills:" + w) {
+      Some(json::Json::Array(rows)) => {
+        let list : Array[comma_protocol::Skill] = []
+        for r in rows {
+          match comma_protocol::decode_skill(r, "$") {
+            Ok(s) => list.push(s)
+            Err(_) => ()
+          }
+        }
+        x.skills = Some(list)
+      }
+      _ => ()
+    }
+  }
+  let fresh = x.skills_at > 0L && self.now - x.skills_at < comma_protocol::SKILLS_FRESH_MS
+  if x.skills_loading || (fresh && !force) {
+    return self.bump_chatx()
+  }
+  x.skills_loading = self.chatx_json("GET", comma_protocol::skills_path(w), None, ChatXReq::Skills(w))
+  self.bump_chatx()
+}
+
+///|
+/// The Tasks a message in `group` can mention, while their list is kept.
+pub fn Core::mention_tasks(self : Core, group : String) -> Option[Array[comma_protocol::MentionTask]] {
+  for e in self.chatx.mentions {
+    if e.0 == group {
+      return Some(e.2)
+    }
+  }
+  None
+}
+
+fn Core::ask_mention_tasks(self : Core, group : String) -> Unit {
+  let x = self.chatx
+  let keep : Array[(String, Int64, Array[comma_protocol::MentionTask])] = []
+  let mut kept : Option[(String, Int64, Array[comma_protocol::MentionTask])] = None
+  for e in x.mentions {
+    if e.0 == group {
+      kept = Some(e)
+    } else {
+      keep.push(e)
+    }
+  }
+  match kept {
+    // Shown again within the minute: it goes to the back of the line.
+    Some(e) =>
+      if e.1 > self.now {
+        keep.push(e)
+        x.mentions.clear()
+        for k in keep {
+          x.mentions.push(k)
+        }
+        return self.bump_chatx()
+      }
+    None => ()
+  }
+  if x.mentions_reading.contains(group) {
+    return
+  }
+  if self.chatx_json("GET", comma_protocol::mention_tasks_path(group), None, ChatXReq::Mentions(group)) {
+    x.mentions_reading.push(group)
+  }
+}
+
+///|
+/// The hosted Drive's files the `@` menu shows for `query`: the name starting with it, then containing it, then the
+/// folder containing it (any case), at most `limit`, and whether more match.
+pub fn Core::drive_mentions(self : Core, query : String, limit : Int) -> (Array[DriveFile], Bool) {
+  let q = comma_protocol::ascii_lower(query.trim())
+  let files : Array[DriveFile] = []
+  for f in self.live.drive.hosted {
+    files.push(f)
+  }
+  for f in self.live.drive.tasks {
+    files.push(f)
+  }
+  let out : Array[DriveFile] = []
+  let mut more = false
+  for rank in 0..<3 {
+    for f in files {
+      let name = comma_protocol::ascii_lower(f.name)
+      let folder = comma_protocol::ascii_lower(f.folder_path.unwrap_or(""))
+      let r = if q == "" || name.starts_with(q) { 0 } else if name.contains(q) { 1 } else if folder.contains(q) { 2 } else { -1 }
+      if r == rank {
+        if out.length() < limit {
+          out.push(f)
+        } else {
+          more = true
+        }
+      }
+    }
+  }
+  (out, more)
+}
+
+// --- Tasks together ------------------------------------------------------------------------------------------------------
+
+///|
+/// The Tasks a Message can go to (None while read), and whether a read failed.
+pub fn Core::forward_targets(self : Core) -> (Option[Array[comma_protocol::ForwardTarget]], Bool) {
+  (self.chatx.targets, self.chatx.targets_error)
+}
+
+pub fn Core::forward_state(self : Core, key : String) -> Option[SendState] {
+  self.chatx.forwards.get(key)
+}
+
+pub fn Core::roster(self : Core, workspace : String, task : String) -> Option[comma_protocol::Roster] {
+  self.chatx.rosters.get(workspace + "/" + task)
+}
+
+///|
+/// A change of a Task together by its key (`remove:<ws>/<task>/<person>`, `resend:…`, `answer:<id>`).
+pub fn Core::collaboration_change(self : Core, key : String) -> Option[SendState] {
+  self.chatx.changes.get(key)
+}
+
+// `teamDestinations`: the source itself when it is a Team Workspace; from the person's own, each Team Workspace; a
+// guest's sends nowhere.
+fn Core::team_destinations(self : Core, source : String) -> Array[comma_protocol::Workspace] {
+  let from = match self.workspace(source) {
+    Some(w) => w
+    None => return []
+  }
+  let kind = self.workspace_kind(source)
+  if kind == "guest" {
+    return []
+  }
+  if kind == "team" {
+    return [from]
+  }
+  let out : Array[comma_protocol::Workspace] = []
+  for w in self.workspaces {
+    if self.workspace_kind(w.id) == "team" {
+      out.push(w)
+    }
+  }
+  out
+}
+
+fn Core::ask_forward_targets(self : Core, source : String) -> Unit {
+  let x = self.chatx
+  x.targets_epoch = x.targets_epoch + 1
+  x.targets = None
+  x.targets_error = false
+  x.targets_lists.clear()
+  x.targets_waiting = 0
+  let teams = self.team_destinations(source)
+  for t in teams {
+    if self.chatx_json("GET", comma_protocol::collaborations_of_path(t.id), None, ChatXReq::Targets(x.targets_epoch, t.id, true)) {
+      x.targets_waiting = x.targets_waiting + 1
+    }
+    let hosted = "/v1/comma/groups/" + comma_protocol::enc(t.group_id) + "/conversations?limit=" + comma_protocol::FORWARD_HOSTED_PAGE.to_string()
+    if self.chatx_json("GET", hosted, None, ChatXReq::Targets(x.targets_epoch, t.id, false)) {
+      x.targets_waiting = x.targets_waiting + 1
+    }
+  }
+  if x.targets_waiting == 0 {
+    x.targets = Some([])
+  }
+  self.bump_chatx()
+}
+
+fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
+  let x = self.chatx
+  match cmd {
+    ChatMoreCmd::LoadMedia(src) => self.load_media(src)
+    ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
+    ChatMoreCmd::MediaLink(src) => self.media_link_ask(src)
+    ChatMoreCmd::ClearMedia => {
+      x.cache.clear()
+      x.cache_bytes = 0
+      x.spans.clear()
+      self.bump_chatx()
+    }
+    ChatMoreCmd::Search(group, conv, query) => self.search_conversation(group, conv, query)
+    ChatMoreCmd::SearchStep(conv, by) => self.search_step(conv, by)
+    ChatMoreCmd::ClearSearch(conv) => {
+      x.searches.remove(conv)
+      self.bump_chatx()
+    }
+    ChatMoreCmd::OpenSkills(ws) => self.open_skills(ws, false)
+    ChatMoreCmd::RefreshSkills => self.open_skills(x.skills_ws, true)
+    ChatMoreCmd::MentionTasks(group) => self.ask_mention_tasks(group)
+    ChatMoreCmd::ForwardTargets(source) => self.ask_forward_targets(source)
+    ChatMoreCmd::Forward(group, task, sg, sc, sm, key, attachments) => {
+      let picked = match attachments {
+        Some(a) => Some(a.to_array())
+        None => None
+      }
+      match x.forwards.get(key) {
+        Some(SendState::Sending) | Some(SendState::Sent) => return
+        _ => ()
+      }
+      match comma_protocol::forward_body(sg, sc, sm, key, picked) {
+        Ok(body) =>
+          if self.chatx_json("POST", comma_protocol::collaboration_forwards_path(group, task), Some(body), ChatXReq::Forward(key)) {
+            x.forwards.set(key, SendState::Sending)
+          } else {
+            x.forwards.set(key, SendState::SendFailed("signed_out"))
+          }
+        Err(_) => x.forwards.set(key, SendState::SendFailed("invalid"))
+      }
+      self.bump_chatx()
+    }
+    ChatMoreCmd::ReadMembers(ws, task) => {
+      let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(ws, task), None, ChatXReq::Roster(ws + "/" + task))
+    }
+    ChatMoreCmd::AddPeople(ws, task, people) =>
+      match comma_protocol::add_people_body(people.to_array()) {
+        Ok(body) => {
+          let k = "add:" + ws + "/" + task
+          if self.chatx_json("POST", comma_protocol::collaboration_members_path(ws, task), Some(body), ChatXReq::Roster(ws + "/" + task)) {
+            x.changes.set(k, SendState::Sending)
+          }
+          self.bump_chatx()
+        }
+        Err(_) => {
+          x.changes.set("add:" + ws + "/" + task, SendState::SendFailed("invalid"))
+          self.bump_chatx()
+        }
+      }
+    ChatMoreCmd::RemoveMember(ws, task, person) => {
+      let k = "remove:" + ws + "/" + task + "/" + person
+      if self.chatx_json("DELETE", comma_protocol::collaboration_member_path(ws, task, person), None, ChatXReq::Removed(k)) {
+        x.changes.set(k, SendState::Sending)
+      }
+      self.bump_chatx()
+    }
+    ChatMoreCmd::ResendInvite(ws, task, member) => {
+      let k = "resend:" + ws + "/" + task + "/" + member
+      if self.chatx_json("POST", comma_protocol::collaboration_member_path(ws, task, member) + "/resend", Some(comma_protocol::jobj([])), ChatXReq::Resend(k)) {
+        x.changes.set(k, SendState::Sending)
+      }
+      self.bump_chatx()
+    }
+    ChatMoreCmd::AnswerCollaboration(id, answer) => {
+      let k = "answer:" + id
+      match comma_protocol::collaboration_answer_path(id, answer) {
+        Some(p) =>
+          if self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Answer(k)) {
+            x.changes.set(k, SendState::Sending)
+          }
+        None => x.changes.set(k, SendState::SendFailed("invalid"))
+      }
+      self.bump_chatx()
+    }
+  }
+}
+
+// --- Answers --------------------------------------------------------------------------------------------------------------
+
+fn Core::on_chatx_http(self : Core, gen : Int, epoch : Int, req : ChatXReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() || epoch != self.chatx.epoch {
+    return
+  }
+  match req {
+    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => self.on_chatx_raw(req, r, timed_out)
+    _ =>
+      self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_chatx_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
+        self.on_chatx_answer(req, Err((e.code, e.status.unwrap_or(0))))
+      })
+  }
+  self.bump_chatx()
+}
+
+// A file's answer: its status and headers say whether it is the span asked or the whole file.
+fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : Bool) -> Unit {
+  let x = self.chatx
+  let result : Result[comma_protocol::FileSpan, String] = match r {
+    HttpResult::Failed(msg) => Err(if timed_out { "timeout" } else { comma_protocol::api_network_error(msg).code })
+    HttpResult::Answered(status, headers, body) =>
+      if (status >= 200 && status < 300) || status == 416 {
+        match req {
+          ChatXReq::Span(_, offset, length) => comma_protocol::span_of(status, headers, body, offset, length)
+          _ => comma_protocol::whole_of(status, headers, body)
+        }
+      } else {
+        let parsed = comma_protocol::parse_body(body)
+        match comma_protocol::session_refusal(status, parsed) {
+          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+          comma_protocol::SessionRefusal::NotSession => ()
+        }
+        Err(comma_protocol::api_refusal("GET", "", status, parsed).code)
+      }
+  }
+  match req {
+    ChatXReq::Media(key, _) => {
+      drop_from(x.loading, key)
+      match result {
+        Ok(s) => self.cache_put(key, s)
+        Err(e) => x.failed.set(key, e)
+      }
+    }
+    ChatXReq::Span(key, offset, _) => {
+      let k = key + "@" + offset.to_string()
+      match result {
+        Ok(s) => x.spans.set(k, s)
+        Err(e) => x.failed.set(k, e)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (String, Int)]) -> Unit {
+  let x = self.chatx
+  let failed = fn() -> String {
+    match r {
+      Err((c, _)) => c
+      Ok(_) => "bad_response"
+    }
+  }
+  match req {
+    ChatXReq::Link(key) =>
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_media_link(v, "$") {
+            Ok(l) => x.links.set(key, l)
+            Err(_) => x.failed.set(key + "#link", "bad_response")
+          }
+        Err((c, _)) => x.failed.set(key + "#link", c)
+      }
+    ChatXReq::Search(conv, query) =>
+      match x.searches.get(conv) {
+        // (only the query shown takes its answer)
+        Some(s) =>
+          if s.query == query {
+            let next = match r {
+              Ok(v) =>
+                match comma_protocol::decode_search_hits(v, "$") {
+                  Ok(ids) => ConversationSearch::{ query, status: SearchStatus::SearchReady, ids, at: if ids.length() > 0 { 0 } else { -1 } }
+                  Err(_) => ConversationSearch::{ query, status: SearchStatus::SearchError, ids: [], at: -1 }
+                }
+              Err((_, 400)) => ConversationSearch::{ query, status: SearchStatus::SearchInvalid, ids: [], at: -1 }
+              Err(_) => ConversationSearch::{ query, status: SearchStatus::SearchError, ids: [], at: -1 }
+            }
+            x.searches.set(conv, next)
+          }
+        None => ()
+      }
+    ChatXReq::Skills(ws) => {
+      if ws != x.skills_ws {
+        return
+      }
+      x.skills_loading = false
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_page(v, "$", comma_protocol::decode_skill) {
+            Ok(page) => {
+              x.skills = Some(page.data)
+              x.skills_at = self.now
+              x.skills_error = false
+              match v.get("data") {
+                Some(d) => self.put_kept("skills:" + ws, d)
+                None => ()
+              }
+            }
+            Err(_) => x.skills_error = true
+          }
+        Err(_) => x.skills_error = true
+      }
+    }
+    ChatXReq::Mentions(group) => {
+      drop_from(x.mentions_reading, group)
+      let tasks = match r {
+        Ok(v) => comma_protocol::mention_tasks_of(v, "$")
+        Err(_) => Err(comma_protocol::DecodeError::new("$", "failed"))
+      }
+      let keep : Array[(String, Int64, Array[comma_protocol::MentionTask])] = []
+      for e in x.mentions {
+        if e.0 != group {
+          keep.push(e)
+        }
+      }
+      // (a failed read shows no Tasks and is kept for nothing: the next showing asks again)
+      match tasks {
+        Ok(t) => keep.push((group, self.now + comma_protocol::MENTION_TASKS_KEEP_MS, t))
+        Err(_) => keep.push((group, self.now, []))
+      }
+      let drop = if keep.length() > comma_protocol::MENTION_TASKS_MAX_KEPT { keep.length() - comma_protocol::MENTION_TASKS_MAX_KEPT } else { 0 }
+      x.mentions.clear()
+      for i in drop..<keep.length() {
+        x.mentions.push(keep[i])
+      }
+    }
+    ChatXReq::Targets(te, team, memberships) => {
+      if te != x.targets_epoch {
+        return
+      }
+      x.targets_waiting = x.targets_waiting - 1
+      match r {
+        Ok(v) => {
+          let got = if memberships { comma_protocol::membership_targets(v, "$", team) } else { comma_protocol::hosted_targets(v, "$", team) }
+          match got {
+            Ok(list) => x.targets_lists.push(list)
+            Err(_) => x.targets_error = true
+          }
+        }
+        Err(_) => x.targets_error = true
+      }
+      if x.targets_waiting <= 0 {
+        x.targets = Some(comma_protocol::merge_targets(x.targets_lists))
+      }
+    }
+    ChatXReq::Forward(key) =>
+      x.forwards.set(key, match r { Ok(_) => SendState::Sent; Err((c, _)) => SendState::SendFailed(c) })
+    ChatXReq::Roster(k) => {
+      let add = "add:" + k
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_roster(v, "$") {
+            Ok(roster) => {
+              x.rosters.set(k, roster)
+              match x.changes.get(add) {
+                Some(SendState::Sending) => x.changes.set(add, SendState::Sent)
+                _ => ()
+              }
+            }
+            Err(_) =>
+              match x.changes.get(add) {
+                Some(SendState::Sending) => x.changes.set(add, SendState::SendFailed("bad_response"))
+                _ => ()
+              }
+          }
+        Err((c, _)) =>
+          match x.changes.get(add) {
+            Some(SendState::Sending) => x.changes.set(add, SendState::SendFailed(c))
+            _ => ()
+          }
+      }
+    }
+    ChatXReq::Removed(k) => {
+      x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
+      // (its people as they are now)
+      let parts = k.slice(7, k.length())
+      let mut slash = -1
+      for i in 0..<parts.length() {
+        if parts.code_unit_at(i) == 0x2F {
+          slash = i
+        }
+      }
+      if slash > 0 {
+        let wt = parts.slice(0, slash)
+        let mut s2 = -1
+        for i in 0..<wt.length() {
+          if wt.code_unit_at(i) == 0x2F && s2 < 0 {
+            s2 = i
+          }
+        }
+        if s2 > 0 {
+          let _ = self.chatx_json("GET", comma_protocol::collaboration_members_path(wt.slice(0, s2), wt.slice(s2 + 1, wt.length())), None, ChatXReq::Roster(wt))
+        }
+      }
+    }
+    ChatXReq::Resend(k) | ChatXReq::Answer(k) =>
+      x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
+    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => ()
+  }
+}

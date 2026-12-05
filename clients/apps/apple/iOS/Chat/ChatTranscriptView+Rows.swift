@@ -12,7 +12,7 @@ extension ChatTranscriptView {
             VStack(alignment: .trailing, spacing: 6) {
                 VStack(alignment: .trailing, spacing: 6) {
                     if let message = row.message {
-                        extras(message, availableWidth: contentWidth, includeAttachments: false)
+                        extras(message, taskPresentation: row.taskPresentation, availableWidth: contentWidth, includeAttachments: false)
                     }
                     userMediaAndFiles(row)
                     // Attachments stay above the person's message text.
@@ -85,7 +85,7 @@ extension ChatTranscriptView {
                         || (row.otherWriter != nil && (!row.attachedTexts.isEmpty || !row.files.isEmpty))
                         || (row.isDraft && text.isEmpty)
                         || !text.isEmpty
-                        || (row.message.map(MessageExtras.hasChips) ?? false)
+                        || (row.message.map { MessageExtras.hasChips($0, taskPresentation: row.taskPresentation) } ?? false)
                     VStack(alignment: .leading, spacing: 6) {
                         if hasBody {
                             VStack(alignment: .leading, spacing: 6) {
@@ -120,12 +120,29 @@ extension ChatTranscriptView {
                                 } else if !text.isEmpty {
                                     // The tail marks the end of the message, so a following card or attachment takes it over.
                                     // Prose/code bubbles keep the 42pt trailing inset; tables span the full available width.
-                                    MessageBubbles(text: text, isUser: false,
-                                                   tail: row.bubbleTail && !showsIdentity(row) && !(row.message.map(MessageExtras.hasContent) ?? false),
-                                                   markdown: row.markdown, parts: row.message?.parts ?? [],
-                                                   trailingBubbleInset: 42)
+                                    let renderedMarkdown: CoreJSON? = {
+                                        guard let tree = row.markdown?.array,
+                                              let presentation = row.taskPresentation,
+                                              !presentation.tasks.isEmpty,
+                                              let parts = row.message?.parts else {
+                                            return row.markdown
+                                        }
+                                        let stripped = ChatTaskPresentations.stripRedundantInlineTaskLists(
+                                            tree: tree,
+                                            parts: parts,
+                                            listedIDs: Set(presentation.tasks.map(\.conversationID))
+                                        )
+                                        return CoreJSON(value: stripped)
+                                    }()
+                                    let hasMarkdownContent = (renderedMarkdown?.array?.count ?? 1) > 0
+                                    if hasMarkdownContent {
+                                        MessageBubbles(text: text, isUser: false,
+                                                       tail: row.bubbleTail && !showsIdentity(row) && !(row.message.map { MessageExtras.hasContent($0, taskPresentation: row.taskPresentation) } ?? false),
+                                                       markdown: renderedMarkdown, parts: row.message?.parts ?? [],
+                                                       trailingBubbleInset: 42)
+                                    }
                                 }
-                                if let message = row.message { extras(message, availableWidth: agentAvailableWidth) }
+                                if let message = row.message { extras(message, taskPresentation: row.taskPresentation, availableWidth: agentAvailableWidth) }
                             }
                             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .environment(\.messageSelection, selection(in: row))
@@ -241,8 +258,8 @@ extension ChatTranscriptView {
         return (imageItems, videoItems, nonMediaAttachments, nonMediaFiles)
     }
 
-    private func extras(_ message: ChatItem, availableWidth: CGFloat, includeAttachments: Bool = true) -> some View {
-        MessageExtras(message: message, taskSummary: store.taskSummary(id:), openTask: openTask,
+    private func extras(_ message: ChatItem, taskPresentation: ChatTaskPresentation? = nil, availableWidth: CGFloat, includeAttachments: Bool = true) -> some View {
+        MessageExtras(message: message, taskPresentation: taskPresentation, store: store, people: people, taskSummary: resolvedTaskSummary(id:), openTask: openTask,
                       openMiniApp: { app in
             let review = pane.conversation
             let publication = pane.isTask && pane.conversationID == app.conversationID && review?.canAcceptReview == true

@@ -43,7 +43,8 @@ internal class PeopleListPage(private val tab: PeopleTab) : SettingsPage {
     override val view: View = layout
     private val scope = tab.workspaceScope()
     val workspaceId: String? = scope?.workspaceId
-    private val model = scope?.let { PeopleModel(it, (tab.auth as? AuthState.Connected)?.account?.id) }
+    private val isTeamWorkspace = (tab.auth as? AuthState.Connected)?.selection?.workspace?.kind == "team"
+    private val model = scope?.let { PeopleModel(it, (tab.auth as? AuthState.Connected)?.account?.id, isTeamWorkspace) }
     private val rows = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     private var query = ""
     private val search = android.widget.EditText(activity).apply {
@@ -72,15 +73,17 @@ internal class PeopleListPage(private val tab: PeopleTab) : SettingsPage {
         layout.section(error, top = 8)
         layout.section(rows, top = 4)
         layout.overlay(empty)
-        layout.trailing.addView(ImageView(activity).apply {
-            id = R.id.people_add
-            setImageResource(R.drawable.ic_plus_small)
-            imageTintList = android.content.res.ColorStateList.valueOf(activity.getColor(R.color.token_fg_primary))
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            contentDescription = activity.getString(R.string.people_add)
-            PressFeedback(this, R.color.token_bg_quaternary, scale = true)
-            setOnClickListener { addMenu(it) }
-        }, LinearLayout.LayoutParams(activity.dp(44), activity.dp(44)))
+        if (!isTeamWorkspace) {
+            layout.trailing.addView(ImageView(activity).apply {
+                id = R.id.people_add
+                setImageResource(R.drawable.ic_plus_small)
+                imageTintList = android.content.res.ColorStateList.valueOf(activity.getColor(R.color.token_fg_primary))
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                contentDescription = activity.getString(R.string.people_add)
+                PressFeedback(this, R.color.token_bg_quaternary, scale = true)
+                setOnClickListener { addMenu(it) }
+            }, LinearLayout.LayoutParams(activity.dp(44), activity.dp(44)))
+        }
         scope?.onChange { render() }
         render()
     }
@@ -160,6 +163,8 @@ internal class PeopleListPage(private val tab: PeopleTab) : SettingsPage {
         empty.isVisible = !model.loaded || people.isEmpty()
         when {
             !model.loaded -> empty.show(null, activity.getString(R.string.people_loading))
+            people.isEmpty() && model.isTeamWorkspace -> empty.show(R.drawable.ic_tab_people_group,
+                activity.getString(R.string.people_empty), activity.getString(R.string.people_empty_team))
             people.isEmpty() -> empty.show(R.drawable.ic_tab_people_group, activity.getString(R.string.people_empty),
                 activity.getString(R.string.people_empty_detail),
                 activity.getString(R.string.people_share_invite) to ::shareInvite,
@@ -178,6 +183,7 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
     private val avatar = PersonAvatarView(activity, 88)
     private val name = activity.text(Level.LARGE, R.color.token_text_primary, DesignFonts.semibold).apply { gravity = Gravity.CENTER }
     private val email = activity.text(Level.SMALL, R.color.token_text_tertiary).apply { gravity = Gravity.CENTER }
+    private val blockedNote = activity.text(Level.SMALL, R.color.token_text_tertiary).apply { gravity = Gravity.CENTER; isVisible = false }
     private val actions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
     private val tasks = surf.comma.android.settings.SettingsSection(activity, activity.getString(R.string.people_tasks))
     private val tasksEmpty = activity.text(Level.SMALL, R.color.token_text_tertiary).apply {
@@ -200,6 +206,7 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
             addView(avatar, LinearLayout.LayoutParams(activity.dp(88), activity.dp(88)))
             addView(name, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(16) })
             addView(email, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(4) })
+            addView(blockedNote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(4) })
             addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = activity.dp(20) })
         }
         layout.section(header, top = 8)
@@ -221,7 +228,9 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
         name.text = person.name
         email.text = person.email?.takeIf { it != person.name }
         email.isVisible = email.text.isNotEmpty()
-        more.isVisible = person.sendsGrant != null
+        blockedNote.isVisible = person.blocked
+        blockedNote.text = if (person.blocked) activity.getString(R.string.people_blocked_note, person.name) else ""
+        more.isVisible = person.sendsGrant != null || model.isTeamWorkspace
         more.contentDescription = activity.getString(R.string.people_more, person.name)
         val all = tab.store.tasks.state.value.snapshot.tasks
         val tasksById = all.associateBy { it.id }
@@ -249,12 +258,20 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
         if (key == shownKey) return
         shownKey = key
         actions.removeAllViews()
-        val tiles = mutableListOf<View>(activity.actionTile(R.drawable.ic_tab_people_group, activity.getString(R.string.people_collaborate), R.id.people_collaborate) {
+        val collaborateTile = activity.actionTile(
+            R.drawable.ic_tab_people_group,
+            activity.getString(R.string.people_collaborate),
+            R.id.people_collaborate,
+            enabled = !person.blocked,
+        ) {
             CollaborateSheet(tab, model, listOf(person.id)).show()
-        })
-        target?.let {
-            tiles += activity.actionTile(R.drawable.ic_arrow_up_right, activity.getString(R.string.people_request), R.id.people_request) {
-                RequestSheet(activity, model.requests, person, it).show()
+        }
+        val tiles = mutableListOf<View>(collaborateTile)
+        if (!person.blocked) {
+            target?.let {
+                tiles += activity.actionTile(R.drawable.ic_arrow_up_right, activity.getString(R.string.people_request), R.id.people_request) {
+                    RequestSheet(activity, model.requests, person, it).show()
+                }
             }
         }
         tiles.forEachIndexed { index, tile ->
@@ -310,7 +327,7 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
                         val menu = ActionMenu(activity)
                         if (status == "pending") {
                             menu.item(activity.getString(R.string.ds_requests_withdraw), destructive = true) {
-                                model.scope.launch("taskRequests.withdraw", json("request" to requestId), workspaceParameter = false)
+                                model.scope.launch("taskRequests.withdraw", json("request" to requestId))
                             }
                         } else {
                             menu.item(activity.getString(R.string.ds_requests_delete_request), R.drawable.ic_trash_can, destructive = true) {
@@ -320,7 +337,7 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
                                     activity.getString(R.string.ds_requests_delete_description),
                                     activity.getString(R.string.ds_requests_delete_request),
                                     destructive = true,
-                                ) { model.scope.launch("taskRequests.hide", json("request" to requestId), workspaceParameter = false) }.show()
+                                ) { model.scope.launch("taskRequests.hide", json("request" to requestId)) }.show()
                             }
                         }
                         menu.show(anchor, haptic = true)
@@ -352,6 +369,20 @@ internal class PersonPage(private val tab: PeopleTab, private val model: PeopleM
 
     private fun menu(anchor: View) {
         val person = model.person(personId) ?: return
+        if (model.isTeamWorkspace) {
+            val actionMenu = ActionMenu(activity)
+            if (person.blocked) {
+                actionMenu.item(activity.getString(R.string.people_unblock, person.name)) {
+                    launch { model.unblock(person.id) }
+                }
+            } else {
+                actionMenu.item(activity.getString(R.string.people_block, person.name), destructive = true) {
+                    launch { model.block(person.id) }
+                }
+            }
+            actionMenu.show(anchor, haptic = true)
+            return
+        }
         val grant = person.sendsGrant ?: return
         ActionMenu(activity)
             .item(activity.getString(R.string.ds_requests_mode_review), checked = person.sendsMode == "review") {

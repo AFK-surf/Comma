@@ -144,6 +144,25 @@ describe("a chat message's Markdown", () => {
     expect(draftMarkdown("draft-1", text, true)).toEqual(whole);
   });
 
+  it("keeps settled block identities across draftMarkdown and fromMarkdownTree while streaming", () => {
+    const t1 = draftMarkdown(
+      "draft-identity",
+      "## Title\n\nFirst settled paragraph.\n\nSecond ",
+      false
+    );
+    const t2 = draftMarkdown(
+      "draft-identity",
+      "## Title\n\nFirst settled paragraph.\n\nSecond paragraph grows.",
+      false
+    );
+    expect(t2[0]).toBe(t1[0]);
+    expect(t2[1]).toBe(t1[1]);
+    const n1 = fromMarkdownTree(t1);
+    const n2 = fromMarkdownTree(t2);
+    expect(n2[0]).toBe(n1[0]);
+    expect(n2[1]).toBe(n1[1]);
+  });
+
   it("keeps the blocks that settled while a reply streams, and reads what is still open as closed", () => {
     const parser = new IncrementalMarkdown();
     const first = parser.parse({ content: "## Plan\n\nFirst **step", final: false });
@@ -190,6 +209,14 @@ describe("a message that is only a code block", () => {
 });
 
 const link = (href: string) => ["a", [href], { href }];
+const row = (cells: string[], header = false) => [
+  "tr",
+  cells.map((cell) => [
+    "td",
+    cell ? [cell] : [],
+    header ? { header: true, align: "left" } : { align: "left" },
+  ]),
+];
 
 describe("the Markdown syntax", () => {
   it("reads a footnote definition still streaming as no formula, and the whole one as the footnote", () => {
@@ -359,6 +386,45 @@ describe("the Markdown syntax", () => {
     expect(treeOf("Heading\n---\n\nBody.")).toEqual([
       ["h", ["Heading"], { level: 2 }],
       ["p", ["Body."]],
+    ]);
+  });
+
+  it("reads a table written without its --- row as that table, its first row the header", () => {
+    // A reply as a model wrote it: the rows under the header, no `| --- |` row.
+    const written =
+      "Quest 3 是 515 克。\n\n| | Quest 3 | PICO Space Pro |\n| 重量 | 515g | 264g + 390g |\n" +
+      "| 刷新率 | 72/90/120Hz | 90Hz |\n\n简单说：Quest 3 继续用。";
+    const read = [
+      ["p", ["Quest 3 是 515 克。"]],
+      [
+        "table",
+        [
+          row(["", "Quest 3", "PICO Space Pro"], true),
+          row(["重量", "515g", "264g + 390g"]),
+          row(["刷新率", "72/90/120Hz", "90Hz"]),
+        ],
+      ],
+      ["p", ["简单说：Quest 3 继续用。"]],
+    ];
+    expect(treeOf(written)).toEqual(read);
+    let text = "";
+    for (const piece of written.split(/(?<=\n)/)) {
+      text += piece;
+      draftMarkdown("draft-table", text, false);
+    }
+    expect(draftMarkdown("draft-table", written, true)).toEqual(read);
+    // It ends a paragraph, as a table with its --- row does.
+    expect(treeOf("对比如下：\n| a | b |\n| 1 | 2 |")).toEqual([
+      ["p", ["对比如下："]],
+      ["table", [row(["a", "b"], true), row(["1", "2"])]],
+    ]);
+    // One cell a row, rows of different cells, and code stay as written.
+    expect(treeOf("| a |\n| b |")).toEqual([["p", ["| a |\n| b |"]]]);
+    expect(treeOf("| a | b |\n| 1 | 2 | 3 |")).toEqual([
+      ["p", ["| a | b |\n| 1 | 2 | 3 |"]],
+    ]);
+    expect(treeOf("```\n| a | b |\n| 1 | 2 |\n```")).toEqual([
+      ["pre", { code: "| a | b |\n| 1 | 2 |\n" }],
     ]);
   });
 

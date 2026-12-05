@@ -19,26 +19,35 @@ const test = base.extend({
 });
 const screen = (page: Page, name: string) =>
   expect(page.locator(`[data-compute-screen="${name}"]`)).toBeVisible();
-/** Sandbox storage & maintenance: in this computer's menu on its card. */
-const openLocalSettings = async (page: Page, label = "沙箱存储与维护…") => {
-  await page
-    .locator('article[data-slot="device-card"]')
-    .first()
-    .getByRole("button", { name: /的更多操作$|^More actions for/ })
-    .click();
-  await page.getByRole("menuitem", { name: label, exact: true }).click();
+/** This computer's own page, from the Devices list. */
+const openLocalDevice = async (page: Page) => {
+  await page.locator('[data-slot="device-row"]').first().click();
+  await screen(page, "device");
 };
+/** Sandbox storage & maintenance: in this computer's Sandbox section on its page. */
+const openLocalSettings = async (page: Page, label = "沙箱存储与维护") => {
+  await openLocalDevice(page);
+  await page.getByRole("button", { name: label, exact: true }).click();
+};
+/** A Shell or service row in the Devices list. */
+const workloadRow = (page: Page, name: string, locale: "zh-CN" | "en" = "zh-CN") =>
+  page.getByRole("button", {
+    name: locale === "en" ? `Open ${name}` : `打开 ${name}`,
+    exact: true,
+  });
 const shot = async (page: Page, name: string) => {
   await page.locator('[data-slot="settings-content"]').screenshot({
     path: resolve(screenshotDir, `${name}.png`),
     animations: "disabled",
   });
 };
-test("sandbox storage and maintenance render storage and three maintenance actions", async ({
+test("sandbox storage and maintenance render storage and uninstall when healthy", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=ready");
   await screen(page, "home");
+  await expect(workloadRow(page, "Default Shell")).toHaveCount(0);
+  await expect(workloadRow(page, "Weekly report")).toHaveCount(0);
   await shot(page, "home");
   await openLocalSettings(page);
   await screen(page, "settings");
@@ -50,10 +59,10 @@ test("sandbox storage and maintenance render storage and three maintenance actio
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "重启并修复…", exact: true })
-  ).toBeEnabled();
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "重置环境…", exact: true })
-  ).toBeEnabled();
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "卸载组件…", exact: true })
   ).toBeEnabled();
@@ -64,16 +73,9 @@ test("sandbox storage and maintenance render storage and three maintenance actio
 test("workload dialogs return focus and service ownership stays visible", async ({
   page,
 }) => {
-  await page.goto("/preview.html?scene=ready");
+  await page.goto("/preview.html?scene=recovery");
   await screen(page, "home");
-  await page.getByRole("button", { name: "新建 Shell", exact: true }).click();
-  await screen(page, "create");
-  await shot(page, "create");
-  await expect(page.getByRole("textbox", { name: "名称", exact: true })).toHaveValue(
-    "新 Shell"
-  );
-  await page.getByRole("button", { name: "取消", exact: true }).click();
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell").click();
   await screen(page, "workload");
   await shot(page, "workload");
   await page.getByRole("button", { name: "重命名", exact: true }).click();
@@ -83,8 +85,11 @@ test("workload dialogs return focus and service ownership stays visible", async 
   await page.getByRole("button", { name: "删除 Shell", exact: true }).click();
   await shot(page, "delete-dialog");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "返回", exact: true }).click();
-  await page.getByRole("button", { name: "Weekly report", exact: true }).click();
+  await page
+    .locator('[data-slot="settings-detail-back"]')
+    .getByRole("button", { name: "设备", exact: true })
+    .click();
+  await workloadRow(page, "Weekly report").click();
   await screen(page, "workload");
   await expect(page.getByText("Weekly report service", { exact: true })).toBeVisible();
   await shot(page, "service-owner");
@@ -93,6 +98,7 @@ test("lost local intent shows the registration candidates to choose", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=lost-intent");
+  await openLocalDevice(page);
   await page.getByRole("button", { name: "恢复管理", exact: true }).click();
   await screen(page, "authorization");
   await expect(page.getByText("Studio Mac", { exact: true })).toBeVisible();
@@ -103,6 +109,7 @@ test("lost local intent shows the registration candidates to choose", async ({
 test("a preparing sandbox row renders its owner progress", async ({ page }) => {
   await page.goto("/preview.html?scene=setup");
   await screen(page, "home");
+  await openLocalDevice(page);
   const sandbox = page.getByRole("region", { name: "沙箱" });
   await expect(sandbox.getByRole("status").first()).toBeVisible();
   await shot(page, "sandbox-preparing");
@@ -111,9 +118,8 @@ test("a preparing sandbox row renders its owner progress", async ({ page }) => {
 test("read-only workloads render without creation controls", async ({ page }) => {
   await page.goto("/preview.html?scene=readonly");
   await screen(page, "home");
-  await expect(
-    page.getByRole("button", { name: "Default Shell", exact: true })
-  ).toBeVisible();
+  await expect(workloadRow(page, "Default Shell")).toBeVisible();
+  await openLocalDevice(page);
   await expect(
     page.getByRole("button", { name: "新建 Shell", exact: true })
   ).toHaveCount(0);
@@ -136,7 +142,7 @@ for (const locale of ["en", "zh-CN"])
 
 test("diagnostic status action calls the native owner", async ({ page }) => {
   await page.goto("/preview.html?scene=offline&locale=en");
-  await openLocalSettings(page, "Sandbox storage & maintenance…");
+  await openLocalSettings(page, "Sandbox storage & maintenance");
   await page.getByText("Diagnostic details", { exact: true }).click();
   const refreshCount = () =>
     page.evaluate(() => Number(document.documentElement.dataset.refreshCount || 0));
@@ -149,17 +155,18 @@ test("cloud retirement explains local files without claiming deletion", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=cloud-retired");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell").click();
   await screen(page, "workload");
   await expect(page.getByText(/原设备上的数据尚未确认删除/)).toBeVisible();
   await expect(
     page.getByRole("button", { name: "删除 Shell", exact: true })
   ).toHaveCount(0);
   await shot(page, "cloud-retired-local-data");
-  await page.getByRole("button", { name: "返回", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Default Shell", exact: true })
-  ).toHaveCount(0);
+  await page
+    .locator('[data-slot="settings-detail-back"]')
+    .getByRole("button", { name: "设备", exact: true })
+    .click();
+  await expect(workloadRow(page, "Default Shell")).toHaveCount(0);
 });
 
 test("offline Shell deletion explains the original device cleanup without reporting deleted", async ({
@@ -168,7 +175,7 @@ test("offline Shell deletion explains the original device cleanup without report
   await page.goto("/preview.html?scene=deletion-offline");
   await screen(page, "home");
   await expect(page.getByText("等待原 Mac 上线", { exact: true })).toBeVisible();
-  await page.getByText("Default Shell", { exact: true }).click();
+  await workloadRow(page, "Default Shell").click();
   await screen(page, "workload");
   await expect(
     page.getByText(
@@ -180,25 +187,24 @@ test("offline Shell deletion explains the original device cleanup without report
   await shot(page, "deletion-offline");
 });
 
-test("Shell preparation action and readable runtime policy stay visible", async ({
+test("Shell preparation action stays visible without the retired Advanced disclosure", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=shell-failed&locale=en");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell", "en").click();
   await expect(
     page.getByRole("button", { name: "Retry preparation", exact: true })
   ).toBeEnabled();
-  await page.getByRole("button", { name: "Advanced", exact: true }).click();
-  await expect(
-    page.getByText("No external network access", { exact: true })
-  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Advanced", exact: true })).toHaveCount(
+    0
+  );
 });
 
 test("local component maintenance does not replace an unassociated Shell owner status", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=maintenance-active&locale=en");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell", "en").click();
   await screen(page, "workload");
   await expect(
     page.getByText("Status needs confirmation", { exact: true })
@@ -211,13 +217,14 @@ test("a refused reinstall names the data and offers only the reset", async ({
 }) => {
   await page.goto("/preview.html?scene=maintenance-refused");
   await screen(page, "home");
+  await openLocalDevice(page);
   await expect(
     page
       .getByText("这台 Mac 上的数据与可用版本不兼容。可以删除数据并重新安装。")
       .first()
   ).toBeVisible();
   await shot(page, "maintenance-refused-card");
-  await openLocalSettings(page);
+  await page.getByRole("button", { name: "沙箱存储与维护", exact: true }).click();
   await screen(page, "settings");
   await expect(
     page.getByRole("button", { name: "重置环境…", exact: true })
@@ -245,26 +252,23 @@ test("reinstall after clearing the data does not promise to keep it", async ({
 });
 
 test("keyboard rename returns focus to the workload actions", async ({ page }) => {
-  await page.goto("/preview.html?scene=ready");
+  await page.goto("/preview.html?scene=recovery");
   await screen(page, "home");
-  const actions = page.getByRole("button", { name: /Default Shell.*节点操作/ });
-  await actions.focus();
-  await page.keyboard.press("Enter");
-  await page.getByRole("menuitem", { name: "重命名", exact: true }).focus();
+  await workloadRow(page, "Default Shell").click();
+  await screen(page, "workload");
+  const rename = page.getByRole("button", { name: "重命名", exact: true });
+  await rename.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("textbox", { name: "名称", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
-  await expect(actions).toBeFocused();
+  await expect(rename).toBeFocused();
 });
 
 test("device access levels say what each allows inside the menu", async ({ page }) => {
   await page.setViewportSize({ width: 680, height: 900 });
   await page.goto("/preview.html?scene=ready");
-  await page
-    .locator('article[data-slot="device-card"]')
-    .first()
-    .getByRole("button", { name: /访问权限/ })
-    .click();
+  await openLocalDevice(page);
+  await page.getByRole("button", { name: /访问权限/ }).click();
   // Access is one of Off, Read and Full, each option with what it allows.
   const options = page.getByRole("option");
   await expect(options).toHaveCount(3);
@@ -276,39 +280,16 @@ test("device access levels say what each allows inside the menu", async ({ page 
   await shot(page, "access-menu");
 });
 
-test("preparing details show Internet policy without missing usage noise", async ({
-  page,
-}) => {
-  await page.goto("/preview.html?scene=preparing&locale=en");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
-  await screen(page, "workload");
-  await page.getByRole("button", { name: "Advanced", exact: true }).click();
-  await expect(page.getByText("Internet access", { exact: true })).toBeVisible();
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await shot(page, "preparing-details");
-});
-
-test("absent policy remains distinct from a failed network", async ({ page }) => {
-  await page.goto("/preview.html?scene=missing-policy&locale=en");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
-  await page.getByRole("button", { name: "Advanced", exact: true }).click();
-  const network = page
-    .locator(".compute-fact")
-    .filter({ has: page.getByText("Network access", { exact: true }) })
-    .first();
-  await expect(network.locator("dd")).toHaveText("—");
-  await shot(page, "missing-policy");
-});
-
 test("long workload names stay readable in a narrow list and detail", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 900 });
   await page.goto("/preview.html?scene=long-names&locale=en");
-  const workload = page.getByRole("button", {
-    name: "A very long Shell name 工作负载名称需要完整可读 with useful identifying details",
-    exact: true,
-  });
+  const workload = workloadRow(
+    page,
+    "A very long Shell name 工作负载名称需要完整可读 with useful identifying details",
+    "en"
+  );
   await expect(workload).toBeVisible();
   expect(
     await page
@@ -328,10 +309,9 @@ test("delete refusal stays in its confirmation and clears when closed", async ({
   page,
 }) => {
   await page.goto("/preview.html?scene=delete-refused&locale=en");
-  await page
-    .getByRole("button", { name: "Default Shell Node actions", exact: true })
-    .click();
-  await page.getByRole("menuitem", { name: "Delete Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell", "en").click();
+  await screen(page, "workload");
+  await page.getByRole("button", { name: "Delete Shell", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(
     dialog.getByRole("heading", { name: "Delete Default Shell", exact: true })
@@ -354,23 +334,12 @@ test("a known uncertain deletion continues the original operation without anothe
   page,
 }) => {
   await page.goto("/preview.html?scene=delete-unknown&locale=en");
-  await expect(
-    page.getByRole("button", { name: "Default Shell", exact: true }).getByRole("status")
-  ).toHaveText("Deletion result unconfirmed");
-  await expect(
-    page.getByRole("button", { name: "Weekly report", exact: true }).getByRole("status")
-  ).toHaveText("Ready to use");
-  await expect(
-    page.getByRole("button", { name: "Continue deletion", exact: true })
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Default Shell Node actions", exact: true })
-    .click();
-  await expect(
-    page.getByRole("menuitem", { name: "Delete Shell", exact: true })
-  ).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
+  await expect(workloadRow(page, "Default Shell", "en")).toContainText(
+    "Deletion result unconfirmed"
+  );
+  await expect(workloadRow(page, "Weekly report", "en")).toHaveCount(0);
+  await workloadRow(page, "Default Shell", "en").click();
+  await screen(page, "workload");
   await expect(
     page.getByRole("button", { name: "Delete Shell", exact: true })
   ).toHaveCount(0);
@@ -388,10 +357,9 @@ test("a known uncertain deletion continues the original operation without anothe
 
 test("delete confirmation omits a generic unnamed device", async ({ page }) => {
   await page.goto("/preview.html?scene=unknown-location&locale=en");
-  await page
-    .getByRole("button", { name: "Default Shell Node actions", exact: true })
-    .click();
-  await page.getByRole("menuitem", { name: "Delete Shell", exact: true }).click();
+  await workloadRow(page, "Default Shell", "en").click();
+  await screen(page, "workload");
+  await page.getByRole("button", { name: "Delete Shell", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(
     dialog.getByRole("heading", { name: "Delete Default Shell", exact: true })
@@ -403,6 +371,8 @@ test("delete confirmation omits a generic unnamed device", async ({ page }) => {
 test("an unreadable owner keeps uncertain deletion query-only", async ({ page }) => {
   const scene = "delete-owner-unreadable";
   await page.goto(`/preview.html?scene=${scene}&locale=en`);
+  await workloadRow(page, "Default Shell", "en").click();
+  await screen(page, "workload");
   await expect(
     page.getByRole("button", { name: "Check status", exact: true })
   ).toBeVisible();
@@ -410,7 +380,6 @@ test("an unreadable owner keeps uncertain deletion query-only", async ({ page })
     page.getByRole("button", { name: "Continue deletion", exact: true })
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Check status", exact: true }).click();
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Delete Shell", exact: true })
   ).toHaveCount(0);
@@ -423,11 +392,9 @@ test("paused observation uses the existing refresh control to continue checking"
   await page.goto("/preview.html?scene=observation-paused&locale=en");
   const resume = page.getByRole("button", { name: "Continue checking", exact: true });
   await expect(resume).toBeVisible();
-  await expect(
-    page
-      .getByRole("button", { name: "Default Shell", exact: true })
-      .locator("output.compute-status")
-  ).toHaveAttribute("data-pending", "false");
+  const row = workloadRow(page, "Default Shell", "en");
+  await expect(row).toContainText("Preparing");
+  await expect(row.locator('output[aria-busy="true"]')).toHaveCount(0);
   await shot(page, "observation-paused");
   await resume.click();
 });
@@ -436,6 +403,8 @@ test("a legacy deletion opens the existing confirmation for the displayed worklo
   page,
 }) => {
   await page.goto("/preview.html?scene=delete-query-only&locale=en");
+  await workloadRow(page, "Default Shell", "en").click();
+  await screen(page, "workload");
   const reconfirm = page.getByRole("button", {
     name: "Confirm deletion again",
     exact: true,
@@ -451,7 +420,6 @@ test("a legacy deletion opens the existing confirmation for the displayed worklo
   ).toBeVisible();
   await shot(page, "legacy-delete-confirmation");
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await page.getByRole("button", { name: "Default Shell", exact: true }).click();
   await reconfirm.click();
   await dialog.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.getByText("Deleting", { exact: true })).toBeVisible();
@@ -462,6 +430,7 @@ test("an uninstalled Agent VMM shows one reinstall action and no unresolvable lo
 }) => {
   await page.goto("/preview.html?scene=host-uninstalled");
   await screen(page, "home");
+  await openLocalDevice(page);
   const row = page.getByRole("region", { name: "沙箱", exact: true });
   await expect(row.getByText("Agent VMM 已卸载", { exact: true })).toBeVisible();
   await expect(
@@ -471,7 +440,7 @@ test("an uninstalled Agent VMM shows one reinstall action and no unresolvable lo
     0
   );
   await shot(page, "host-uninstalled-home");
-  await openLocalSettings(page);
+  await page.getByRole("button", { name: "沙箱存储与维护", exact: true }).click();
   await screen(page, "settings");
   await expect(
     page.getByText("重新安装后可查看数据盘用量。", { exact: true })

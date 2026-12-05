@@ -1,0 +1,364 @@
+// The bridge's side of the core's remaining capabilities (comma_core connectors.pion, chat_more.pion, team.pion) and
+// of the app's lifecycles (comma_app_state lifecycle.pion), shared by the desktop, browser and phone apps:
+// - what a page asks goes to the core as its command (`Bridge::connector`, `Bridge::chat_more`, `Bridge::team`);
+// - a sign-in page the core answers (Telegram, Linear, an MCP server) opens once (`BridgePorts::open_url`);
+// - the workspace worked in gone from the account becomes the Lost Workspace notice, its action selects the one offered;
+// - a paste's or a drop's files become the composer's attachments, each sent once into the workspace's files through
+//   the core's `UploadGroupFile`, their state following the core's;
+// - the demo answers each of these routes with made-up data (`DemoMore`).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+struct MoreLink {
+  // The sign-in pages opened while their sign-in is under way (each once).
+  opened : Array[String]
+  mut conn_ver : Int
+  // The Lost Workspace notice, and the account's workspaces, the one worked in and the one lost as last looked at
+  // (the notice is worked out once per change).
+  mut lost : comma_app_state::LostWorkspace
+  mut ws_seen : String
+  // The composer's attachments.
+  mut attachments : comma_app_state::Attachments
+}
+
+fn MoreLink::new() -> MoreLink {
+  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::Attachments::new() }
+}
+
+// Another account (or none): nothing of the one before is kept.
+fn MoreLink::forget(self : MoreLink) -> Unit {
+  self.opened.clear()
+  self.conn_ver = -1
+  self.lost = comma_app_state::LostWorkspace::Clear
+  self.ws_seen = ""
+  self.attachments = comma_app_state::Attachments::new()
+}
+
+///|
+/// A channel's or an MCP server's command.
+pub fn Bridge::connector(self : Bridge, c : comma_core::ConnectorCmd) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::Connector(c))
+  self.sync()
+}
+
+///|
+/// A chat file, a search, a mention list or a Task together's command.
+pub fn Bridge::chat_more(self : Bridge, c : comma_core::ChatMoreCmd) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(c))
+  self.sync()
+}
+
+///|
+/// A link's, a Team Workspace's, a Task's sandbox's or a System File's command.
+pub fn Bridge::team(self : Bridge, c : comma_core::TeamCmd) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::Team(c))
+  self.sync()
+}
+
+fn Bridge::choice_of(self : Bridge, w : comma_protocol::Workspace) -> comma_app_state::WorkspaceChoice {
+  let core = self.ports.core
+  comma_app_state::WorkspaceChoice::{ id: w.id, name: w.name, org_name: core.workspace_org_name(w.id), own: core.workspace_kind(w.id) == "standard" }
+}
+
+// The core's values these parts follow, each change once.
+fn Bridge::more_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.more
+  // (a sign-in page answered: opened once while its sign-in is under way; ended, it may be opened again later)
+  if core.version_connectors() != x.conn_ver {
+    x.conn_ver = core.version_connectors()
+    match core.connectors().authorization {
+      Some((_, url)) =>
+        if !x.opened.contains(url) {
+          x.opened.push(url)
+          (self.ports.open_url)(url)
+        }
+      None => x.opened.clear()
+    }
+  }
+  // (the workspace worked in lost: the notice, until another is chosen)
+  let ids = StringBuilder::new()
+  for w in core.workspaces() {
+    ids.write_string(w.id + ",")
+  }
+  ids.write_string("|" + core.current_workspace().unwrap_or(""))
+  ids.write_string("|" + match core.lost_workspace() { Some(l) => l.id; None => "" })
+  if ids.to_string() != x.ws_seen {
+    x.ws_seen = ids.to_string()
+    self.lost_from_core()
+  }
+  self.attachments_from_core()
+}
+
+// The core's lost workspace as the notice: the workspace offered instead the person's own, else the first left.
+fn Bridge::lost_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.more
+  match core.lost_workspace() {
+    None => x.lost = comma_app_state::LostWorkspace::Clear
+    Some(l) => {
+      let list : Array[comma_app_state::WorkspaceChoice] = []
+      for w in core.workspaces() {
+        list.push(self.choice_of(w))
+      }
+      let offered = comma_app_state::lost_workspace_replacement(list)
+      x.lost = match x.lost {
+        comma_app_state::LostWorkspace::Lost(w, _, busy) =>
+          if w.id == l.id { comma_app_state::LostWorkspace::Lost(w, offered, busy) } else { comma_app_state::LostWorkspace::Lost(choice_of_lost(l), offered, false) }
+        comma_app_state::LostWorkspace::Dismissed(id) =>
+          if id == l.id { x.lost } else { comma_app_state::LostWorkspace::Lost(choice_of_lost(l), offered, false) }
+        comma_app_state::LostWorkspace::Clear => comma_app_state::LostWorkspace::Lost(choice_of_lost(l), offered, false)
+      }
+    }
+  }
+}
+
+fn choice_of_lost(l : comma_core::LostWorkspaceInfo) -> comma_app_state::WorkspaceChoice {
+  comma_app_state::WorkspaceChoice::{ id: l.id, name: l.name, org_name: l.org_name, own: false }
+}
+
+// Each attachment as its upload stands.
+fn Bridge::attachments_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.more
+  let a = x.attachments
+  let mut next = a
+  for it in a.items {
+    match it.status {
+      comma_app_state::AttachmentStatus::Uploading =>
+        match core.group_upload(it.key) {
+          Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
+          Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  x.attachments = next
+}
+
+///|
+/// The Lost Workspace notice as it stands.
+pub fn Bridge::lost_workspace(self : Bridge) -> comma_app_state::LostWorkspace {
+  self.more.lost
+}
+
+///|
+/// The notice's action: the workspace offered selected (the notice goes once it is), or the notice closed.
+pub fn Bridge::lost_workspace_act(self : Bridge) -> Unit {
+  let (next, select) = comma_app_state::lost_workspace_act(self.more.lost)
+  self.more.lost = next
+  match select {
+    Some(id) => {
+      (self.ports.dispatch)(comma_core::CoreCmd::SelectWorkspace(id))
+      let ok = self.ports.core.current_workspace() == Some(id) && self.ports.core.lost_workspace().is_none()
+      self.more.lost = comma_app_state::lost_workspace_switched(self.more.lost, ok)
+    }
+    None => ()
+  }
+  self.sync()
+}
+
+///|
+/// The composer's attachments as they stand.
+pub fn Bridge::attachments(self : Bridge) -> comma_app_state::Attachments {
+  self.more.attachments
+}
+
+///|
+/// Files pasted (an image from the clipboard) or dropped: each one the bounds let in is sent into the workspace's files
+/// at once (key, name, bytes each).
+pub fn Bridge::attach(self : Bridge, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
+  let sizes : Array[(String, String, Int64)] = []
+  for f in files {
+    sizes.push((f.0, f.1, f.2.length().to_int64()))
+  }
+  let (next, start) = self.more.attachments.add(sizes, pasted)
+  self.more.attachments = next
+  for f in files {
+    if start.contains(f.0) {
+      (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
+    }
+  }
+  self.sync()
+}
+
+///|
+/// A failed attachment sent again with its bytes.
+pub fn Bridge::retry_attachment(self : Bridge, key : String, name : String, data : Bytes) -> Unit {
+  let (next, go) = self.more.attachments.retry(key)
+  self.more.attachments = next
+  if go {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(data)))
+  }
+  self.sync()
+}
+
+pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
+  self.more.attachments = self.more.attachments.remove(key)
+}
+
+///|
+/// The message sent: the attachments are let go.
+pub fn Bridge::clear_attachments(self : Bridge) -> Unit {
+  self.more.attachments = comma_app_state::Attachments::new()
+}
+
+// --- The demo's answers ---------------------------------------------------------------------------------------------------
+
+///|
+/// The demo's channels, keys, links, Team Workspace and files (made-up data), answering what the core asks.
+pub struct DemoMore {
+  // The Inbound API's keys made (id, name, status).
+  keys : Array[(String, String, String)]
+  mut imessage_pending : Bool
+  mut tailnet_on : Bool
+  mut shared : Bool
+  // A Team Workspace made in the demo (`CreateTeam`) and not left since: the account's list names it.
+  mut team_joined : Bool
+  mut next : Int
+}
+
+pub fn DemoMore::new() -> DemoMore {
+  DemoMore::{ keys: [("rk_demo", "Zapier", "active")], imessage_pending: false, tailnet_on: false, shared: false, team_joined: false, next: 1 }
+}
+
+fn demo_key(k : (String, String, String)) -> String {
+  "{\"key_id\":\"" + k.0 + "\",\"name\":\"" + k.1 + "\",\"prefix\":\"cmk_" + k.0 + "\",\"status\":\"" + k.2 + "\",\"post_message_url\":\"https://api.example.com/v1/router/" + k.0 + "\"}"
+}
+
+fn DemoMore::keys_json(self : DemoMore) -> String {
+  let parts : Array[String] = []
+  for k in self.keys {
+    parts.push(demo_key(k))
+  }
+  "[" + parts.join(",") + "]"
+}
+
+fn DemoMore::imessage_json(self : DemoMore) -> String {
+  let pending = if self.imessage_pending {
+    "{\"code\":\"CM-4821\",\"expires_at\":4102444800,\"transport\":\"photon\",\"sender_handle\":\"+15550100\",\"line_handle\":\"+15550199\"}"
+  } else {
+    "null"
+  }
+  "{\"photon_configured\":true,\"connection_active\":false,\"photon_online\":true,\"pending_claim\":" + pending + ",\"link\":null}"
+}
+
+fn DemoMore::tailnet_json(self : DemoMore) -> String {
+  "{\"enabled\":" + (if self.tailnet_on { "true" } else { "false" }) + ",\"state\":\"" + (if self.tailnet_on { "running" } else { "disabled" }) +
+  "\",\"approved\":true,\"tailnet\":\"example.ts.net\",\"node_name\":\"comma-demo\",\"addresses\":[\"100.64.0.7\"],\"settings\":{\"tags\":[\"tag:comma\"],\"accept_routes\":false,\"expected_tailnet\":null}}"
+}
+
+let DEMO_SHARE : String = "{\"url\":\"https://share.example.com/t/demo\",\"created_at\":1719900000,\"shared_at\":1719900000,\"message_count\":12,\"artifact_count\":1,\"has_newer_messages\":false}"
+
+let DEMO_OVERVIEW : String = "{\"workspace_id\":\"ws_demo\",\"general\":{\"org_id\":\"org_demo\",\"name\":\"Smoke Team\",\"slug\":\"smoke-team\",\"default_locale\":\"en\",\"has_icon\":false,\"icon_hash\":null,\"my_role\":\"owner\",\"member_count\":2,\"owner_count\":1,\"admin_count\":0,\"billing_tier\":\"self_serve\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":5,\"cft_dashboard_url\":null},\"seats\":{},\"permissions\":{\"my_role\":\"owner\",\"capabilities\":{\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":false,\"is_sole_owner\":true},\"model_policy\":null},\"security\":{\"sso_enabled\":false},\"usage\":{\"billing_tier\":\"self_serve\",\"upgrade_placeholder\":false,\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":true},\"skills\":{\"available\":true},\"mcp\":{\"available\":true}}"
+
+let DEMO_MEMBERS : String = "{\"view\":\"admin\",\"members\":[{\"bft_user_id\":\"bu_lin\",\"name\":\"Lin\",\"email\":\"lin@example.com\",\"role\":\"owner\",\"joined_at\":null,\"is_self\":true},{\"bft_user_id\":\"bu_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\",\"role\":\"member\",\"joined_at\":null,\"is_self\":false}],\"total\":2,\"limit\":50,\"offset\":0}"
+
+///|
+/// One pass over the requests waiting: whether any was answered.
+pub fn DemoMore::settle(self : DemoMore, h : comma_core::FakeHost, g : String, ws : String) -> Bool {
+  let moved = [false]
+  let answer = fn(method : String, path : String, body : String) { if h.respond(method, path, 200, body) { moved[0] = true } }
+  if h.find("POST", "/v1/comma/me/team-workspaces").is_some() {
+    self.team_joined = true
+    answer("POST", "/v1/comma/me/team-workspaces", "{\"workspace\":{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Smoke Team\"},\"organization\":{\"id\":\"org_demo\",\"name\":\"Smoke Team\",\"slug\":\"smoke-team\"}}")
+  }
+  if h.find("POST", "/v1/comma/workspaces/ws_team/leave").is_some() {
+    self.team_joined = false
+    answer("POST", "/v1/comma/workspaces/ws_team/leave", "{\"status\":\"left\",\"org_id\":\"org_demo\",\"workspace_id\":\"ws_team\"}")
+  }
+  // (the account's own list, while a Team Workspace was made: exactly its path, not the workspaces' own under it)
+  if self.team_joined {
+    for r in h.waiting() {
+      if r.req.method == "GET" && r.req.path == "/v1/comma/workspaces" {
+        h.answer_id(r.id, 200, [], "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Smoke Team\",\"kind\":\"team\",\"status\":\"ready\"}]}".to_bytes())
+        moved[0] = true
+      }
+    }
+  }
+  // Channels: iMessage waits for its code; LINE, Telegram and Linear are set up but not linked.
+  if h.find("POST", ws + "/integrations/imessage/connect").is_some() {
+    self.imessage_pending = true
+    answer("POST", ws + "/integrations/imessage/connect", "{}")
+  }
+  if h.find("DELETE", ws + "/integrations/imessage").is_some() {
+    self.imessage_pending = false
+    answer("DELETE", ws + "/integrations/imessage", "{\"cancelled\":true}")
+  }
+  answer("GET", ws + "/integrations/imessage", self.imessage_json())
+  answer("GET", ws + "/integrations/line", "{\"configured\":true,\"basic_id\":\"@comma-demo\",\"add_friend_url\":\"https://line.example.com/add\",\"connection_active\":false,\"pending_claim\":null,\"link\":null}")
+  answer("GET", ws + "/integrations/telegram", "{\"bot_url\":\"https://t.example.com/comma_demo_bot\",\"bot_username\":\"comma_demo_bot\",\"configured\":true,\"link\":null,\"official_login_available\":true,\"workspace_id\":\"ws_demo\",\"workspace_name\":\"Smoke Workspace\"}")
+  answer("GET", ws + "/integrations/linear", "{\"configured\":true,\"installation\":null,\"member\":null,\"completion_state_policies\":[\"unchanged\",\"in_review\",\"done\"],\"workspace_id\":\"ws_demo\",\"workspace_name\":\"Smoke Workspace\"}")
+  answer("DELETE", ws + "/integrations/telegram/connect", "{\"cancelled\":true}")
+  answer("POST", ws + "/integrations/telegram/connect", "{\"authorization_url\":\"https://login.example.com/telegram?state=tg-demo\",\"expires_in_seconds\":600,\"workspace_id\":\"ws_demo\"}")
+  answer("POST", ws + "/integrations/linear/connect", "{\"authorization_url\":\"https://linear.example.com/oauth?state=ln-demo\",\"expires_at\":\"2030-01-01T00:00:00Z\"}")
+  if h.find("PUT", ws + "/integrations/tailnet").is_some() {
+    self.tailnet_on = true
+    answer("PUT", ws + "/integrations/tailnet", self.tailnet_json())
+  }
+  if h.find("DELETE", ws + "/integrations/tailnet").is_some() {
+    self.tailnet_on = false
+    answer("DELETE", ws + "/integrations/tailnet", self.tailnet_json())
+  }
+  answer("GET", ws + "/integrations/tailnet/peers", "{\"peers\":[{\"name\":\"build-box\",\"dns_name\":\"build-box.example.ts.net\",\"ips\":[\"100.64.0.9\"],\"os\":\"linux\",\"online\":true}],\"next\":0}")
+  answer("GET", ws + "/integrations/tailnet", self.tailnet_json())
+  // The Inbound API's keys.
+  match h.find("POST", ws + "/router-api-keys") {
+    Some(r) => {
+      let id = "rk_" + self.next.to_string()
+      self.next = self.next + 1
+      let name = body_str(r.req.body.unwrap_or(""), "name")
+      self.keys.push((id, name, "active"))
+      answer("POST", ws + "/router-api-keys", "{\"key_id\":\"" + id + "\",\"name\":" + js(name) + ",\"prefix\":\"cmk_" + id + "\",\"status\":\"active\",\"key\":\"cmk_demo_secret_" + id + "\",\"post_message_url\":\"https://api.example.com/v1/router/" + id + "\"}")
+    }
+    None => ()
+  }
+  match h.find("DELETE", ws + "/router-api-keys/") {
+    Some(r) => {
+      let id = id_after(r.req.path, "/router-api-keys/")
+      let keep : Array[(String, String, String)] = []
+      for k in self.keys {
+        if k.0 != id {
+          keep.push(k)
+        }
+      }
+      self.keys.clear()
+      for k in keep {
+        self.keys.push(k)
+      }
+      answer("DELETE", r.req.path, "{\"deleted\":true}")
+    }
+    None => ()
+  }
+  answer("GET", ws + "/router-api-keys", self.keys_json())
+  // A Task's link, the Team Workspace's Settings, a Task's sandbox and System Files.
+  match h.find("GET", g + "/conversations/t-smoke/share") {
+    Some(_) => if self.shared { answer("GET", g + "/conversations/t-smoke/share", DEMO_SHARE) } else if h.respond("GET", g + "/conversations/t-smoke/share", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"none\"}}") { moved[0] = true }
+    None => ()
+  }
+  if h.find("PUT", g + "/conversations/t-smoke/share").is_some() {
+    self.shared = true
+    answer("PUT", g + "/conversations/t-smoke/share", DEMO_SHARE)
+  }
+  if h.find("DELETE", g + "/conversations/t-smoke/share").is_some() {
+    self.shared = false
+    answer("DELETE", g + "/conversations/t-smoke/share", "{\"revoked\":true}")
+  }
+  answer("GET", ws + "/team-admin/overview", DEMO_OVERVIEW)
+  answer("GET", ws + "/team-admin/members", DEMO_MEMBERS)
+  answer("PATCH", ws + "/team-admin/", "{}")
+  answer("POST", ws + "/team-admin/members", "{}")
+  answer("GET", ws + "/coding/tasks/", "{\"active\":false,\"keepalive_until\":null,\"sandbox_kind\":\"coding_sandbox\",\"eligible\":true,\"quota\":{\"limit\":2,\"occupied\":0}}")
+  answer("PUT", ws + "/coding/tasks/", "{\"keepalive_until\":\"2030-01-08T00:00:00Z\",\"quota\":{\"limit\":2,\"occupied\":1}}")
+  answer("DELETE", ws + "/coding/tasks/", "{\"keepalive_until\":null,\"quota\":{\"limit\":2,\"occupied\":0}}")
+  answer("GET", g + "/system-files/content", "{\"path\":\"/memory/notes.md\",\"content\":\"# Notes\\n\",\"size\":8,\"hash\":\"h1\"}")
+  answer("PUT", g + "/system-files/content", "{\"path\":\"/memory/notes.md\",\"size\":12,\"hash\":\"h2\"}")
+  answer("GET", g + "/system-files?", "{\"files\":[{\"path\":\"/memory/notes.md\",\"size\":8,\"hash\":\"h1\",\"modified_at\":1719900000}],\"next_cursor\":null}")
+  // Skills, search in a Task, and the Tasks a message can mention.
+  answer("GET", ws + "/skills", "{\"data\":[{\"skill_id\":\"standup\",\"name\":\"Standup\",\"description\":\"Write the daily standup\",\"location\":\"/skills/standup\"}],\"has_more\":false,\"next_cursor\":null}")
+  answer("GET", g + "/conversations/t-smoke/search?", "{\"data\":[{\"message_id\":\"m2\"},{\"message_id\":\"m5\"}]}")
+  moved[0]
+}

@@ -159,7 +159,9 @@ export const Menu = <T extends object = object>({
   <AriaMenu<T>
     {...props}
     className={cx(
-      variant === "embedded" ? menuEmbeddedClasses : menuClasses,
+      variant === "embedded"
+        ? menuEmbeddedClasses
+        : cx("comma-menu-surface", menuClasses),
       className
     )}
     data-slot="menu"
@@ -910,13 +912,130 @@ function RevivedPopoverContents({
 
 /**
  * An anchored menu scrolls within the popover's viewport-derived max-height.
- * The shell clips only while its content overflows: a menu that fits keeps
- * its own shadow, which a clipping viewport would cut off.
+ * Surface chrome for a `<Menu variant="surface">` child lives on the popover
+ * itself so shadow and rounded corners never clip on overflow; custom surfaces
+ * that fit without scrolling still keep `overflow-visible` so their own shadow
+ * stays intact.
  */
 const anchorMenuScrollClasses =
-  "flex min-h-0 flex-col max-h-[inherit] not-data-[has-overflow-y=true]:overflow-visible";
+  "flex min-h-0 flex-initial flex-col not-data-[has-overflow-y=true]:overflow-visible";
 const anchorMenuViewportClasses =
-  "min-h-0 max-h-[inherit] [.comma-scroll-area:not([data-has-overflow-y=true])>&]:overflow-visible";
+  "min-h-0 flex-initial [.comma-scroll-area:not([data-has-overflow-y=true])>&]:overflow-visible";
+
+/**
+ * Suppresses synthetic pointerover/mouseover hover churn while a scrollable
+ * menu viewport scrolls beneath a stationary pointer. Without this, every row
+ * that slides past the cursor during a wheel or trackpad gesture calls React
+ * Aria's `setFocusedKey`, synchronously re-rendering the menu and moving DOM
+ * focus on every row. The first 1px of real pointer movement or any click or
+ * key press immediately restores normal hover and highlights the row under the
+ * pointer.
+ */
+function useSuppressHoverWhileScrolling(
+  isOpen: boolean,
+  viewport: HTMLDivElement | null
+) {
+  useEffect(() => {
+    if (!isOpen || !viewport) return;
+    const ownerWindow = viewport.ownerDocument.defaultView ?? viewport.ownerDocument;
+    let lastPoint: { x: number; y: number } | null = null;
+    let suppressedAt: { x: number; y: number } | null = null;
+
+    const movedBeyond = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+      Math.abs(a.x - b.x) > 1 || Math.abs(a.y - b.y) > 1;
+
+    const handleWheel = (event: WheelEvent) => {
+      const point = { x: event.clientX, y: event.clientY };
+      lastPoint = point;
+      suppressedAt = point;
+    };
+    const handleScroll = () => {
+      if (lastPoint) suppressedAt = lastPoint;
+    };
+    const handlePointerMove = (event: Event) => {
+      const pointer = event as PointerEvent;
+      if (pointer.pointerType !== "mouse") return;
+      const next = { x: pointer.clientX, y: pointer.clientY };
+      lastPoint = next;
+      if (suppressedAt && movedBeyond(next, suppressedAt)) {
+        suppressedAt = null;
+        if (pointer.target instanceof Element && viewport.contains(pointer.target)) {
+          pointer.target.dispatchEvent(
+            new PointerEvent("pointerover", {
+              bubbles: true,
+              clientX: next.x,
+              clientY: next.y,
+              pointerType: pointer.pointerType,
+            })
+          );
+        }
+      }
+    };
+    const shouldSuppressPointerCrossing = (event: Event) => {
+      const mouse = event as MouseEvent;
+      if ("pointerType" in event && (event as PointerEvent).pointerType !== "mouse") {
+        return false;
+      }
+      if (!(mouse.target instanceof Node) || !viewport.contains(mouse.target)) {
+        return false;
+      }
+      if (
+        suppressedAt &&
+        !movedBeyond({ x: mouse.clientX, y: mouse.clientY }, suppressedAt)
+      ) {
+        event.stopPropagation();
+        return true;
+      }
+      if (event.type === "pointerover") {
+        lastPoint = { x: mouse.clientX, y: mouse.clientY };
+      }
+      return false;
+    };
+    const clearSuppression = () => {
+      suppressedAt = null;
+    };
+
+    viewport.addEventListener("wheel", handleWheel, { passive: true });
+    viewport.addEventListener("scroll", handleScroll, { passive: true });
+    // Capture on window so synthetic scroll-hover is stopped before React's
+    // root event delegation synthesizes onPointerEnter from pointerout/pointerover.
+    ownerWindow.addEventListener("pointermove", handlePointerMove, {
+      capture: true,
+      passive: true,
+    });
+    ownerWindow.addEventListener("pointerover", shouldSuppressPointerCrossing, true);
+    ownerWindow.addEventListener("pointerout", shouldSuppressPointerCrossing, true);
+    ownerWindow.addEventListener("mouseover", shouldSuppressPointerCrossing, true);
+    ownerWindow.addEventListener("mouseout", shouldSuppressPointerCrossing, true);
+    ownerWindow.addEventListener("pointerdown", clearSuppression, {
+      capture: true,
+      passive: true,
+    });
+    ownerWindow.addEventListener("keydown", clearSuppression, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      viewport.removeEventListener("wheel", handleWheel);
+      viewport.removeEventListener("scroll", handleScroll);
+      ownerWindow.removeEventListener("pointermove", handlePointerMove, true);
+      ownerWindow.removeEventListener(
+        "pointerover",
+        shouldSuppressPointerCrossing,
+        true
+      );
+      ownerWindow.removeEventListener(
+        "pointerout",
+        shouldSuppressPointerCrossing,
+        true
+      );
+      ownerWindow.removeEventListener("mouseover", shouldSuppressPointerCrossing, true);
+      ownerWindow.removeEventListener("mouseout", shouldSuppressPointerCrossing, true);
+      ownerWindow.removeEventListener("pointerdown", clearSuppression, true);
+      ownerWindow.removeEventListener("keydown", clearSuppression, true);
+    };
+  }, [isOpen, viewport]);
+}
 
 const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
   function AnchorMenuPopover(
@@ -949,6 +1068,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     }).current;
     const [safeAreaController] = useState(() => createMenuSafeAreaController());
     const interactionRef = useRef<HTMLDivElement | null>(null);
+    const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null);
     const group = closeSubmenusOnPointerLeave ? ownedGroup : inheritedGroup;
     const handleKeyDownCapture = useCallback(
       (event: KeyboardEvent) => {
@@ -984,6 +1104,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
     const activeTriggerRef = props.triggerRef ?? popoverContext?.triggerRef;
     useOpeningClickKeepsMenuOpen(isOpen, interactionRef, activeTriggerRef);
     useSelectionAsideWhileOpen(isOpen, props.isNonModal, interactionRef);
+    useSuppressHoverWhileScrolling(isOpen, scrollViewport);
     useCloseSubmenusOnPointerLeave(closeSubmenusOnPointerLeave, ownedGroup);
 
     useEffect(() => {
@@ -1097,7 +1218,11 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
         offset={offset}
         placement={placement ?? popoverContext?.placement ?? "bottom start"}
         className={(state) =>
-          cx("flex flex-col", menuAnimationClasses(resolvedAnimation, state), className)
+          cx(
+            "comma-anchor-menu-popover flex flex-col",
+            menuAnimationClasses(resolvedAnimation, state),
+            className
+          )
         }
         data-animation={resolvedAnimation}
         data-slot="menu-popover"
@@ -1105,6 +1230,7 @@ const AnchorMenuPopover = forwardRef<HTMLDivElement, MenuPopoverProps>(
       >
         {(values) => (
           <ScrollArea
+            ref={setScrollViewport}
             className={anchorMenuScrollClasses}
             onMetricsChange={handleScrollMetricsChange}
             viewportClassName={anchorMenuViewportClasses}

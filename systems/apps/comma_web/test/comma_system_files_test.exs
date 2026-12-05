@@ -68,7 +68,6 @@ defmodule CommaWeb.CommaSystemFilesTest do
     seed!(c.router, "/memory/semantic/user.md", "Likes tea.\n")
     seed!(c.router, "/memory/episodes/2026-01-02.md", "Old day.\n")
     seed!(c.router, "/imports/openclaw/1760000000/REPORT.md", "# Import\n")
-    seed!(c.router, "/Comma/Notebook.md", "# Notebook\n")
     seed!(c.router, "/notes/private.md", "Not part of the space.\n")
 
     assert %{"files" => files, "next_cursor" => nil} =
@@ -83,12 +82,14 @@ defmodule CommaWeb.CommaSystemFilesTest do
     assert %{"content" => "# Import\n"} =
              get!(c, "/content?path=/imports/openclaw/1760000000/REPORT.md") |> ok_body()
 
-    # The proactive notebook shows without a Drive device.
+    # The proactive notebook renders on demand without a Drive device or VFS seed.
     assert %{"files" => [%{"path" => "/Comma/Notebook.md"}]} =
              get!(c, "?path=/Comma") |> ok_body()
 
-    assert %{"content" => "# Notebook\n"} =
+    assert %{"content" => notebook_content} =
              get!(c, "/content?path=/Comma/Notebook.md") |> ok_body()
+
+    assert notebook_content =~ "# Comma notebook"
 
     # One page at a time, in path order.
     assert %{"files" => [first], "next_cursor" => cursor} =

@@ -1,0 +1,167 @@
+// The follow-ups' state: suggestions chosen and accepted, a reply's target, Routines handled and dismissed, Tasks'
+// facets and paging, a task switch's loading, a new Task's place, the OAuth handle and the return links.
+
+fn fu_model() -> AppModel {
+  let m = AppModel::new(route=Route::Login, tasks=[], threads=[], unread=[])
+  let _ = m.dispatch(AppAction::SignedIn)
+  m
+}
+
+fn sug(id : String) -> ChatSuggestion {
+  ChatSuggestion::{ id, label: "L " + id, prompt: "P " + id }
+}
+
+test "suggestions: a chip sends its words; Tab fills the composer; either hides the turn until the next" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m1", [sug("a"), sug("b")]))
+  debug_assert(m.suggestions.get().length() == 2 && m.suggestions_for.get() == "t1", "shown")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestion("b")) == [Effect::SendMessage("t1", "P b")], "chip sends")
+  debug_assert(m.suggestions.get().length() == 0, "hidden once chosen")
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m1", [sug("a"), sug("b")]))
+  debug_assert(m.suggestions.get().length() == 0, "the same turn stays hidden")
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("t1", "t1 m2", [sug("c")]))
+  debug_assert(m.suggestions.get() == [sug("c")], "the next turn shows")
+  debug_assert(m.dispatch(AppAction::AcceptSuggestion("")) == [], "accepting sends nothing")
+  let (n, thread, words) = m.composer_fill.get()
+  debug_assert(n == 1 && thread == "t1" && words == "P c", "the first one's words in the composer")
+  debug_assert(m.suggestions.get().length() == 0, "accepted: hidden")
+  debug_assert(m.dispatch(AppAction::ChooseSuggestion("zzz")) == [], "an unknown chip does nothing")
+}
+
+test "reply target: the next send of its thread goes as the reply, once; another thread's send is plain" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  debug_assert(m.dispatch(AppAction::Send("Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
+  debug_assert(m.reply_target.get() == None, "used once")
+  debug_assert(m.dispatch(AppAction::Send("Again")) == [Effect::SendMessage("t1", "Again")], "plain afterwards")
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t2", from: "", excerpt: "" }))
+  debug_assert(m.dispatch(AppAction::Send("Here")) == [Effect::SendMessage("t1", "Here")], "another thread's target not used")
+  let _ = m.dispatch(AppAction::ClearReplyTarget)
+  debug_assert(m.reply_target.get() == None, "cleared")
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "", thread: "t1", from: "", excerpt: "" }))
+  debug_assert(m.reply_target.get() == None, "a target without a message is refused")
+}
+
+fn routine(id : String, src : String) -> RoutineItem {
+  RoutineItem::{ id, title: "T " + id, text: "", action: None, source_id: src, source_url: if src == "" { "" } else { "https://example.com/" + id }, image_url: "" }
+}
+
+test "routines: refresh once at a time; handled and dismissed rows leave at once and are marked by their source" {
+  let m = fu_model()
+  let feed = RoutinesFeed::{
+    ..routines_none,
+    workspace: "ws_1",
+    state: "fresh",
+    cards: [RoutineCard::{ id: "c1", title: "Replies", template: "text-list@1", fallback_text: "", items: [routine("i1", "s1"), routine("i2", "s2"), routine("i3", "")] }],
+  }
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(feed))
+  debug_assert(m.dispatch(AppAction::RefreshRecommendations) == [Effect::RefreshRecommendations], "refresh asked")
+  debug_assert(m.dispatch(AppAction::RefreshRecommendations) == [], "one at a time")
+  debug_assert(m.dispatch(AppAction::HandleRecommendation("i1")) == [Effect::HandleRecommendation("s1", "https://example.com/i1")], "handled")
+  debug_assert(m.dispatch(AppAction::DismissRecommendation("i2")) == [Effect::DismissRecommendation("s2", "https://example.com/i2")], "dismissed")
+  debug_assert(m.dispatch(AppAction::DismissRecommendation("i3")) == [], "no source: hidden here only")
+  debug_assert(m.recommendations.get().cards.length() == 0, "every row gone, and its card")
+  // (the core's next reading still lists the sourceless row: it stays hidden; a sign-out forgets it)
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(feed))
+  debug_assert(m.recommendations.get().cards[0].items.length() == 2, "hidden row filtered")
+  let _ = m.dispatch(AppAction::SignOut)
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.recommendations.get() == routines_none, "signed out: nothing kept")
+}
+
+test "tasks: facets chosen once, the next page asked once while there is one, a task switch loads" {
+  let m = fu_model()
+  let f = TaskFacetChoice::{ labels: ["bug"], origins: [], client_platforms: ["ios"] }
+  debug_assert(m.dispatch(AppAction::SetTaskFacets(f)) == [Effect::SetTaskFacets(f)], "facets")
+  debug_assert(m.dispatch(AppAction::SetTaskFacets(f)) == [], "the same again: nothing")
+  debug_assert(m.dispatch(AppAction::LoadMoreTasks) == [], "no next page")
+  let _ = m.dispatch(AppAction::TasksPaging(TaskPaging::{ has_more: true, loading_more: false }))
+  debug_assert(m.dispatch(AppAction::LoadMoreTasks) == [Effect::LoadMoreTasks], "next page")
+  debug_assert(m.dispatch(AppAction::LoadMoreTasks) == [], "one at a time")
+  let _ = m.dispatch(AppAction::ChatLoading(true))
+  debug_assert(m.chat_loading.get(), "loading, not empty")
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(m.task_facets.get() == task_facets_none && !m.chat_loading.get() && !m.task_paging.get().has_more, "a workspace switch starts over")
+}
+
+test "new task: a station remembered per device, its own when gone; a repository; the cloud as before" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Fix the build"))
+  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")] }
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([dev]))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_1", "st_2")))
+  debug_assert(m.station_for(dev) == "st_2", "remembered")
+  let key = match m.new_task.get() {
+    Some(d) => d.key
+    None => ""
+  }
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetStation("dev_1", "st_2"))], "station start")
+  let _ = m.dispatch(AppAction::NewTaskFailed(key, "no"))
+  // (the device no longer lists st_2: back to its own)
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ ..dev, stations: [("st_1", "gt")] }]))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.target == NewTaskTarget::TargetStation("dev_1", "st_1"), "fell back to the own station")
+    None => debug_assert(false, "panel closed")
+  }
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetRepo("acme", "app", "")))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetRepo("acme", "app", ""))], "repo start")
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Plain"))
+  let fx = m.dispatch(AppAction::NewTaskSubmit)
+  debug_assert(fx.length() == 1, "one effect")
+  match fx[0] {
+    Effect::StartTask(_, w) => debug_assert(w == "Plain", "cloud start as before")
+    _ => debug_assert(false, "cloud start as before")
+  }
+}
+
+test "oauth handle: a UUID held until sign-in, resumed once, lower case; anything else dropped" {
+  let m = AppModel::new(route=Route::Login, tasks=[], threads=[], unread=[])
+  debug_assert(m.dispatch(AppAction::OauthHandleCaptured("https://evil.example")) == [], "not a UUID")
+  debug_assert(m.dispatch(AppAction::OauthHandleCaptured("3F2504E0-4F89-11D3-9A0C-0305E82C3301")) == [], "held while signed out")
+  debug_assert(m.dispatch(AppAction::SignedIn).contains(Effect::OauthResume("3f2504e0-4f89-11d3-9a0c-0305e82c3301")), "resumed at sign-in")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(!m.dispatch(AppAction::SignedIn).contains(Effect::OauthResume("3f2504e0-4f89-11d3-9a0c-0305e82c3301")), "single use")
+  debug_assert(m.dispatch(AppAction::OauthHandleCaptured("3f2504e0-4f89-11d3-9a0c-0305e82c3301")) == [Effect::OauthResume("3f2504e0-4f89-11d3-9a0c-0305e82c3301")], "signed in: at once")
+}
+
+test "return links: channels and billing open their Settings over the page; authorization only brings the window up" {
+  debug_assert(parse_app_link("comma://telegram/return", "comma") == Some(AppLink::LinkChannelReturn("telegram")), "telegram")
+  debug_assert(parse_app_link("comma://linear/return", "comma") == Some(AppLink::LinkChannelReturn("linear")), "linear")
+  debug_assert(parse_app_link("comma://slack/return", "comma") == None, "not a return channel")
+  debug_assert(parse_app_link("comma://billing/return?status=success", "comma") == Some(AppLink::LinkBillingReturn("success")), "billing")
+  debug_assert(parse_app_link("comma://billing/return?status=stolen", "comma") == None, "unknown status")
+  debug_assert(parse_app_link("comma://authorization/return", "comma") == Some(AppLink::LinkAuthorizationReturn), "authorization")
+  debug_assert(parse_app_link("comma://authorization/return?next=https://evil.example", "comma") == None, "authorization with a query")
+  debug_assert(parse_app_link("comma://user@billing/return?status=success", "comma") == None, "a user refused")
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkBillingReturn("success")))
+  debug_assert(m.settings.get() == Some(SettingsTab::UsageBilling) && m.route.get() == Route::Place(Nav::Drive), "billing over the page")
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkChannelReturn("linear")))
+  debug_assert(m.settings.get() == Some(SettingsTab::Channels), "channels")
+  let _ = m.dispatch(AppAction::CloseSettings)
+  let _ = m.dispatch(AppAction::OpenLink(AppLink::LinkAuthorizationReturn))
+  debug_assert(m.settings.get() == None && m.route.get() == Route::Place(Nav::Drive), "nothing moves")
+}
+
+test "return links read what they changed again; a sign-out forgets the stations; Revisit asked of the host" {
+  let m = fu_model()
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::UsageBilling))
+  debug_assert(m.dispatch(AppAction::OpenLink(AppLink::LinkBillingReturn("success"))) == [Effect::Settings(SettingsCmd::OpenArea("usage"))], "already on Usage & billing: read again")
+  let _ = m.dispatch(AppAction::CloseSettings)
+  debug_assert(m.dispatch(AppAction::OpenLink(AppLink::LinkBillingReturn("success"))) == [], "opening the category reads it")
+  debug_assert(m.dispatch(AppAction::OpenLink(AppLink::LinkChannelReturn("telegram"))) == [], "opening Channels reads the bindings")
+  debug_assert(m.dispatch(AppAction::OpenLink(AppLink::LinkChannelReturn("telegram"))) == [Effect::RefreshChannels], "already on Channels: read again")
+  debug_assert(m.dispatch(AppAction::RevisitRecommendations) == [Effect::RevisitRecommendations], "revisit")
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_1", "st_2")))
+  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")] }
+  debug_assert(m.station_for(dev) == "st_2", "remembered")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.station_for(dev) == "st_1", "another account starts from the device's own")
+}

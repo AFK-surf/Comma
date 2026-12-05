@@ -1897,4 +1897,201 @@ describe("An empty deck before the first briefing", () => {
       slackItem.brief!.options[1]
     );
   });
+
+  it("forwards exact connection IDs and routes draft links via onOpenSource", () => {
+    const workUrl = "https://mail.google.com/mail/u/0/#inbox/msg-work";
+    const personalUrl = "https://mail.google.com/mail/u/0/#inbox/msg-personal";
+    const externalUrl = "https://mail.google.com/mail/u/0/#inbox/msg-other";
+    const sources: RecommendationSource[] = [
+      {
+        appId: "gmail",
+        appName: "Gmail",
+        connectionId: "ca-gmail-work",
+        enabled: true,
+        kind: "composio",
+        label: "Work Gmail",
+      },
+      {
+        appId: "gmail",
+        appName: "Gmail",
+        connectionId: "ca-gmail-personal",
+        enabled: true,
+        kind: "composio",
+        label: "Personal Gmail",
+      },
+    ];
+    const copy = {
+      applyChanges: "Apply changes",
+      approveTask: "Mark as done",
+      createAutomation: "Create automation",
+      openLink: "Open",
+      postReply: "Post reply",
+      sendReply: "Send reply",
+      startTask: "Ask Comma",
+      taskNeedsReviewReason: "Waiting for review",
+      taskSourceLabel: "Task",
+    };
+
+    const built = buildHomeReviewItems({
+      cards: [
+        {
+          fallbackText: "Gmail",
+          id: "card-app-level",
+          sourceIds: ["gmail"],
+          template: "text-list@1",
+          title: "Gmail",
+          items: [
+            {
+              id: "row-app-level",
+              action: {
+                label: "Reply",
+                prompt: "Follow up on refund",
+                requiresConfirmation: true,
+                type: "send_to_comma",
+              },
+              parts: [
+                {
+                  kind: "inline-link",
+                  link: {
+                    href: personalUrl,
+                    label: "Support",
+                    objective: "Follow up on refund",
+                    sourceId: "gmail",
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          fallbackText: "Gmail",
+          id: "card-open-url",
+          sourceIds: ["ca-gmail-work", "ca-gmail-personal"],
+          template: "text-list@1",
+          title: "Gmail",
+          items: [
+            {
+              id: "row-second-link",
+              action: {
+                href: personalUrl,
+                label: "Open second",
+                requiresConfirmation: false,
+                type: "open_url",
+              },
+              parts: [
+                {
+                  kind: "inline-link",
+                  link: {
+                    href: workUrl,
+                    label: "Work thread",
+                    sourceId: "ca-gmail-work",
+                  },
+                },
+                {
+                  kind: "inline-link",
+                  link: {
+                    href: personalUrl,
+                    label: "Personal thread",
+                    sourceId: "ca-gmail-personal",
+                  },
+                },
+              ],
+            },
+            {
+              id: "row-unrelated-action",
+              action: {
+                href: externalUrl,
+                label: "Open unrelated",
+                requiresConfirmation: false,
+                type: "open_url",
+              },
+              parts: [
+                {
+                  kind: "inline-link",
+                  link: {
+                    href: workUrl,
+                    label: "Work thread",
+                    sourceId: "ca-gmail-work",
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      copy,
+      sources,
+      tasks: [],
+    });
+
+    const appLevelItem = built.find(
+      (i) => i.id === "routine:card-app-level:row-app-level"
+    );
+    expect(appLevelItem?.source?.appId).toBe("gmail");
+    expect(appLevelItem?.sourceId).toBeUndefined();
+
+    const secondLinkItem = built.find(
+      (i) => i.id === "routine:card-open-url:row-second-link"
+    );
+    expect(secondLinkItem?.sourceId).toBe("ca-gmail-work");
+    expect(secondLinkItem?.primaryAction).toMatchObject({
+      href: personalUrl,
+      kind: "open_url",
+      sourceId: "ca-gmail-personal",
+    });
+
+    const unrelatedActionItem = built.find(
+      (i) => i.id === "routine:card-open-url:row-unrelated-action"
+    );
+    expect(unrelatedActionItem?.sourceId).toBe("ca-gmail-work");
+    expect(unrelatedActionItem?.primaryAction).toEqual({
+      href: externalUrl,
+      kind: "open_url",
+      label: "Open unrelated",
+    });
+
+    const draftItem: HomeReviewItem = {
+      id: "routine:gmail:draft-personal",
+      kind: "routine",
+      snoozeKey: personalUrl,
+      title: "Reply to personal email",
+      reason: "Gmail",
+      source: sources[1],
+      sourceId: "ca-gmail-personal",
+      sourceLabel: "Gmail",
+      sourceUrl: personalUrl,
+      body: {
+        kind: "draft_reply",
+        draft: {
+          body: "Hi Alex,\n\nThanks for sending this over.\n\nBest,\nLin",
+          originalLabel: "Original email",
+          originalUrl: personalUrl,
+          recipient: "alex@example.com",
+          subject: "Re: Receipt",
+        },
+      },
+      primaryAction: { kind: "send_reply", label: "Send reply" },
+      discussPrompt: "Reply to personal email",
+    };
+
+    const onOpenSource = vi.fn();
+    const onOpenUrl = vi.fn();
+    render(
+      <CommaI18nProvider>
+        <HomeReviewQueue
+          items={[draftItem]}
+          onBack={vi.fn()}
+          onDiscuss={vi.fn()}
+          onExecute={vi.fn()}
+          onOpenSource={onOpenSource}
+          onOpenUrl={onOpenUrl}
+          workspaceId="ws-mail"
+        />
+      </CommaI18nProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Original email" }));
+    expect(onOpenSource).toHaveBeenCalledWith(draftItem);
+    expect(onOpenUrl).not.toHaveBeenCalled();
+  });
 });

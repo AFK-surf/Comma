@@ -2,28 +2,46 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 
 export function useFrameCoalescedContent(content: string, activelyStreaming: boolean) {
-  const [renderedContent, setRenderedContent] = useState(content);
-  const renderedContentRef = useRef(content);
-  const latestContentRef = useRef(content);
+  return useFrameCoalescedDraft(content, undefined, activelyStreaming).content;
+}
+
+/**
+ * Coalesces bursts of streaming draft updates (`content` and its core-parsed
+ * `markdown` tree together) to at most one Markdown render per animation frame,
+ * keeping text and AST strictly in lockstep.
+ */
+export function useFrameCoalescedDraft<TTree>(
+  content: string,
+  tree: TTree,
+  activelyStreaming: boolean
+): { content: string; tree: TTree } {
+  const [rendered, setRendered] = useState(() => ({ content, tree }));
+  const renderedRef = useRef(rendered);
+  const latestRef = useRef({ content, tree });
   const frameRef = useRef<CancelUiTimer | undefined>(undefined);
   const renderImmediately =
     !activelyStreaming ||
-    renderedContentRef.current.length === 0 ||
-    content.length <= renderedContentRef.current.length ||
+    renderedRef.current.content.length === 0 ||
+    content.length <= renderedRef.current.content.length ||
     typeof document === "undefined" ||
     document.visibilityState !== "visible";
 
   useLayoutEffect(() => {
-    latestContentRef.current = content;
-    if (content === renderedContentRef.current) return;
+    latestRef.current = { content, tree };
+    if (content === renderedRef.current.content && tree === renderedRef.current.tree) {
+      return;
+    }
 
     if (renderImmediately) {
       if (frameRef.current !== undefined) {
         frameRef.current();
         frameRef.current = undefined;
       }
-      renderedContentRef.current = content;
-      setRenderedContent((current) => (current === content ? current : content));
+      const next = { content, tree };
+      renderedRef.current = next;
+      setRendered((current) =>
+        current.content === next.content && current.tree === next.tree ? current : next
+      );
       return;
     }
 
@@ -32,13 +50,13 @@ export function useFrameCoalescedContent(content: string, activelyStreaming: boo
     if (frameRef.current !== undefined) return;
     frameRef.current = uiClock.frame(() => {
       frameRef.current = undefined;
-      const nextContent = latestContentRef.current;
-      renderedContentRef.current = nextContent;
-      setRenderedContent((current) =>
-        current === nextContent ? current : nextContent
+      const next = latestRef.current;
+      renderedRef.current = next;
+      setRendered((current) =>
+        current.content === next.content && current.tree === next.tree ? current : next
       );
     });
-  }, [content, renderImmediately]);
+  }, [content, tree, renderImmediately]);
 
   useLayoutEffect(
     () => () => {
@@ -50,5 +68,5 @@ export function useFrameCoalescedContent(content: string, activelyStreaming: boo
     []
   );
 
-  return renderImmediately ? content : renderedContent;
+  return renderImmediately ? { content, tree } : rendered;
 }

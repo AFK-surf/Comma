@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { playwright } from "@vitest/browser-playwright";
-import { parseAst, type Plugin } from "vite";
+import { parseAst, type Plugin, type ViteDevServer } from "vite";
 
 // About one browser test job in ten fails to import a module with
 // "SyntaxError: Unexpected token" while the dev server serves the same bytes
@@ -58,11 +58,91 @@ const MAX_EXCHANGES = 20_000;
 const started = Date.now();
 const busy = new WeakMap<object, Exchange>();
 
+/** The active Vite dev server for this test process, captured by `parseFailureWatchPlugin`. */
+let activeServer: ViteDevServer | undefined;
+
+type EncodedScript = {
+  etag: string | undefined;
+  byteLength: number;
+  base64: string;
+};
+
+/** Encoded JS modules served through CDP instead of HTTP, keyed by request path. */
+const encodedScripts = new Map<string, EncodedScript>();
+
+const VITE_HTTP_ONLY_PREFIXES = [
+  "/__vitest_browser__/",
+  "/@vite/",
+  "/vite-inject-mocker-entry.js",
+];
+
+function inlineSourceMap(code: string, map: unknown): string {
+  if (
+    !map ||
+    typeof map !== "object" ||
+    !("mappings" in map) ||
+    !(map as { mappings?: unknown }).mappings ||
+    code.includes("//# sourceMappingURL=")
+  ) {
+    return code;
+  }
+  const encoded = Buffer.from(JSON.stringify(map), "utf8").toString("base64");
+  return `${code}\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
+}
+
+/** Transforms a Vite module in-process for CDP delivery, bypassing localhost HTTP sockets. */
+async function serveViteScript(
+  server: ViteDevServer,
+  url: URL
+): Promise<EncodedScript | undefined> {
+  if (
+    url.searchParams.has("browserv") ||
+    VITE_HTTP_ONLY_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))
+  ) {
+    return undefined;
+  }
+  const requestPath = `${url.pathname}${url.search}`;
+  let result: Awaited<ReturnType<ViteDevServer["transformRequest"]>>;
+  try {
+    result = await server.transformRequest(requestPath);
+  } catch {
+    return undefined;
+  }
+  if (!result) return undefined;
+  const cached = encodedScripts.get(requestPath);
+  if (cached && result.etag !== undefined && cached.etag === result.etag) {
+    return cached;
+  }
+  const body = Buffer.from(inlineSourceMap(result.code, result.map), "utf8");
+  const entry: EncodedScript = {
+    etag: result.etag,
+    byteLength: body.byteLength,
+    base64: body.toString("base64"),
+  };
+  if (result.etag !== undefined) encodedScripts.set(requestPath, entry);
+  return entry;
+}
+
+function viteOrigins(
+  server: ViteDevServer | undefined,
+  extraOrigins?: readonly string[]
+): Set<string> {
+  const origins = new Set<string>(extraOrigins ?? []);
+  const address = server?.httpServer?.address();
+  if (address && typeof address === "object" && "port" in address) {
+    origins.add(`http://localhost:${address.port}`);
+    origins.add(`http://127.0.0.1:${address.port}`);
+  }
+  return origins;
+}
+
 /** Records every request's connection and every JavaScript response body with its ETag. */
 export function parseFailureWatchPlugin(): Plugin {
   return {
     name: "comma:parse-failure-watch",
     configureServer(server) {
+      activeServer = server;
+      encodedScripts.clear();
       server.middlewares.use((req, res, next) => {
         const path = req.url;
         if (!path) return next();
@@ -355,6 +435,16 @@ async function watch(page: Page) {
 type OpenBrowserPage = (sessionId: string, options: unknown) => Promise<Page>;
 type Internal = { openBrowserPage: OpenBrowserPage };
 
+export type ViteScriptServe = {
+  /** Extra origins routed to the Vite dev server (for example `appShellOrigin`). */
+  origins?: readonly string[];
+  /**
+   * Optional CDP `urlPattern`s restricting which Vite `Script` requests are
+   * intercepted, leaving other modules untouched for Vitest's `vi.mock` router.
+   */
+  urlPatterns?: readonly string[];
+};
+
 /**
  * The Playwright provider, with every page's script parse failures reported
  * by `parseFailureWatchPlugin`'s comparison. The watch starts before the page
@@ -362,7 +452,8 @@ type Internal = { openBrowserPage: OpenBrowserPage };
  */
 export function playwrightWithParseFailureWatch(
   options?: Parameters<typeof playwright>[0],
-  pages?: readonly ServedFiles[]
+  pages?: readonly ServedFiles[],
+  viteScripts?: ViteScriptServe
 ): ReturnType<typeof playwright> {
   const base = playwright(options);
   return {
@@ -374,7 +465,23 @@ export function playwrightWithParseFailureWatch(
       internal.openBrowserPage = async (sessionId, pageOptions) => {
         const page = await open(sessionId, pageOptions);
         await watch(page);
-        if (pages && pages.length > 0) await serveInPage(page, pages);
+        const serveVite =
+          activeServer !== undefined &&
+          Number(process.env.DETERMINISM_IO_DELAY_MS ?? 0) <= 0
+            ? activeServer
+            : undefined;
+        const origins = serveVite
+          ? viteOrigins(serveVite, viteScripts?.origins)
+          : new Set<string>();
+        if ((pages && pages.length > 0) || (serveVite && origins.size > 0)) {
+          await serveInPage(
+            page,
+            pages ?? [],
+            serveVite,
+            origins,
+            viteScripts?.urlPatterns
+          );
+        }
         return page;
       };
       return provider;
@@ -414,14 +521,24 @@ function unlessGone(error: unknown) {
     throw error;
 }
 
-async function serveInPage(page: Page, sets: readonly ServedFiles[]) {
+async function serveInPage(
+  page: Page,
+  sets: readonly ServedFiles[],
+  viteServer?: ViteDevServer,
+  viteScriptOrigins: ReadonlySet<string> = new Set(),
+  viteScriptPatterns?: readonly string[]
+) {
   // CDP's own interception, not Playwright's routing (which turns the HTTP
   // cache off): an immutable module the page already has comes from the
   // cache without a request, so only first loads are paused here.
   const session = await page.context().newCDPSession(page);
   session.on(
     "Fetch.requestPaused",
-    (event: { requestId: string; resourceType?: string; request: { url: string } }) => {
+    (event: {
+      requestId: string;
+      resourceType?: string;
+      request: { url: string; method?: string };
+    }) => {
       void (async () => {
         if (event.resourceType === "Media") {
           await session
@@ -438,45 +555,102 @@ async function serveInPage(page: Page, sets: readonly ServedFiles[]) {
             ? url.origin === exactOrigin && url.pathname === prefix
             : url.pathname.startsWith(prefix)
         );
-        // A pattern matches anywhere in a URL: another path is the server's.
-        if (!files) {
+        if (files) {
+          const file = await files.read(
+            url.pathname.slice(files.prefix.length),
+            url.search
+          );
           await session
-            .send("Fetch.continueRequest", { requestId: event.requestId })
+            .send(
+              "Fetch.fulfillRequest",
+              file
+                ? {
+                    requestId: event.requestId,
+                    responseCode: 200,
+                    responseHeaders: [
+                      { name: "Content-Type", value: file.contentType },
+                      { name: "Cache-Control", value: "max-age=86400, immutable" },
+                      { name: "Content-Length", value: String(file.body.byteLength) },
+                      ...Object.entries(file.headers ?? {}).map(([name, value]) => ({
+                        name,
+                        value,
+                      })),
+                    ],
+                    body: file.body.toString("base64"),
+                  }
+                : { requestId: event.requestId, responseCode: 404, responseHeaders: [] }
+            )
             .catch(unlessGone);
           return;
         }
-        const file = await files.read(
-          url.pathname.slice(files.prefix.length),
-          url.search
-        );
+        // Serve Vite-transformed ES modules directly through CDP so large
+        // modules (such as the generated message catalogs) never traverse the
+        // macOS VM loopback HTTP socket where concurrent responses can splice.
+        if (
+          viteServer &&
+          event.resourceType === "Script" &&
+          (event.request.method === undefined || event.request.method === "GET") &&
+          viteScriptOrigins.has(url.origin)
+        ) {
+          const script = await serveViteScript(viteServer, url);
+          if (script) {
+            const responseHeaders = [
+              { name: "Content-Type", value: "text/javascript; charset=utf-8" },
+              { name: "Access-Control-Allow-Origin", value: url.origin },
+              { name: "Vary", value: "Origin" },
+              {
+                name: "Cache-Control",
+                value: url.searchParams.has("v")
+                  ? "max-age=31536000, immutable"
+                  : "no-cache",
+              },
+              { name: "Content-Length", value: String(script.byteLength) },
+              ...(script.etag ? [{ name: "ETag", value: script.etag }] : []),
+            ];
+            await session
+              .send("Fetch.fulfillRequest", {
+                requestId: event.requestId,
+                responseCode: 200,
+                responseHeaders,
+                body: script.base64,
+              })
+              .catch(unlessGone);
+            return;
+          }
+        }
+        // A pattern matches anywhere in a URL: another path is the server's.
         await session
-          .send(
-            "Fetch.fulfillRequest",
-            file
-              ? {
-                  requestId: event.requestId,
-                  responseCode: 200,
-                  responseHeaders: [
-                    { name: "Content-Type", value: file.contentType },
-                    { name: "Cache-Control", value: "max-age=86400, immutable" },
-                    { name: "Content-Length", value: String(file.body.byteLength) },
-                    ...Object.entries(file.headers ?? {}).map(([name, value]) => ({
-                      name,
-                      value,
-                    })),
-                  ],
-                  body: file.body.toString("base64"),
-                }
-              : { requestId: event.requestId, responseCode: 404, responseHeaders: [] }
-          )
+          .send("Fetch.continueRequest", { requestId: event.requestId })
           .catch(unlessGone);
       })();
     }
   );
-  await session.send("Fetch.enable", {
-    patterns: sets.map(({ prefix, exactOrigin }) => ({
-      urlPattern: exactOrigin ? `${exactOrigin}${prefix}` : `*${prefix}*`,
-      requestStage: "Request" as const,
-    })),
-  });
+  const patterns: Array<{
+    urlPattern: string;
+    resourceType?: "Script";
+    requestStage: "Request";
+  }> = sets.map(({ prefix, exactOrigin }) => ({
+    urlPattern: exactOrigin ? `${exactOrigin}${prefix}` : `*${prefix}*`,
+    requestStage: "Request" as const,
+  }));
+  if (viteServer && viteScriptOrigins.size > 0) {
+    if (viteScriptPatterns && viteScriptPatterns.length > 0) {
+      for (const pattern of viteScriptPatterns) {
+        patterns.push({
+          urlPattern: pattern,
+          resourceType: "Script",
+          requestStage: "Request",
+        });
+      }
+    } else {
+      for (const viteOrigin of viteScriptOrigins) {
+        patterns.push({
+          urlPattern: `${viteOrigin}/*`,
+          resourceType: "Script",
+          requestStage: "Request",
+        });
+      }
+    }
+  }
+  await session.send("Fetch.enable", { patterns });
 }

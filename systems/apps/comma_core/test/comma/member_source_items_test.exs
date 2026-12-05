@@ -1046,4 +1046,68 @@ defmodule Comma.MemberSourceItemsTest do
 
     {profile, workspace}
   end
+
+  test "per-source 400-item cap prioritizes unjudged items carrying prep metadata ahead of settled history" do
+    {profile, _workspace} = profile_fixture!()
+    base_time = ~U[2026-10-01 08:00:00.000000Z]
+
+    # Seed empty baseline so subsequent arrivals are non-baseline.
+    assert {:ok, _} = record(profile, %{"ca-cal" => []}, ["ca-cal"], base_time)
+
+    # Record an older unjudged item and attach meeting-prep metadata (no "outcome" key yet).
+    prep_item = mail("unjudged-with-prep", "Upcoming planning sync")
+
+    assert {:ok, %{new: 1}} =
+             record(profile, %{"ca-cal" => [prep_item]}, ["ca-cal"], DateTime.add(base_time, 60))
+
+    [row] = MemberSourceItems.pending(profile.id, 10)
+
+    row
+    |> Ecto.Changeset.change(attention: %{"prep_checked_at" => 1_790_000_000_000})
+    |> Repo.update!()
+
+    # Now fill 405 newer items and settle them all as quiet (priority 0).
+    newer = for i <- 1..405, do: mail("settled-#{i}", "Older digest #{i}")
+
+    assert {:ok, _} =
+             record(
+               profile,
+               %{"ca-cal" => [prep_item | Enum.take(newer, 200)]},
+               ["ca-cal"],
+               DateTime.add(base_time, 120)
+             )
+
+    settled_ids =
+      Repo.all(
+        from(i in items(profile.id),
+          where: i.item_key != "unjudged-with-prep",
+          select: i
+        )
+      )
+
+    :ok = MemberSourceItems.settle(settled_ids, %{"outcome" => "quiet"})
+
+    # Insert remaining 205 newer items; settle them, then record one more wave so cap trims to 400.
+    assert {:ok, _} =
+             record(
+               profile,
+               %{"ca-cal" => Enum.drop(newer, 200)},
+               ["ca-cal"],
+               DateTime.add(base_time, 180)
+             )
+
+    Repo.update_all(
+      from(i in items(profile.id), where: i.item_key != "unjudged-with-prep"),
+      set: [attention: %{"outcome" => "quiet"}]
+    )
+
+    # Re-record another newer batch to trigger cap eviction while unjudged-with-prep has older last_seen_at.
+    extra = for i <- 406..420, do: mail("extra-#{i}", "Extra #{i}")
+
+    assert {:ok, _} =
+             record(profile, %{"ca-cal" => extra}, ["ca-cal"], DateTime.add(base_time, 240))
+
+    # The unjudged item with prep metadata must survive the 400-item cap!
+    assert Repo.exists?(from(i in items(profile.id), where: i.item_key == "unjudged-with-prep"))
+  end
 end

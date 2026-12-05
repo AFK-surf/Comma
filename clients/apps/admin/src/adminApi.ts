@@ -53,6 +53,24 @@ export type AdminOrganizationDetail = typeof S.AdminOrganizationDetail.Type;
 export type AdminOrganizationPoolGrant = typeof S.AdminOrganizationPoolGrant.Type;
 export type AdminOrganizationPoolVoid = typeof S.AdminOrganizationPoolVoid.Type;
 export type AdminTeamWorkspacesVisibility = typeof S.AdminTeamWorkspacesVisibility.Type;
+export type AdminOrganizationSandboxes = typeof S.AdminOrganizationSandboxes.Type;
+export type AdminOrganizationSandbox = AdminOrganizationSandboxes["workloads"][number];
+export type AdminOrganizationAlwaysOnLimit =
+  typeof S.AdminOrganizationAlwaysOnLimit.Type;
+export type AdminOrganizationMaxSandboxes = typeof S.AdminOrganizationMaxSandboxes.Type;
+export type AdminOrganizationSandboxRelease =
+  typeof S.AdminOrganizationSandboxRelease.Type;
+
+/** The Organization's always-on seats, written only at the revision the operator read. */
+export interface SetOrganizationAlwaysOnLimitInput extends AdminCommandMetadata {
+  expectedRevision: number;
+  limit: number;
+}
+
+/** The Organization's live sandbox limit; null puts the deployment default back. */
+export interface SetOrganizationMaxSandboxesInput extends AdminCommandMetadata {
+  limit: number | null;
+}
 
 /** A monthly Team Workspace pool grant: the business intent only; the server derives the credits and account. */
 export interface GrantOrganizationPoolInput extends AdminCommandMetadata {
@@ -423,6 +441,20 @@ export interface AdminApiShape {
     grantCommandId: string,
     metadata: AdminCommandMetadata
   ): Request<AdminOrganizationPoolVoid>;
+  getOrganizationSandboxes(orgId: string): Request<AdminOrganizationSandboxes>;
+  setOrganizationAlwaysOnLimit(
+    orgId: string,
+    input: SetOrganizationAlwaysOnLimitInput
+  ): Request<AdminOrganizationAlwaysOnLimit>;
+  setOrganizationMaxSandboxes(
+    orgId: string,
+    input: SetOrganizationMaxSandboxesInput
+  ): Request<AdminOrganizationMaxSandboxes>;
+  releaseOrganizationAlwaysOnSandbox(
+    orgId: string,
+    workloadId: string,
+    metadata: AdminCommandMetadata
+  ): Request<AdminOrganizationSandboxRelease>;
   readonly getUserStats: Request<AdminUserStats>;
   readonly listOauthClients: Request<ReadonlyArray<AdminOauthClient>>;
   readonly listPackageVersions: Request<ReadonlyArray<AdminPackageVersion>>;
@@ -1082,6 +1114,33 @@ export const AdminApiLive = Layer.effect(
         lenient(
           `${organization(orgId)}/pool-grants/${encodeURIComponent(grantCommandId)}/void`,
           S.AdminOrganizationPoolVoid,
+          { body: commandBody(metadata), method: "POST" }
+        ),
+      getOrganizationSandboxes: (orgId) =>
+        lenient(`${organization(orgId)}/sandboxes`, S.AdminOrganizationSandboxes),
+      setOrganizationAlwaysOnLimit: (orgId, input) =>
+        lenient(
+          `${organization(orgId)}/sandboxes/always-on-limit`,
+          S.AdminOrganizationAlwaysOnLimit,
+          {
+            body: {
+              ...commandBody(input),
+              expected_revision: input.expectedRevision,
+              limit: input.limit,
+            },
+            method: "PUT",
+          }
+        ),
+      setOrganizationMaxSandboxes: (orgId, input) =>
+        lenient(
+          `${organization(orgId)}/sandboxes/max-sandboxes`,
+          S.AdminOrganizationMaxSandboxes,
+          { body: { ...commandBody(input), limit: input.limit }, method: "PUT" }
+        ),
+      releaseOrganizationAlwaysOnSandbox: (orgId, workloadId, metadata) =>
+        lenient(
+          `${organization(orgId)}/sandboxes/always-on/${encodeURIComponent(workloadId)}/release`,
+          S.AdminOrganizationSandboxRelease,
           { body: commandBody(metadata), method: "POST" }
         ),
       listUsers: (options = {}) =>

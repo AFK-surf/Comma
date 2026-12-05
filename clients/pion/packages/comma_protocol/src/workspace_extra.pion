@@ -285,13 +285,20 @@ pub fn decode_billing_plans(v : json::Json, path : String) -> Result[Array[Billi
   Ok(out)
 }
 
-// `safeCreditsIntSchema`: a whole number, or its digits as a string.
+// `safeCreditsIntSchema`: a whole safe integer (`0 <= n <= 2^53 - 1`), or its digits as a string.
+let MAX_SAFE_CREDITS : Int64 = 9007199254740991L
+
 fn credits(v : json::Json, key : String, path : String) -> Result[Option[Int64], DecodeError] {
   match v.get(key) {
     None | Some(json::Json::Null) => Ok(None)
-    Some(json::Json::Int(i)) => if i >= 0L { Ok(Some(i)) } else { Err(DecodeError::new(path + "." + key, "negative")) }
+    Some(json::Json::Int(i)) =>
+      if i >= 0L && i <= MAX_SAFE_CREDITS { Ok(Some(i)) } else { Err(DecodeError::new(path + "." + key, "out of safe credits range")) }
     Some(json::Json::Float(f)) =>
-      if f >= 0.0 && f == f.floor() { Ok(Some(f.to_int64())) } else { Err(DecodeError::new(path + "." + key, "expected whole credits")) }
+      if f == f && f >= 0.0 && f <= 9007199254740991.0 && f == f.floor() {
+        Ok(Some(f.to_int64()))
+      } else {
+        Err(DecodeError::new(path + "." + key, "expected whole credits"))
+      }
     Some(json::Json::Str(s)) => {
       if s == "" {
         return Err(DecodeError::new(path + "." + key, "expected digits"))
@@ -302,7 +309,11 @@ fn credits(v : json::Json, key : String, path : String) -> Result[Option[Int64],
         if c < 0x30 || c > 0x39 {
           return Err(DecodeError::new(path + "." + key, "expected digits"))
         }
-        n = n * 10L + (c - 0x30).to_int64()
+        let d = (c - 0x30).to_int64()
+        if n > (MAX_SAFE_CREDITS - d) / 10L {
+          return Err(DecodeError::new(path + "." + key, "credits overflow"))
+        }
+        n = n * 10L + d
       }
       Ok(Some(n))
     }
@@ -352,7 +363,15 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
         status: req_enum(s, "status", p, ["active", "trialing", "past_due", "unpaid", "paused"])?,
         plan,
         cancel_at_period_end: match meta { Some(m) => m.get_bool("cancel_at_period_end").unwrap_or(false); None => false },
-        current_period_end: match meta { Some(m) => m.get_f64("current_period_end"); None => None },
+        current_period_end: match meta {
+          Some(m) =>
+            match m.get("current_period_end") {
+              Some(json::Json::Int(i)) => Some(i.to_double())
+              Some(json::Json::Float(f)) => Some(f)
+              _ => None
+            }
+          None => None
+        },
       })
     }
   }

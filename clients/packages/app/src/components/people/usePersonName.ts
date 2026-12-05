@@ -26,10 +26,14 @@ export function usePersonName(userId: string | undefined): string | undefined {
   return undefined;
 }
 
-/** People the account works with, by user id, as faces (in the order given); one unknown to it is unnamed. */
-export function usePeopleFaces(ids: readonly string[]): Face[] {
+/**
+ * People the account works with, by user id, as faces (in the order given); one unknown to it is unnamed. Their names
+ * come from the People of the Workspace given, else of the one in use.
+ */
+export function usePeopleFaces(ids: readonly string[], workspace?: string): Face[] {
   const auth = useContext(CommaAuthContext);
-  const prefer = useWorkspacePreference();
+  const active = useWorkspacePreference();
+  const prefer = workspace ?? active;
   const people = useTopic(
     ids.length > 0 && prefer !== undefined ? { topic: "taskRequests", prefer } : null
   ).value?.people;

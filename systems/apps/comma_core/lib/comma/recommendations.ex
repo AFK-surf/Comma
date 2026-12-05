@@ -20,6 +20,7 @@ defmodule Comma.Recommendations do
 
   @manual_runs_per_hour 6
   @dismissal_limit 200
+  @handled_limit 200
   # One Routine card holds four rows, and added matters fill one card.
   @added_limit 4
   @added_source "comma-added"
@@ -191,14 +192,15 @@ defmodule Comma.Recommendations do
     end
   end
 
-  # Internal rollout control. Changing mode invalidates both active work and
-  # the published projection without changing the user's refresh schedule.
+  # Backwards-compatible coercion: server-side `generic` mode is retired, so all
+  # profiles run in `member` mode. Calling with `"generic"` upgrades/keeps the
+  # profile in `"member"` mode without failing legacy clients.
   def set_relevance_mode(user, session, workspace_id, mode) when mode in ~w(generic member) do
     with {:ok, _workspace} <- Workspaces.authorize(user, session, workspace_id) do
       Repo.transaction(fn ->
         profile = locked_profile(workspace_id, user["id"])
 
-        if relevance_mode(profile) == mode do
+        if profile.relevance_mode == "member" do
           profile
         else
           :ok = supersede_active_runs(profile.id)
@@ -206,7 +208,7 @@ defmodule Comma.Recommendations do
           updated =
             profile
             |> Ecto.Changeset.change(
-              relevance_mode: mode,
+              relevance_mode: "member",
               source_revision: profile.source_revision + 1,
               snapshot: nil,
               snapshot_source_revision: nil,
@@ -222,19 +224,13 @@ defmodule Comma.Recommendations do
   end
 
   # The member source item pool holds only sources that the member collects
-  # now. Turning a source off, losing it or leaving member mode deletes its
-  # items in the transaction that changes the setting.
+  # now. Turning a source off or losing it deletes its items in the transaction
+  # that changes the setting.
   defp retain_member_pool(profile) do
-    sources =
-      if relevance_mode(profile) == "member",
-        do: MemberSourceItems.enabled_source_ids(profile),
-        else: []
-
-    MemberSourceItems.retain_sources(profile.id, sources)
+    MemberSourceItems.retain_sources(profile.id, MemberSourceItems.enabled_source_ids(profile))
   end
 
-  def relevance_mode(profile),
-    do: if(profile.relevance_mode == "generic", do: "generic", else: "member")
+  def relevance_mode(_profile), do: "member"
 
   def get_runtime_profile(workspace_id, user_id) do
     case Repo.get_by(RecommendationProfile, workspace_id: workspace_id, user_id: user_id) do
@@ -428,7 +424,7 @@ defmodule Comma.Recommendations do
           sources_changed? =
             selected_source_signature(profile.sources) !=
               selected_source_signature(settings.sources) or
-              personal.relevance_mode != relevance_mode(profile)
+              profile.relevance_mode == "generic"
 
           updates =
             %{
@@ -519,31 +515,36 @@ defmodule Comma.Recommendations do
   end
 
   @doc """
-  Records that the member does not want to hear about one source item again,
-  then answers the envelope without it. The key is the item's source and URL,
-  as Routine rows and attention items carry them. The Profile keeps the
-  #{@dismissal_limit} most recent keys as digests; the item's later versions stay
-  dismissed.
+  Records that the member no longer needs to see one source item (`"dismissed"`
+  to stop being reminded, or `"handled"` when acted on from Home), then answers
+  the envelope without it. The key is the item's source and URL, as Routine
+  rows and attention items carry them. Explicit dismissals keep the
+  #{@dismissal_limit} most recent keys and hide all later versions; `"handled"`
+  entries keep a separate #{@handled_limit}-key budget and only hide versions
+  at or before the handled timestamp so container URLs (e.g. chats or issues)
+  re-surface on new activity.
   """
-  def dismiss(user, session, workspace_id, @added_source, url) when is_binary(url) do
+  def dismiss(user, session, workspace_id, source_id, url, opts \\ [])
+
+  def dismiss(user, session, workspace_id, @added_source, url, _opts) when is_binary(url) do
     with {:ok, _workspace} <- Workspaces.authorize(user, session, workspace_id) do
       update_added(workspace_id, user["id"], &Enum.reject(&1, fn item -> item["url"] == url end))
     end
   end
 
-  def dismiss(user, session, workspace_id, source_id, url)
+  def dismiss(user, session, workspace_id, source_id, url, opts)
       when is_binary(source_id) and byte_size(source_id) in 1..128 and is_binary(url) and
              byte_size(url) in 1..65_536 do
+    entry = dismissal_entry(SystemsClock.system_time(:millisecond), Keyword.get(opts, :reason))
+
     with {:ok, _workspace} <- Workspaces.authorize(user, session, workspace_id) do
       Repo.transaction(fn ->
         profile = locked_profile(workspace_id, user["id"])
 
         dismissed =
           profile.dismissed_items
-          |> Map.put(dismissal_key(source_id, url), SystemsClock.system_time(:millisecond))
-          |> Enum.sort_by(fn {_key, at} -> at end, :desc)
-          |> Enum.take(@dismissal_limit)
-          |> Map.new()
+          |> Map.put(dismissal_key(source_id, url), entry)
+          |> trim_dismissals()
 
         {:ok, updated} =
           profile |> Ecto.Changeset.change(dismissed_items: dismissed) |> Repo.update()
@@ -553,7 +554,7 @@ defmodule Comma.Recommendations do
     end
   end
 
-  def dismiss(_user, _session, _workspace_id, _source_id, _url),
+  def dismiss(_user, _session, _workspace_id, _source_id, _url, _opts),
     do: {:error, :invalid_recommendation_dismissal}
 
   @doc """
@@ -707,17 +708,130 @@ defmodule Comma.Recommendations do
     |> update_present("briefs", &Map.take(&1, referenced))
   end
 
-  @doc "Whether the member dismissed this source item."
-  def dismissed?(%RecommendationProfile{dismissed_items: dismissed}, source_id, url),
-    do: Map.has_key?(dismissed, dismissal_key(source_id, url))
+  @doc """
+  Whether the member dismissed or already handled this source item.
+
+  When `item_at_ms` is given, `"handled"` entries only suppress versions at or
+  before the handled timestamp so container URLs (e.g. a Lark chat or Linear
+  issue) re-surface when new activity arrives. Explicit dismissals suppress
+  every version regardless of timestamp.
+  """
+  def dismissed?(
+        %RecommendationProfile{dismissed_items: dismissed},
+        source_id,
+        url,
+        item_at_ms \\ nil
+      ),
+      do: dismissed_entry?(dismissed, source_id, url, item_at_ms)
+
+  @doc """
+  Timestamp (ms) used to decide whether a newer version of a `"handled"` item
+  should re-surface.
+
+  Returns `nil` for message-level URLs (Slack messages, Gmail messages, Outlook
+  mail) because each message has its own URL and surrounding context churn
+  (such as Slack neighbor messages) must not resurface an already-handled
+  message. Returns `changed_at || first_seen_at` for container/object URLs
+  (Feishu/Lark chats, Linear issues, calendar events, etc.) so new activity
+  re-surfaces after `handled_at`.
+  """
+  def handled_item_version_ms(%{toolkit: "slack"}), do: nil
+  def handled_item_version_ms(%{toolkit: "gmail"}), do: nil
+
+  def handled_item_version_ms(%{toolkit: "outlook", provider_ids: %{"messageId" => id}})
+      when is_binary(id) and id != "",
+      do: nil
+
+  def handled_item_version_ms(%{changed_at: %DateTime{} = dt}),
+    do: DateTime.to_unix(dt, :millisecond)
+
+  def handled_item_version_ms(%{first_seen_at: %DateTime{} = dt}),
+    do: DateTime.to_unix(dt, :millisecond)
+
+  def handled_item_version_ms(_), do: nil
+
+  @doc """
+  Whether the member explicitly dismissed this source item as unwanted (not
+  acted on / `"handled"`). Used for negative portrait feedback signals so acting
+  on a card never teaches the portrait to suppress similar items.
+  """
+  def dismissed_as_negative?(%RecommendationProfile{dismissed_items: dismissed}, source_id, url) do
+    case Map.get(dismissed, dismissal_key(source_id, url)) do
+      nil -> false
+      %{"reason" => "handled"} -> false
+      _ -> true
+    end
+  end
+
+  defp dismissed_entry?(dismissed, source_id, url, item_at_ms) do
+    case Map.get(dismissed, dismissal_key(source_id, url)) do
+      nil ->
+        false
+
+      %{"reason" => "handled", "at" => handled_at} when is_integer(handled_at) ->
+        if is_integer(item_at_ms), do: item_at_ms <= handled_at, else: true
+
+      _ ->
+        true
+    end
+  end
+
+  defp trim_dismissals(dismissed) do
+    {handled, explicit} =
+      Enum.split_with(dismissed, fn
+        {_key, %{"reason" => "handled"}} -> true
+        _ -> false
+      end)
+
+    kept_explicit =
+      explicit
+      |> Enum.sort_by(fn {_key, value} -> dismissal_at(value) end, :desc)
+      |> Enum.take(@dismissal_limit)
+
+    kept_handled =
+      handled
+      |> Enum.sort_by(fn {_key, value} -> dismissal_at(value) end, :desc)
+      |> Enum.take(@handled_limit)
+
+    Map.new(kept_explicit ++ kept_handled)
+  end
+
+  defp dismissal_entry(at, "handled"), do: %{"at" => at, "reason" => "handled"}
+  defp dismissal_entry(at, _reason), do: at
+
+  defp dismissal_at(%{"at" => at}) when is_integer(at), do: at
+  defp dismissal_at(at) when is_integer(at), do: at
+  defp dismissal_at(_), do: 0
 
   defp dismissal_key(source_id, url),
     do: :crypto.hash(:sha256, [source_id, 0, url]) |> Base.url_encode64(padding: false)
 
   defp without_dismissed(snapshot, dismissed) when map_size(dismissed) == 0, do: snapshot
 
-  defp without_dismissed(snapshot, dismissed),
-    do: hide_items(snapshot, &Map.has_key?(dismissed, dismissal_key(&1, &2)))
+  defp without_dismissed(snapshot, dismissed) do
+    snapshot_at_ms =
+      if is_integer(snapshot["generatedAt"]), do: snapshot["generatedAt"], else: nil
+
+    hide_items(snapshot, &dismissed_entry?(dismissed, &1, &2, snapshot_at_ms))
+  end
+
+  # Strips items the member marked handled while this run was already in flight,
+  # so a slower run finishing after the click cannot resurrect the card.
+  defp without_in_flight_handled(snapshot, dismissed, _run_started_ms)
+       when map_size(dismissed) == 0,
+       do: snapshot
+
+  defp without_in_flight_handled(snapshot, dismissed, run_started_ms) do
+    hide_items(snapshot, fn source_id, url ->
+      case Map.get(dismissed, dismissal_key(source_id, url)) do
+        %{"reason" => "handled", "at" => handled_at} when is_integer(handled_at) ->
+          run_started_ms <= handled_at
+
+        _ ->
+          false
+      end
+    end)
+  end
 
   @doc """
   The snapshot without the rows whose source item `hidden?.(source_id, url)`
@@ -871,6 +985,10 @@ defmodule Comma.Recommendations do
 
             current_run?(profile, run, snapshot) ->
               now = SystemsClock.utc_now()
+              run_started_ms = DateTime.to_unix(run.inserted_at, :millisecond)
+
+              snapshot =
+                without_in_flight_handled(snapshot, profile.dismissed_items, run_started_ms)
 
               {:ok, updated_profile} =
                 profile
@@ -1165,13 +1283,13 @@ defmodule Comma.Recommendations do
   defp normalize_settings(_attrs, _canonical_sources),
     do: {:error, :invalid_recommendation_settings}
 
-  # Only member-owned preferences cross this boundary. Provider identity and
-  # consent remain private authorities and cannot be supplied in settings.
-  defp normalize_personal_settings(attrs, profile) do
-    mode = Map.get(attrs, "relevanceMode", relevance_mode(profile))
+  # Only member-owned preferences cross this boundary. Legacy `"generic"` values
+  # from older clients are accepted and coerced to `"member"`.
+  defp normalize_personal_settings(attrs, _profile) do
+    mode = Map.get(attrs, "relevanceMode", "member")
 
     if mode in ~w(generic member),
-      do: {:ok, %{relevance_mode: mode}},
+      do: {:ok, %{relevance_mode: "member"}},
       else: {:error, :invalid_recommendation_settings}
   end
 
@@ -1536,8 +1654,8 @@ defmodule Comma.Recommendations do
 
   defp current_run?(profile, run, snapshot) do
     run.status in ~w(pending running) and profile.requested_generation == run.generation and
-      relevance_mode(profile) == run.relevance_mode and
-      member_subjects_valid?(profile, run.relevance_mode, run.member_subjects) and
+      run.relevance_mode == "member" and
+      member_subjects_valid?(profile, run.member_subjects) and
       profile.source_revision == run.source_revision and snapshot["generation"] == run.generation and
       snapshot["sourceRevision"] == run.source_revision and
       snapshot_sources_allowed?(profile, snapshot)
@@ -1604,9 +1722,7 @@ defmodule Comma.Recommendations do
     |> Repo.update()
   end
 
-  defp member_subjects_valid?(_profile, "generic", _subjects), do: true
-
-  defp member_subjects_valid?(profile, "member", subjects) do
+  defp member_subjects_valid?(profile, subjects) do
     runtime = SystemsRuntime.get_env(:comma_core, :recommendation_runtime_mod)
 
     is_atom(runtime) and function_exported?(runtime, :member_subjects_valid?, 2) and
@@ -1640,15 +1756,11 @@ defmodule Comma.Recommendations do
 
     identity_valid? =
       is_nil(profile.snapshot) or
-        member_subjects_valid?(
-          profile,
-          relevance_mode(profile),
-          profile.published_member_subjects
-        )
+        member_subjects_valid?(profile, profile.published_member_subjects)
 
     snapshot =
       if profile.snapshot_source_revision == profile.source_revision and
-           (profile.published_metrics["variant"] || "generic") == relevance_mode(profile) and
+           profile.published_metrics["variant"] != "generic" and
            identity_valid?,
          do:
            profile.snapshot |> without_dismissed(profile.dismissed_items) |> with_added(profile),

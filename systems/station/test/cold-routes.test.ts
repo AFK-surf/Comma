@@ -1,7 +1,9 @@
 // Files of an archived workspace through the admin API (admin/files.rs `session_file` and `attachments`): read out of
 // its archive under the room's lock, a file sent again taken back out of it.
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -72,7 +74,7 @@ test("an archived workspace's uploads: shown from its archive, and sent again fr
   }
 });
 
-test("a big file in parts, a whole one streamed, a video's poster or none", async () => {
+test("a big file in parts, a whole one streamed, a video's poster or none", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "file-parts-"));
   const config = hubConfig({ profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", models: ["opus"] }] }, data);
   const store = Store.open(join(data, "station.db"), join(data, "archive"));
@@ -117,9 +119,30 @@ test("a big file in parts, a whole one streamed, a video's poster or none", asyn
     assert.equal((await ask("GET", `/sessions/${made.key}/parts`, undefined, [["name", "../x"]])).status, 404);
 
     // A poster: none for what is not a video, nor for a video none can be read from.
-    writeFileSync(join(workspace, "uploads/clip.mp4"), "not really a video");
+    const clip = join(workspace, "uploads/clip.mp4");
+    writeFileSync(clip, "not really a video");
     assert.equal((await ask("GET", `/sessions/${made.key}/poster`, undefined, [["name", "big.bin"]])).status, 404);
-    assert.equal((await ask("GET", `/sessions/${made.key}/poster`, undefined, [["name", "clip.mp4"]])).status, 404);
+    // A decoder can reject a video without waiting for the host's QuickLook deadline.
+    const execFile = childProcess.execFile;
+    let rejected = false;
+    const decoder = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
+      const [file, commandArgs, , done] = args;
+      if ((file === "/usr/bin/qlmanage" || file === "ffmpeg") && Array.isArray(commandArgs) && commandArgs.includes(clip)) {
+        rejected = true;
+        const callback = done as (error: Error) => void;
+        queueMicrotask(() => callback(new Error("fixture video cannot be decoded")));
+        return new childProcess.ChildProcess();
+      }
+      return Reflect.apply(execFile, childProcess, args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal((await ask("GET", `/sessions/${made.key}/poster`, undefined, [["name", "clip.mp4"]])).status, 404);
+      assert.ok(rejected, "the video reached a decoder");
+    } finally {
+      decoder.mock.restore();
+      syncBuiltinESMExports();
+    }
   } finally {
     await hub.shutdown();
     await jobs.shutdown();

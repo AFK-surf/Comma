@@ -3163,3 +3163,45 @@ msgstr "请选择 Agent Swarm 类型。"
 #: lib/bridge_for_teams_web/controllers/dashboard_projects.ex
 msgid "This organization already has an Agent Swarm of this type."
 msgstr "本组织已有此类型的 Agent Swarm。"
+
+msgid "There are no always-on sandbox seats available."
+msgstr "常驻沙箱席位已用完。"
+
+msgid "Always-on sandbox not found."
+msgstr "找不到常驻沙箱。"
+
+msgid "Only organization owners and admins can manage these seats."
+msgstr "只有组织所有者和管理员可以管理这些席位。"
+
+msgid "Only Agent Swarm managers can change this lease."
+msgstr "只有 Agent Swarm 管理员可以调整常驻租约。"
+
+msgid "Privacy Swarms cannot use always-on sandboxes."
+msgstr "隐私 Swarm 无法使用常驻沙箱。"
+
+msgid "Collaborative tasks cannot use always-on sandboxes."
+msgstr "协作任务无法使用常驻沙箱。"
+
+msgid "Choose a whole number of days from 1 to 30."
+msgstr "请输入 1 至 30 之间的整数天数。"
+
+msgid "This task needs a running sandbox to use always-on."
+msgstr "任务需要有正在运行的沙箱才能开启常驻。"
+
+msgid "Ask your organization admin to contact platform support to switch to a monthly credit pool."
+msgstr "请让组织管理员联系平台支持，切换到月度共享额度池。"
+
+msgid "Sandbox metering is unavailable. Contact platform support."
+msgstr "沙箱计费未配置，请联系平台支持。"
+
+msgid "This workspace is inactive."
+msgstr "此工作区已停用。"
+
+msgid "The organization pool cannot cover this sandbox. Check billing and try again."
+msgstr "组织共享池无法支付此沙箱费用。请检查账单后重试。"
+
+msgid "The organization pool is being renewed. Try again shortly."
+msgstr "组织共享池正在续期，请稍后重试。"
+
+msgid "Could not update or read always-on sandbox leases. Try again shortly."
+msgstr "无法读取或更新沙箱常驻租约，请稍后重试。"

@@ -19,3 +19,5 @@ ui = { workspace = true }
 motion = { workspace = true }
 text = { workspace = true }
 markdown = { workspace = true }
+ui_svg = { workspace = true }
+svg = { workspace = true }

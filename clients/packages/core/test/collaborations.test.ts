@@ -136,6 +136,110 @@ describe("People › Tasks together per workspace", () => {
     expect(titles(t.shown())).toEqual(["personal"]);
     expect(asked(t.api)).toEqual(["ws_personal", "ws_team", "ws_personal"]);
   });
+
+  it("cold-start route resolution loads the active Team workspace's memberships without an open topic", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "ws_personal", group_id: "g_p", name: "Personal", kind: "standard" },
+        {
+          id: "ws_team",
+          group_id: "g_t",
+          name: "Acme",
+          kind: "team",
+          org_id: "org_acme",
+        },
+      ],
+    });
+    host.api.on("GET", "/v1/comma/collaborations", (request) => {
+      const ws = new URL(request.path, "http://x").searchParams.get("workspace_id");
+      return json(200, {
+        data:
+          ws === "ws_team"
+            ? [
+                {
+                  ...invite("team", "ws_other_team"),
+                  status: "active",
+                },
+              ]
+            : [{ ...invite("personal", "ws_x"), status: "active" }],
+      });
+    });
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    core.observeSession(signedIn());
+    await host.time!.pass(50);
+
+    // First read resolves Personal (default workspace).
+    const personalAccess = await client.call("collaborations.docImportAccess", {
+      group: "g_team",
+      task: "t_team",
+    });
+    expect(personalAccess).toBeNull();
+    expect(asked(host.api)).toEqual(["ws_personal"]);
+
+    // Switching to Team without subscribing to `collaborations` still reads Team memberships.
+    await client.call("workspace.select", { workspace: "ws_team" });
+    const teamAccess = await client.call("collaborations.docImportAccess", {
+      group: "g_team",
+      task: "t_team",
+    });
+    expect(teamAccess).toEqual({ host: false });
+    expect(asked(host.api)).toEqual(["ws_personal", "ws_team"]);
+  });
+
+  it("retries workspace directory resolution after a transient initial failure when routing a Team deep link", async () => {
+    const host = new FakeHost();
+    let workspaceReads = 0;
+    host.api.on("GET", "/v1/comma/workspaces", () => {
+      workspaceReads += 1;
+      if (workspaceReads === 1) return json(503, { error: "unavailable" });
+      return json(200, {
+        data: [
+          {
+            id: "ws_team",
+            group_id: "g_t",
+            name: "Acme",
+            kind: "team",
+            org_id: "org_acme",
+          },
+        ],
+      });
+    });
+    host.api.on("GET", "/v1/comma/collaborations", (request) => {
+      const ws = new URL(request.path, "http://x").searchParams.get("workspace_id");
+      return json(200, {
+        data:
+          ws === "ws_team"
+            ? [{ ...invite("team", "ws_other_team"), status: "active" }]
+            : [{ ...invite("personal", "ws_x"), status: "active" }],
+      });
+    });
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    core.observeSession(signedIn());
+    await host.time!.pass(50);
+
+    // First call: workspace directory fails transiently, falling back to the unscoped list.
+    const first = await client.call("collaborations.docImportAccess", {
+      group: "g_team",
+      task: "t_team",
+    });
+    expect(first).toBeNull();
+    expect(asked(host.api)).toEqual([null]);
+
+    // Subsequent call: workspace directory has recovered; route resolution retries and reads Team memberships.
+    const second = await client.call("collaborations.docImportAccess", {
+      group: "g_team",
+      task: "t_team",
+    });
+    expect(second).toEqual({ host: false });
+    expect(asked(host.api)).toEqual([null, "ws_team"]);
+  });
 });
 
 describe("People › adding people to a Task together after it starts", () => {
@@ -210,5 +314,28 @@ describe("People › adding people to a Task together after it starts", () => {
     expect(
       t.api.seen("POST", "/v1/comma/workspaces/wsp/collaborations/t1/members")
     ).toHaveLength(0);
+  });
+
+  it("starts a Task together only with a key the server takes", async () => {
+    const t = setup();
+    await t.time.pass(100);
+    const start = (key: string) =>
+      t.client.call("collaborations.start", {
+        workspace: "wsp",
+        people: ["u2"],
+        content: "Hello",
+        key,
+      });
+    await expect(start("fwd_1:new")).rejects.toMatchObject({ code: "invalid_params" });
+    expect(t.api.seen("POST", "/v1/comma/workspaces/wsp/collaborations")).toHaveLength(
+      0
+    );
+
+    t.api.on("POST", "/v1/comma/workspaces/wsp/collaborations", {
+      task: { id: "t9", group_id: "g9" },
+    });
+    await expect(start("fwd_1-a_new")).resolves.toMatchObject({
+      task: { id: "t9", group_id: "g9" },
+    });
   });
 });

@@ -89,6 +89,11 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   if tab != x.tab_seen {
     x.tab_seen = tab
     match tab {
+      // (Channels shows the channels' bindings: Plugins' reads)
+      Some(comma_app_state::SettingsTab::Channels) => {
+        self.plugins_opened = true
+        (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
+      }
       Some(t) => if t.area() != "" { (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area()))) }
       None => ()
     }
@@ -353,8 +358,8 @@ fn DemoExtra::catalog(self : DemoExtra) -> String {
 }
 
 fn DemoExtra::briefing(self : DemoExtra) -> String {
-  "{\"state\":\"fresh\",\"snapshot\":null,\"settings\":{\"relevanceMode\":\"" + (if self.member { "member" } else { "generic" }) + "\",\"autoEnableNewSources\":" + self.auto_sources.to_string() +
-  ",\"schedule\":{\"enabled\":" + self.schedule.to_string() + ",\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":null,\"sourceRevision\":1,\"sources\":[" +
+  "{\"state\":\"fresh\",\"snapshot\":" + DEMO_ROUTINES_SNAPSHOT + ",\"settings\":{\"relevanceMode\":\"" + (if self.member { "member" } else { "generic" }) + "\",\"autoEnableNewSources\":" + self.auto_sources.to_string() +
+  ",\"schedule\":{\"enabled\":" + self.schedule.to_string() + ",\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
   "{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"c-slack\",\"enabled\":true,\"kind\":\"composio\",\"label\":\"Smoke Workspace\"}," +
   "{\"appId\":\"linear\",\"appName\":\"Linear\",\"connectionId\":\"c-linear\",\"enabled\":false,\"kind\":\"native_mcp_oauth\",\"label\":\"Smoke\"}]}}"
 }

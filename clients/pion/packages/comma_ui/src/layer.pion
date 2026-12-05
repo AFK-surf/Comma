@@ -53,7 +53,7 @@ pub fn Layer::node(self : Layer) -> view::View {
 /// How far in a floating part is (0 gone, 1 there): 1 while `open`, over `in_ms` on `in_ease` coming and `out_ms` on
 /// `out_ease` going, from the moment it changed.
 pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Double, in_ease~ : comma_tokens::Bezier = comma_tokens::ease_surface_smooth_out, out_ease~ : comma_tokens::Bezier = comma_tokens::ease_sharp_in) -> Eased {
-  let e = Eased::new(if signals::untracked(open) && ui::reduced_motion() { 1.0 } else { 0.0 })
+  let e = Eased::new(if signals::untracked(fn() { open() && ui::reduced_motion() }) { 1.0 } else { 0.0 })
   n.reacts(open, fn(now : Bool) -> Unit {
     if now {
       e.go(n, 1.0, in_ms, in_ease)
@@ -67,6 +67,7 @@ pub fn opening(n : view::View, open : () -> Bool, in_ms : Double, out_ms : Doubl
 ///|
 /// A press anywhere in `h` (all of the window) closes what floats in it: under it, read out a button named `label`.
 pub fn closes_outside(h : view::View, close : () -> Unit, label : String) -> Unit {
+  let _ = h.over(view::Live::Is(true))
   let _ = headless::button(h, fn() { label }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
     let _ = c.over(view::Live::Is(true))
   })

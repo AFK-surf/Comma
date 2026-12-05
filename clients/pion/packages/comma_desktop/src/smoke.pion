@@ -118,6 +118,30 @@ pub fn smoke(w : World, url : String) -> Int {
   let marks : Array[Mark] = []
   let failures : Array[String] = []
   let mark = fn(name : String) { marks.push(Mark::{ name, ms: ms_since(t0) }) }
+  let update_base = url + "/__stub/"
+  update_step(w, UpdateCmd::CheckFeed(update_base + "feed.json", 239), fn(ev : UpdateEv) {
+    match ev {
+      UpdateEv::Newer(version, artifact, sha, size, _, _) =>
+        if version == "2.4.0" && artifact == update_base + "releases/comma-fixture.zip" && sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" && size == 1024.0 {
+          mark("update_feed_selected")
+        } else {
+          failures.push("the updater lost the artifact URL or integrity metadata")
+        }
+      _ => failures.push("the updater did not offer the newer release")
+    }
+  })
+  update_step(w, UpdateCmd::CheckFeed(update_base + "feed.json", 240), fn(ev : UpdateEv) {
+    if !(ev is UpdateEv::NotNewer) {
+      failures.push("the updater offered a version already installed")
+    }
+  })
+  update_step(w, UpdateCmd::CheckFeed(update_base + "bad-feed.json", 239), fn(ev : UpdateEv) {
+    if ev is UpdateEv::FeedFailed(_) {
+      mark("invalid_update_feed_rejected")
+    } else {
+      failures.push("the updater accepted invalid integrity metadata")
+    }
+  })
   let mut stage = 0
   let mut send_at = 0L
   let mut first_token_ms = -1L

@@ -33,6 +33,9 @@ fn demo_msg(id : String, seq : Int, actor : String, text : String, crid : String
 ///|
 /// A Task as the demo's API lists it (a conversation of kind agent_task in the demo's group): its id, title, wire
 /// status (`active`, `needs_review`, `completed`, `cancelled`) and when it changed, in seconds since the epoch.
+// (the workspace's MCP servers, made up)
+let DEMO_MCP_SERVERS : String = "{\"servers\":[{\"id\":\"mcp-docs\",\"name\":\"Docs search\",\"url\":\"https://mcp.example.com/docs\",\"status\":\"connected\",\"tools\":4},{\"id\":\"mcp-tickets\",\"name\":\"Ticket desk\",\"url\":\"https://tickets.example.com/mcp\",\"status\":\"needs_authorization\",\"tools\":0}]}"
+
 pub fn demo_task(id : String, title : String, status : String, updated_at : Int64) -> String {
   "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":" +
   comma_protocol::encode(comma_protocol::jstr(title)) + ",\"updated_at\":" + updated_at.to_string() + "}"
@@ -84,6 +87,22 @@ fn demo_history(conv : String) -> String {
     "{\"data\":[]}"
   }
 }
+
+// The demo's briefing: one card of two rows, each with its source (made up).
+// The demo's briefing snapshot: one card of two rows, each with its source (made up); Settings' Briefing and Home's
+// Routines read the one envelope (workspace_extra.pion `DemoExtra::briefing`).
+pub let DEMO_ROUTINES_SNAPSHOT : String = "{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":1,\"warnings\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two threads wait for you.\"}]," +
+  "\"cards\":[{\"id\":\"card_demo\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_demo\"],\"items\":[" +
+  "{\"id\":\"r-launch\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/launch\",\"label\":\"Launch date\",\"sourceId\":\"slack:demo:1\",\"objective\":\"Answer Kai about the launch date\"}}],\"action\":{\"type\":\"send_to_comma\",\"label\":\"Reply\",\"requiresConfirmation\":true,\"prompt\":\"Draft a reply to Kai about the launch date\"}}," +
+  "{\"id\":\"r-notes\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/notes\",\"label\":\"Read the review notes\",\"sourceId\":\"slack:demo:2\"}}],\"action\":{\"type\":\"open_url\",\"label\":\"Open\",\"href\":\"https://example.com/t/notes\",\"requiresConfirmation\":false}}]}]}"
+
+let DEMO_ROUTINES : String = "{\"state\":\"fresh\",\"lastError\":null,\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":1,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_demo\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":" + DEMO_ROUTINES_SNAPSHOT + "}"
+
+// The demo's still.fail device and its workspace's two stations (made up).
+let DEMO_DEVICES : String = "{\"stations\":[{\"id\":\"dev_demo\",\"name\":\"Lab\",\"connected\":true,\"workspace\":{\"name\":\"Lab\",\"station\":\"st_a\",\"stations\":[{\"id\":\"st_a\",\"name\":\"lab-a\"},{\"id\":\"st_b\",\"name\":\"lab-b\"}]}}]}"
+
+// A settled turn's follow-ups (made up).
+let DEMO_SUGGESTIONS : String = "{\"data\":[{\"id\":\"sg-1\",\"label\":\"Summarize it\",\"prompt\":\"Summarize the result in three bullets\"},{\"id\":\"sg-2\",\"label\":\"Next steps\",\"prompt\":\"What should I do next?\"}],\"status\":\"ready\"}"
 
 // The Router chat's history as the API pages it ("" none given).
 fn router_json(history : Array[(String, String)]) -> String {
@@ -201,6 +220,8 @@ pub struct DemoApp {
   mini_store : Map[String, (String, Int64)]
   // Settings' and People's scripted answers (workspace_extra.pion).
   extra : DemoExtra
+  // Channels, keys, links, the Team Workspace and files (core_more.pion).
+  more : DemoMore
 }
 
 ///|
@@ -221,6 +242,7 @@ pub fn DemoApp::new(info : comma_core::HostInfo, on_settings : (comma_core::Sett
     router_json: router_json(router_history),
     mini_store: Map([("a-standup/notes", ("[{\"by\":\"Kai\",\"text\":\"Shipped the Inbox's next page\"},{\"by\":\"Mia\",\"text\":\"Checked release/1.4 on staging\"}]", 1L))]),
     extra: DemoExtra::new(),
+    more: DemoMore::new(),
   }
 }
 
@@ -269,6 +291,13 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
     if self.extra.settle(h, g, ws) {
       moved = true
     }
+    // (until nothing of theirs moves: a read their change asks for is theirs to answer, not the workspaces' list's,
+    // whose path every workspace's own begins with)
+    let mut more_rounds = 0
+    while more_rounds < 16 && self.more.settle(h, g, ws) {
+      moved = true
+      more_rounds = more_rounds + 1
+    }
     let answers : Array[(String, String, String)] = [
       ("POST", "/v1/comma/auth/email/login", "{\"challenge_id\":\"ch_demo\",\"expires_in\":600}"),
       ("POST", "/v1/comma/auth/email/verify", "{\"expires_at\":2000000000,\"session_id\":\"s_demo\",\"token\":\"demo-bearer\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"),
@@ -290,14 +319,21 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("GET", g + "/conversations/t-trip/messages/m-q/attachments/2", DEMO_HOTELS),
       // Plugins' catalog, MCP servers and channels (none connected); then the workspaces' list, whose path every
       // workspace's own begins with (answered last: a prefix answers the oldest request it matches).
+      // (the still.fail devices before the catalog, whose path theirs begins with)
+      ("GET", ws + "/plugins/stillfail/stillfail-stations", DEMO_DEVICES),
       ("GET", ws + "/plugins", demo_catalog(self.installed)),
-      ("GET", ws + "/mcp-servers", "{\"servers\":[]}"),
+      ("GET", ws + "/mcp-servers", DEMO_MCP_SERVERS),
       ("GET", ws + "/integrations/wechat", "{\"connection\":null,\"pending\":null}"),
       ("GET", ws + "/integrations/signal", "{\"bindings\":[],\"pending_claims\":[]}"),
       // A file sent into the workspace's files (an attachment).
       ("POST", g + "/files", "{\"path\":\"/uploads/demo-plan.txt\",\"name\":\"plan.txt\",\"size\":6}"),
-      // A new Task (the New task panel's Create).
+      // A new Task (the New task panel's Create) and a new Collaborative Task (People's Task together).
       ("POST", ws + "/tasks", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
+      ("POST", ws + "/collaborations", "{\"task\":{\"id\":\"t-new\",\"group_id\":\"g_demo\"}}"),
+      // Home's Routines read, refreshed and a row marked; a new Task in a repository; the still.fail devices.
+      ("POST", ws + "/recommendations/refresh", "{\"envelope\":" + DEMO_ROUTINES + "}"),
+      ("POST", ws + "/recommendations/dismissals", DEMO_ROUTINES),
+      ("POST", ws + "/coding/sessions", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
       ("GET", "/v1/comma/workspaces", "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}]}"),
     ]
     for a in answers {
@@ -346,6 +382,10 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       }
       if h.find("GET", base + "/events").is_some() && h.stream_accept(base + "/events", 200, "") {
         let _ = h.stream_push(base + "/events", "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+        moved = true
+      }
+      // (a settled turn's follow-ups)
+      if h.respond("POST", base + "/suggestions", 200, DEMO_SUGGESTIONS) {
         moved = true
       }
       let reqs = base + "/requests/events"
@@ -436,7 +476,7 @@ let STANDUP_JS : String = "const $=(id)=>document.getElementById(id);const state
 "catch(err){$('status').textContent=err.code==='conflict'?'Someone else just posted: reloading.':err.message;await load();}});\n" +
 "load().catch((err)=>{$('status').textContent=err.message;});\n"
 
-let RELEASE_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Release Checklist</title></head><body style=\"font:14px system-ui;padding:24px\"><h1 style=\"font-size:20px\">release/1.4</h1><label><input type=\"checkbox\"> Tag the build</label><br><label><input type=\"checkbox\"> Write the notes</label><br><label><input type=\"checkbox\"> Tell the team</label></body></html>"
+let RELEASE_HTML : String = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Release Checklist</title></head><body style=\"font:14px system-ui;padding:24px\"><h1 style=\"font-size:20px\">release/1.4</h1><label><input type=\"checkbox\"> Tag the build</label><br><label><input type=\"checkbox\"> Write the notes</label><br><label><input type=\"checkbox\"> Tell the team</label></body></html>"
 
 ///|
 /// The demo's bundle of app `id`: an uncompressed ustar archive, as the server serves one.

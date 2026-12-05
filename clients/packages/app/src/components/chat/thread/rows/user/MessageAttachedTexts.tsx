@@ -17,9 +17,11 @@ import { chatSnippetTitle } from "../../../composer/draftSnippets";
  * whole text shows on hover the way a quote's does.
  */
 export function MessageAttachedTexts({
+  align = "end",
   messageId,
   texts,
 }: {
+  align?: "start" | "end";
   messageId: string;
   texts: readonly AttachedText[];
 }) {
@@ -45,7 +47,7 @@ export function MessageAttachedTexts({
             // Two identical texts in one message are legitimate, so the
             // position is part of the identity.
             key={`${messageId}:text:${index}`}
-            placement="top start"
+            placement={align === "start" ? "top start" : "top end"}
           >
             <button
               aria-label={title}

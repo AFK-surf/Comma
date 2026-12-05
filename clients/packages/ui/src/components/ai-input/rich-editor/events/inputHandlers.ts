@@ -39,6 +39,7 @@ export function createInputHandlers(
       editorSnapshotRef,
       internalPlainTextRef,
       lastCompositionEndAtRef,
+      setActiveTokenId,
       suppressedKeyUpRef,
       tokenMapRef,
     },
@@ -149,6 +150,7 @@ export function createInputHandlers(
     onCompositionStartProp?.(event);
     if (event.defaultPrevented || immutable) return;
     composingRef.current = true;
+    setActiveTokenId(null);
     // The menu stays open through the composition: an IME query ("@任务")
     // must filter live instead of flickering the panel closed. Only the
     // cached snapshot is dropped; the trigger range re-derives per input.

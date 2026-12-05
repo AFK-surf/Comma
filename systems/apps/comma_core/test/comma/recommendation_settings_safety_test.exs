@@ -7,7 +7,7 @@ defmodule Comma.RecommendationSettingsSafetyTest do
   alias Comma.{Recommendations, Repo}
   alias SalixStore.Ids
 
-  test "member mode changes save atomically, preserve schedule, and invalidate old work" do
+  test "legacy generic relevanceMode coerces to member while preserving schedule and rejecting unknown modes" do
     {profile, workspace} = profile_fixture!()
 
     attrs =
@@ -19,9 +19,10 @@ defmodule Comma.RecommendationSettingsSafetyTest do
     assert {:ok, envelope} =
              Recommendations.update_settings(%{"id" => profile.user_id}, %{}, workspace.id, attrs)
 
-    assert envelope["settings"]["relevanceMode"] == "generic"
+    assert envelope["settings"]["relevanceMode"] == "member"
     updated = Repo.get!(RecommendationProfile, profile.id)
-    assert updated.source_revision == profile.source_revision + 1
+    assert updated.relevance_mode == "member"
+    assert updated.source_revision == profile.source_revision
     assert updated.schedule_hour == profile.schedule_hour
     assert updated.timezone == profile.timezone
 

@@ -35,7 +35,7 @@ export function MailPreviewPanel({
           topic: "linkPreview",
           workspace: tab.workspaceId,
           href: tab.href,
-          source: "",
+          source: tab.sourceId ?? "",
           read: String(refreshCount),
         }
       : null,

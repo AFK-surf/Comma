@@ -56,6 +56,8 @@ defmodule Comma.Salix.Client do
   """
   @callback create_collaborative_task(workspace :: map(), attrs :: map()) ::
               {:ok, map()} | {:error, term()}
+  @callback lookup_collaborative_task(workspace :: map(), client_request_id :: String.t()) ::
+              {:ok, map()} | :not_found | {:error, term()}
 
   @callback ensure_group_router_conversation(workspace :: map()) ::
               {:ok, map()} | {:error, term()}
@@ -87,6 +89,7 @@ defmodule Comma.Salix.Client do
   @optional_callbacks enter_meeting_task: 3,
                       create_requested_task: 3,
                       create_collaborative_task: 2,
+                      lookup_collaborative_task: 2,
                       update_meeting_task: 4,
                       join_personal_meeting: 3,
                       leave_personal_meeting: 2,
@@ -324,6 +327,14 @@ defmodule Comma.Salix.Client do
   @callback task_pull_requests(workspace :: map(), conversation_ids :: [String.t()]) ::
               {:ok, %{String.t() => map()}} | {:error, term()}
   @optional_callbacks task_pull_requests: 2
+
+  @doc """
+  The public model summaries of at most 50 Tasks of the Workspace's default Group:
+  `%{conversation_id => %{"kind" => ..., ...}}`. A Task whose model is not known is absent.
+  """
+  @callback task_models(workspace :: map(), conversation_ids :: [String.t()]) ::
+              {:ok, %{String.t() => map()}} | {:error, term()}
+  @optional_callbacks task_models: 2
 
   @callback conversation_activity_context(workspace :: map(), conversation_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
@@ -649,6 +660,19 @@ defmodule Comma.Salix.Client do
   rescue
     error ->
       Logger.warning("task pull requests not read: #{Exception.message(error)}")
+      {:ok, %{}}
+  end
+
+  # A model only decorates a Task's summary/list row: a client that cannot read them,
+  # or a read that fails or raises, leaves the rows without and never fails the list.
+  def task_models(workspace, conversation_ids) do
+    case call_optional(:task_models, [workspace, conversation_ids]) do
+      {:ok, %{} = models} -> {:ok, models}
+      _unavailable -> {:ok, %{}}
+    end
+  rescue
+    error ->
+      Logger.warning("task models not read: #{Exception.message(error)}")
       {:ok, %{}}
   end
 

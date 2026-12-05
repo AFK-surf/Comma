@@ -1,5 +1,8 @@
 export { ATTACHMENT_TRANSCODED_IMAGE_EXTENSIONS } from "./model/protocol";
-export { isDraftOnlyChange } from "./model/channelStateChange";
+export {
+  isDraftOnlyChange,
+  isStreamingAssistantDraftOnlyChange,
+} from "./model/channelStateChange";
 export {
   ConversationChannel,
   channelEnv,

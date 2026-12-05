@@ -1,0 +1,799 @@
+// The workspace's connectors past the plugin catalog, over comma_protocol's connectors.pion:
+// - custom MCP servers: added, connected again, removed, bound, an organization's definition edited or removed; each
+//   write answers the Group's servers (and the organization's), and a server that waits for the person's sign-in
+//   gives the page the host opens, then is read every 2 s for at most ten minutes (`plugins.ts` :1748-:1830);
+// - Settings › Channels: iMessage and LINE (a code the person sends; read every 3 s while it waits and has not
+//   expired), Telegram and Linear (a sign-in page the host opens; read every 1.5 s until it links, at most 200 reads,
+//   Linear failing after 3 failed reads in a row), Tailscale (read every 3 s while the node waits, its peers once it
+//   runs) and the Inbound API's Router keys (a new key's secret shown once).
+//
+// Bounds: one read in flight per channel; one change at a time per channel; a poll only while its page is shown (`Open`
+// until `Close`). All of it belongs to the signed-in account and the current workspace: another account or workspace
+// starts from nothing (`forget_connectors`), a closed lease drops what was under way (`close_connectors`).
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What the Channels and MCP pages ask of the core. A channel is `imessage`, `line`, `telegram`, `linear`, `tailnet` or
+/// `inbound` (the Router keys).
+pub enum ConnectorCmd {
+  // A channel's page shown (read now, and polled while it waits); no longer shown.
+  Open(String)
+  Close(String)
+  // MCP servers: (url, name "" none); a server by id; an organization definition (id, name, url, transport).
+  AddMcp(String, String)
+  ConnectMcp(String)
+  RemoveMcp(String)
+  BindMcp(String)
+  EditMcpDefinition(String, String, String, String)
+  RemoveMcpDefinition(String)
+  // iMessage: the handle iMessage uses ("": a dedicated line that takes the code from whoever sends it).
+  StartIMessage(String)
+  CancelIMessage
+  DisconnectIMessage
+  StartLine
+  CancelLine
+  DisconnectLine
+  // Telegram and Linear: the app's environment the sign-in returns to; a cancel (its window closed: a failure).
+  ConnectTelegram(String)
+  CancelTelegram(Bool)
+  DisconnectTelegram
+  ConnectLinear(String)
+  CancelLinear(Bool)
+  // (organization: Comma leaves the whole Linear organization, the installer only)
+  DisconnectLinear(Bool)
+  SetLinearPolicy(String)
+  // Tailscale: tags, accept routes, the expected tailnet ("" none).
+  ConnectTailnet(ImmArray[String], Bool, String)
+  DisconnectTailnet
+  // The Inbound API: a key (name), renamed (key, name), turned on or off, deleted; the secret shown once let go.
+  CreateRouterKey(String)
+  RenameRouterKey(String, String)
+  SetRouterKeyActive(String, Bool)
+  DeleteRouterKey(String)
+  ForgetCreatedKey
+}
+
+#derive(Eq)
+enum ConnReq {
+  // (channel, epoch)
+  Read(String, Int)
+  Peers(Int)
+  // (channel, epoch): a change whose answer is then read again
+  Change(String, Int)
+  // (channel, epoch): a sign-in asked (its page answered)
+  Login(String, Int)
+  // (channel, epoch): a read while a sign-in is followed
+  Follow(String, Int)
+  // (channel, epoch): a change that answers the new state
+  Set(String, Int)
+  // (epoch): an MCP write, or a read of the servers while one waits for sign-in
+  Mcp(Int)
+  McpRead(Int)
+  Keys(Int)
+  KeyCreate(Int)
+}
+
+enum ConnTimer {
+  // (channel, epoch)
+  Poll(String, Int)
+  Follow(String, Int)
+  McpPoll(Int)
+}
+
+pub struct ConnectorsView {
+  pub workspace : String
+  pub imessage : Option[comma_protocol::IMessageIntegration]
+  pub line : Option[comma_protocol::LineIntegration]
+  pub telegram : Option[comma_protocol::TelegramIntegration]
+  pub linear : Option[comma_protocol::LinearIntegration]
+  pub tailnet : Option[comma_protocol::TailnetStatus]
+  pub peers : Option[Array[comma_protocol::TailnetPeer]]
+  pub router_keys : Option[Array[comma_protocol::RouterKey]]
+  // A key just made: its secret, shown once (`ForgetCreatedKey` lets it go).
+  pub created_key : Option[comma_protocol::RouterKeyCreated]
+  pub org_mcp : Option[Array[comma_protocol::OrgMcpServer]]
+  // A sign-in page the host opens: (telegram | linear | mcp, URL).
+  pub authorization : Option[(String, String)]
+  // Channels whose change is under way, and whose read failed.
+  pub busy : Array[String]
+  pub errors : Array[String]
+  // The last change refused: (channel, the server's code).
+  pub failed : Option[(String, String)]
+  // Reads made while a sign-in is followed.
+  pub checks : Int
+}
+
+struct ConnState {
+  mut workspace : String
+  mut epoch : Int
+  mut imessage : Option[comma_protocol::IMessageIntegration]
+  mut line : Option[comma_protocol::LineIntegration]
+  mut telegram : Option[comma_protocol::TelegramIntegration]
+  mut linear : Option[comma_protocol::LinearIntegration]
+  mut tailnet : Option[comma_protocol::TailnetStatus]
+  mut peers : Option[Array[comma_protocol::TailnetPeer]]
+  mut keys : Option[Array[comma_protocol::RouterKey]]
+  mut created : Option[comma_protocol::RouterKeyCreated]
+  mut org_mcp : Option[Array[comma_protocol::OrgMcpServer]]
+  mut authorization : Option[(String, String)]
+  shown : Array[String]
+  reading : Array[String]
+  busy : Array[String]
+  errors : Array[String]
+  mut failed : Option[(String, String)]
+  // A followed sign-in: its channel and state, the link before it, reads made, failed reads in a row.
+  mut login : Option[(String, String)]
+  mut tg_before : Option[comma_protocol::TelegramLink]
+  mut ln_before : Option[comma_protocol::LinearMember]
+  mut checks : Int
+  mut failed_reads : Int
+  // While an MCP server waits for sign-in: until when it is read.
+  mut mcp_until : Int64
+  mut ver : Int
+}
+
+fn new_conn_state() -> ConnState {
+  ConnState::{
+    workspace: "",
+    epoch: 0,
+    imessage: None,
+    line: None,
+    telegram: None,
+    linear: None,
+    tailnet: None,
+    peers: None,
+    keys: None,
+    created: None,
+    org_mcp: None,
+    authorization: None,
+    shown: [],
+    reading: [],
+    busy: [],
+    errors: [],
+    failed: None,
+    login: None,
+    tg_before: None,
+    ln_before: None,
+    checks: 0,
+    failed_reads: 0,
+    mcp_until: 0L,
+    ver: 0,
+  }
+}
+
+pub fn Core::connectors(self : Core) -> ConnectorsView {
+  let s = self.conn
+  ConnectorsView::{
+    workspace: s.workspace,
+    imessage: s.imessage,
+    line: s.line,
+    telegram: s.telegram,
+    linear: s.linear,
+    tailnet: s.tailnet,
+    peers: s.peers,
+    router_keys: s.keys,
+    created_key: s.created,
+    org_mcp: s.org_mcp,
+    authorization: s.authorization,
+    busy: s.busy.copy(),
+    errors: s.errors.copy(),
+    failed: s.failed,
+    checks: s.checks,
+  }
+}
+
+pub fn Core::version_connectors(self : Core) -> Int {
+  self.conn.ver
+}
+
+fn Core::bump_conn(self : Core) -> Unit {
+  self.conn.ver = self.conn.ver + 1
+}
+
+fn drop_from(xs : Array[String], x : String) -> Unit {
+  let keep : Array[String] = []
+  for y in xs {
+    if y != x {
+      keep.push(y)
+    }
+  }
+  xs.clear()
+  for y in keep {
+    xs.push(y)
+  }
+}
+
+fn add_to(xs : Array[String], x : String) -> Unit {
+  if !xs.contains(x) {
+    xs.push(x)
+  }
+}
+
+// Another account (or none): nothing of the one before is kept, and its timers' answers are dropped.
+fn Core::forget_connectors(self : Core) -> Unit {
+  let epoch = self.conn.epoch
+  let ver = self.conn.ver
+  self.conn = new_conn_state()
+  self.conn.epoch = epoch + 1
+  self.conn.ver = ver + 1
+}
+
+// The lease closed: nothing under way goes on (its answers are dropped); what was read stays shown.
+fn Core::close_connectors(self : Core) -> Unit {
+  let s = self.conn
+  s.epoch = s.epoch + 1
+  s.reading.clear()
+  s.busy.clear()
+  s.login = None
+  s.authorization = None
+  s.mcp_until = 0L
+  self.bump_conn()
+}
+
+// The current workspace; another than the one shown starts from nothing (its pages stay shown).
+fn Core::conn_ws(self : Core) -> Option[String] {
+  match self.current_workspace {
+    Some(ws) => {
+      if ws != self.conn.workspace {
+        let shown = self.conn.shown.copy()
+        self.forget_connectors()
+        self.conn.workspace = ws
+        for x in shown {
+          self.conn.shown.push(x)
+        }
+        // (the pages shown read the new workspace's)
+        for x in shown {
+          self.conn_read(x)
+        }
+      }
+      Some(ws)
+    }
+    None => None
+  }
+}
+
+fn Core::conn_request(self : Core, method : String, path : String, body : Option[json::Json], req : ConnReq) -> Bool {
+  let gen = self.lease_gen()
+  self.api_request(method, path, body, Pending::Conn(gen, req)).is_some()
+}
+
+fn channel_path(ws : String, ch : String) -> String {
+  comma_protocol::integration_path(ws, ch)
+}
+
+fn Core::conn_read(self : Core, ch : String) -> Unit {
+  let ws = match self.conn_ws() {
+    Some(ws) => ws
+    None => return
+  }
+  let s = self.conn
+  if s.reading.contains(ch) {
+    return
+  }
+  let ok = if ch == "inbound" {
+    self.conn_request("GET", comma_protocol::router_keys_path(ws), None, ConnReq::Keys(s.epoch))
+  } else {
+    self.conn_request("GET", channel_path(ws, ch), None, ConnReq::Read(ch, s.epoch))
+  }
+  if ok {
+    add_to(s.reading, ch)
+  }
+}
+
+// A change of `ch` unless one is under way: `method path body`, its answer handled as `req`.
+fn Core::conn_change(self : Core, ch : String, method : String, path : String, body : Option[json::Json], req : ConnReq) -> Unit {
+  let s = self.conn
+  if s.busy.contains(ch) {
+    s.failed = Some((ch, "busy"))
+    self.bump_conn()
+    return
+  }
+  if self.conn_request(method, path, body, req) {
+    add_to(s.busy, ch)
+    drop_from(s.errors, ch)
+    s.failed = None
+    self.bump_conn()
+  }
+}
+
+fn Core::conn_refused(self : Core, ch : String, why : String) -> Unit {
+  self.conn.failed = Some((ch, why))
+  self.bump_conn()
+}
+
+fn Core::on_conn_cmd(self : Core, cmd : ConnectorCmd) -> Unit {
+  match cmd {
+    ConnectorCmd::Open(ch) => {
+      let _ = self.conn_ws()
+      add_to(self.conn.shown, ch)
+      self.conn_read(ch)
+      self.bump_conn()
+    }
+    ConnectorCmd::Close(ch) => {
+      drop_from(self.conn.shown, ch)
+      self.bump_conn()
+    }
+    ConnectorCmd::ForgetCreatedKey => {
+      self.conn.created = None
+      self.bump_conn()
+    }
+    _ =>
+      match self.conn_ws() {
+        Some(ws) => self.on_conn_ws_cmd(ws, cmd)
+        None => self.conn_refused("workspace", "no_workspace")
+      }
+  }
+}
+
+fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
+  let e = self.conn.epoch
+  // (Telegram is a person's own channel: not in a Team Workspace, `personalChannels`)
+  match cmd {
+    ConnectorCmd::ConnectTelegram(_) | ConnectorCmd::DisconnectTelegram =>
+      if !personal(self.workspace_kind(ws)) {
+        return self.conn_refused("telegram", "forbidden")
+      }
+    _ => ()
+  }
+  let mcp = fn(method : String, path : String, body : Option[json::Json]) {
+    let s = self.conn
+    if s.busy.contains("mcp") {
+      return self.conn_refused("mcp", "busy")
+    }
+    let gen = self.lease_gen()
+    if self.api_request_within(method, path, body, Pending::Conn(gen, ConnReq::Mcp(e)), comma_protocol::MCP_CONNECT_TIMEOUT_MS).is_some() {
+      add_to(s.busy, "mcp")
+      s.failed = None
+      self.bump_conn()
+    }
+  }
+  match cmd {
+    ConnectorCmd::AddMcp(url, name) => {
+      if url.trim() == "" {
+        return self.conn_refused("mcp", "invalid")
+      }
+      mcp("POST", comma_protocol::mcp_servers_path(ws), Some(comma_protocol::mcp_add_body(url.trim(), if name == "" { None } else { Some(name) })))
+    }
+    ConnectorCmd::ConnectMcp(id) => mcp("POST", comma_protocol::mcp_server_action_path(ws, id, "connect"), Some(comma_protocol::jobj([])))
+    ConnectorCmd::RemoveMcp(id) => mcp("DELETE", comma_protocol::mcp_server_path(ws, id), None)
+    ConnectorCmd::BindMcp(id) => mcp("POST", comma_protocol::mcp_server_action_path(ws, id, "bind"), Some(comma_protocol::jobj([])))
+    ConnectorCmd::EditMcpDefinition(id, name, url, transport) => {
+      if name == "" || url == "" || transport == "" {
+        return self.conn_refused("mcp", "invalid")
+      }
+      mcp("PATCH", comma_protocol::mcp_server_action_path(ws, id, "definition"), Some(comma_protocol::mcp_definition_body(name, url, transport)))
+    }
+    ConnectorCmd::RemoveMcpDefinition(id) => mcp("DELETE", comma_protocol::mcp_server_action_path(ws, id, "definition"), None)
+    ConnectorCmd::StartIMessage(handle) => {
+      let h = handle.trim()
+      if handle.length() > 254 {
+        return self.conn_refused("imessage", "invalid")
+      }
+      self.conn_change("imessage", "POST", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::imessage_start_body(if h == "" { None } else { Some(h) })), ConnReq::Change("imessage", e))
+    }
+    ConnectorCmd::CancelIMessage =>
+      match self.conn.imessage {
+        Some(i) =>
+          match i.pending {
+            Some(a) => self.conn_change("imessage", "DELETE", comma_protocol::integration_connect_path(ws, "imessage"), Some(comma_protocol::cancel_code_body(a.code)), ConnReq::Change("imessage", e))
+            None => ()
+          }
+        None => ()
+      }
+    ConnectorCmd::DisconnectIMessage => self.conn_change("imessage", "DELETE", channel_path(ws, "imessage"), None, ConnReq::Change("imessage", e))
+    ConnectorCmd::StartLine => self.conn_change("line", "POST", comma_protocol::integration_connect_path(ws, "line"), None, ConnReq::Change("line", e))
+    ConnectorCmd::CancelLine =>
+      match self.conn.line {
+        Some(l) =>
+          match l.pending {
+            Some(a) => self.conn_change("line", "DELETE", comma_protocol::integration_connect_path(ws, "line"), Some(comma_protocol::cancel_code_body(a.code)), ConnReq::Change("line", e))
+            None => ()
+          }
+        None => ()
+      }
+    ConnectorCmd::DisconnectLine => self.conn_change("line", "DELETE", channel_path(ws, "line"), None, ConnReq::Change("line", e))
+    ConnectorCmd::ConnectTelegram(env) => self.start_login("telegram", ws, env)
+    ConnectorCmd::ConnectLinear(env) => self.start_login("linear", ws, env)
+    ConnectorCmd::CancelTelegram(closed) =>
+      match self.conn.login {
+        Some(("telegram", state)) => {
+          self.conn.login = None
+          self.conn.authorization = None
+          drop_from(self.conn.busy, "telegram")
+          if closed {
+            add_to(self.conn.errors, "telegram")
+          }
+          let req = if closed { ConnReq::Set("telegram-closed", e) } else { ConnReq::Change("telegram", e) }
+          self.conn_change("telegram", "DELETE", comma_protocol::integration_connect_path(ws, "telegram"), Some(comma_protocol::cancel_state_body(state)), req)
+        }
+        _ => ()
+      }
+    ConnectorCmd::CancelLinear(closed) =>
+      match self.conn.login {
+        Some(("linear", _)) => {
+          // (the server lets its state expire)
+          self.conn.login = None
+          self.conn.authorization = None
+          drop_from(self.conn.busy, "linear")
+          if closed {
+            add_to(self.conn.errors, "linear")
+          } else {
+            self.conn_read("linear")
+          }
+          self.bump_conn()
+        }
+        _ => ()
+      }
+    ConnectorCmd::DisconnectTelegram => self.conn_change("telegram", "DELETE", channel_path(ws, "telegram"), None, ConnReq::Change("telegram", e))
+    ConnectorCmd::DisconnectLinear(org) =>
+      self.conn_change("linear", "DELETE", comma_protocol::linear_disconnect_path(ws, org), Some(comma_protocol::jobj([])), ConnReq::Change("linear", e))
+    ConnectorCmd::SetLinearPolicy(policy) => {
+      if !comma_protocol::LINEAR_POLICIES.contains(policy) {
+        return self.conn_refused("linear", "invalid")
+      }
+      self.conn_change("linear", "PATCH", channel_path(ws, "linear"), Some(comma_protocol::linear_settings_body(policy)), ConnReq::Set("linear-member", e))
+    }
+    ConnectorCmd::ConnectTailnet(tags, accept, expected) =>
+      match comma_protocol::tailnet_settings_body(tags.to_array(), accept, expected) {
+        Ok(body) => self.conn_change("tailnet", "PUT", channel_path(ws, "tailnet"), Some(body), ConnReq::Set("tailnet", e))
+        Err(_) => self.conn_refused("tailnet", "invalid")
+      }
+    ConnectorCmd::DisconnectTailnet => self.conn_change("tailnet", "DELETE", channel_path(ws, "tailnet"), None, ConnReq::Set("tailnet-off", e))
+    ConnectorCmd::CreateRouterKey(name) =>
+      match comma_protocol::router_key_name(name) {
+        Some(n) => self.conn_change("inbound", "POST", comma_protocol::router_keys_path(ws), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ConnReq::KeyCreate(e))
+        None => self.conn_refused("inbound", "invalid")
+      }
+    ConnectorCmd::RenameRouterKey(key, name) =>
+      match comma_protocol::router_key_name(name) {
+        Some(n) => self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ConnReq::Change("inbound", e))
+        None => self.conn_refused("inbound", "invalid")
+      }
+    ConnectorCmd::SetRouterKeyActive(key, on) =>
+      self.conn_change("inbound", "PATCH", comma_protocol::router_key_path(ws, key), Some(comma_protocol::jobj([("status", comma_protocol::jstr(if on { "active" } else { "disabled" }))])), ConnReq::Change("inbound", e))
+    ConnectorCmd::DeleteRouterKey(key) => self.conn_change("inbound", "DELETE", comma_protocol::router_key_path(ws, key), None, ConnReq::Change("inbound", e))
+    _ => ()
+  }
+}
+
+// `personalChannels`: a person's own workspace (also with no kind) and a guest's.
+fn personal(kind : String) -> Bool {
+  kind == "" || kind == "standard" || kind == "guest"
+}
+
+// Telegram's or Linear's sign-in: the page the host opens, then the link followed until it lands.
+fn Core::start_login(self : Core, ch : String, ws : String, env : String) -> Unit {
+  if env == "" || env.length() > 64 {
+    return self.conn_refused(ch, "invalid")
+  }
+  let s = self.conn
+  if ch == "telegram" {
+    s.tg_before = match s.telegram { Some(t) => t.link; None => None }
+  } else {
+    s.ln_before = match s.linear { Some(l) => l.member; None => None }
+  }
+  self.conn_change(ch, "POST", comma_protocol::integration_connect_path(ws, ch), Some(comma_protocol::connect_environment_body(env)), ConnReq::Login(ch, s.epoch))
+}
+
+fn Core::on_conn_timer(self : Core, t : ConnTimer) -> Unit {
+  match t {
+    ConnTimer::Poll(ch, e) => if e == self.conn.epoch && self.conn.shown.contains(ch) && !self.conn.busy.contains(ch) { self.conn_read(ch) }
+    ConnTimer::Follow(ch, e) =>
+      if e == self.conn.epoch {
+        match self.conn.workspace {
+          "" => ()
+          ws =>
+            match self.conn.login {
+              Some((c, _)) => if c == ch { let _ = self.conn_request("GET", channel_path(ws, ch), None, ConnReq::Follow(ch, e)) }
+              None => ()
+            }
+        }
+      }
+    ConnTimer::McpPoll(e) =>
+      if e == self.conn.epoch && self.now < self.conn.mcp_until && self.conn.workspace != "" {
+        let _ = self.conn_request("GET", comma_protocol::mcp_servers_path(self.conn.workspace), None, ConnReq::McpRead(e))
+      }
+  }
+}
+
+fn Core::on_conn_http(self : Core, gen : Int, req : ConnReq, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_conn_answer(req, Ok(v)) }, fn(err : comma_protocol::ApiError) {
+    self.on_conn_answer(req, Err(err.code))
+  })
+}
+
+fn decoded[T](r : Result[json::Json, String], f : (json::Json, String) -> Result[T, comma_protocol::DecodeError]) -> Result[T, String] {
+  match r {
+    Ok(v) =>
+      match f(v, "$") {
+        Ok(x) => Ok(x)
+        Err(_) => Err("bad_response")
+      }
+    Err(e) => Err(e)
+  }
+}
+
+// After a read of `ch`: poll again while it waits on the person (and its page is shown).
+fn Core::conn_poll_after(self : Core, ch : String) -> Unit {
+  let s = self.conn
+  if !s.shown.contains(ch) || s.busy.contains(ch) || s.errors.contains(ch) {
+    return
+  }
+  let waiting = if ch == "imessage" {
+    match s.imessage {
+      Some(i) => match i.pending { Some(a) => self.now < a.expires_at * 1000L; None => false }
+      None => false
+    }
+  } else if ch == "line" {
+    match s.line {
+      Some(l) => match l.pending { Some(a) => self.now < a.expires_at * 1000L; None => false }
+      None => false
+    }
+  } else if ch == "tailnet" {
+    match s.tailnet {
+      Some(t) => comma_protocol::tailnet_waiting(t.state)
+      None => false
+    }
+  } else {
+    false
+  }
+  if waiting {
+    let _ = self.set_timer(Timer::Conn(ConnTimer::Poll(ch, s.epoch)), comma_protocol::CHANNEL_CHECK_MS)
+  }
+}
+
+// What a read of `ch` answered, kept; false when it did not decode.
+fn Core::conn_apply(self : Core, ch : String, v : json::Json) -> Bool {
+  let s = self.conn
+  if ch == "imessage" {
+    match comma_protocol::decode_imessage(v, "$") { Ok(x) => { s.imessage = Some(x); true }; Err(_) => false }
+  } else if ch == "line" {
+    match comma_protocol::decode_line(v, "$") { Ok(x) => { s.line = Some(x); true }; Err(_) => false }
+  } else if ch == "telegram" {
+    match comma_protocol::decode_telegram(v, "$") { Ok(x) => { s.telegram = Some(x); true }; Err(_) => false }
+  } else if ch == "linear" {
+    match comma_protocol::decode_linear(v, "$") { Ok(x) => { s.linear = Some(x); true }; Err(_) => false }
+  } else if ch == "tailnet" {
+    match comma_protocol::decode_tailnet_status(v, "$") {
+      Ok(x) => {
+        s.tailnet = Some(x)
+        if x.state == "running" {
+          let _ = self.conn_request("GET", comma_protocol::integration_path(s.workspace, "tailnet") + "/peers", None, ConnReq::Peers(s.epoch))
+        } else {
+          s.peers = None
+        }
+        true
+      }
+      Err(_) => false
+    }
+  } else {
+    false
+  }
+}
+
+fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, String]) -> Unit {
+  let s = self.conn
+  let epoch = match req {
+    ConnReq::Read(_, e) | ConnReq::Peers(e) | ConnReq::Change(_, e) | ConnReq::Login(_, e) | ConnReq::Follow(_, e) |
+    ConnReq::Set(_, e) | ConnReq::Mcp(e) | ConnReq::McpRead(e) | ConnReq::Keys(e) | ConnReq::KeyCreate(e) => e
+  }
+  if epoch != s.epoch {
+    return
+  }
+  match req {
+    ConnReq::Read(ch, _) => {
+      drop_from(s.reading, ch)
+      let ok = match r {
+        Ok(v) => self.conn_apply(ch, v)
+        Err(_) => false
+      }
+      if ok {
+        drop_from(s.errors, ch)
+        self.conn_poll_after(ch)
+      } else {
+        add_to(s.errors, ch)
+      }
+    }
+    ConnReq::Peers(_) =>
+      match decoded(r, comma_protocol::decode_tailnet_peers) {
+        Ok(p) => s.peers = Some(p)
+        Err(_) => ()
+      }
+    ConnReq::Keys(_) => {
+      drop_from(s.reading, "inbound")
+      match decoded(r, comma_protocol::decode_router_keys) {
+        Ok(k) => {
+          s.keys = Some(k)
+          drop_from(s.errors, "inbound")
+        }
+        // (the keys read before stay shown)
+        Err(_) => add_to(s.errors, "inbound")
+      }
+    }
+    ConnReq::KeyCreate(_) => {
+      drop_from(s.busy, "inbound")
+      match decoded(r, comma_protocol::decode_router_key_created) {
+        Ok(k) => s.created = Some(k)
+        Err(code) => s.failed = Some(("inbound", code))
+      }
+      self.conn_read("inbound")
+    }
+    ConnReq::Change(ch, _) => {
+      drop_from(s.busy, ch)
+      match r {
+        Ok(_) => ()
+        Err(code) => s.failed = Some((ch, code))
+      }
+      // (a failed change is the caller's to say; what it did is read all the same)
+      self.conn_read(ch)
+    }
+    // (a login whose window closed: cancelled with the server, and a failure whatever it answered)
+    ConnReq::Set("telegram-closed", _) => {
+      drop_from(s.busy, "telegram")
+      add_to(s.errors, "telegram")
+    }
+    ConnReq::Set(what, _) => {
+      let ch = if what == "linear-member" { "linear" } else { "tailnet" }
+      drop_from(s.busy, ch)
+      match r {
+        Err(code) => s.failed = Some((ch, code))
+        Ok(v) =>
+          if what == "linear-member" {
+            match comma_protocol::decode_linear_member(v, "$") {
+              Ok(m) => s.linear = match s.linear { Some(l) => Some(comma_protocol::LinearIntegration::{ ..l, member: Some(m) }); None => None }
+              Err(_) => s.failed = Some((ch, "bad_response"))
+            }
+          } else if what == "tailnet-off" || what == "tailnet" {
+            // (what the change answered is shown as a read is: the peers read once the node runs)
+            if self.conn_apply("tailnet", v) {
+              drop_from(s.errors, ch)
+              self.conn_poll_after(ch)
+            } else {
+              s.failed = Some((ch, "bad_response"))
+            }
+          }
+      }
+    }
+    ConnReq::Login(ch, e) =>
+      match decoded(r, comma_protocol::decode_authorization_url) {
+        Ok(u) =>
+          match comma_protocol::url_param(u, "state") {
+            Some(state) => {
+              s.login = Some((ch, state))
+              s.authorization = Some((ch, u))
+              s.checks = 0
+              s.failed_reads = 0
+              // (it stays busy until the link lands, fails or is cancelled)
+              let _ = self.conn_request("GET", channel_path(s.workspace, ch), None, ConnReq::Follow(ch, e))
+            }
+            None => {
+              drop_from(s.busy, ch)
+              add_to(s.errors, ch)
+              s.failed = Some((ch, "bad_response"))
+            }
+          }
+        Err(code) => {
+          drop_from(s.busy, ch)
+          add_to(s.errors, ch)
+          s.failed = Some((ch, code))
+        }
+      }
+    ConnReq::Follow(ch, e) => {
+      match s.login {
+        Some((c, _)) => if c != ch { return }
+        None => return
+      }
+      s.checks = s.checks + 1
+      let stop = fn(failed : Bool) {
+        s.login = None
+        s.authorization = None
+        drop_from(s.busy, ch)
+        if failed {
+          add_to(s.errors, ch)
+        }
+      }
+      let linked = match r {
+        Err(_) => None
+        Ok(v) =>
+          if ch == "telegram" {
+            match comma_protocol::decode_telegram(v, "$") {
+              Ok(t) => {
+                s.telegram = Some(t)
+                Some(comma_protocol::telegram_linked(t, s.tg_before))
+              }
+              Err(_) => None
+            }
+          } else {
+            match comma_protocol::decode_linear(v, "$") {
+              Ok(l) => {
+                s.linear = Some(l)
+                Some(comma_protocol::linear_linked(l, s.ln_before))
+              }
+              Err(_) => None
+            }
+          }
+      }
+      match linked {
+        Some(true) => stop(false)
+        None =>
+          if ch == "telegram" {
+            stop(true)
+          } else {
+            s.failed_reads = s.failed_reads + 1
+            if s.failed_reads >= comma_protocol::LINEAR_MAX_FAILED_CHECKS || s.checks >= comma_protocol::LOGIN_MAX_CHECKS {
+              stop(true)
+            } else {
+              let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e)), comma_protocol::LOGIN_CHECK_MS)
+            }
+          }
+        Some(false) => {
+          s.failed_reads = 0
+          if s.checks >= comma_protocol::LOGIN_MAX_CHECKS {
+            stop(true)
+          } else {
+            let _ = self.set_timer(Timer::Conn(ConnTimer::Follow(ch, e)), comma_protocol::LOGIN_CHECK_MS)
+          }
+        }
+      }
+    }
+    ConnReq::Mcp(e) => {
+      drop_from(s.busy, "mcp")
+      match decoded(r, comma_protocol::decode_mcp_answer) {
+        Ok(a) => {
+          self.live.plugins.mcp = a.servers
+          match a.organization {
+            Some(o) => s.org_mcp = Some(o)
+            // (an older binding write answers the Group's list alone: the organization's is read again)
+            None =>
+              if s.org_mcp.is_some() {
+                let _ = self.conn_request("GET", comma_protocol::mcp_servers_path(s.workspace), None, ConnReq::McpRead(e))
+              }
+          }
+          self.bump_plugins()
+          match a.authorization_url {
+            Some(u) => {
+              s.authorization = Some(("mcp", u))
+              s.mcp_until = self.now + comma_protocol::MCP_AUTHORIZATION_MS
+              let _ = self.set_timer(Timer::Conn(ConnTimer::McpPoll(e)), comma_protocol::MCP_CHECK_EVERY_MS)
+            }
+            None => ()
+          }
+        }
+        Err(code) => {
+          s.failed = Some(("mcp", code))
+          // (what a failed write did shows all the same)
+          let _ = self.conn_request("GET", comma_protocol::mcp_servers_path(s.workspace), None, ConnReq::McpRead(e))
+        }
+      }
+    }
+    ConnReq::McpRead(e) =>
+      match decoded(r, comma_protocol::decode_mcp_answer) {
+        Ok(a) => {
+          self.live.plugins.mcp = a.servers
+          match a.organization {
+            Some(o) => s.org_mcp = Some(o)
+            None => ()
+          }
+          self.bump_plugins()
+          if s.mcp_until > 0L {
+            if comma_protocol::mcp_waiting(a.servers) && self.now + comma_protocol::MCP_CHECK_EVERY_MS < s.mcp_until {
+              let _ = self.set_timer(Timer::Conn(ConnTimer::McpPoll(e)), comma_protocol::MCP_CHECK_EVERY_MS)
+            } else {
+              s.mcp_until = 0L
+              match s.authorization {
+                Some(("mcp", _)) => s.authorization = None
+                _ => ()
+              }
+            }
+          }
+        }
+        Err(_) =>
+          if s.mcp_until > 0L && self.now + comma_protocol::MCP_CHECK_EVERY_MS < s.mcp_until {
+            let _ = self.set_timer(Timer::Conn(ConnTimer::McpPoll(e)), comma_protocol::MCP_CHECK_EVERY_MS)
+          }
+      }
+  }
+  self.bump_conn()
+}

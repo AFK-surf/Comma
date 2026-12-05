@@ -82,8 +82,8 @@ export type SharingDeps = {
   changed: () => void;
   /// The set or version of borrowed profiles changed (added, updated, or removed).
   profilesChanged?: () => void;
-  /// A host that had not answered answers again: what is borrowed from it is checked again.
-  recheck?: () => void;
+  /// Borrowed subscriptions to check again (all borrowed when omitted, or only the changed local profile ids).
+  recheck?: (profileIds?: string[]) => void;
   clock?: Clock.Clock;
   /// Tests: Codex's token endpoint.
   codexTokenUrl?: string;
@@ -223,9 +223,11 @@ export class Sharing {
   hostProfiles(host: string, given: unknown) {
     if (!Array.isArray(given)) throw new Error("profiles must be a list");
     this.hosts.set(host, this.hosts.get(host) ?? null);
+    const wasUnreachable = this.unreachable.delete(host);
     const state = this.readState();
     const ids = new Set<string>();
     let profilesChanged = false;
+    const refreshedIds = new Set<string>();
     for (const share of given as Json[]) {
       const id = String(share?.id ?? "");
       if (!/^sh-[0-9a-z]{10,40}$/.test(id)) throw new Error("bad share id");
@@ -235,7 +237,8 @@ export class Sharing {
       const version = Number(share?.version ?? 0);
       if (had && had.version === version) continue;
       const next: Borrowed = { version, hash: "", kind: "profile", name: String(share?.name ?? id), host, allow: null };
-      this.placeProfile(id, next, share);
+      const local = this.placeProfile(id, next, share);
+      refreshedIds.add(local);
       state.borrowed[id] = next;
       profilesChanged = true;
     }
@@ -245,7 +248,15 @@ export class Sharing {
       delete state.borrowed[id];
       profilesChanged = true;
     }
+    if (wasUnreachable) {
+      for (const p of this.profiles()) {
+        if (this.borrowedSubscription(p) && p.share.host === host) {
+          refreshedIds.add(String(p.id));
+        }
+      }
+    }
     this.writeState(state);
+    if (refreshedIds.size > 0) this.deps.recheck?.([...refreshedIds]);
     this.deps.changed();
     if (profilesChanged) this.deps.profilesChanged?.();
   }
@@ -491,7 +502,13 @@ export class Sharing {
         pending = true;
       }
     }
-    if ([...silent].some((h) => !this.unreachable.has(h))) this.deps.recheck?.();
+    const recoveredHosts = new Set([...silent].filter((h) => !this.unreachable.has(h)));
+    if (recoveredHosts.size > 0) {
+      const recoveredIds = this.profiles()
+        .filter((p) => this.borrowedSubscription(p) && recoveredHosts.has(p.share.host))
+        .map((p) => String(p.id));
+      if (recoveredIds.length > 0) this.deps.recheck?.(recoveredIds);
+    }
     this.writeState(state);
     this.linkBorrowedSkills(state);
     // What did not get through is tried again, less often the longer it does not.
@@ -513,11 +530,12 @@ export class Sharing {
   private placeProfile(id: string, had: Borrowed, got: Json) {
     const given = isObject(got?.profile) ? got.profile : null;
     if (!given) throw new Error("the host sent no profile");
+    let local = id;
     this.deps.config.update((raw) => {
       const list: Json[] = Array.isArray(raw.profiles) ? raw.profiles : [];
       const at = list.findIndex((p) => isObject(p?.share) && p.share.id === id);
       // One kept from before (a station that handed it over keeps its id and home: its chats go on with it).
-      const local = at >= 0 ? String(list[at].id) : id;
+      local = at >= 0 ? String(list[at].id) : id;
       const home = at >= 0 && typeof list[at].home === "string" ? list[at].home : `homes/${id}`;
       const made: Json = { ...portable(given), id: local, home, share: { id, borrowed: true, host: had.host } };
       if (typeof got.email === "string") made.share.email = got.email;
@@ -526,8 +544,10 @@ export class Sharing {
       else list.push(made);
       raw.profiles = list;
     });
+    this.lentRevision.delete(local);
     const placed = this.profiles().find((p) => isObject(p.share) && p.share.id === id);
     if (placed) mkdirSync(this.home(placed), { recursive: true });
+    return local;
   }
 
   private mirror(id: string) {
@@ -544,9 +564,15 @@ export class Sharing {
   /// A copy taken away: its profile, or its skill's link and files.
   private drop(id: string, had: Borrowed) {
     if (had.kind === "profile") {
+      const dropped: string[] = [];
       this.deps.config.update((raw) => {
-        raw.profiles = (Array.isArray(raw.profiles) ? raw.profiles : []).filter((p: Json) => !(isObject(p?.share) && p.share.id === id && p.share.borrowed === true));
+        raw.profiles = (Array.isArray(raw.profiles) ? raw.profiles : []).filter((p: Json) => {
+          const match = isObject(p?.share) && p.share.id === id && p.share.borrowed === true;
+          if (match && typeof p.id === "string") dropped.push(p.id);
+          return !match;
+        });
       });
+      for (const local of dropped) this.lentRevision.delete(local);
       return;
     }
     this.stopWatch(`borrowed:${id}`);

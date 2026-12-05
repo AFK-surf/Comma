@@ -49,8 +49,9 @@ import { UserAvatar } from "../UserAvatar";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
 import { InboxState } from "../inbox/InboxView";
 import { AcceptInviteDialog } from "./AcceptInviteDialog";
-import { AvatarStack, type Face } from "./AvatarStack";
+import { AvatarStack } from "./AvatarStack";
 import { startFailure } from "./startFailure";
+import { PeoplePicker } from "./PeoplePicker";
 import { PersonTasks } from "./PersonTasks";
 
 const nameOf = (person: { name: string | null; email: string | null }) =>
@@ -60,7 +61,12 @@ const nameOf = (person: { name: string | null; email: string | null }) =>
 type Pane =
   | { kind: "none" }
   | { kind: "person"; id: string }
-  | { kind: "start"; with: readonly string[]; byEmail?: true };
+  | {
+      kind: "start";
+      with: readonly string[];
+      emails?: readonly string[];
+      byEmail?: true;
+    };
 
 /**
  * People: the people the account works with, and doing something with them.
@@ -91,13 +97,19 @@ export function PeopleRoute() {
     person?: string;
   };
   const handed = search.with;
-  const [pane, setPane] = useState<Pane>(() =>
-    handed || search.together
-      ? { kind: "start", with: (handed ?? "").split(",").filter(Boolean) }
-      : search.person
-        ? { kind: "person", id: search.person }
-        : { kind: "none" }
-  );
+  const [pane, setPane] = useState<Pane>(() => {
+    if (handed || search.together) {
+      const entries = (handed ?? "").split(",").filter(Boolean);
+      const emails = entries.filter((entry) => entry.includes("@"));
+      const ids = entries.filter((entry) => !entry.includes("@"));
+      return {
+        kind: "start",
+        with: ids,
+        ...(emails.length > 0 ? { emails } : {}),
+      };
+    }
+    return search.person ? { kind: "person", id: search.person } : { kind: "none" };
+  });
   // Reset right-hand detail pane and search params when switching workspaces so stale domain data is never kept open.
   const prevWorkspaceRef = useRef<string | undefined>(prefer);
   useEffect(() => {
@@ -124,17 +136,19 @@ export function PeopleRoute() {
     return <PageLoading indicator="spinner" label={m.people_loading()} />;
   if (!peopleEnabled) return null;
   const sorted = (people ?? []).toSorted((a, b) => nameOf(a).localeCompare(nameOf(b)));
+  const startable = sorted.filter((p) => !p.blocked);
   const open =
     pane.kind === "person" ? people?.find((p) => p.id === pane.id) : undefined;
-  // Someone who left People (their grant revoked) leaves the Task being written with them.
+  // Someone who left People (their grant revoked) or is blocked leaves the Task being written with them.
   const together =
-    pane.kind === "start" ? sorted.filter((p) => pane.with.includes(p.id)) : [];
+    pane.kind === "start" ? startable.filter((p) => pane.with.includes(p.id)) : [];
 
   let detail: ReactNode;
   if (pane.kind === "start")
     detail = (
       <StartTogether
-        everyone={sorted}
+        everyone={startable}
+        initialEmails={pane.emails ?? []}
         isTeamWorkspace={isTeamWorkspace}
         onCancel={() =>
           setPane(
@@ -142,7 +156,13 @@ export function PeopleRoute() {
           )
         }
         byEmail={!isTeamWorkspace && pane.byEmail === true}
-        onChange={(ids) => setPane({ kind: "start", with: ids })}
+        onChange={(ids) =>
+          setPane((prev) =>
+            prev.kind === "start"
+              ? { ...prev, with: ids }
+              : { kind: "start", with: ids }
+          )
+        }
         people={together}
         workspace={workspace}
       />
@@ -494,6 +514,7 @@ function Profile({
               <Button
                 className="w-full justify-center"
                 hierarchy="secondary-gray"
+                isDisabled={Boolean(person.blocked)}
                 onPress={onTaskTogether}
                 size="sm"
               >
@@ -508,7 +529,7 @@ function Profile({
                 <Button
                   className="w-full justify-center"
                   hierarchy="secondary-gray"
-                  isDisabled={!newTask.available}
+                  isDisabled={!newTask.available || Boolean(person.blocked)}
                   onPress={() => newTask.open(workspace, { requestTo: sendTo.grant })}
                   size="sm"
                 >
@@ -541,6 +562,7 @@ const NAMED_AT_MOST = 6;
 function StartTogether({
   byEmail,
   everyone,
+  initialEmails = [],
   isTeamWorkspace,
   onCancel,
   onChange,
@@ -550,6 +572,7 @@ function StartTogether({
   /** Opened to invite someone by email: the address is asked for first. */
   byEmail: boolean;
   everyone: readonly TaskRequestContact[];
+  initialEmails?: readonly string[];
   isTeamWorkspace: boolean;
   onCancel: () => void;
   onChange: (ids: readonly string[]) => void;
@@ -563,11 +586,19 @@ function StartTogether({
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  const [key] = useState(newKey);
+  const [key, setKey] = useState(newKey);
   // People not yet on Comma, by the address they will sign in with (personal workspaces only).
-  const [emails, setEmails] = useState<readonly string[]>([]);
+  const [emails, setEmails] = useState<readonly string[]>(() => initialEmails);
   const [inviting, setInviting] = useState(!isTeamWorkspace && byEmail);
   const activeEmails = isTeamWorkspace ? [] : emails;
+  const recipientSig = `${workspace ?? ""}\0${people.map((p) => p.id).join(",")}\0${activeEmails.join(",")}`;
+  const lastSigRef = useRef(recipientSig);
+  useEffect(() => {
+    if (lastSigRef.current !== recipientSig) {
+      lastSigRef.current = recipientSig;
+      setKey(newKey());
+    }
+  }, [recipientSig]);
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => field.current?.focus(), []);
   const body = text.trim();
@@ -788,92 +819,6 @@ function InviteEmailDialog({
       onClose={onClose}
       title={m.people_invite_email()}
       variant="input"
-    />
-  );
-}
-
-/** Who a Task together is with, as their faces: pressed, everyone in People to check or uncheck. */
-function PeoplePicker({
-  emails,
-  everyone,
-  faces,
-  onChange,
-  people,
-}: {
-  /** Addresses invited, listed checked: unchecking one takes it off. */
-  emails: readonly string[];
-  everyone: readonly TaskRequestContact[];
-  /** Everyone it is with: People picked, and addresses invited. */
-  faces: readonly Face[];
-  onChange: (ids: readonly string[]) => void;
-  people: readonly TaskRequestContact[];
-}) {
-  const m = useCommaMessages();
-  return (
-    <MenuTrigger>
-      <AriaButton
-        aria-label={m.people_add_people()}
-        className={({ isFocusVisible }) =>
-          cx(
-            "flex h-7 cursor-default items-center gap-sm rounded-full border-0 bg-transparent ps-xxs pe-sm text-sm text-secondary outline-none hover:bg-sidebar-bg-item",
-            isFocusVisible && "shadow-focus-gray"
-          )
-        }
-        data-testid="people-together-with"
-      >
-        <AvatarStack animate people={faces} surface="popup" />
-        <span className="flex size-5 items-center justify-center rounded-full border-[0.5px] border-dashed border-primary text-tertiary">
-          <PlusIcon className="size-3" />
-        </span>
-      </AriaButton>
-      <MenuPopover offset={spacing.xs} placement="top start">
-        <Menu
-          aria-label={m.people_add_people()}
-          className="min-w-60"
-          disallowEmptySelection
-          onSelectionChange={(keys) => {
-            if (keys === "all") return;
-            onChange([...keys].map(String));
-          }}
-          selectedKeys={[...people.map((p) => p.id), ...emails]}
-          selectionMode="multiple"
-        >
-          {everyone.map((person) => (
-            <MenuItem
-              icon={<PickerAvatar person={person} />}
-              id={person.id}
-              key={person.id}
-              selectionIndicator="check"
-              textValue={nameOf(person)}
-            >
-              {nameOf(person)}
-            </MenuItem>
-          ))}
-          {emails.map((email) => (
-            <MenuItem
-              icon={<UserAvatar displayName="@" email={email} size="compact" />}
-              id={email}
-              key={email}
-              selectionIndicator="check"
-              textValue={email}
-            >
-              {email}
-            </MenuItem>
-          ))}
-        </Menu>
-      </MenuPopover>
-    </MenuTrigger>
-  );
-}
-
-function PickerAvatar({ person }: { person: TaskRequestContact }) {
-  const url = useAvatarUrl(person.avatar ?? undefined);
-  return (
-    <UserAvatar
-      {...(url ? { avatarUrl: url } : {})}
-      displayName={nameOf(person)}
-      email={person.email ?? ""}
-      size="compact"
     />
   );
 }

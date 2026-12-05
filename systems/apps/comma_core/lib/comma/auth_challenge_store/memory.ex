@@ -2,11 +2,22 @@ defmodule Comma.AuthChallengeStore.Memory do
   @moduledoc "In-memory auth challenge and abuse-control store for dev/test."
 
   @behaviour Comma.AuthChallengeStore
+  use SystemsRuntime.Server
 
   @table __MODULE__
   @lock {__MODULE__, :lock}
 
-  @impl true
+  def start_link(opts \\ []) do
+    SystemsRuntime.Server.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @impl GenServer
+  def init(_opts) do
+    create_table!()
+    {:ok, %{}}
+  end
+
+  @impl Comma.AuthChallengeStore
   def reserve_attempt(%{"id" => id} = challenge, ttl_seconds, opts) do
     transaction(fn ->
       now = now_ms()
@@ -27,7 +38,7 @@ defmodule Comma.AuthChallengeStore.Memory do
     end)
   end
 
-  @impl true
+  @impl Comma.AuthChallengeStore
   def verify(id, code_hash, max_attempts) when is_binary(id) and is_binary(code_hash) do
     transaction(fn ->
       now = now_ms()
@@ -58,7 +69,7 @@ defmodule Comma.AuthChallengeStore.Memory do
     end)
   end
 
-  @impl true
+  @impl Comma.AuthChallengeStore
   def reserve(
         %{"id" => id, "email_fingerprint" => email_fingerprint} = challenge,
         ttl_seconds,
@@ -111,7 +122,7 @@ defmodule Comma.AuthChallengeStore.Memory do
     end)
   end
 
-  @impl true
+  @impl Comma.AuthChallengeStore
   def verify(id, code_hash, max_attempts, opts) when is_binary(id) and is_binary(code_hash) do
     transaction(fn ->
       now = now_ms()
@@ -172,7 +183,7 @@ defmodule Comma.AuthChallengeStore.Memory do
     end)
   end
 
-  @impl true
+  @impl Comma.AuthChallengeStore
   def record_delivery(:ok, _opts) do
     transaction(fn ->
       SystemsRuntime.ETS.delete(@table, delivery_failure_key())
@@ -210,7 +221,7 @@ defmodule Comma.AuthChallengeStore.Memory do
     end)
   end
 
-  @impl true
+  @impl Comma.AuthChallengeStore
   def delete(id) when is_binary(id) do
     transaction(fn ->
       SystemsRuntime.ETS.delete(@table, challenge_key(id))
@@ -231,8 +242,31 @@ defmodule Comma.AuthChallengeStore.Memory do
   defp ensure! do
     case SystemsRuntime.ETS.whereis(@table) do
       :undefined ->
+        ensure_owner!()
+
+      _table ->
+        :ok
+    end
+  end
+
+  defp ensure_owner! do
+    if SystemsRuntime.Proc.whereis(CommaCore.Supervisor) do
+      case SystemsRuntime.Supervisor.start_child(CommaCore.Supervisor, __MODULE__) do
+        {:ok, _pid} -> :ok
+        {:error, {:already_started, _pid}} -> :ok
+        _other -> create_table!()
+      end
+    else
+      create_table!()
+    end
+  end
+
+  defp create_table! do
+    case SystemsRuntime.ETS.whereis(@table) do
+      :undefined ->
         try do
           SystemsRuntime.ETS.new(@table, [:named_table, :public, read_concurrency: true])
+          :ok
         rescue
           ArgumentError -> :ok
         end

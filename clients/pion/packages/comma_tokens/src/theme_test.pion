@@ -39,3 +39,48 @@ test "oklch round trip" {
   let t = theme_from(0x7F8286FFL)
   debug_assert((t.l - l).abs() < 0.000001, "theme lightness is the sample's")
 }
+
+test "light and dark schemes define distinct semantic tokens and valid alphas" {
+  // Matches cardTokenDefaults.test.ts: both schemes provide complete tokens and dark differs where expected.
+  debug_assert(light.bg_primary != dark.bg_primary, "bg_primary differs")
+  debug_assert(light.bg_popup_secondary != dark.bg_popup_secondary, "bg_popup_secondary differs")
+  debug_assert(light.text_primary != dark.text_primary, "text_primary differs")
+  debug_assert(light.border_primary != dark.border_primary, "border_primary differs")
+  debug_assert((light.bg_primary & 0xFFL) == 0xFFL && (dark.bg_primary & 0xFFL) == 0xFFL, "opaque primary bg")
+  debug_assert((light.text_primary & 0xFFL) == 0xFFL && (dark.text_primary & 0xFFL) == 0xFFL, "opaque primary text")
+  // Light background is brighter than dark background.
+  let (ll, _, _) = rgb_oklch(light.bg_primary)
+  let (dl, _, _) = rgb_oklch(dark.bg_primary)
+  debug_assert(ll > dl + 0.5, "light bg brighter than dark bg")
+  // Light text is darker than dark text.
+  let (ltl, _, _) = rgb_oklch(light.text_primary)
+  let (dtl, _, _) = rgb_oklch(dark.text_primary)
+  debug_assert(dtl > ltl + 0.5, "dark text brighter than light text")
+}
+
+test "retint preserves alpha, clamps lightness, and theme_from handles black/white/saturated colors" {
+  // Alpha channel is preserved untouched.
+  let tinted = retint(Theme::{ h: 120.0, c: 0.08, l: 0.5 }, 0x8080807FL, 0.6)
+  debug_assert((tinted & 0xFFL) == 0x7FL, "alpha preserved")
+  // Extreme theme lightness values clamp to [theme_lightness_min, theme_lightness_max].
+  let lo_clamped = retint(Theme::{ h: 200.0, c: 0.05, l: -5.0 }, 0x808080FFL, 0.5)
+  let lo_edge = retint(Theme::{ h: 200.0, c: 0.05, l: theme_lightness_min }, 0x808080FFL, 0.5)
+  debug_assert(lo_clamped == lo_edge, "lightness clamps at min")
+  let hi_clamped = retint(Theme::{ h: 200.0, c: 0.05, l: 9.0 }, 0x808080FFL, 0.5)
+  let hi_edge = retint(Theme::{ h: 200.0, c: 0.05, l: theme_lightness_max }, 0x808080FFL, 0.5)
+  debug_assert(hi_clamped == hi_edge, "lightness clamps at max")
+  // theme_from on pure black and pure white must not divide by zero or produce NaN.
+  let blk = theme_from(0x000000FFL)
+  let wht = theme_from(0xFFFFFFFFL)
+  debug_assert(blk.c == 0.0 && blk.l >= 0.0 && blk.l <= 0.001, "pure black safe")
+  debug_assert(wht.c == 0.0 && wht.l >= 0.999 && wht.l <= 1.001, "pure white safe")
+  // Gamut clipping: out-of-gamut high chroma still produces valid 0xRRGGBB00 with zero alpha byte.
+  let clipped = oklch_rgb(0.6, 0.8, 145.0)
+  debug_assert((clipped & 0xFFL) == 0L, "oklch_rgb leaves alpha byte 0")
+  // Round-trip across several distinct sRGB colors.
+  for rgba in [0x000000FFL, 0xFFFFFFFFL, 0xFF0000FFL, 0x00FF00FFL, 0x0000FFFFL, 0x205BFFFFL, 0xF04438FFL] {
+    let (l, c, h) = rgb_oklch(rgba)
+    let back = oklch_rgb(l, c, h) | 0xFFL
+    debug_assert(near(back, rgba), "round trip")
+  }
+}

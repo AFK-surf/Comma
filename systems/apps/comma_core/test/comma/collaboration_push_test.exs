@@ -208,4 +208,85 @@ defmodule Comma.CollaborationPushTest do
     # Unregistered token is retired.
     assert Repo.get(Target, ctx.target_id) == nil
   end
+
+  test "team collaboration invite push routes to invitee team workspace and skips inactive workspaces",
+       ctx do
+    test_pid = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test_pid, {:apns_body, Jason.decode!(body)})
+      Plug.Conn.send_resp(conn, 200, "")
+    end)
+
+    org_id = "org_push_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    team_tenant = Ids.new_tenant_id()
+    host_group = Ids.new_group_id(team_tenant)
+    invitee_group = Ids.new_group_id(team_tenant)
+
+    host_team_ws =
+      Repo.insert!(%Workspace{
+        id: "wsp_host_team_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        owner_user_id: ctx.sender["id"],
+        salix_tenant_id: team_tenant,
+        salix_group_id: host_group,
+        group_generation: "collab-push-team-host",
+        salix_router_agent_id: Ids.new_agent_id(host_group),
+        salix_worker_agent_id: Ids.new_agent_id(host_group),
+        billing_owner_id: "collab-push-team-host",
+        name: "Acme Host",
+        kind: "team",
+        org_id: org_id,
+        status: "active"
+      })
+
+    invitee_team_ws =
+      Repo.insert!(%Workspace{
+        id: "wsp_inv_team_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        owner_user_id: ctx.owner["id"],
+        salix_tenant_id: team_tenant,
+        salix_group_id: invitee_group,
+        group_generation: "collab-push-team-inv",
+        salix_router_agent_id: Ids.new_agent_id(invitee_group),
+        salix_worker_agent_id: Ids.new_agent_id(invitee_group),
+        billing_owner_id: "collab-push-team-inv",
+        name: "Acme Invitee",
+        kind: "team",
+        org_id: org_id,
+        status: "active"
+      })
+
+    row =
+      Repo.insert!(%TaskCollaborator{
+        id: "tcb_team_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        workspace_id: host_team_ws.id,
+        group_id: host_group,
+        conversation_id: "cnv_team_collab_1",
+        title: "Team roadmap",
+        host_user_id: ctx.sender["id"],
+        user_id: ctx.owner["id"],
+        status: "invited"
+      })
+
+    assert :ok =
+             CollaborationPush.perform(%Oban.Job{
+               args: %{"kind" => "collaboration_invite", "id" => row.id}
+             })
+
+    assert_received {:apns_body, payload}
+    assert payload["workspace_id"] == invitee_team_ws.id
+    assert payload["group_id"] == invitee_team_ws.salix_group_id
+
+    # If the host workspace is suspended, delivery is skipped.
+    Repo.update_all(from(w in Workspace, where: w.id == ^host_team_ws.id),
+      set: [status: "suspended"]
+    )
+
+    assert :ok =
+             CollaborationPush.perform(%Oban.Job{
+               args: %{"kind" => "collaboration_invite", "id" => row.id}
+             })
+
+    refute_received {:apns_body, _}
+  end
 end

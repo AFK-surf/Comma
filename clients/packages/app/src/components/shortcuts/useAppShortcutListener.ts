@@ -256,6 +256,7 @@ function useAppNavigationShortcutRunner() {
   const router = useRouter();
   const { openSettings } = useCommaSettingsOverlay();
   const { toggle: toggleCommandPalette } = useCommandPalette();
+  const history = useWindowHistory();
   return useCallback(
     (id: AppShortcutId) => {
       if (id === "go-settings") {
@@ -273,17 +274,17 @@ function useAppNavigationShortcutRunner() {
         return;
       }
       if (id === "history-back") {
-        router.history.back();
+        history.goBack();
         return;
       }
       if (id === "history-forward") {
-        router.history.forward();
+        history.goForward();
       }
     },
     [
+      history,
       navigate,
       openSettings,
-      router.history,
       router.state.location.pathname,
       toggleCommandPalette,
     ]

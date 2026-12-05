@@ -46,8 +46,10 @@ fn choice(
     }
     placeholder
   }
-  let trigger = plain_button(parent, fn() { label + ": " + value() }, fn() { open.set(!signals::untracked(fn() { open.get() })) }, fn(b : view::View) {
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(comma_ui::tw(9.0)))).padding(view::Live::Is((14.0, 0.0, comma_tokens::space_md, 0.0)))
+  let trigger = plain_button(parent, fn() { label + ": " + value() }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+    // (SettingsPanel.tsx's `<Dropdown size="sm" width="content">`: the trigger `px-[calc(var(--spacing-lg)+var(--spacing-xxs))]`,
+    // selectRowHeightClassName.sm `text-sm line + 2·md` tall, SelectRowContent `gap-md`)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
     match width {
       Some(w) => { let _ = b.width(view::Live::Is(Some(w))) }
       None => ()
@@ -57,7 +59,8 @@ fn choice(
       let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(v, value, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
     })
-    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
+    // (Dropdown.tsx: `<ChevronDownIcon className="size-5 text-quaternary" />` in its `size-5` indicator)
+    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
   })
   // (its menu is made in the layer the first time it opens: Settings' layer is made after the card, so over it)
   let made = [false]
@@ -267,8 +270,8 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let _ = c.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_3xl))
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.billing, x.plans, x.billing_failed, x.redeemed) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String, Bool)) -> Unit {
-      let (billing, plans, failed, redeemed) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.billing, x.plans, x.billing_failed, x.redeemed, x.failed) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String, Bool, Option[(String, String)])) -> Unit {
+      let (billing, plans, failed, redeemed, _last_failed) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       section(s, msg("settings_your_plan"), fn(card : view::View) {
         match billing {
@@ -339,8 +342,8 @@ fn two(n : Int) -> String {
 fn briefing_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String)) -> Unit {
-      let (b, failed) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.briefing, x.briefing_failed, x.failed) }, fn(s : view::View, k : (Option[comma_app_state::BriefingView], String, Option[(String, String)])) -> Unit {
+      let (b, failed, _last_failed) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       match b {
         None =>
@@ -487,8 +490,8 @@ fn labels_category(c : view::View, f : Frame) -> Unit {
     let _ = comma_ui::button_node(bar, fn() { msg("settings_labels_new") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::NewLabel) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
   })
   let _ = c.box(fn(list : view::View) -> Unit {
-    list.switch_by(fn() { let x = m.settings_feed.get(); (x.labels, x.labels_failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::LabelRow]], Bool)) -> Unit {
-      let (rows, failed) = k
+    list.switch_by(fn() { let x = m.settings_feed.get(); (x.labels, x.labels_failed, x.failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::LabelRow]], Bool, Option[(String, String)])) -> Unit {
+      let (rows, failed, _last_failed) = k
       section(s, "", fn(card : view::View) {
         match rows {
           None => if failed { note_row(card, msg("settings_labels_error"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) }) } else { note_row(card, msg("settings_labels_loading")) }
@@ -632,8 +635,8 @@ fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
 
 fn shared_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.shared, x.shared_more, x.shared_failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::SharedRow]], Bool, String)) -> Unit {
-      let (rows, more, failed) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.shared, x.shared_more, x.shared_failed, x.failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::SharedRow]], Bool, String, Option[(String, String)])) -> Unit {
+      let (rows, more, failed, _last_failed) = k
       section(s, m.account.get().workspace, fn(card : view::View) {
         match rows {
           None => if failed != "" { note_row(card, failed, retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("shared")) }) } else { note_row(card, msg("task_share_list_loading")) }
@@ -843,17 +846,22 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       })
     })
   }, fn() { msg("settings_profile_save") }, fn() {
+    let trimmed = lname.text().trim(" \t\r\n").to_string()
+    if trimmed == "" {
+      return
+    }
     let id = signals::untracked(editing)
     let c = signals::untracked(fn() { lcolor.get() })
     if id == "" {
-      act_do(m, comma_app_state::SettingsCmd::CreateLabel(lname.text(), c, ldesc.text()))
+      act_do(m, comma_app_state::SettingsCmd::CreateLabel(trimmed, c, ldesc.text()))
     } else {
-      act_do(m, comma_app_state::SettingsCmd::UpdateLabel(id, lname.text(), c, ldesc.text()))
+      act_do(m, comma_app_state::SettingsCmd::UpdateLabel(id, trimmed, c, ldesc.text()))
     }
   }, on_open=fn() {
     let id = signals::untracked(editing)
     let mut n = ""
     let mut d = ""
+    lcolor.set("#3B82F6")
     match signals::untracked(fn() { m.settings_feed.get().labels }) {
       Some(ls) => {
         for l in ls {

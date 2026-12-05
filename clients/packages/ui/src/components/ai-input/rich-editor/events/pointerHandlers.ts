@@ -1,4 +1,5 @@
 import type { FocusEvent, HTMLAttributes, MouseEvent } from "react";
+import { placeCaretAfterToken } from "../dom/caret";
 import { closestTokenElement } from "../tokens/tokenElement";
 import type { EditorEventContext } from "./editorEventContext";
 
@@ -58,8 +59,14 @@ export function createPointerHandlers(
   const handleMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     onMouseDownProp?.(event);
     if (event.defaultPrevented) return;
-    if (!closestTokenElement(event.target)) return;
+    const tokenElement = closestTokenElement(event.target);
+    if (!tokenElement) return;
     event.preventDefault();
+    if (immutable || event.button !== 0) return;
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus({ preventScroll: true });
+    placeCaretAfterToken(tokenElement);
   };
 
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -79,7 +86,13 @@ export function createPointerHandlers(
     event.stopPropagation();
     if (immutable) return;
     setActiveTokenId(tokenElement.dataset.aiInputToken ?? null);
-    tokenElement.focus();
+    const editor = editorRef.current;
+    if (editor) {
+      editor.focus({ preventScroll: true });
+      placeCaretAfterToken(tokenElement);
+    }
+    dismissedMenuSignatureRef.current = null;
+    refreshMenu();
   };
 
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {

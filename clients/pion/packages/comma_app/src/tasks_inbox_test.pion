@@ -1,0 +1,192 @@
+// Tasks (Board/List, reactive status filter, direct Task A->B switching, New Task dialog, outline)
+// and Inbox (day groups, unread-only filter, live M/K/stepper switching, Load More, DeleteInbox) journeys (W12-C2).
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, direct Task A -> Task B switch, New Task dialog" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  debug_assert(shows(t, "冒烟任务") && shows(t, "整理 Q4 季度报告"), "Board shows fixture tasks across statuses")
+  // Status filter reactively narrows Board cards
+  m.act(comma_app_state::AppAction::SetTaskFilter(Some(comma_app_state::TaskState::NeedsReview)))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "冒烟任务") && !shows(t, "整理 Q4 季度报告"), "NeedsReview filter hides InProgress task on Board: \{joined(drawn_words(t))}")
+  // Switch to List view: filter still applies and live TasksLoaded updates rows
+  m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "冒烟任务") && !shows(t, "整理 Q4 季度报告"), "List view respects status filter")
+  let updated = m.tasks.get().copy()
+  updated.push(comma_app_state::TaskItem::{
+    id: "t-live-rev",
+    title: "Review API migration",
+    state: comma_app_state::TaskState::NeedsReview,
+    assignee: "Lin",
+    priority: 2,
+    updated_ms: comma_app_state::fixture_now_ms + 5000L,
+    report: "Check v2 endpoints",
+  })
+  m.act(comma_app_state::AppAction::TasksLoaded(updated))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Review API migration"), "List view reacts to live TasksLoaded")
+  // Clear filter and switch directly from Task A to Task B
+  m.act(comma_app_state::AppAction::SetTaskFilter(None))
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "冒烟任务") && shows(t, "Worker"), "Task A detail opens")
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-q4")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "整理 Q4 季度报告"), "Direct Task A -> Task B switch updates detail title and view")
+  // Toggle task outline rail
+  m.act(surface(comma_app_state::SurfaceAct::ToggleOutline))
+  t.run_shown(200.0)
+  debug_assert(m.ui.outline.get(), "outline rail opens")
+  // New Task dialog: blank submit refused/no-op, valid submit emits StartTask, failure clears on edit, Started navigates
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("station_task_new")), "New Task dialog opens")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(150.0)
+  let mut started_count = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTask(_, _) => started_count += 1
+      _ => ()
+    }
+  }
+  debug_assert(started_count == 0, "empty New Task submission does not emit StartTask")
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("Audit release checklist")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  let task_key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  debug_assert(task_key != "" && fx.contains(comma_app_state::Effect::StartTask(task_key, "Audit release checklist")), "StartTask emitted with typed prompt")
+  m.act(comma_app_state::AppAction::NewTaskFailed(task_key, "Quota exceeded"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Quota exceeded"), "NewTaskFailed renders refusal error")
+  // Typing after refusal clears the refusal stage immediately
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text(" now")
+  t.run_shown(250.0)
+  let draft_now = m.new_task.get()
+  let stage_after_edit = match draft_now { Some(d) => d.stage; None => comma_app_state::NewTaskStage::NewTaskStarting }
+  let draft_txt = match draft_now { Some(d) => d.text; None => "" }
+  let still_shown = shows(t, "Quota exceeded")
+  debug_assert(stage_after_edit == comma_app_state::NewTaskStage::NewTaskEditing && !still_shown, "typing clears NewTaskRefused error: txt=\{draft_txt}, still_shown=\{still_shown}")
+  m.act(comma_app_state::AppAction::NewTaskStarted(task_key, "t-created-1"))
+  t.run_shown(250.0)
+  debug_assert(m.new_task.get() == None, "NewTaskStarted closes dialog")
+  t.dispose()
+}
+
+test "Inbox journey: day groups, unread-only filter, live M/K/stepper conversation switch, no self-bounce, LoadMore & Delete" {
+  let now = comma_app_state::fixture_now_ms
+  let r_today = comma_app_state::TaskItem::{
+    id: "in-1",
+    title: "Today urgent review",
+    state: comma_app_state::TaskState::NeedsReview,
+    assignee: "Lin",
+    priority: 3,
+    updated_ms: now - 120000L,
+    report: "Needs approval",
+  }
+  let r_yest = comma_app_state::TaskItem::{
+    id: "in-2",
+    title: "Yesterday deploy check",
+    state: comma_app_state::TaskState::Done,
+    assignee: "Kai",
+    priority: 1,
+    updated_ms: now - comma_app_state::day_ms - 60000L,
+    report: "All green",
+  }
+  let r_old = comma_app_state::TaskItem::{
+    id: "in-3",
+    title: "Earlier weekly sync",
+    state: comma_app_state::TaskState::InProgress,
+    assignee: "Mia",
+    priority: 0,
+    updated_ms: now - 4L * comma_app_state::day_ms,
+    report: "Drafting notes",
+  }
+  let threads : Array[(String, Array[comma_app_state::Message])] = [
+    ("in-1", [comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: now, parts: [comma_app_state::Part::Markdown("Body of inbox item one")] }]),
+    ("in-2", [comma_app_state::Message::{ id: "m2", from: "Worker", at_ms: now, parts: [comma_app_state::Part::Markdown("Body of inbox item two")] }]),
+    ("in-3", [comma_app_state::Message::{ id: "m3", from: "Worker", at_ms: now, parts: [comma_app_state::Part::Markdown("Body of inbox item three")] }]),
+  ]
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox),
+    threads=threads,
+    clock=now,
+  )
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{
+    rows: [r_today, r_yest, r_old],
+    unread: ["in-1", "in-3"],
+    has_more: true,
+    loading_more: false,
+  }))
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(600.0)
+  // Day group headers & rows rendered
+  debug_assert(shows(t, msg("inbox_today")) && shows(t, msg("inbox_yesterday")), "Today and Yesterday groups rendered")
+  debug_assert(shows(t, "Today urgent review") && shows(t, "Yesterday deploy check") && shows(t, "Earlier weekly sync"), "all 3 inbox rows visible")
+  // Unread-only filter hides already-read row in-2, keeps stepper count accurate & skips hidden read rows
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(true)) })
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Today urgent review") && shows(t, "Earlier weekly sync") && !shows(t, "Yesterday deploy check"), "Unread-only filter hides read rows")
+  t.tap_text("Today urgent review")
+  t.run_shown(350.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-1"), "row 1 opened under Unread only")
+  debug_assert(!shows(t, "0 / 1") && !shows(t, "0 / 0") && shows(t, "1 / 2"), "Unread-only stepper retains open item count 1 / 2 instead of 0 / N: \{joined(drawn_words(t))}")
+  // Clicking Next steps directly to remaining unread row in-3, skipping hidden read row in-2
+  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper skips hidden read row in-2 to reach in-3")
+  debug_assert(shows(t, "Body of inbox item three") && !shows(t, "0 / 0") && shows(t, "1 / 1"), "Unread-only stepper shows 1 / 1 on last open item: \{joined(drawn_words(t))}")
+  // Stepping again stays on in-3 and never enters hidden read rows
+  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper does not jump into hidden read rows on Next")
+  t.click(view::Role::Button, label=msg("task_sequence_previous"))
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-3"), "Unread-only stepper does not jump into hidden read rows on Previous")
+  // Turn off Unread-only and verify full list stepping & self-click no-bounce
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false)) })
+  t.run_shown(250.0)
+  t.tap_text("Today urgent review")
+  t.run_shown(350.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-1"), "row 1 opened")
+  debug_assert(shows(t, "Body of inbox item one"), "conversation pane displays row 1 body")
+  t.tap_text("Today urgent review")
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-1"), "clicking open row again does not bounce")
+  // Stepping M (+1) and K (-1) switches rendered conversation pane reactively
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::InboxStep(1)) })
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("in-2"), "stepped to row 2")
+  debug_assert(shows(t, "Body of inbox item two") && !shows(t, "Body of inbox item one"), "conversation pane switched live to row 2")
+  comma_ui::cause(fn() { m.act(comma_app_state::AppAction::InboxStep(-1)) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Body of inbox item one"), "stepped back to row 1")
+  // MarkUnread / MarkAllRead
+  m.act(comma_app_state::AppAction::MarkUnread("in-2"))
+  debug_assert(m.inbox_unread.get().contains("in-2"), "MarkUnread marks row unread")
+  m.act(comma_app_state::AppAction::MarkAllRead)
+  debug_assert(m.inbox_unread.get().length() == 0, "MarkAllRead clears unread list")
+  // Load More dispatches LoadMoreInbox
+  let before_more = m.inbox_more.get()
+  m.act(comma_app_state::AppAction::LoadMoreInbox)
+  debug_assert(m.inbox_more.get() == before_more + 1, "LoadMoreInbox increments request counter")
+  // DeleteInbox on currently open row closes detail
+  m.act(comma_app_state::AppAction::DeleteInbox(["in-1"]))
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "deleting open inbox item closes detail")
+  t.dispose()
+}

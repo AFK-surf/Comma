@@ -29,4 +29,26 @@ defmodule SalixIM.QQTaskCardTeamQuotaTest do
       assert {:ok, :task_card_current} = QQTaskCard.deliver(%{}, rec)
     end
   end
+
+  test "QQTaskCard recognizes subscription_authentication_required" do
+    rec = %{
+      "conversation_id" => "cnv_sub",
+      "conversation_title" => "Model Check",
+      "conversation_status" => "active",
+      "participant_payload" => %{
+        "projection" => "qq_task_card",
+        "chat_id" => "group:g1",
+        "last_notice" => "blocked:subscription_authentication_required",
+        "last_lifecycle" => "active"
+      },
+      "message_metadata" => %{
+        "qq_task_activity" => %{
+          "state" => "error",
+          "issue" => "subscription_authentication_required"
+        }
+      }
+    }
+
+    assert {:ok, :task_card_current} = QQTaskCard.deliver(%{}, rec)
+  end
 end

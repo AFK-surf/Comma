@@ -225,20 +225,31 @@ internal fun Context.personRow(leading: View?, title: CharSequence, detail: Char
  * One of a person's two ways to work with them: a glyph beside its name on a rounded surface, which deepens under a
  * finger. The surface is the frame's; the press is the tile's, over it.
  */
-internal fun Context.actionTile(icon: Int, label: CharSequence, id: Int, onClick: () -> Unit): FrameLayout = FrameLayout(this).apply {
+internal fun Context.actionTile(
+    icon: Int,
+    label: CharSequence,
+    id: Int,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+): FrameLayout = FrameLayout(this).apply {
     // The Tasks group's surface, corners and row height, so the two read as sections of one page.
     val radius = dp(24).toFloat()
     background = roundRect(color(R.color.token_bg_tertiary), radius)
     clipToRoundedBackground(radius)
+    isEnabled = enabled
+    alpha = if (enabled) 1f else 0.4f
     val tile = LinearLayout(context).apply {
         this.id = id
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER
         minimumHeight = dp(50)
         setPadding(dp(12), dp(10), dp(12), dp(10))
-        PressFeedback(this, R.color.token_surface_ink, scale = false)
-        isClickable = true
-        setOnClickListener { onClick() }
+        isEnabled = enabled
+        isClickable = enabled
+        if (enabled) {
+            PressFeedback(this, R.color.token_surface_ink, scale = false)
+            setOnClickListener { onClick() }
+        }
         addView(ImageView(context).apply {
             setImageResource(icon)
             imageTintList = android.content.res.ColorStateList.valueOf(color(R.color.token_text_primary))

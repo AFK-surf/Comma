@@ -629,6 +629,138 @@ describe("ChatProvider session ownership", () => {
     expect(screen.queryByTestId("chat-sync-warning")).toBeNull();
   });
 
+  it("never flashes the empty state or fallback title while switching to an unseeded conversation", async () => {
+    let secondReady = false;
+    core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic !== "chatView") return undefined;
+        if (topic.conversation === "cnv_first") {
+          const msg = scriptedAssistantMessage("m_first", "First task message");
+          return {
+            session: {
+              sessionId: testProductLease.sessionId,
+              audience: testProductLease.audience,
+            },
+            revision: 1,
+            draftEpoch: 0,
+            lease: { leaseId: "lease_1", subscriberId: "web:test:grp_sw/cnv_first" },
+            state: {
+              ...idleConversationChannelState,
+              connection: "live" as const,
+              conversation: {
+                group_id: "grp_sw",
+                id: "cnv_first",
+                kind: "agent_task" as const,
+                status: "active",
+                title: "First Task",
+              },
+              messages: [msg],
+              serverMessages: [msg],
+              status: "ready" as const,
+            },
+          };
+        }
+        if (topic.conversation === "cnv_second" && secondReady) {
+          const msg = scriptedAssistantMessage("m_second", "Second task message");
+          return {
+            session: {
+              sessionId: testProductLease.sessionId,
+              audience: testProductLease.audience,
+            },
+            revision: 2,
+            draftEpoch: 0,
+            lease: { leaseId: "lease_2", subscriberId: "web:test:grp_sw/cnv_second" },
+            state: {
+              ...idleConversationChannelState,
+              connection: "live" as const,
+              conversation: {
+                group_id: "grp_sw",
+                id: "cnv_second",
+                kind: "agent_task" as const,
+                status: "active",
+                title: "Second Task",
+              },
+              messages: [msg],
+              serverMessages: [msg],
+              status: "ready" as const,
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const observations: {
+      conversationId: string;
+      status: string;
+      sawEmpty: boolean;
+      sawDefaultTitle: boolean;
+    }[] = [];
+
+    function SwitchingTaskRoute({ conversationId }: { conversationId: string }) {
+      const conversation = useConversation("wsp_sw", "grp_sw", conversationId);
+      useLayoutEffect(() => {
+        observations.push({
+          conversationId,
+          status: conversation.state.status,
+          sawEmpty: document.querySelector('[data-testid="chat-empty"]') !== null,
+          sawDefaultTitle:
+            document.querySelector(".comma-chat-title")?.textContent === "Chat",
+        });
+      });
+      return (
+        <ConversationView
+          actions={conversation}
+          conversationId={conversationId}
+          draftSource={conversation.draftSource}
+          groupId="grp_sw"
+          live
+          skills={[]}
+          state={conversation.state}
+          surfaceActive
+          variant="route"
+          workspaceId="wsp_sw"
+        />
+      );
+    }
+
+    const rendered = render(
+      <ChatProvider productLease={testProductLease}>
+        <SwitchingTaskRoute conversationId="cnv_first" />
+      </ChatProvider>
+    );
+    await flush();
+    expect(screen.getByText("First task message")).toBeInTheDocument();
+
+    // Switch to an unseeded task before the core answers its `chatView` topic.
+    observations.length = 0;
+    rendered.rerender(
+      <ChatProvider productLease={testProductLease}>
+        <SwitchingTaskRoute conversationId="cnv_second" />
+      </ChatProvider>
+    );
+    await flush();
+
+    expect(observations.length).toBeGreaterThan(0);
+    for (const commit of observations) {
+      expect(commit).toEqual({
+        conversationId: "cnv_second",
+        status: "loading",
+        sawEmpty: false,
+        sawDefaultTitle: false,
+      });
+    }
+    expect(screen.queryByTestId("chat-empty")).toBeNull();
+    expect(screen.getByRole("status", { name: "Loading…" })).toBeInTheDocument();
+
+    // Once the core delivers the second task, its transcript renders cleanly.
+    secondReady = true;
+    core.changed("chatView");
+    await flush();
+    expect(screen.getByText("Second task message")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-empty")).toBeNull();
+  });
+
   it("reactivates the current generation after StrictMode's simulated cleanup", async () => {
     core = scriptedChat();
     const contexts: ChatContextValue[] = [];
@@ -1135,6 +1267,19 @@ function readyResolution() {
     groupId: "grp_a",
     status: "ready" as const,
     workspaceId: "wsp_a",
+  };
+}
+
+function scriptedAssistantMessage(id: string, text: string) {
+  return {
+    attachments: [],
+    delivery: "sent" as const,
+    messageId: id,
+    parts: [{ kind: "markdown" as const, text }],
+    refs: [],
+    role: "assistant",
+    source: "server" as const,
+    text,
   };
 }
 

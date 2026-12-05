@@ -1,0 +1,10 @@
+import "comma_protocol"
+
+test "desktop: an explicit profile does not change the release channel" {
+  let prod = parse_opts(["--env", "prod", "--data-dir", "/tmp/comma-profile-a"])
+  let staging = parse_opts(["--data-dir", "/tmp/comma-profile-b", "--env", "staging"])
+  debug_assert(prod.data_dir == "/tmp/comma-profile-a", "production uses its requested profile")
+  debug_assert(staging.data_dir == "/tmp/comma-profile-b", "staging uses its requested profile")
+  debug_assert(prod.channel.name() == "prod" && staging.channel.name() == "staging", "profile override leaves the selected channel intact")
+  debug_assert(prod.api() != staging.api(), "release channels keep separate API endpoints")
+}

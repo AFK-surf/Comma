@@ -62,18 +62,14 @@ body {
   container-type: inline-size;
   z-index: 1;
   border-radius: var(--comma-window-inner-corner-radius);
-  box-shadow: var(--shadow-sm);
+  /* The hairline is the panel's own outer ring, not an overlay inside it: on
+     the arc of a corner the panel's rounded clip keeps an overlay a fraction
+     of a pixel short of the panel's edge, and the ground showed between the
+     hairline and the shadow from the point where the corner starts. */
+  box-shadow:
+    0 0 0 var(--border-width-0-5) var(--color-border-primary),
+    var(--shadow-xs);
   -webkit-app-region: no-drag;
-}
-
-.comma-content::after {
-  position: absolute;
-  z-index: 10;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 var(--border-width-0-5) var(--color-border-primary);
-  content: "";
-  pointer-events: none;
 }
 
 [data-slot="dropdown-popover"],
@@ -201,16 +197,12 @@ body {
   background: var(--color-bg-primary);
 }
 
-/* The native view paints above the content panel's hairline and outside its
-   rounded clip. Where the viewport meets the panel's edge, keep it inside the
-   hairline and give it the panel's corner, concentric: ChatSidebar hands Main
-   this box and these radii. */
+/* The native view paints outside the content panel's rounded clip. The
+   panel's hairline is outside the panel, so the viewport reaches the panel's
+   edge and takes the panel's corner: ChatSidebar hands Main this box and these
+   radii. */
 .comma-content > .comma-chat-sidebar .comma-chat-sidebar-browser-viewport {
-  margin-right: var(--border-width-0-5);
-  margin-bottom: var(--border-width-0-5);
-  border-bottom-right-radius: calc(
-    var(--comma-window-inner-corner-radius) - var(--border-width-0-5)
-  );
+  border-bottom-right-radius: var(--comma-window-inner-corner-radius);
 }
 
 /* Frame-accurate stand-in for the native browser view while a full-window DOM

@@ -1,0 +1,5 @@
+test "browser sidebar: address punctuation stays in the frame source" {
+  let page = framed_page("https://example.com/search?q=\"<sample>\"&lang=en")
+  debug_assert(page.contains("src=\"https://example.com/search?q=&quot;&lt;sample>&quot;&amp;lang=en\""), "the address stays in one attribute")
+  debug_assert(page.contains("referrerpolicy=\"no-referrer\""), "the embedded site gets no referrer")
+}

@@ -173,6 +173,7 @@ export type ChatSidebarStillfailPreview = {
 export type ChatSidebarMailPreview = {
   id: string;
   href: string;
+  sourceId?: string | undefined;
   title?: string | undefined;
   workspaceId: string;
 };
@@ -1653,13 +1654,16 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
         const sessions = updateSidebarSession(current.sessions, host, (session) => {
           const existing = session.mailPreviews ?? [];
           const shown = existing.find((item) => item.id === preview.id);
-          const merged = shown
-            ? {
-                ...shown,
-                ...preview,
-                title: preview.title ?? shown.title,
-              }
-            : preview;
+          const nextTitle =
+            preview.title ??
+            (shown && shown.sourceId === preview.sourceId ? shown.title : undefined);
+          const merged: ChatSidebarMailPreview = {
+            id: preview.id,
+            href: preview.href,
+            workspaceId: preview.workspaceId,
+            ...(preview.sourceId ? { sourceId: preview.sourceId } : {}),
+            ...(nextTitle ? { title: nextTitle } : {}),
+          };
           return {
             ...session,
             activeSurface: "mail",

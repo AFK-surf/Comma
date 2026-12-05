@@ -126,6 +126,7 @@ describe("Device settings", () => {
                 label: "Check again",
                 pending: false,
                 disabled: false,
+                error: "Could not check agents",
                 onCheck: check,
               },
               actions: [{ id: "view", label: "View simulators", onAction: view }],
@@ -201,6 +202,39 @@ describe("Device settings", () => {
     expect(rename).toHaveBeenCalledOnce();
     await userEvent.click(screen.getByRole("button", { name: "Devices" }));
     expect(screen.getByRole("button", { name: "Open Studio Mac" })).toBeVisible();
+  });
+
+  it("hides Check again on healthy computers and shows non-interactive status while checking", async () => {
+    render(
+      <Harness
+        devices={[
+          {
+            ...item("healthy", "Healthy Mac"),
+            runtimeCheck: {
+              label: "Check again",
+              pending: false,
+              disabled: false,
+              onCheck: vi.fn(),
+            },
+          },
+          {
+            ...item("checking", "Checking Mac"),
+            runtimeCheck: {
+              label: "Checking…",
+              pending: true,
+              disabled: false,
+              onCheck: vi.fn(),
+            },
+          },
+        ]}
+      />
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Open Healthy Mac" }));
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Devices" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open Checking Mac" }));
+    expect(screen.queryByRole("button", { name: "Checking…" })).toBeNull();
+    expect(screen.getByText("Checking…")).toBeVisible();
   });
 
   it("shows a still.fail station's models with no access to set", async () => {

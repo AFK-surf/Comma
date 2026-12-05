@@ -1,9 +1,12 @@
-import type {
-  ResolvedConversationRef,
-  ChatImagePreviewRef,
-  ChatMessage,
-  LocalFilePreview,
+import {
+  announcesTasks,
+  type ResolvedConversationRef,
+  type ChatImagePreviewRef,
+  type ChatMessage,
+  type LocalFilePreview,
 } from "@comma/core/chat";
+import { useContext } from "react";
+import { ChatTaskCardsContext } from "../../tasks/chatTaskCards";
 import { MessageAttachments } from "../attachments/MessageAttachments";
 import { ConversationRefCard } from "./ConversationRefCard";
 
@@ -36,7 +39,14 @@ export function MessageBlockExtras({
   section?: "all" | "files" | "images" | undefined;
   workspaceId: string;
 }) {
-  const showRefs = section !== "images" && message.refs.length > 0;
+  const hasTaskCards = Boolean(useContext(ChatTaskCardsContext));
+  // When MessageTaskCards owns this surface, block-level `agent_task` refs on
+  // announcing messages render as Task cards (1–2) or a Task list view (3+).
+  const visibleRefs =
+    hasTaskCards && announcesTasks(message)
+      ? message.refs.filter((ref) => ref.kind !== "agent_task")
+      : message.refs;
+  const showRefs = section !== "images" && visibleRefs.length > 0;
   const showAttachments =
     section === "images"
       ? message.attachments.some((attachment) => attachment.blockType === "image")
@@ -53,7 +63,7 @@ export function MessageBlockExtras({
       data-placement={placement === "leading" ? "leading" : undefined}
     >
       {showRefs
-        ? message.refs.map((conversationRef, index) => (
+        ? visibleRefs.map((conversationRef, index) => (
             <ConversationRefCard
               conversationRef={conversationRef}
               groupId={groupId}

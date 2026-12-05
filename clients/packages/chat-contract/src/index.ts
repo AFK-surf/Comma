@@ -745,6 +745,11 @@ export const chatMessageSchema = lazySchema(() =>
        * its sandbox's screen, ends with it.
        */
       endsTurn: z.literal(true).optional().meta({ "x-comma-native-omit": true }),
+      /**
+       * A station's Worker's mid-turn update (progress or `waiting`) whose turn is still running: `metadata.kind` is
+       * `station_task`, not turn-ending (`all_done`/`need_help`) and not blocked (`task_run_blocked`).
+       */
+      continuesTurn: z.literal(true).optional().meta({ "x-comma-native-omit": true }),
       replyToMessageId: z.string().optional(),
       threadRootMessageId: z.string().optional(),
       /** Compact excerpt of an off-window reply target supplied by the server. */

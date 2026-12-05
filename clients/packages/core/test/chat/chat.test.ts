@@ -1056,7 +1056,7 @@ describe("the workspace's chat", () => {
     });
   });
 
-  it("starts a Task on a Monoid workspace with workspace default or runtime model, and preserves machine_offline", async () => {
+  it("starts a Task on a Monoid workspace (or one of its stations) with workspace default or runtime model, and preserves machine_offline", async () => {
     const t = resolving();
     makingTasks(t.api);
     const defaultTask = t.client.call("chat.startTask", {
@@ -1076,6 +1076,7 @@ describe("the workspace's chat", () => {
       key: "task-monoid-2",
       stillfail: {
         deviceId: "dev_monoid_1",
+        station: "st_build",
         provider: "claude",
         model: "claude-opus-5-5",
       },
@@ -1100,7 +1101,7 @@ describe("the workspace's chat", () => {
       {
         client_request_id: "task-monoid-2",
         text: "fix tests",
-        runs_on: { kind: "station", device_id: "dev_monoid_1" },
+        runs_on: { kind: "station", device_id: "dev_monoid_1", station: "st_build" },
         model: { kind: "runtime", provider: "claude", model: "claude-opus-5-5" },
       },
     ]);

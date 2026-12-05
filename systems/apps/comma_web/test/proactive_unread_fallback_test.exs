@@ -485,6 +485,105 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     settle_refute_receive({:telegram_sent, _})
   end
 
+  test "interleaved multi-handoff traces never steal another matter's out-of-order reply or let another matter's Telegram send suppress fallback" do
+    router = "agent-router"
+    connect = "conn-tg-1"
+    key_a = "slack:matter-a"
+    key_b = "slack:matter-b"
+
+    present = fn seq, key ->
+      %{
+        "seq" => seq,
+        "actor_type" => "system",
+        "kind" => "app_event",
+        "metadata" => %{"event_type" => "mail.present", "mail_source" => key}
+      }
+    end
+
+    notify = fn seq, key ->
+      %{
+        "seq" => seq,
+        "actor_type" => "system",
+        "kind" => "app_event",
+        "metadata" => %{"event_type" => "mail.notify", "mail_source" => key}
+      }
+    end
+
+    reply = fn seq, text ->
+      %{
+        "seq" => seq,
+        "actor_type" => "agent",
+        "agent_id" => router,
+        "content" => [%{"type" => "text", "text" => text}]
+      }
+    end
+
+    provider_msg = fn seq, cid ->
+      %{
+        "seq" => seq,
+        "actor_type" => "system",
+        "kind" => "app_event",
+        "metadata" => %{"event_type" => "provider.message", "connect_id" => cid},
+        "platform_message" => %{"role" => "assistant"}
+      }
+    end
+
+    # Counterexample A: silent A preceded by B's out-of-order reply before notify(B)
+    # must NEVER steal reply_B for A.
+    trace_a = [
+      present.(11, key_b),
+      reply.(12, "Reply strictly for B"),
+      notify.(13, key_b),
+      notify.(14, key_a)
+    ]
+
+    assert :not_found = ProactiveUnreadFallback.find_reminder_message(trace_a, router, key_a)
+
+    assert {:ok, 12, "Reply strictly for B"} =
+             ProactiveUnreadFallback.find_reminder_message(trace_a, router, key_b)
+
+    # Counterexample B1: Matter B sent directly to Telegram BEFORE Matter A's turn
+    # must NOT suppress Matter A's Telegram fallback.
+    trace_b1 = [
+      present.(11, key_b),
+      notify.(12, key_b),
+      reply.(13, "Reminder B"),
+      provider_msg.(14, connect),
+      notify.(15, key_a),
+      reply.(16, "Reminder A")
+    ]
+
+    assert {:ok, 16, "Reminder A"} =
+             ProactiveUnreadFallback.find_reminder_message(trace_b1, router, key_a)
+
+    refute ProactiveUnreadFallback.already_sent_to_connect?(trace_b1, connect, key_a, 16)
+    assert ProactiveUnreadFallback.already_sent_to_connect?(trace_b1, connect, key_b, 13)
+
+    # Counterexample B2: Later Matter B sent to Telegram AFTER Matter A's turn
+    # must NOT suppress Matter A's Telegram fallback.
+    trace_b2 = [
+      notify.(11, key_a),
+      reply.(12, "Reminder A"),
+      present.(13, key_b),
+      notify.(14, key_b),
+      reply.(15, "Reminder B"),
+      provider_msg.(16, connect)
+    ]
+
+    assert {:ok, 12, "Reminder A"} =
+             ProactiveUnreadFallback.find_reminder_message(trace_b2, router, key_a)
+
+    refute ProactiveUnreadFallback.already_sent_to_connect?(trace_b2, connect, key_a, 12)
+    assert ProactiveUnreadFallback.already_sent_to_connect?(trace_b2, connect, key_b, 15)
+
+    # Legitimate same-turn direct send (before or after Router reply) still suppresses duplicate fallback.
+    trace_same_before = [notify.(11, key_a), provider_msg.(12, connect), reply.(13, "Reminder A")]
+    assert ProactiveUnreadFallback.already_sent_to_connect?(trace_same_before, connect, key_a, 13)
+
+    trace_same_after = [notify.(11, key_a), reply.(12, "Reminder A"), provider_msg.(13, connect)]
+    assert ProactiveUnreadFallback.already_sent_to_connect?(trace_same_after, connect, key_a, 12)
+  end
+
   defp present_only!(c, thread_id) do
     group = c.workspace["default_group_id"]
     router = c.workspace["router_agent_id"]

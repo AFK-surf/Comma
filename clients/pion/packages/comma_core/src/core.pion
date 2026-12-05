@@ -39,6 +39,12 @@ enum Pending {
   Mini(Int, MiniReq)
   // Settings' areas and People (workspace_extra.pion).
   Extra(Int, ExtraReq)
+  // Channels and MCP servers (connectors.pion).
+  Conn(Int, ConnReq)
+  // The chat's files, search, mentions and Tasks together (chat_more.pion): (generation, epoch, request).
+  ChatX(Int, Int, ChatXReq)
+  // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion): (generation, epoch, request).
+  Team(Int, Int, TeamReq)
 }
 
 enum VaultPending {
@@ -62,6 +68,7 @@ enum Timer {
   TasksReconnect(String, Int)
   CaptchaTimeout(Int)
   Live(LiveTimer)
+  Conn(ConnTimer)
 }
 
 enum AttemptKind {
@@ -113,6 +120,11 @@ pub struct ChatState {
   mut open : Bool
   mut stopped : Bool
   mut title : String
+  // The history was read once, or kept on the device (view.pion `history_known`).
+  mut history_known : Bool
+  // The message the next send replies to, and each send's (by its request id) for its retries.
+  mut reply_to : Option[String]
+  reply_for : Map[String, String]
 }
 
 pub enum BootstrapStatus {
@@ -132,6 +144,13 @@ pub struct TasksState {
   mut version : String
   // The next page of the list (the Inbox's Load more), when the server has more.
   mut next_cursor : Option[String]
+  // The next page being read (task_places.pion), and the facets the list is narrowed to.
+  mut loading_more : Bool
+  mut facets : comma_protocol::TaskFacets
+  // Pages after the first were read (`LoadMoreTasks`), and the first page's ids: a first page read again keeps them
+  // (`refreshed`, tasks.ts).
+  mut paged : Bool
+  mut first_ids : Array[String]
 }
 
 pub struct Settings {
@@ -202,6 +221,20 @@ pub struct Core {
   mut ver_mini : Int
   // Settings' areas and People (workspace_extra.pion).
   mut extra : ExtraState
+  // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
+  // on (task_places.pion).
+  mut sug : SugState
+  mut rec : RecState
+  mut devices : DevicesState
+  // Channels and MCP servers (connectors.pion).
+  mut conn : ConnState
+  // The chat's files, search, mentions and Tasks together (chat_more.pion).
+  mut chatx : ChatXState
+  // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion).
+  mut team : TeamState
+  // Each listed workspace's kind and organization, and the workspace worked in lost (workspace_lost.pion).
+  mut ws_meta : Map[String, (String, String)]
+  mut lost_ws : Option[LostWorkspaceInfo]
 }
 
 pub fn default_settings() -> Settings {
@@ -219,6 +252,10 @@ fn new_tasks_state() -> TasksState {
     retry: 0,
     version: "",
     next_cursor: None,
+    loading_more: false,
+    facets: comma_protocol::no_task_facets(),
+    paged: false,
+    first_ids: [],
   }
 }
 
@@ -284,6 +321,14 @@ pub fn Core::new(info : HostInfo) -> Core {
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),
+    sug: new_sug_state(),
+    rec: new_rec_state(),
+    devices: new_devices_state(),
+    conn: new_conn_state(),
+    chatx: new_chatx_state(),
+    team: new_team_state(),
+    ws_meta: Map::new(),
+    lost_ws: None,
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
   core
@@ -469,6 +514,8 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
     Input::GoogleGranted(id, r) => self.on_google(id, r)
   }
+  // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
+  self.observe_suggestions()
   let out = self.out
   self.out = []
   out
@@ -503,6 +550,9 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SetDevApi(u) => self.set_dev_api(u)
     CoreCmd::AnswerCaptcha(id, token) => self.answer_captcha(id, token)
     CoreCmd::Extra(x) => self.on_extra_cmd(x)
+    CoreCmd::Connector(x) => self.on_conn_cmd(x)
+    CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
+    CoreCmd::Team(x) => self.on_team_cmd(x)
     _ => self.on_live_cmd(cmd)
   }
 }
@@ -531,6 +581,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
+    Timer::Conn(t) => self.on_conn_timer(t)
   }
 }
 
@@ -578,6 +629,9 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Mini(gen, req) => self.on_mini_http(gen, req, r, timed_out)
     Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
+    Pending::Conn(gen, req) => self.on_conn_http(gen, req, r, timed_out)
+    Pending::ChatX(gen, epoch, req) => self.on_chatx_http(gen, epoch, req, r, timed_out)
+    Pending::Team(gen, epoch, req) => self.on_team_http(gen, epoch, req, r, timed_out)
   }
 }
 

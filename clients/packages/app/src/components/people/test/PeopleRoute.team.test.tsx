@@ -133,6 +133,8 @@ describe("PeopleRoute in team workspace", () => {
     await user().click(screen.getByText("Li Wei"));
     await flush();
     expect(screen.getByTestId("people-blocked")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collaborate" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Request their Comma" })).toBeDisabled();
     await user().click(screen.getByRole("button", { name: "More for Li Wei" }));
     await user().click(screen.getByRole("menuitem", { name: "Unblock Li Wei" }));
     await flush();
@@ -140,6 +142,25 @@ describe("PeopleRoute in team workspace", () => {
       "taskRequests.unblock",
       { workspace: "ws_team", user: "u_li" },
     ]);
+  });
+
+  it("excludes blocked colleagues from the start-together picker", async () => {
+    renderTeam([
+      colleague("u_priya", "Priya Raman"),
+      colleague("u_li", "Li Wei", { blocked: true }),
+    ]);
+    await flush();
+
+    await user().click(screen.getByText("Priya Raman"));
+    await flush();
+    await user().click(screen.getByRole("button", { name: "Collaborate" }));
+    await flush();
+    await user().click(screen.getByTestId("people-together-with"));
+    await flush();
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: "Priya Raman" })
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitemcheckbox", { name: /Li Wei/ })).toBeNull();
   });
 });
 

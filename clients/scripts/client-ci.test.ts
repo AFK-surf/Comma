@@ -5,6 +5,7 @@ import {
   clientBuildChanged,
   clientCiChanged,
   computerUseCiChanged,
+  electronBuildChanged,
   electronCiChanged,
   raycastCiChanged,
   synchCiChanged,
@@ -351,6 +352,46 @@ describe("client CI CLI", () => {
     expect(websiteChanged(pionInputs)).toBe(false);
     expect(androidCiChanged(pionInputs)).toBe(false);
     expect(appleCiChanged(pionInputs)).toBe(false);
+  });
+
+  it("builds the phone apps for message-only changes on main, not on a pull request", () => {
+    const messages = ["clients/packages/i18n/messages/en.json"];
+    expect(appleCiChanged(messages)).toBe(true);
+    expect(androidCiChanged(messages)).toBe(true);
+    expect(appleCiChanged(messages, { pullRequest: true })).toBe(false);
+    expect(androidCiChanged(messages, { pullRequest: true })).toBe(false);
+    // Unit Test starts the bundle in Hermes for every client change.
+    expect(clientCiChanged(messages)).toBe(true);
+    const runtime = ["clients/packages/i18n/src/runtime.ts"];
+    expect(appleCiChanged(runtime, { pullRequest: true })).toBe(true);
+    expect(androidCiChanged(runtime, { pullRequest: true })).toBe(true);
+  });
+
+  it("builds the Electron deliverable only for what the Electron app bundles", () => {
+    for (const path of [
+      "clients/apps/admin/src/App.tsx",
+      "clients/apps/bft/src/App.tsx",
+      "clients/apps/web/src/main.tsx",
+    ]) {
+      expect(clientBuildChanged([path])).toBe(true);
+      expect(electronBuildChanged([path])).toBe(false);
+    }
+    expect(electronBuildChanged(["clients/packages/ui/src/button.tsx"])).toBe(true);
+    expect(electronBuildChanged(["clients/packages/i18n/messages/en.json"])).toBe(true);
+    expect(electronBuildChanged([".github/actions/station-native/action.yml"])).toBe(
+      true
+    );
+
+    const jobs = {
+      changes: { result: "success", outputs: { client: "true", electron: "false" } },
+      "build-web": { result: "success" },
+      "build-electron": { result: "skipped" },
+    };
+    expect(validateClientGate(jobs)).toEqual([]);
+    jobs.changes.outputs.electron = "true";
+    expect(validateClientGate(jobs)).toEqual([
+      "Client job build-electron was skipped; expected success.",
+    ]);
   });
 
   it("does not rebuild deliverables for test-only or documentation changes", () => {

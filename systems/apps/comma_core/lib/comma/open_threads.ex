@@ -109,8 +109,7 @@ defmodule Comma.OpenThreads do
           from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
         )
 
-      if profile.relevance_mode == "generic" or
-           source_id not in Comma.MemberSourceItems.enabled_source_ids(profile) or
+      if source_id not in Comma.MemberSourceItems.enabled_source_ids(profile) or
            not current?.(profile),
          do: Repo.rollback(:member_source_changed)
 

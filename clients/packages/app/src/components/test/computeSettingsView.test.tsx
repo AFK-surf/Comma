@@ -72,6 +72,7 @@ vi.mock("../useComputeWorkloadsSection", () => ({
     stateLabel: (item: { phase?: string }) =>
       item.phase === "starting" ? "Preparing" : "Ready to use",
     location: () => "Own device",
+    problemReason: () => undefined,
     needsRetry: () => false,
     openWorkload: vi.fn(),
     openDialog: vi.fn(),
@@ -354,20 +355,20 @@ it("refreshes a ready workload projection only when native binding or operation 
   expect(mock.workloadRefresh).toHaveBeenCalledTimes(reads + 5);
 });
 
-/** The spinner on the Service Shell's row in the devices list, if it spins. */
+/** The spinner on the visible workload row in the devices list, if it spins. */
 const spinner = () =>
   screen
-    .getByRole("button", { name: /^Open Service/ })
+    .getByRole("button", { name: /^Open Worker A/ })
     .querySelector('output[aria-busy="true"]');
 
 it("stops spinning a starting workload row when background observation is paused", async () => {
   mock.state = { ...mock.state, status: "ready", desiredEnabled: true };
   mock.rows = [
     {
-      id: "w_service",
+      id: "w_worker",
       environment_id: "env",
-      kind: "service",
-      name: "Service",
+      kind: "external_worker",
+      name: "Worker A",
       desired_state: "ready",
       observed_state: "pending",
       phase: "starting",
@@ -377,7 +378,7 @@ it("stops spinning a starting workload row when background observation is paused
   ];
   const view = render(<Harness />);
   await act(async () => {});
-  // The Shell's row in the devices list spins while it starts.
+  // The visible workload row in the devices list spins while it starts.
   expect(spinner()).not.toBeNull();
 
   mock.observationPaused = true;
@@ -385,9 +386,66 @@ it("stops spinning a starting workload row when background observation is paused
   await act(async () => {});
   expect(screen.getByRole("button", { name: "Continue checking" })).toBeTruthy();
   expect(spinner()).toBeNull();
-  expect(screen.getByRole("button", { name: /^Open Service/ })).toHaveTextContent(
+  expect(screen.getByRole("button", { name: /^Open Worker A/ })).toHaveTextContent(
     "Preparing"
   );
+});
+
+it("hides healthy shell and service workloads while keeping recovery workloads and minimal maintenance", async () => {
+  mock.state = { ...mock.state, status: "ready", desiredEnabled: true };
+  mock.rows = [
+    {
+      id: "w_service_idle",
+      environment_id: "env",
+      kind: "service",
+      name: "Service",
+      desired_state: "ready",
+      observed_state: "pending",
+      phase: "waiting_connection",
+      generation: 1,
+      revision: 1,
+      actions: { rename: false, delete: false, retry: false },
+    },
+    {
+      id: "w_shell_ready",
+      environment_id: "env",
+      kind: "shell",
+      name: "Default Shell",
+      desired_state: "ready",
+      observed_state: "ready",
+      phase: "ready",
+      generation: 1,
+      revision: 1,
+      actions: { rename: true, delete: true, retry: false },
+    },
+    {
+      id: "w_shell_broken",
+      environment_id: "env",
+      kind: "shell",
+      name: "Broken Shell",
+      desired_state: "ready",
+      observed_state: "failed",
+      phase: "action_required",
+      generation: 1,
+      revision: 1,
+      actions: { rename: true, delete: true, retry: true },
+    },
+  ];
+  await show();
+  expect(screen.queryByRole("button", { name: /^Open Service/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Open Default Shell/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /^Open Broken Shell/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Pause sandbox…" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "New Shell" })).toBeNull();
+
+  await userEvent.click(
+    screen.getByRole("button", { name: "Sandbox storage & maintenance" })
+  );
+  expect(screen.getByRole("button", { name: "Uninstall…" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Restart & repair…" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reset environment…" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Force wipe & reinstall" })).toBeNull();
+  expect(screen.queryByText("Diagnostic details")).toBeNull();
 });
 
 /** Agent VMM after the person uninstalled it, keeping its data; Main kept the node's saved setup. */

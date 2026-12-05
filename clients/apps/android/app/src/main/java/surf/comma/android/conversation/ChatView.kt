@@ -715,6 +715,7 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
             createdBy = json.string("createdBy").takeIf { user },
             actorRole = json.string("actorRole"),
             participantId = json.string("participantId"),
+            messageType = json.string("messageType"),
         )
     }
 

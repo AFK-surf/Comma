@@ -2,10 +2,10 @@
 
 ## Canonical lifecycle
 
-Tasks use Conversation-owned status. Cards only project it. Participants are Agents.
-The owning Router can complete a delivered one-shot or Loop Task with no pending work or decision. This excludes recurring, Triage and legacy Workflow Tasks. A running Loop without a stop condition needs a person's request.
-Messages reopen only sandbox, named-Worker Collaborative, and `report_to: parent_task` review Tasks. Escalation means blocked work needs the initiator, not routine approval.
-Clients show an `escalated` Task as Needs input. A Worker's question card reaches the Router, which sets it `escalated` while the person answers and `active` when work resumes.
+Tasks use Conversation-owned status; cards project it; Participants are Agents.
+Owning Routers complete delivered one-shot/Loop Tasks with no pending work or decision (excluding recurring, Triage, legacy Workflow; unbounded running Loops need a person's request).
+Messages reopen sandbox, `report_to: parent_task`, and named-Worker Collaborative review Tasks; non-system Messages to the Worker also reopen `escalated` sandbox/parent-reported Tasks (system/`task_loop_wake` keep `escalated`). Escalation means blocked work needs the initiator.
+Clients show `escalated` as Needs input; Routers set it on Worker question cards and restore `active` on ordinary Tasks on resume.
 
 A Router prompt notice ends the source reply with each Task's confirmed status and its consequence. If the reply is already sent, follow up promptly.
 Report failed writes truthfully, suppress same-status retries, and explain reopening.

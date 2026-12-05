@@ -212,9 +212,30 @@ defmodule CommaWeb.TeamCollaborationMembershipTest do
     for person <- [removed, declined],
         do: assert([%{status: "invited", decided_at: nil}] = rows_of(task_id, person.user["id"]))
 
-    # Refused whole: someone not among the host's People, a colleague whose
-    # Team Workspace is not active, more than 20 at once, or no one.
-    stranger = colleague!("stranger", org_id, nil)
+    # Refused whole: someone from another org, a blocked colleague (either
+    # direction), a colleague whose Team Workspace is not active, more than 20
+    # at once, or no one.
+    stranger = colleague!("stranger", "other-" <> org_id, nil)
+    blocked_by_host = colleague!("blocked-by-host", org_id, nil)
+    blocked_host = colleague!("blocked-host", org_id, nil)
+    unconnected_colleague = colleague!("unconnected", org_id, nil)
+
+    assert {:ok, %{"blocked" => true}} =
+             TaskRequests.block_colleague(
+               host.user,
+               %{},
+               host.workspace["id"],
+               blocked_by_host.user["id"]
+             )
+
+    assert {:ok, %{"blocked" => true}} =
+             TaskRequests.block_colleague(
+               blocked_host.user,
+               %{},
+               blocked_host.workspace_id,
+               host.user["id"]
+             )
+
     suspended = colleague!("suspended", org_id, host)
 
     Repo.update_all(from(w in Workspace, where: w.id == ^suspended.workspace_id),
@@ -225,6 +246,8 @@ defmodule CommaWeb.TeamCollaborationMembershipTest do
 
     for people <- [
           [eligible.user["id"], stranger.user["id"]],
+          [eligible.user["id"], blocked_by_host.user["id"]],
+          [eligible.user["id"], blocked_host.user["id"]],
           [eligible.user["id"], suspended.user["id"]],
           for(n <- 1..21, do: "usr_#{n}"),
           []
@@ -233,6 +256,13 @@ defmodule CommaWeb.TeamCollaborationMembershipTest do
     end
 
     assert rows_of(task_id, eligible.user["id"]) == []
+
+    # Same-org active colleague with no prior TaskRequestGrant can be added directly.
+    assert %{"data" => _} =
+             call(host, :post, members, %{"people" => [unconnected_colleague.user["id"]]})
+             |> json(200)
+
+    assert [%{status: "invited"}] = rows_of(task_id, unconnected_colleague.user["id"])
 
     # At most 50 invited and active people besides the host.
     seated =
@@ -410,6 +440,195 @@ defmodule CommaWeb.TeamCollaborationMembershipTest do
              ),
              :count
            ) == 50
+  end
+
+  defmodule QuotaStartSalix do
+    @moduledoc false
+    @table __MODULE__
+
+    def start_recording(owner_pid) do
+      if :ets.whereis(@table) != :undefined, do: :ets.delete(@table)
+      :ets.new(@table, [:named_table, :public, :bag])
+      :ets.insert(@table, {:owner, owner_pid})
+    end
+
+    def gate(req_id) do
+      :ets.insert(@table, {:gate, req_id})
+    end
+
+    def created_request_ids do
+      @table
+      |> :ets.lookup(:created)
+      |> Enum.map(fn {:created, id} -> id end)
+    end
+
+    def cleanup do
+      if :ets.whereis(@table) != :undefined, do: :ets.delete(@table)
+    end
+
+    def create_collaborative_task(_workspace, attrs) do
+      req_id = attrs["client_request_id"]
+      :ets.insert(@table, {:created, req_id})
+
+      if Enum.any?(:ets.lookup(@table, :gate), fn {:gate, id} -> id == req_id end) do
+        [{:owner, owner}] = :ets.lookup(@table, :owner)
+        send(owner, {:salix_entered, req_id, self()})
+
+        receive do
+          :proceed -> :ok
+        end
+      end
+
+      {:ok, %{"group_id" => "grp_q_#{req_id}", "conversation_id" => "cnv_q_#{req_id}"}}
+    end
+  end
+
+  defp wait_for_advisory_waiters!(lock_key, expected, attempts_left \\ 50_000)
+
+  defp wait_for_advisory_waiters!(lock_key, expected, 0) do
+    flunk("expected #{expected} advisory lock waiters for #{lock_key}")
+  end
+
+  defp wait_for_advisory_waiters!(lock_key, expected, attempts_left) do
+    %{rows: [[count]]} =
+      Repo.query!(
+        """
+        SELECT count(*)
+        FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND objsubid = 1
+          AND NOT granted
+          AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = hashtextextended($1, 0)
+        """,
+        [lock_key]
+      )
+
+    if count < expected do
+      :erlang.yield()
+      wait_for_advisory_waiters!(lock_key, expected, attempts_left - 1)
+    else
+      :ok
+    end
+  end
+
+  @tag sandbox: false
+  test "concurrent independent email starts serialize host daily invite quota without creating orphan Salix tasks" do
+    Ecto.Adapters.SQL.Sandbox.mode(Comma.Repo, :auto)
+    SystemsRuntime.put_env(:comma_core, :salix_client, QuotaStartSalix)
+    QuotaStartSalix.start_recording(self())
+    tag = unique()
+    {:ok, user} = Accounts.create_user(%{"email" => "qhost-#{tag}@example.com", "name" => "Q"})
+    ws_id = "wsp_q_#{tag}"
+    now = SystemsClock.utc_now()
+
+    Repo.insert!(%Workspace{
+      id: ws_id,
+      owner_user_id: user["id"],
+      name: "Personal",
+      kind: "standard",
+      status: "active",
+      salix_tenant_id: "tnt_q_#{tag}",
+      salix_group_id: "grp_home_#{tag}",
+      group_generation: "gen_#{tag}",
+      salix_router_agent_id: "agt_router_q_#{tag}",
+      salix_worker_agent_id: "agt_worker_q_#{tag}",
+      billing_owner_id: "usr_q_#{tag}",
+      inserted_at: now,
+      updated_at: now
+    })
+
+    Repo.insert!(%Comma.Data.WorkspaceMembership{
+      workspace_id: ws_id,
+      user_id: user["id"],
+      role: "owner",
+      status: "active",
+      inserted_at: now,
+      updated_at: now
+    })
+
+    on_exit(fn ->
+      QuotaStartSalix.cleanup()
+      Ecto.Adapters.SQL.Sandbox.mode(Comma.Repo, :auto)
+
+      Repo.query!("DELETE FROM comma_collaboration_invite_sends WHERE host_user_id = $1", [
+        user["id"]
+      ])
+
+      Repo.query!("DELETE FROM comma_task_collaborators WHERE workspace_id = $1", [ws_id])
+      Repo.query!("DELETE FROM comma_workspaces WHERE id = $1", [ws_id])
+      Repo.query!("DELETE FROM comma_users WHERE id = $1", [user["id"]])
+      Ecto.Adapters.SQL.Sandbox.mode(Comma.Repo, :manual)
+    end)
+
+    # Consume 19 of the host's 20 daily email invite sends so only 1 slot remains.
+    for {batch, count} <- [{1, 5}, {2, 5}, {3, 5}, {4, 4}] do
+      emails = for i <- 1..count, do: "seed-#{tag}-#{batch}-#{i}@example.com"
+
+      assert {:ok, _} =
+               Collaborations.start(user, %{}, ws_id, %{
+                 "emails" => emails,
+                 "content" => "Seed batch #{batch}",
+                 "client_request_id" => "qseed-#{tag}-#{batch}"
+               })
+    end
+
+    # Deterministic race barrier: hold the 20th start inside create_collaborative_task
+    # (before CollaborationInviteSend is inserted) while competing starts attempt to run.
+    first_salix_id = "comma-collaboration:#{user["id"]}:qrace-#{tag}-1"
+    QuotaStartSalix.gate(first_salix_id)
+
+    first =
+      SystemsRuntime.Task.async(fn ->
+        Collaborations.start(user, %{}, ws_id, %{
+          "emails" => ["racer-#{tag}-1@example.com"],
+          "content" => "Concurrent invite 1",
+          "client_request_id" => "qrace-#{tag}-1"
+        })
+      end)
+
+    first_worker =
+      receive do
+        {:salix_entered, ^first_salix_id, worker} -> worker
+      end
+
+    contenders =
+      for i <- 2..4 do
+        SystemsRuntime.Task.async(fn ->
+          Collaborations.start(user, %{}, ws_id, %{
+            "emails" => ["racer-#{tag}-#{i}@example.com"],
+            "content" => "Concurrent invite #{i}",
+            "client_request_id" => "qrace-#{tag}-#{i}"
+          })
+        end)
+      end
+
+    # Prove all 3 competing starts are queued behind this host's quota lock before releasing the first.
+    wait_for_advisory_waiters!("comma_collaboration_invite_quota:" <> user["id"], 3)
+    refute_received {:salix_entered, _, _}
+    send(first_worker, :proceed)
+
+    first_result = SystemsRuntime.Task.await(first, :infinity)
+    contender_results = SystemsRuntime.Task.await_many(contenders, :infinity)
+
+    assert {:ok, _} = first_result
+
+    assert Enum.all?(
+             contender_results,
+             &match?({:error, {:rate_limited, :invite_daily_limit_reached, _}}, &1)
+           )
+
+    created = QuotaStartSalix.created_request_ids()
+    assert first_salix_id in created
+
+    for i <- 2..4 do
+      refute "comma-collaboration:#{user["id"]}:qrace-#{tag}-#{i}" in created
+    end
+
+    assert Repo.aggregate(
+             from(s in CollaborationInviteSend, where: s.host_user_id == ^user["id"]),
+             :count
+           ) == 20
   end
 
   # Helpers

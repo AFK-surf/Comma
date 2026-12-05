@@ -141,7 +141,7 @@ struct PeopleView: View {
             }
             .refreshable { await model.refresh() }
             .pageTitle("People")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { addMenu } }
+            .toolbar { if !model.isTeamWorkspace { ToolbarItem(placement: .topBarTrailing) { addMenu } } }
             .task(whileShowing: .people) {
                 if ownsFollow { await model.follow() }
                 else { await model.refresh() }
@@ -168,14 +168,20 @@ struct PeopleView: View {
         .accessibilityIdentifier("peopleAdd")
     }
 
-    private var empty: some View {
-        EmptyState(Text("No one here yet"), icon: "icon-people",
-                   description: Text("Share your invite link, or use one someone sent you.")) {
-            Button("Share invite link") { Task { await model.makeInvite() } }
-                .buttonStyle(CommaButtonStyle(hierarchy: .primary, compact: true))
-            Button("Use an invite link") { entering = true }
+    @ViewBuilder private var empty: some View {
+        if model.isTeamWorkspace {
+            EmptyState(Text("No one here yet"), icon: "icon-people",
+                       description: Text("Colleagues in your organization show here."))
+                .accessibilityIdentifier("peopleEmpty")
+        } else {
+            EmptyState(Text("No one here yet"), icon: "icon-people",
+                       description: Text("Share your invite link, or use one someone sent you.")) {
+                Button("Share invite link") { Task { await model.makeInvite() } }
+                    .buttonStyle(CommaButtonStyle(hierarchy: .primary, compact: true))
+                Button("Use an invite link") { entering = true }
+            }
+            .accessibilityIdentifier("peopleEmpty")
         }
-        .accessibilityIdentifier("peopleEmpty")
     }
 
     /// ASCII Latin initial (diacritics folded) A..Z; digits, symbols and non-Latin scripts group under `#`.

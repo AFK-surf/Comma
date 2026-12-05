@@ -736,6 +736,19 @@ defmodule SalixStore.StationTaskSessions do
     )
   end
 
+  @doc "The Sessions of other stations taking part in the given Tasks, grouped by conversation_id."
+  def of_tasks(_group, []), do: {:ok, %{}}
+
+  def of_tasks(group, conversations) when is_list(conversations) do
+    case rows(
+           "SELECT #{@columns} FROM station_task_sessions WHERE group_id = $1 AND conversation_id = ANY($2) ORDER BY conversation_id ASC, device_id ASC, session ASC",
+           [group, conversations]
+         ) do
+      {:ok, found} -> {:ok, Enum.group_by(found, & &1.conversation_id)}
+      error -> error
+    end
+  end
+
   @doc "The Sessions of the station `device` taking part in Tasks of its Group."
   def of_device(tenant, group, device) do
     rows(

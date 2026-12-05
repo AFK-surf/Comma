@@ -20,6 +20,8 @@ import type { Workspaces } from "./workspaces.ts";
 
 /** The page of a Workspace's Tasks read for the Tasks together it hosts. */
 const HOSTED_PAGE = 50;
+/** The first people of a Task named with it, as a Task list's `together`. */
+const PEOPLE_MAX = 8;
 /** As the server: a Task in one of these takes nothing more. */
 const CLOSED = new Set(["cancelled", "archived", "deleted"]);
 /** The server's own bounds (`Comma.CollaborationForwards`). */
@@ -102,6 +104,32 @@ export function collaborationForwards(ctx: Ctx, workspaces: Workspaces): void {
             title: item.title,
             // Its people besides its host, and the host.
             memberCount: (item.member_count ?? item.members.length) + 1,
+            people: [
+              item.host,
+              ...item.members
+                .filter((member) => member.status === "active")
+                .map((member) => member.person),
+            ]
+              .flatMap((person) =>
+                person
+                  ? [
+                      {
+                        id: person.id,
+                        name: person.name,
+                        avatar: person.avatar_id
+                          ? {
+                              source: "collaboration-avatar" as const,
+                              group: item.task.group_id,
+                              task: item.task.id,
+                              user: person.id,
+                              revision: person.avatar_id,
+                            }
+                          : null,
+                      },
+                    ]
+                  : []
+              )
+              .slice(0, PEOPLE_MAX),
             hosted: false,
             activeAt: epochMs(item.invited_at),
           })),
@@ -115,6 +143,9 @@ export function collaborationForwards(ctx: Ctx, workspaces: Workspaces): void {
             workspaceId: team.id,
             title: task.title,
             memberCount: task.together_count ?? (task.together?.length ?? 0) + 1,
+            people: (task.together ?? [])
+              .slice(0, PEOPLE_MAX)
+              .map((id) => ({ id, name: null, avatar: null })),
             hosted: true,
             activeAt: epochMs(task.updated_at ?? task.created_at),
           })),

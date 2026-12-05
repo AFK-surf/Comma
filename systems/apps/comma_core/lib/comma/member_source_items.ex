@@ -95,7 +95,7 @@ defmodule Comma.MemberSourceItems do
           from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
         )
 
-      current = if profile.relevance_mode == "generic", do: [], else: enabled_source_ids(profile)
+      current = enabled_source_ids(profile)
       admitted = Enum.filter(enabled_source_ids, &(&1 in current))
       collected = Map.take(collection[:collected] || %{}, admitted)
 
@@ -452,7 +452,7 @@ defmodule Comma.MemberSourceItems do
                     AND (coalesce((?->>'rechecks')::int, 0) < ? OR ?->>'due_at' IS NOT NULL))
                   OR (coalesce(?->>'outcome', '') = 'quiet' AND ?->>'due_at' IS NOT NULL)
                 ) THEN 2
-                WHEN NOT ? AND ? IS NULL THEN 1
+                WHEN NOT ? AND (? IS NULL OR ?->>'outcome' IS NULL) THEN 1
                 ELSE 0
               END
               """,
@@ -475,6 +475,7 @@ defmodule Comma.MemberSourceItems do
               i.attention,
               i.attention,
               i.baseline,
+              i.attention,
               i.attention
             ),
           desc: i.last_seen_at,

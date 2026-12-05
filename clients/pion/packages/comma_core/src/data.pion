@@ -82,6 +82,7 @@ fn Core::close_streams(self : Core) -> Unit {
   }
   self.tasks.stream_id = None
   self.tasks.loading = false
+  self.tasks.loading_more = false
   self.close_live_streams()
   self.ver_chats = self.ver_chats + 1
   self.ver_tasks = self.ver_tasks + 1
@@ -92,11 +93,17 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.workspaces = []
   self.workspaces_error = None
   self.current_workspace = None
+  self.ws_meta = Map::new()
+  self.lost_ws = None
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
   self.tasks.items = []
   self.tasks.error = None
   self.tasks.next_cursor = None
+  self.tasks.loading_more = false
+  self.tasks.facets = comma_protocol::no_task_facets()
+  self.tasks.paged = false
+  self.tasks.first_ids = []
   self.forget_live()
   self.ver_account = self.ver_account + 1
   self.ver_chats = self.ver_chats + 1
@@ -139,6 +146,10 @@ fn Core::open_account_from_cache(self : Core) -> Unit {
     Some(ws) => self.current_workspace = Some(ws)
     None => ()
   }
+  match self.kept_json("workspaces") {
+    Some(v) => self.restore_workspace_meta(v)
+    None => ()
+  }
   match self.current_workspace {
     Some(ws) => self.restore_tasks(ws)
     None => ()
@@ -173,6 +184,7 @@ fn Core::request_workspaces(self : Core) -> Unit {
 fn Core::on_workspaces(self : Core, v : json::Json) -> Unit {
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
     Ok(page) => {
+      self.note_lost(v, page.data)
       self.workspaces = page.data
       self.workspaces_error = None
       self.put_kept("workspaces", v)
@@ -203,6 +215,10 @@ fn Core::has_workspace(self : Core, id : String) -> Bool {
 // The current workspace: the one chosen before if it is still there, else the onboarding (default) workspace, else
 // the first.
 fn Core::pick_default_workspace(self : Core) -> Unit {
+  // (a workspace lost waits for the person's choice: no other is picked for them)
+  if self.lost_ws.is_some() {
+    return
+  }
   match self.current_workspace {
     Some(ws) => if self.has_workspace(ws) { return }
     None => ()
@@ -282,6 +298,10 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     None => false
   }
   self.current_workspace = Some(id)
+  if self.lost_ws.is_some() {
+    self.lost_ws = None
+    self.keep_lost()
+  }
   if self.account_key != "" {
     let k = self.acct_key("current_ws")
     self.kept.set(k, id)
@@ -289,7 +309,13 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    self.forget_team_files()
     self.tasks.items = []
+    self.tasks.next_cursor = None
+    self.tasks.loading_more = false
+    self.tasks.facets = comma_protocol::no_task_facets()
+    self.tasks.paged = false
+    self.tasks.first_ids = []
     self.restore_tasks(id)
   }
   self.refresh_tasks()
@@ -350,8 +376,25 @@ fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
   }
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
     Ok(page) => {
-      self.tasks.items = page.data
-      self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+      let ids : Array[String] = []
+      for t in page.data {
+        ids.push(t.id)
+      }
+      if self.tasks.paged {
+        // (a first page read again: what later pages loaded stays, less the Tasks the new first page has and the old
+        // first page's; their cursor stays the last page's)
+        let items = page.data.copy()
+        for t in self.tasks.items {
+          if !ids.contains(t.id) && !self.tasks.first_ids.contains(t.id) {
+            items.push(t)
+          }
+        }
+        self.tasks.items = items
+      } else {
+        self.tasks.items = page.data
+        self.tasks.next_cursor = if page.has_more { page.next_cursor } else { None }
+      }
+      self.tasks.first_ids = ids
       self.tasks.error = None
       self.tasks.retry = 0
       self.put_kept("tasks:" + ws, v)

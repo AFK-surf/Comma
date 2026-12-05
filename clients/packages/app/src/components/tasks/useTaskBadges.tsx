@@ -17,7 +17,6 @@ import {
 } from "./taskChips";
 import { taskLoopFilterKey } from "./taskLoopLabels";
 import { requestPersonKey } from "./requestPeople";
-import { usePeopleEnabled } from "../activeWorkspace";
 import { TaskTogetherChip } from "../people/TogetherChip";
 import { taskOriginKey, taskOriginLabel, type TaskOriginKey } from "./taskOrigin";
 import type { TasksFilterLink } from "./taskChips";
@@ -283,7 +282,6 @@ export function TaskBadgeChips({
   togetherTotal?: number | undefined;
 }) {
   const messages = useCommaMessages();
-  const peopleEnabled = usePeopleEnabled();
   const isMonoid = runsOn?.kind === "stillfail";
   const showOriginChip =
     origin && !(isMonoid && (origin === "comma" || origin === "monoid"));
@@ -323,7 +321,7 @@ export function TaskBadgeChips({
           pullRequest={pullRequest}
         />
       ) : null}
-      {peopleEnabled && together && conversationId ? (
+      {together && conversationId ? (
         <TaskTogetherChip
           conversationId={conversationId}
           people={together}

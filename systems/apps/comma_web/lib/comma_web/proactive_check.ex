@@ -26,7 +26,8 @@ defmodule CommaWeb.ProactiveCheck do
     ProactiveAttentionSource,
     ProactiveMatters,
     ProactiveNotebook,
-    ProactiveRoutine
+    ProactiveRoutine,
+    ProactiveSourceError
   }
 
   alias CommaWeb.RecommendationRenderer
@@ -53,6 +54,7 @@ defmodule CommaWeb.ProactiveCheck do
   @provider_snooze_min_s 15 * 60
   @provider_snooze_default_s 60 * 60
   @provider_snooze_max_s 6 * 60 * 60
+  @max_provider_snoozes 6
   # Cooldown after a billing-denied cancel (`:insufficient_credits` or denied
   # billing status) so 15-minute polls and webhooks do not re-enqueue doomed
   # checks 96+ times a day while still recovering automatically after top-ups.
@@ -99,15 +101,16 @@ defmodule CommaWeb.ProactiveCheck do
       when is_binary(profile_id) do
     cutoff = DateTime.add(now, -@billing_denied_cooldown_s, :second)
 
-    Repo.exists?(
-      from(j in Oban.Job,
-        where:
-          j.state == "cancelled" and
-            j.cancelled_at >= ^cutoff and
-            j.worker == "CommaWeb.ProactiveCheck" and
-            fragment("? @> ?", j.args, ^%{"profile_id" => profile_id})
-      )
+    from(j in Oban.Job,
+      where:
+        j.state == "cancelled" and
+          j.cancelled_at >= ^cutoff and
+          j.worker == "CommaWeb.ProactiveCheck" and
+          fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}),
+      select: j.errors
     )
+    |> Repo.all()
+    |> Enum.any?(&ProactiveSourceError.billing_cancel_errors?/1)
   end
 
   @impl Oban.Worker
@@ -142,31 +145,11 @@ defmodule CommaWeb.ProactiveCheck do
             "proactive_check outcome=#{outcome} locale=#{Comma.Accounts.locale(profile.user_id)}"
           )
 
-          if outcome != :idle, do: ProactiveNotebook.enqueue(ctx.group_id, profile.user_id)
           :ok
 
         {:error, reason} = error ->
           Logger.warning("proactive_check failed reason=#{inspect(reason, limit: 3)}")
-
-          case reason do
-            :insufficient_credits ->
-              {:cancel, reason}
-
-            {:billing_unavailable, code} ->
-              if SalixAgent.BillingAvailability.denied?({:billing_unavailable, %{reason: code}}),
-                do: {:cancel, reason},
-                else: error
-
-            {:provider_unavailable, _provider_reason, retry_after_ms} ->
-              {:snooze, provider_snooze_seconds(retry_after_ms)}
-
-            {:model_error, model_reason}
-            when model_reason in ["retryable_provider_error", "transport_error"] ->
-              {:snooze, transient_outage_snooze_seconds(attempt)}
-
-            _ ->
-              error
-          end
+          job_error_disposition(reason, attempt, error)
       end
     else
       # A removed profile or an owner who left the workspace has nothing to tell.
@@ -197,7 +180,12 @@ defmodule CommaWeb.ProactiveCheck do
       {dismissed, fresh} =
         Enum.split_with(
           fresh,
-          &Comma.Recommendations.dismissed?(profile, &1["sourceId"], &1["url"])
+          &Comma.Recommendations.dismissed?(
+            profile,
+            &1["sourceId"],
+            &1["url"],
+            Comma.Recommendations.handled_item_version_ms(&1["record"])
+          )
         )
 
       settle(earlier, "routed_earlier")
@@ -297,7 +285,16 @@ defmodule CommaWeb.ProactiveCheck do
       known = matters(conversation, profile.user_id, at)
       statements = CommaWeb.MemberPortrait.statements(workspace)
       portrait_terms = CommaWeb.MemberPortrait.targets(statements)["terms"] || []
-      notebook = CommaWeb.ProactiveNotebook.context(workspace, profile.user_id, ctx.agent_id)
+
+      notebook =
+        ProactiveNotebook.context(workspace, profile.user_id, ctx.agent_id, %{
+          ctx: ctx,
+          home: home,
+          conversation: conversation,
+          profile: profile,
+          portrait: statements
+        })
+
       worker_anchors = active_worker_anchors(ctx.group_id)
       research_snapshot = CommaWeb.ProactiveResearch.snapshot(workspace, ctx, profile)
       identity = member_identity(profile)
@@ -833,7 +830,7 @@ defmodule CommaWeb.ProactiveCheck do
       true ->
         handoffs =
           Enum.flat_map(screened, fn {matter, result} ->
-            settle_screened(matter, result, now)
+            settle_screened(ctx, home, profile, conversation, matter, result, now)
           end)
 
         {now_batch, _later} =
@@ -885,7 +882,7 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   # One screened matter: settled now, or a handoff to dispose.
-  defp settle_screened(matter, result, now) do
+  defp settle_screened(ctx, home, profile, conversation, matter, result, now) do
     case result do
       {:ok, {:handoff, item, message}} ->
         Logger.info("proactive_attention decision=#{item["decision"]} routed=true")
@@ -905,6 +902,17 @@ defmodule CommaWeb.ProactiveCheck do
           reason: assessment["reason"],
           due_at: due_wake_for(matter, assessment, now)
         )
+
+        if decision == "resolved" and not synthetic?(matter) do
+          reconcile_resolved_interaction(
+            ctx,
+            home,
+            profile.user_id,
+            conversation,
+            matter,
+            assessment
+          )
+        end
 
         []
 
@@ -957,6 +965,66 @@ defmodule CommaWeb.ProactiveCheck do
         []
     end
   end
+
+  defp reconcile_resolved_interaction(
+         %{group_id: group_id, agent_id: agent_id},
+         home,
+         owner,
+         conversation,
+         matter,
+         assessment
+       )
+       when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
+              is_map(conversation) do
+    entries = MailInteraction.entries(conversation)
+
+    candidate_keys =
+      [
+        if(is_binary(matter["sourceId"]), do: item_key(matter)),
+        get_in(assessment, ["continues", "key"])
+      ]
+      |> Enum.filter(&is_binary/1)
+      |> Enum.uniq()
+
+    Enum.each(candidate_keys, fn key ->
+      case entries[key] do
+        %{
+          "owner_id" => ^owner,
+          "state" => "active",
+          "automatic" => true,
+          "generation" => generation
+        } = entry
+        when is_integer(generation) ->
+          if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) do
+            obs =
+              :crypto.hash(
+                :sha256,
+                "#{key}:#{generation}:#{matter["sourceVersion"] || matter["id"]}"
+              )
+              |> Base.encode16(case: :lower)
+              |> binary_part(0, 24)
+
+            _ =
+              ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
+                "action" => "handled",
+                "key" => key,
+                "generation" => generation,
+                "request_id" => "resolved:" <> obs
+              })
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp reconcile_resolved_interaction(_ctx, _home, _owner, _conversation, _matter, _assessment),
+    do: :ok
 
   defp summary(outcomes, screened) do
     results = Enum.map(outcomes, &elem(&1, 1))
@@ -1029,15 +1097,12 @@ defmodule CommaWeb.ProactiveCheck do
       item_or_account_provider_error?(reason) and any_provider_succeeded? ->
         nil
 
-      reason == :insufficient_credits ->
-        {1, 0, "insufficient_credits"}
+      ProactiveSourceError.billing_denied?(reason) ->
+        rank = if reason == :insufficient_credits, do: 0, else: 1
+        {1, rank, inspect(reason)}
 
       match?({:billing_unavailable, _}, reason) ->
-        {:billing_unavailable, code} = reason
-
-        if SalixAgent.BillingAvailability.denied?({:billing_unavailable, %{reason: code}}),
-          do: {1, 1, inspect(code)},
-          else: {3, 0, inspect(code)}
+        {3, 0, inspect(reason)}
 
       match?({:provider_unavailable, _, _}, reason) ->
         {:provider_unavailable, provider_reason, retry_after_ms} = reason
@@ -1101,6 +1166,39 @@ defmodule CommaWeb.ProactiveCheck do
   def provider_snooze_seconds(_retry_after_ms), do: @provider_snooze_default_s
 
   @doc false
+  def job_error_disposition(reason, attempt, fallback_error \\ nil) do
+    attempt = if is_integer(attempt) and attempt > 0, do: attempt, else: 1
+    error = fallback_error || {:error, reason}
+
+    cond do
+      ProactiveSourceError.billing_denied?(reason) ->
+        {:cancel, reason}
+
+      ProactiveSourceError.permanent_provider_error?(reason) ->
+        {:cancel, reason}
+
+      match?({:provider_unavailable, _, _}, reason) ->
+        {:provider_unavailable, _provider_reason, retry_after_ms} = reason
+
+        if attempt <= @max_provider_snoozes,
+          do: {:snooze, provider_snooze_seconds(retry_after_ms)},
+          else: {:cancel, reason}
+
+      match?(
+        {:model_error, model_reason}
+        when model_reason in ["retryable_provider_error", "transport_error"],
+        reason
+      ) ->
+        if attempt <= @max_provider_snoozes,
+          do: {:snooze, transient_outage_snooze_seconds(attempt)},
+          else: {:cancel, reason}
+
+      true ->
+        error
+    end
+  end
+
+  @doc false
   def next_failure_attention(attention, reason, single_item?, now) do
     attention = attention || %{}
     next_failures = (attention["failures"] || 0) + 1
@@ -1109,13 +1207,15 @@ defmodule CommaWeb.ProactiveCheck do
       single_item? and
         (next_failures >= 2 or reason == {:model_error, "permanent_provider_error"})
 
-    %{
+    attention
+    |> Map.take(~w(rechecks))
+    |> Map.merge(%{
       "outcome" => "retry",
       "attempts" => attention["attempts"] || 0,
       "failures" => next_failures,
       "isolated" => isolated?,
       "at" => now
-    }
+    })
   end
 
   # A failed screening of these items. A single item that hits an item-level
@@ -1158,7 +1258,8 @@ defmodule CommaWeb.ProactiveCheck do
   # items once their backoff passed and nothing new waits, or they waited an
   # hour longer, fewest failures first, in a batch that halves with each
   # failure, so an item that keeps failing ends up judged alone.
-  defp batch(views, now) do
+  @doc false
+  def batch(views, now) do
     at = &(get_in(&1, ["record", Access.key(:attention), "at"]) || 0)
 
     {new, retried} = Enum.split_with(views, &(failures(&1) == 0))
@@ -1167,13 +1268,17 @@ defmodule CommaWeb.ProactiveCheck do
     overdue =
       Enum.any?(ready, &(at.(&1) + failure_backoff(failures(&1)) + @retry_after_ms <= now))
 
-    if ready != [] and (new == [] or overdue) do
-      ready = Enum.sort_by(ready, &failures/1)
-      least = failures(hd(ready))
-      Enum.take(ready, max(div(length(ready), Integer.pow(2, least)), 1))
-    else
-      new
-    end
+    retry_slice =
+      if ready != [] and (new == [] or overdue) do
+        ready = Enum.sort_by(ready, &failures/1)
+        least = failures(hd(ready))
+        Enum.take(ready, max(div(length(ready), Integer.pow(2, least)), 1))
+      else
+        []
+      end
+
+    fresh_slots = max(@judged_limit - length(retry_slice), 0)
+    Enum.take(new, fresh_slots) ++ retry_slice
   end
 
   # What happens to a matter the screening decided to hand over: a handoff
@@ -1247,7 +1352,17 @@ defmodule CommaWeb.ProactiveCheck do
 
         case {handoff, notify, busy_until_ms} do
           {{:open, _}, {:open, _}, nil} ->
-            route_judged(workspace, ctx, home, profile, conversation, item, message)
+            route_judged(
+              workspace,
+              ctx,
+              home,
+              profile,
+              conversation,
+              item,
+              message,
+              now_ms,
+              busy_until_ms
+            )
 
           {{:open, _}, {:open, _}, busy_ms} when is_integer(busy_ms) ->
             defer_handoff(item, pool, "in_meeting", now_ms, busy_ms, now_ms)
@@ -1305,7 +1420,17 @@ defmodule CommaWeb.ProactiveCheck do
     {:ok, :deferred}
   end
 
-  defp route_judged(workspace, ctx, home, profile, conversation, item, message) do
+  defp route_judged(
+         workspace,
+         ctx,
+         home,
+         profile,
+         conversation,
+         item,
+         message,
+         now_ms,
+         busy_until_ms
+       ) do
     # The judgment read the item before a model call. It is routed only if it
     # still waits unchanged: revocation, a source turned off or a newer
     # collection may have withdrawn it meanwhile.
@@ -1382,8 +1507,11 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, :withdrawn}
 
       {:error, :proactive_budget_exhausted} ->
-        # Another check spent the last handoff meanwhile.
-        {:ok, :deferred}
+        # Another check spent the last handoff meanwhile: settle as deferred so
+        # the item waits for the budget to reopen instead of re-burning LLM calls.
+        pool = item["pool"] || "ordinary"
+        opens_at = budget_reopen_after_race(ctx, home, profile.user_id, pool, now_ms)
+        defer_handoff(item, pool, "handoff_budget", opens_at, busy_until_ms, now_ms)
 
       {:error, :proactive_disabled} ->
         settle([item], "off")
@@ -1398,16 +1526,31 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  # How often the item has waited for its `next_at` already, this time included.
-  defp rechecks(%{"record" => %MemberSourceItem{attention: attention}}) do
-    case attention do
-      %{"outcome" => outcome} = att when outcome in ~w(deferred waiting) ->
-        (att["rechecks"] || 0) + 1
+  defp budget_reopen_after_race(ctx, home, owner, pool, now_ms) do
+    fallback = now_ms + 30 * 60 * 1000
 
-      _ ->
-        1
+    with {:ok, fresh_conv} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
+      status =
+        case pool do
+          "code" -> MailInteraction.code_budget(fresh_conv, owner, :handoff, now_ms)
+          "signal" -> MailInteraction.signal_budget(fresh_conv, owner, :handoff, now_ms)
+          "reserve" -> MailInteraction.automatic_budget(fresh_conv, owner, now_ms, true)
+          _ -> MailInteraction.automatic_budget(fresh_conv, owner, now_ms, false)
+        end
+
+      case status do
+        {:closed, at} when is_integer(at) and at > now_ms -> at
+        _ -> fallback
+      end
+    else
+      _ -> fallback
     end
   end
+
+  # How often the item has waited for its `next_at` already, this time included.
+  defp rechecks(%{"record" => %MemberSourceItem{attention: %{"rechecks" => count}}})
+       when is_integer(count) and count >= 0,
+       do: count + 1
 
   defp rechecks(_item), do: 1
 
@@ -1704,15 +1847,26 @@ defmodule CommaWeb.ProactiveCheck do
     |> ProactiveMatters.items()
     |> Enum.reject(&synthetic?/1)
     |> Enum.each(fn item ->
-      attempts = ((item["record"].attention || %{})["attempts"] || 0) + 1
-
-      attention =
-        if attempts >= MemberSourceItems.judge_attempts(),
-          do: %{"outcome" => "invalid", "at" => now},
-          else: %{"outcome" => "retry", "attempts" => attempts, "at" => now}
-
-      MemberSourceItems.settle([item["record"]], attention)
+      MemberSourceItems.settle(
+        [item["record"]],
+        next_retry_attention(item["record"].attention, now)
+      )
     end)
+  end
+
+  @doc false
+  def next_retry_attention(attention, now) do
+    prev = attention || %{}
+    attempts = (prev["attempts"] || 0) + 1
+
+    base =
+      if attempts >= MemberSourceItems.judge_attempts(),
+        do: %{"outcome" => "invalid", "at" => now},
+        else: %{"outcome" => "retry", "attempts" => attempts, "at" => now}
+
+    prev
+    |> Map.take(~w(failures isolated rechecks))
+    |> Map.merge(base)
   end
 
   @doc "The consumer's view of one pooled item, with a candidate ID for the model."
@@ -1982,7 +2136,7 @@ defmodule CommaWeb.ProactiveCheck do
 
     assessment =
       answer
-      |> assessment(matters)
+      |> assessment(matters, matter, now)
       |> Map.put("role", role)
       |> then(&if(signal_only? or decision == "signal", do: Map.put(&1, "code", false), else: &1))
       |> then(&if(decision == "signal", do: Map.put(&1, "signal", true), else: &1))
@@ -2018,9 +2172,9 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, {:settle, "briefing", assessment}}
 
       # A confirmed calendar pool item whose meeting start time has already
-      # passed is never an interrupt/ask: pre-meeting prep owns the before-start
+      # passed is never an interrupt/ask/signal: pre-meeting prep owns the before-start
       # window, and mid-meeting human follow-ups arrive through Slack or mail.
-      decision in ~w(interrupt ask) and
+      decision in ~w(interrupt ask signal) and
           ProactiveAttentionSource.started_calendar_event?(matter, now) ->
         vetoed =
           assessment
@@ -2031,10 +2185,10 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, {:settle, "briefing", vetoed}}
 
       # Routine automated calendar reminder emails (e.g. Google Calendar
-      # "Notification:" start-time alarms) never escalate to interrupt/ask;
+      # "Notification:" start-time alarms) never escalate to interrupt/ask/signal;
       # pre-meeting prep owns the before-start window while invitations,
       # reschedules, and cancellations remain unrestricted.
-      decision in ~w(interrupt ask) and
+      decision in ~w(interrupt ask signal) and
           ProactiveAttentionSource.routine_calendar_reminder_mail?(matter) ->
         vetoed =
           assessment
@@ -2110,7 +2264,22 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
+  defp slack_bystander_veto(matter, "signal", %{"link" => "named"}, assessment, opts) do
+    audience =
+      ProactiveAttentionSource.slack_audience(matter, Keyword.get(opts, :member_identity))
+
+    if audience in [:other_users, :other_thread, :unaddressed_group] do
+      assessment
+      |> Map.put("role", "reference")
+      |> Map.put("link", "watch")
+      |> Map.put("reason", Map.fetch!(@slack_veto_reasons, audience))
+      |> Map.put("veto", Atom.to_string(audience))
+    end
+  end
+
   defp slack_bystander_veto(_matter, _decision, _answer, _assessment, _opts), do: nil
+
+  @sanitize_link_re ~r/\[([^\[\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|<((?:https?|javascript|data):[^>\s]+)>|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/iu
 
   @doc """
   Strips inline Markdown links `[label](url)`, autolinks `<url>`, and bare
@@ -2124,43 +2293,35 @@ defmodule CommaWeb.ProactiveCheck do
       when is_binary(message) do
     allowed = verified_urls(matter, matters, opts)
 
-    message
-    |> then(fn text ->
-      Regex.replace(
-        ~r/\[([^\[\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/u,
-        text,
-        fn full, label, target ->
-          if String.starts_with?(target, "https://") and MapSet.member?(allowed, target),
-            do: full,
-            else: label
-        end
-      )
-    end)
-    |> then(fn text ->
-      Regex.replace(
-        ~r/<((?:https?|javascript|data):[^>\s]+)>/iu,
-        text,
-        fn full, target ->
-          if String.starts_with?(target, "https://") and MapSet.member?(allowed, target),
-            do: full,
-            else: ""
-        end
-      )
-    end)
-    |> then(fn text ->
-      Regex.replace(
-        ~r/https?:\/\/[^\s<>\]\)"'）】，。；、|]+/iu,
-        text,
-        fn full ->
-          clean = Comma.ProactiveText.strip_trailing_url_punct(full)
-          punct = String.replace_prefix(full, clean, "")
+    Regex.replace(
+      @sanitize_link_re,
+      message,
+      fn full, md_label, md_target, auto_target, bare_url ->
+        cond do
+          md_target != "" ->
+            if String.starts_with?(md_target, "https://") and MapSet.member?(allowed, md_target),
+              do: full,
+              else: md_label
 
-          if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
-            do: full,
-            else: punct
+          auto_target != "" ->
+            if String.starts_with?(auto_target, "https://") and
+                 MapSet.member?(allowed, auto_target),
+               do: full,
+               else: ""
+
+          bare_url != "" ->
+            clean = Comma.ProactiveText.strip_trailing_url_punct(bare_url)
+            punct = String.replace_prefix(bare_url, clean, "")
+
+            if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
+              do: full,
+              else: punct
+
+          true ->
+            full
         end
-      )
-    end)
+      end
+    )
     |> String.replace(~r/[ \t]{2,}/, " ")
     |> String.replace(~r/ ([.,;:!?）】，。；、])/u, "\\1")
     |> String.trim()
@@ -2215,27 +2376,68 @@ defmodule CommaWeb.ProactiveCheck do
 
   # What the answer says happens if the owner does nothing, kept with the
   # item's attention so a quiet judgment can be explained.
-  defp assessment(answer, matters) do
+  defp assessment(answer, matters, matter, now) do
     # The earlier Home matter this item continues, as the owner saw it.
     continues =
       case Enum.find(matters, &(&1["id"] == answer["continues"])) do
-        %{} = matter ->
-          Map.take(matter, ~w(key subject urgency decision reason changedAt))
+        %{} = m ->
+          Map.take(m, ~w(key subject urgency decision reason changedAt))
 
         nil ->
           nil
       end
 
-    due = parse_due(answer["due"])
+    code? = answer["code"] == true
+
+    due =
+      case parse_due(answer["due"]) do
+        nil ->
+          nil
+
+        parsed ->
+          if not code? and synthetic_clock_due?(parsed, now, matter), do: nil, else: parsed
+      end
 
     %{
       "cost" => if(is_binary(answer["cost"]), do: String.trim(answer["cost"]), else: ""),
       "due" => due,
       "reversible" => answer["reversible"] != false,
       "repeats" => answer["repeats"] == true,
-      "code" => answer["code"] == true
+      "code" => code?
     }
     |> then(&if(continues, do: Map.put(&1, "continues", continues), else: &1))
+  end
+
+  defp synthetic_clock_due?(due_iso, %DateTime{} = now, matter) when is_binary(due_iso) do
+    case DateTime.from_iso8601(due_iso) do
+      {:ok, due_dt, _offset} ->
+        refs =
+          [now, ProactiveAttentionSource.age_from(matter), parse_matter_arrived_at(matter)]
+          |> Enum.filter(&match?(%DateTime{}, &1))
+
+        Enum.any?(refs, &matches_clock?(due_dt, &1))
+
+      _ ->
+        false
+    end
+  end
+
+  defp synthetic_clock_due?(_due_iso, _now, _matter), do: false
+
+  defp parse_matter_arrived_at(%{"arrivedAt" => %DateTime{} = dt}), do: dt
+
+  defp parse_matter_arrived_at(%{"arrivedAt" => iso}) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _offset} -> dt
+      _ -> nil
+    end
+  end
+
+  defp parse_matter_arrived_at(_), do: nil
+
+  defp matches_clock?(%DateTime{} = due, %DateTime{} = ref) do
+    diff = abs(DateTime.diff(due, ref, :second))
+    diff <= 5 and (due.second != 0 or elem(due.microsecond, 0) != 0 or diff == 0)
   end
 
   defp parse_due(due) when is_binary(due) do

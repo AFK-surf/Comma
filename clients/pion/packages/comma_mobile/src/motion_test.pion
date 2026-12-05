@@ -1,0 +1,219 @@
+// comma_mobile in motion (W10), as the iOS app moves: the tab bar's pill glides to the tab chosen on the settle spring,
+// a Task's sheet rises from the screen's foot on the Shell card's spring and goes down again, the bar's menu grows out
+// of the bar, Settings' pages push in from the trailing edge and pop back, the status switcher's segments trade
+// width; every frame held steady by the Tester; with Reduce motion each is at its end at once.
+
+import "comma_app_state"
+import "comma_ui"
+import "lg"
+import "ui"
+import "view"
+
+fn moving_phone(m : comma_app_state::AppModel, nav : MobileNav) -> ui::Tester {
+  set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_root(root, m, nav) }, w=402.0, h=874.0, theme=comma_ui::ui_theme)
+  t.set_wall(comma_app_state::fixture_now_ms.to_double())
+  ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
+  t.run_shown(800.0)
+  t
+}
+
+// (where words `w` are drawn now: their left and top and opacity; (-1, -1, 0) where they are not)
+fn placed(t : ui::Tester, w : String) -> (Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == w {
+      return (d.x, d.y, d.alpha)
+    }
+  }
+  (-1.0, -1.0, 0.0)
+}
+
+test "the tab bar's pill glides to the tab chosen; with Reduce motion it is there at once" {
+  let m = mobile_model(w=402.0, h=874.0)
+  let nav = MobileNav::new()
+  let t = moving_phone(m, nav)
+  // (the chosen slot's pill as painted: Invar's bottom tabs draw it where it glides (`ground_drawn`), in their
+  // selection fill (lg `tab_bar_selection_fill`, light: black at 0x14))
+  let pill_x = fn() -> Double {
+    for r in t.drawn_rects() {
+      let (x, y, _, h, c) = r
+      if c == 0x00000014L && h > 40.0 && y > 700.0 {
+        return x
+      }
+    }
+    -1.0
+  }
+  let home = pill_x()
+  nav.select(Tab::Inbox)
+  t.run_shown(50.0)
+  let mid = pill_x()
+  t.run_shown(600.0)
+  let inbox = pill_x()
+  debug_assert(home >= 0.0 && inbox > home + 10.0 && mid > home + 1.0 && mid < inbox - 1.0, "gliding: \{home} \{mid} \{inbox}")
+  ui::set_motion_chosen(Some(true))
+  nav.select(Tab::Home)
+  t.run_shown(20.0)
+  debug_assert(pill_x() == home, "at once with Reduce motion: \{pill_x()}")
+  ui::set_motion_chosen(None)
+  t.dispose()
+}
+
+test "a Task's sheet rises from the foot and goes down again, the tabs under it until it is up" {
+  let m = mobile_model(w=402.0, h=874.0)
+  let nav = MobileNav::new()
+  let t = moving_phone(m, nav)
+  nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
+  t.run_shown(400.0)
+  let said = "帮我把冒烟任务的结果整理成一份简报。"
+  let home_word = fixture_platforms()[0].name
+  nav.open_task("t-smoke")
+  t.run_shown(60.0)
+  let (_, mid, _) = placed(t, said)
+  let (_, _, tabs_mid) = placed(t, home_word)
+  t.run_shown(900.0)
+  let (_, rest, _) = placed(t, said)
+  let (_, _, tabs_settled) = placed(t, home_word)
+  debug_assert(rest > 0.0 && mid > rest + 20.0, "rising: \{mid} then \{rest}")
+  debug_assert(tabs_mid > 0.0, "the page still drawn under it while it rises")
+  debug_assert(nav.task_up.get() && tabs_settled > 0.9, "the page stays visible behind the settled Task sheet's top gap: \{tabs_settled}")
+  // (tapping where the underlying page's greeting/search sits must not leak through while the Task sheet is open)
+  t.tap(370.0, 84.0)
+  t.run_shown(200.0)
+  debug_assert(nav.task.get() == Some("t-smoke") && !nav.router_open.get(), "underlying tabs stay non-interactive under Task sheet")
+  nav.close_task()
+  t.run_shown(60.0)
+  let (_, going, _) = placed(t, said)
+  debug_assert(going > rest + 5.0, "going down: \{going}")
+  t.run_shown(900.0)
+  debug_assert(placed(t, said).2 == 0.0 && nav.task.get() == None, "gone")
+  t.dispose()
+}
+
+test "the bar's menu grows out of the bar, its rows rising in turn; Settings pushes a page in and pops it back" {
+  let m = mobile_model(w=402.0, h=874.0)
+  let nav = MobileNav::new()
+  let t = moving_phone(m, nav)
+  nav.toggle_menu()
+  t.run_shown(40.0)
+  let (_, _, early) = placed(t, tab_title(Tab::Settings))
+  t.run_shown(800.0)
+  let (_, _, rest) = placed(t, tab_title(Tab::Settings))
+  debug_assert(early < rest && rest > 0.99, "the menu coming: \{early} then \{rest}")
+  nav.select(Tab::Settings)
+  t.run_shown(800.0)
+  nav.push(SettingsPage::Profile)
+  t.run_shown(60.0)
+  let in_way = nav.settings_path.get().length()
+  t.run_shown(800.0)
+  debug_assert(in_way == 1, "pushed")
+  let _ = nav.pop()
+  t.run_shown(800.0)
+  debug_assert(nav.settings_path.get().length() == 0, "popped")
+  t.dispose()
+}
+
+test "the status switcher's segments trade width steadily as the choice moves and drags across" {
+  let m = mobile_model(w=402.0, h=874.0)
+  let nav = MobileNav::new()
+  let t = moving_phone(m, nav)
+  for s in home_statuses() {
+    t.click(view::Role::Tab, label=bucket_label(s))
+    t.run_shown(500.0)
+  }
+  // (and by a finger where each is drawn, as a person taps them)
+  for s in home_statuses() {
+    match t.query(view::Role::Tab, label=bucket_label(s)) {
+      Some(n) => {
+        let (x, y, w, h) = n.rect
+        t.tap(x + w / 2.0, y + h / 2.0)
+      }
+      None => debug_assert(false, "the switcher's \{bucket_label(s)}")
+    }
+    t.run_shown(500.0)
+  }
+  t.click(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::InProgress))
+  t.run_shown(600.0)
+  let (_, _, rest) = placed(t, bucket_label(comma_app_state::TaskState::InProgress))
+  debug_assert(rest > 0.99, "the chosen status named: \{rest}")
+  // (finger drag across segments via lg::liquid_segmented_node DampedDrag)
+  match (t.query(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::InProgress)), t.query(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::Done))) {
+    (Some(a), Some(b)) => {
+      let (ax, ay, aw, ah) = a.rect
+      let (bx, by, bw, bh) = b.rect
+      t.drag(ax + aw / 2.0, ay + ah / 2.0, bx + bw / 2.0, by + bh / 2.0, steps=12)
+      t.run_shown(600.0)
+      debug_assert(nav.bucket.get() == comma_app_state::TaskState::Done, "drag selected Done")
+    }
+    _ => debug_assert(false, "InProgress and Done tabs present")
+  }
+  t.dispose()
+}
+
+test "live: the status switcher tapped by a finger over the demo core trades width steadily" {
+  let (_app, b) = mobile_demo()
+  let nav = MobileNav::new()
+  set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=fixture_platforms()) }, w=402.0, h=874.0, scale=3.0, platform=1, theme=comma_ui::ui_theme)
+  ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
+  t.run_shown(600.0)
+  demo_sign_in(b)
+  t.run_shown(1200.0)
+  // (the tabs first, as a person goes round them: Home made anew as it comes back)
+  for tab in [Tab::Inbox, Tab::People, Tab::Home] {
+    t.click(view::Role::Tab, label=tab_title(tab))
+    t.run_shown(800.0)
+  }
+  for s in [comma_app_state::TaskState::NeedsReview, comma_app_state::TaskState::Done, comma_app_state::TaskState::InProgress, comma_app_state::TaskState::NeedsReview] {
+    match t.query(view::Role::Tab, label=bucket_label(s)) {
+      Some(n) => {
+        let (x, y, w, h) = n.rect
+        t.tap(x + w / 2.0, y + h / 2.0)
+      }
+      None => debug_assert(false, "the switcher's \{bucket_label(s)}")
+    }
+    t.run_shown(900.0)
+    debug_assert(nav.bucket.get() == s, "chosen")
+  }
+  t.dispose()
+}
+
+test "live: a running app the server drops leaves no sheet covering the tabs; another one opens again" {
+  let (_app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  nav.select(Tab::Apps)
+  t.run_shown(800.0)
+  let apps = b.model.apps.get()
+  b.model.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  t.run_shown(1000.0)
+  debug_assert(drawn_words(t).contains("Runs in its own isolated web view"), "its sheet up")
+  // (the server's list without it, as the bridge brings it: no person's act, so its sheet goes at once)
+  let rest : Array[comma_app_state::MiniApp] = []
+  for a in apps {
+    if a.id != "a-standup" {
+      rest.push(a)
+    }
+  }
+  let _ = b.model.dispatch(comma_app_state::AppAction::AppsLoaded(rest))
+  t.run_shown(800.0)
+  let ws = drawn_words(t)
+  debug_assert(!ws.contains("Runs in its own isolated web view") && ws.length() > 3, "the tabs seen again: " + ws.join(" | "))
+  let other = rest[0].name
+  b.model.act(comma_app_state::AppAction::RunApp(Some(rest[0].id)))
+  t.run_shown(1000.0)
+  debug_assert(b.model.app_running.get() == Some(rest[0].id) && drawn_words(t).contains("Runs in its own isolated web view"), "another opens: \{other}")
+  t.dispose()
+}
+
+test "Tab bar: a drag commits the destination tab and updates accessibility selection" {
+  let m = mobile_model(w=402.0, h=874.0)
+  let nav = MobileNav::new()
+  let t = moving_phone(m, nav)
+  let (hx, hy, hw, hh) = t.get(view::Role::Tab, label="Home").rect
+  let (ix, iy, iw, ih) = t.get(view::Role::Tab, label="Inbox").rect
+  t.drag(hx + hw / 2.0, hy + hh / 2.0, ix + iw / 2.0, iy + ih / 2.0, steps=12)
+  t.run_shown(600.0)
+  debug_assert(nav.tab.get() == Tab::Inbox && nav.reselect.get() == 0, "one drag selects Inbox without reselecting")
+  debug_assert(t.get(view::Role::Tab, label="Inbox").selected == Some(true), "the chosen tab reports selection")
+  lg::assert_no_nested_glass(t, label="Inbox after tab drag")
+  t.dispose()
+}

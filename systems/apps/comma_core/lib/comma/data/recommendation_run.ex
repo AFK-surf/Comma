@@ -15,7 +15,7 @@ defmodule Comma.Data.RecommendationRun do
     field(:source_evidence, :map, default: %{})
     field(:source_evidence_recorded, :boolean, default: false)
     field(:source_failure_ids, {:array, :string}, default: [])
-    field(:relevance_mode, :string, default: "generic")
+    field(:relevance_mode, :string, default: "member")
     field(:member_subjects, :map, default: %{})
     field(:metrics, :map, default: %{})
     field(:finished_at, :utc_datetime_usec)

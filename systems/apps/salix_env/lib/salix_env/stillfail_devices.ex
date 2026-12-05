@@ -545,9 +545,31 @@ defmodule SalixEnv.StillfailDevices do
       "station" => text(said["station"], @workspace_text),
       "station_count" => if(is_list(stations), do: length(stations))
     }
+    |> then(&if(is_list(stations), do: Map.put(&1, "stations", stations(stations)), else: &1))
   end
 
   defp workspace(_said), do: nil
+
+  # The workspace's stations as it said them, a Task's `runs_on.station` names
+  # one by id: each with an id and a name, the first of an id kept, at most as
+  # many as a Monoid workspace has.
+  @workspace_stations 64
+
+  defp stations(said) do
+    said
+    |> Enum.flat_map(fn
+      %{"id" => id, "name" => name} when is_binary(id) and is_binary(name) ->
+        case {text(String.trim(id), @workspace_text), text(String.trim(name), @workspace_text)} do
+          {id, name} when is_binary(id) and is_binary(name) -> [%{"id" => id, "name" => name}]
+          _blank -> []
+        end
+
+      _other ->
+        []
+    end)
+    |> Enum.uniq_by(& &1["id"])
+    |> Enum.take(@workspace_stations)
+  end
 
   defp text(value, most) when is_binary(value) and value != "", do: String.slice(value, 0, most)
   defp text(_value, _most), do: nil

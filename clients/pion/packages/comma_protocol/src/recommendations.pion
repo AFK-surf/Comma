@@ -1,0 +1,464 @@
+// Home's Routines: a workspace's daily briefing (the recommendations envelope), 1:1 with
+// `clients/packages/core/src/recommendations.ts` and `@comma/recommendation-contract` (`recommendationEnvelopeSchema`,
+// with its snapshot's `prompts` expanded as `expandRecommendationPrompts` does). The projection keeps what Home's
+// rail shows and acts on (`homeReviewModels.ts`): each card's rows with their title, words, action and the source a
+// row can be marked handled or dismissed by (`dismissSource`: its first inline link's `sourceId` and `href`).
+//
+// Routes: `GET /v1/comma/workspaces/:ws/recommendations[?timezone=]`; `POST …/refresh` `{}` answering
+// `{envelope}`; `POST …/dismissals` `{sourceId, sourceUrl, reason?}` answering the envelope without that item (#6497:
+// `handled` hides only what came before it, `dismissed` for good). `recommendations_path` is in workspace_extra.pion.
+
+import "json"
+
+pub fn recommendations_read_path(workspace : String, timezone : String) -> String {
+  if timezone == "" {
+    recommendations_path(workspace)
+  } else {
+    recommendations_path(workspace) + "?timezone=" + enc(timezone)
+  }
+}
+
+pub fn recommendations_refresh_path(workspace : String) -> String {
+  recommendations_path(workspace) + "/refresh"
+}
+
+pub fn recommendations_dismiss_path(workspace : String) -> String {
+  recommendations_path(workspace) + "/dismissals"
+}
+
+// Why a member no longer needs to see an item.
+#derive(Eq, Debug)
+pub enum DismissReason {
+  // Acted on from Home: hidden until the item changes again.
+  Handled
+  // Not wanted: hidden for good.
+  Dismissed
+}
+
+pub fn DismissReason::name(self : DismissReason) -> String {
+  match self {
+    DismissReason::Handled => "handled"
+    DismissReason::Dismissed => "dismissed"
+  }
+}
+
+pub fn recommendation_dismiss_body(source_id : String, source_url : String, reason : DismissReason) -> json::Json {
+  jobj([("sourceId", jstr(source_id)), ("sourceUrl", jstr(source_url)), ("reason", jstr(reason.name()))])
+}
+
+// `recommendationActionSchema`: open a page, open the New task form with a prompt, or send a prompt to Comma.
+#derive(Eq, Debug)
+pub struct RecommendationAction {
+  // open_url | open_task_form | send_to_comma
+  pub kind : String
+  pub label : String
+  // The words sent (`open_task_form`, `send_to_comma`); "" for `open_url`.
+  pub prompt : String
+  // The page (`open_url`).
+  pub href : Option[String]
+  pub requires_confirmation : Bool
+  // The member's own task's source (`send_to_comma` decoded from a snapshot prompt).
+  pub source_id : Option[String]
+  pub source_url : Option[String]
+}
+
+// An inline link of a row's words (`recommendationInlineLinkSchema`, its prompt expanded).
+#derive(Eq, Debug)
+pub struct RecommendationLink {
+  pub label : String
+  pub href : String
+  pub source_id : Option[String]
+  pub objective : Option[String]
+  pub task_prompt : Option[String]
+}
+
+// One row of a card.
+#derive(Eq, Debug)
+pub struct RecommendationItem {
+  pub id : String
+  // What the row says first: a lone link's objective, else its words, else its action's label (homeReviewModels.ts).
+  pub title : String
+  // Its words (markdown and the links' and tasks' labels), or a media row's description.
+  pub text : String
+  pub action : Option[RecommendationAction]
+  pub link : Option[RecommendationLink]
+  // A media row's picture (credential-free https only).
+  pub image_url : Option[String]
+}
+
+// The source a row is marked handled or dismissed by (`dismissSource`: its first link's `sourceId` and `href`).
+pub fn RecommendationItem::dismiss_source(self : RecommendationItem) -> Option[(String, String)] {
+  match self.link {
+    Some(l) =>
+    match l.source_id {
+      Some(s) => Some((s, l.href))
+      None => None
+    }
+    None => None
+  }
+}
+
+#derive(Eq, Debug)
+pub struct RecommendationCard {
+  pub id : String
+  pub title : String
+  // text-list@1 | media-list@1 | another (a template this client does not draw: its rows are not read)
+  pub template : String
+  pub source_ids : Array[String]
+  pub fallback_text : String
+  pub items : Array[RecommendationItem]
+  pub footer_action : Option[RecommendationAction]
+}
+
+#derive(Eq, Debug)
+pub struct RecommendationSnapshot {
+  pub generation : Int64
+  pub generated_at : Int64
+  pub cards : Array[RecommendationCard]
+  // The summary's words (markdown and labels).
+  pub summary : String
+  // The warnings' codes.
+  pub warnings : Array[String]
+}
+
+#derive(Eq, Debug)
+pub struct RecommendationEnvelope {
+  // empty | fresh | refreshing | stale | error
+  pub state : String
+  pub last_error : Option[String]
+  pub settings : BriefingSettings
+  // When the sources were last checked (ISO time), None while not yet.
+  pub sources_checked_at : Option[String]
+  pub snapshot : Option[RecommendationSnapshot]
+}
+
+pub fn RecommendationEnvelope::any_source_enabled(self : RecommendationEnvelope) -> Bool {
+  for s in self.settings.sources {
+    if s.enabled {
+      return true
+    }
+  }
+  false
+}
+
+// (an expanded snapshot prompt: `{sourceId, sourceUrl?, objective, context, contextLabel}`)
+struct Prompt {
+  source_id : String
+  source_url : Option[String]
+  objective : String
+  context : String
+}
+
+fn Prompt::text(self : Prompt) -> String {
+  match self.source_url {
+    Some(u) => self.objective + "\n\n" + u
+    None => self.objective
+  }
+}
+
+fn decode_prompts(v : json::Json, path : String) -> Result[Map[String, Prompt], DecodeError] {
+  let out : Map[String, Prompt] = Map::new()
+  match v.get("prompts") {
+    None | Some(json::Json::Null) => Ok(out)
+    Some(o) => {
+      let fields = match o.as_obj() {
+        Some(f) => f
+        None => return Err(DecodeError::new(path + ".prompts", "expected object"))
+      }
+      for e in fields.entries() {
+        let k = e.0
+        let pp = path + ".prompts." + k
+        let p = obj_of(e.1, pp)?
+        if k.length() == 0 || k.length() > 128 {
+          return Err(DecodeError::new(pp, "prompt id out of bounds"))
+        }
+        out.set(k, Prompt::{
+          source_id: req_str_bounded(p, "sourceId", pp, 1, 128)?,
+          source_url: opt_str(p, "sourceUrl", pp)?,
+          objective: req_str_bounded(p, "objective", pp, 1, 100)?,
+          context: req_str(p, "context", pp)?,
+        })
+      }
+      if out.keys().length() > 18 {
+        return Err(DecodeError::new(path + ".prompts", "too many prompts"))
+      }
+      Ok(out)
+    }
+  }
+}
+
+fn decode_action(v : json::Json, path : String, prompts : Map[String, Prompt], used : Map[String, Bool]) -> Result[RecommendationAction, DecodeError] {
+  let _ = obj_of(v, path)?
+  let kind = req_enum(v, "type", path, ["open_url", "open_task_form", "send_to_comma"])?
+  let label = req_str_bounded(v, "label", path, 1, 80)?
+  match opt_str(v, "promptId", path)? {
+    Some(id) => {
+      let p = match prompts.get(id) {
+        Some(p) => p
+        None => return Err(DecodeError::new(path + ".promptId", "unknown recommendation prompt"))
+      }
+      used.set(id, true)
+      if kind == "send_to_comma" {
+        return Ok(RecommendationAction::{
+          kind,
+          label,
+          prompt: p.text(),
+          href: None,
+          requires_confirmation: true,
+          source_id: Some(p.source_id),
+          source_url: p.source_url,
+        })
+      }
+    }
+    None => ()
+  }
+  if kind == "open_url" {
+    return Ok(RecommendationAction::{
+      kind,
+      label,
+      prompt: "",
+      href: Some(req_str(v, "href", path)?),
+      requires_confirmation: false,
+      source_id: None,
+      source_url: None,
+    })
+  }
+  Ok(RecommendationAction::{
+    kind,
+    label,
+    prompt: req_str_bounded(v, "prompt", path, 1, 64 * 1024)?,
+    href: None,
+    requires_confirmation: opt_bool(v, "requiresConfirmation", path)?.unwrap_or(kind == "send_to_comma"),
+    source_id: opt_str(v, "sourceId", path)?,
+    source_url: opt_str(v, "sourceUrl", path)?,
+  })
+}
+
+// A document's words and its first inline link (`recommendationDocumentSchema`).
+fn decode_parts(
+  parts : Array[json::Json],
+  path : String,
+  prompts : Map[String, Prompt],
+  used : Map[String, Bool],
+) -> Result[(String, Option[RecommendationLink], Int), DecodeError] {
+  let sb = StringBuilder::new()
+  let mut first : Option[RecommendationLink] = None
+  for i, part in parts {
+    let pp = path + "[" + i.to_string() + "]"
+    let _ = obj_of(part, pp)?
+    match req_enum(part, "kind", pp, ["markdown", "inline-link", "inline-task"])? {
+      "markdown" => sb.write_string(req_str(part, "text", pp)?)
+      "inline-link" => {
+        let lp = pp + ".link"
+        let l = match part.get("link") {
+          Some(x) => obj_of(x, lp)?
+          None => return Err(DecodeError::new(lp, "required"))
+        }
+        let label = req_str_bounded(l, "label", lp, 1, 120)?
+        let href = req_str(l, "href", lp)?
+        let mut source_id = opt_str(l, "sourceId", lp)?
+        let mut objective = opt_str(l, "objective", lp)?
+        let mut task_prompt = opt_str(l, "taskPrompt", lp)?
+        match opt_str(l, "promptId", lp)? {
+          Some(id) => {
+            let p = match prompts.get(id) {
+              Some(p) => p
+              None => return Err(DecodeError::new(lp + ".promptId", "unknown recommendation prompt"))
+            }
+            // (`expandRecommendationPrompts`: the link must name the prompt's own source)
+            let mismatch = source_id != Some(p.source_id) ||
+              (match p.source_url {
+                Some(u) => u != href
+                None => false
+              })
+            if mismatch {
+              return Err(DecodeError::new(lp, "recommendation prompt source mismatch"))
+            }
+            used.set(id, true)
+            source_id = Some(p.source_id)
+            objective = Some(p.objective)
+            task_prompt = Some(p.text())
+          }
+          None => ()
+        }
+        sb.write_string(label)
+        if first.is_none() {
+          first = Some(RecommendationLink::{ label, href, source_id, objective, task_prompt })
+        }
+      }
+      _ => {
+        let tp = pp + ".task"
+        let t = match part.get("task") {
+          Some(x) => obj_of(x, tp)?
+          None => return Err(DecodeError::new(tp, "required"))
+        }
+        sb.write_string(req_str_bounded(t, "label", tp, 1, 120)?)
+      }
+    }
+  }
+  Ok((sb.to_string().trim().to_string(), first, parts.length()))
+}
+
+// (`imageUrl`: https, no user in its authority)
+fn credential_free_https(u : String) -> Bool {
+  if !ascii_lower(u).starts_with("https://") {
+    return false
+  }
+  let rest = u.slice(8, u.length())
+  let mut end = 0
+  while end < rest.length() {
+    let c = rest.code_unit_at(end)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      break
+    }
+    end = end + 1
+  }
+  let authority = rest.slice(0, end)
+  authority.length() > 0 && !authority.contains("@")
+}
+
+fn decode_card(v : json::Json, path : String, prompts : Map[String, Prompt], used : Map[String, Bool]) -> Result[RecommendationCard, DecodeError] {
+  let _ = obj_of(v, path)?
+  let template = req_str_bounded(v, "template", path, 1, 128)?
+  let source_ids = opt_str_array(v, "sourceIds", path)?.unwrap_or([])
+  if source_ids.length() == 0 {
+    return Err(DecodeError::new(path + ".sourceIds", "expected at least one source"))
+  }
+  let items : Array[RecommendationItem] = []
+  let mut footer_action : Option[RecommendationAction] = None
+  if template == "text-list@1" || template == "media-list@1" {
+    let rows = req_array(v, "items", path)?
+    if rows.length() == 0 || rows.length() > 7 {
+      return Err(DecodeError::new(path + ".items", "expected 1..7 items"))
+    }
+    for i, r in rows {
+      let rp = path + ".items[" + i.to_string() + "]"
+      let _ = obj_of(r, rp)?
+      let id = req_str_bounded(r, "id", rp, 1, 128)?
+      // (a legacy text row has no action of its own)
+      let action = match r.get("action") {
+        Some(a) => Some(decode_action(a, rp + ".action", prompts, used)?)
+        None => None
+      }
+      if template == "text-list@1" {
+        let (text, link, n) = decode_parts(req_array(r, "parts", rp)?, rp + ".parts", prompts, used)?
+        let title = match link {
+          Some(l) =>
+          match l.objective {
+            Some(o) => if n == 1 { o } else if text != "" { text } else { label_of(action) }
+            None => if text != "" { text } else { label_of(action) }
+          }
+          None => if text != "" { text } else { label_of(action) }
+        }
+        items.push(RecommendationItem::{ id, title, text, action, link, image_url: None })
+      } else {
+        let image = req_str(r, "imageUrl", rp)?
+        if !credential_free_https(image) {
+          return Err(DecodeError::new(rp + ".imageUrl", "media images must use credential-free HTTPS"))
+        }
+        items.push(RecommendationItem::{
+          id,
+          title: req_str_bounded(r, "title", rp, 1, 160)?,
+          text: opt_str(r, "description", rp)?.unwrap_or(""),
+          action,
+          link: None,
+          image_url: Some(image),
+        })
+      }
+    }
+    footer_action = match v.get("footerAction") {
+      Some(a) => Some(decode_action(a, path + ".footerAction", prompts, used)?)
+      None => None
+    }
+  }
+  Ok(RecommendationCard::{
+    id: req_str_bounded(v, "id", path, 1, 128)?,
+    title: req_str_bounded(v, "title", path, 1, 80)?,
+    template,
+    source_ids,
+    fallback_text: req_str_bounded(v, "fallbackText", path, 1, 1200)?,
+    items,
+    footer_action,
+  })
+}
+
+fn label_of(a : Option[RecommendationAction]) -> String {
+  match a {
+    Some(x) => x.label
+    None => ""
+  }
+}
+
+pub fn decode_recommendation_snapshot(v : json::Json, path : String) -> Result[RecommendationSnapshot, DecodeError] {
+  let _ = obj_of(v, path)?
+  if req_int(v, "protocolVersion", path)? != 1L {
+    return Err(DecodeError::new(path + ".protocolVersion", "expected 1"))
+  }
+  let prompts = decode_prompts(v, path)?
+  let used : Map[String, Bool] = Map::new()
+  let cards : Array[RecommendationCard] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut total = 0
+  let rows = req_array(v, "cards", path)?
+  if rows.length() > 6 {
+    return Err(DecodeError::new(path + ".cards", "too many cards"))
+  }
+  for i, c in rows {
+    let card = decode_card(c, path + ".cards[" + i.to_string() + "]", prompts, used)?
+    if seen.get(card.id).is_some() {
+      return Err(DecodeError::new(path + ".cards[" + i.to_string() + "].id", "recommendation card IDs must be unique"))
+    }
+    seen.set(card.id, true)
+    total = total + card.items.length()
+    cards.push(card)
+  }
+  if total > 18 {
+    return Err(DecodeError::new(path + ".cards", "snapshot exceeds 18 total items"))
+  }
+  let (summary, _, _) = decode_parts(req_array(v, "summary", path)?, path + ".summary", prompts, used)?
+  if used.keys().length() != prompts.keys().length() {
+    return Err(DecodeError::new(path + ".prompts", "unreferenced recommendation prompt"))
+  }
+  let warnings : Array[String] = []
+  for i, w in opt_array(v, "warnings", path)?.unwrap_or([]) {
+    warnings.push(req_str(w, "code", path + ".warnings[" + i.to_string() + "]")?)
+  }
+  let generation = req_int(v, "generation", path)?
+  if generation <= 0L {
+    return Err(DecodeError::new(path + ".generation", "expected positive integer"))
+  }
+  Ok(RecommendationSnapshot::{ generation, generated_at: req_int(v, "generatedAt", path)?, cards, summary, warnings })
+}
+
+pub fn decode_recommendation_envelope(v : json::Json, path : String) -> Result[RecommendationEnvelope, DecodeError] {
+  let _ = obj_of(v, path)?
+  let settings = decode_briefing_settings(v, path)?
+  let sources_checked_at = match v.get("settings") {
+    Some(s) => nullish_str(s, "sourcesCheckedAt", path + ".settings")?
+    None => None
+  }
+  let snapshot = match v.get("snapshot") {
+    None | Some(json::Json::Null) => None
+    Some(s) => Some(decode_recommendation_snapshot(s, path + ".snapshot")?)
+  }
+  let last_error = match v.get("lastError") {
+    None | Some(json::Json::Null) => None
+    Some(_) => opt_str(v, "lastError", path)?
+  }
+  Ok(RecommendationEnvelope::{
+    state: req_enum(v, "state", path, ["empty", "fresh", "refreshing", "stale", "error"])?,
+    last_error,
+    settings,
+    sources_checked_at,
+    snapshot,
+  })
+}
+
+// `refreshSchema`: `{envelope}`.
+pub fn decode_recommendation_refresh(v : json::Json, path : String) -> Result[RecommendationEnvelope, DecodeError] {
+  let _ = obj_of(v, path)?
+  match v.get("envelope") {
+    Some(e) => decode_recommendation_envelope(e, path + ".envelope")
+    None => Err(DecodeError::new(path + ".envelope", "required"))
+  }
+}

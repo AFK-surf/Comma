@@ -1,4 +1,5 @@
 import { WeChatProviderLogo } from "./WeChatProviderLogo";
+import { WeComProviderLogo } from "./WeComProviderLogo";
 import { createElement, type ComponentType } from "react";
 import { LarkProviderLogo } from "./LarkProviderLogo";
 import { FeishuProviderLogo } from "./FeishuProviderLogo";
@@ -88,6 +89,7 @@ const providerBrandLogos: Record<string, ProviderBrandLogoComponent> = {
   tencentdocs: TencentDocsProviderLogo,
   tencentmaps: TencentMapsProviderLogo,
   wechat: WeChatProviderLogo,
+  wecom: WeComProviderLogo,
   x: ({ className }) =>
     createElement(XBrandIcon, className === undefined ? {} : { className }),
   zhipusearch: ZhipuProviderLogo,

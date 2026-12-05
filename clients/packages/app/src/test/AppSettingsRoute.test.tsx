@@ -22,10 +22,7 @@ import {
   createNativeStateBridgeMock,
   installNativeBridgeMock,
 } from "@comma/test-utils/native-bridge";
-import {
-  APP_KEYBINDING_SEQUENCE_TIMEOUT_MS,
-  detectAppKeybindingPlatform,
-} from "@comma/ui/components/settings-shortcut";
+import { APP_KEYBINDING_SEQUENCE_TIMEOUT_MS } from "@comma/ui/components/settings-shortcut";
 import { toast } from "@comma/ui/components/toast";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as analyticsClient from "../analytics/client";
@@ -1253,32 +1250,38 @@ describe("AppSettingsRoute", () => {
     );
   });
 
-  it("shows Quick Chat's shortcut where Main runs it", async () => {
-    const { unmount } = renderSettings();
-    await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
-    await flush();
-    expect(screen.queryByText("Quick Chat")).not.toBeInTheDocument();
-    unmount();
+  it.each([
+    { platform: "MacIntel", os: "macos", key: "Cmd" },
+    { platform: "Win32", os: "windows", key: "Ctrl" },
+  ] as const)(
+    "shows Quick Chat's $key shortcut when Main supports it",
+    async ({ platform, os, key }) => {
+      vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+      const { unmount } = renderSettings();
+      await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      await flush();
+      expect(screen.queryByText("Quick Chat")).not.toBeInTheDocument();
+      unmount();
 
-    installNativeBridgeMock({
-      appPreferences: {
-        state: createNativeStateBridgeMock(() =>
-          appPreferencesSchema.parse({
-            ...defaultAppPreferences,
-            quickChatSupported: true,
-          })
-        ),
-      },
-      platform: "electron",
-    });
-    renderSettings();
-    await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
-    await flush();
-    expect(screen.getByText("Quick Chat")).toBeVisible();
-    // A double tap of ⌘ on macOS, of Ctrl on Windows (and where the suite runs as Windows).
-    const key = detectAppKeybindingPlatform() === "windows" ? "Ctrl" : "Cmd";
-    expect(screen.getByRole("button", { name: `Quick Chat: ${key}` })).toBeVisible();
-  });
+      installNativeBridgeMock({
+        appPreferences: {
+          state: createNativeStateBridgeMock(() =>
+            appPreferencesSchema.parse({
+              ...defaultAppPreferences,
+              quickChatSupported: true,
+            })
+          ),
+        },
+        os,
+        platform: "electron",
+      });
+      renderSettings();
+      await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      await flush();
+      expect(screen.getByText("Quick Chat")).toBeVisible();
+      expect(screen.getByRole("button", { name: `Quick Chat: ${key}` })).toBeVisible();
+    }
+  );
 
   it("records the modifier or chord that opens Quick Chat", async () => {
     // macOS's keys: where the suite runs decides the platform's own otherwise.

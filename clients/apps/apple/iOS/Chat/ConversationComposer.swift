@@ -177,7 +177,10 @@ struct ConversationComposer: View {
                     }
                     .onSubmit(submitFromKeyboard)
                     .accessibilityFocused($fieldA11yFocused)
-                    .onKeyPress(.tab) { pane.acceptSuggestion() ? .handled : .ignored }
+                    .onKeyPress(keys: [.tab, .rightArrow], phases: .down) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        return pane.acceptSuggestion() ? .handled : .ignored
+                    }
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGPoint.self) { $0.frame(in: .chat).origin } action: { flight.composerTextOrigin = $0 }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in

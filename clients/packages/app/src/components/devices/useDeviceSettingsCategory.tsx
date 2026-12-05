@@ -32,7 +32,6 @@ import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { AddComputerCommand } from "./AddComputerCommand";
 import { LinuxComputeCommand } from "./LinuxComputeCommand";
 import { AddCommaDeviceOption, AddDevice } from "./AddDevice";
-import { AddShellOption } from "./AddShellOption";
 import { AddDeviceOptions } from "./AddDeviceOption";
 import { prefillDeviceDraft } from "./routerDeviceDraft";
 import { PluginBrandArtwork } from "../plugins/PluginBrandArtwork";
@@ -41,6 +40,7 @@ import { useComputeSettingsController } from "../useComputeSettingsController";
 import { ComputeSettingsView } from "../ComputeSettingsView";
 import { STATION_RUNTIME_NAMES } from "@comma/core/chat";
 import { deviceShortId } from "./deviceShortId";
+import { useSettingsSubpage } from "../settingsPageTrail";
 
 export function useDeviceSettingsCategory(
   enabled: boolean
@@ -640,6 +640,15 @@ export function useDeviceSettingsCategory(
     }
   };
 
+  // A device's page is a step back and forward go through.
+  useSettingsSubpage(
+    "devices",
+    "devices.device",
+    openDevice,
+    openDevice,
+    setOpenDevice
+  );
+
   return {
     id: "devices",
     icon: "devices",
@@ -710,17 +719,6 @@ export function useDeviceSettingsCategory(
                         <LinuxComputeCommand
                           key={shownWorkspace}
                           workspace={shownWorkspace}
-                        />
-                        {/* A Shell runs on a device too: created where a Mac's Local Sandbox is on. */}
-                        <AddShellOption
-                          canCreate={compute.workloads.canPrepare}
-                          canManage={compute.workloads.canManage}
-                          reason={compute.workloads.createUnavailable()}
-                          onCreate={() => {
-                            close();
-                            setOpenDevice(undefined);
-                            compute.workloads.openCreate();
-                          }}
                         />
                       </AddDeviceOptions>
                     )

@@ -3,7 +3,6 @@
 // the framework's headless toggle, choice and radio group.
 
 import "comma_icons"
-import "paint"
 import "comma_tokens"
 import "headless"
 import "signals"
@@ -94,21 +93,7 @@ pub fn check_look(b : view::View, on : () -> Bool, mixed : () -> Bool, disabled 
 
 // (the checkbox's glyph at the design's 1.67 stroke: `[--comma-icon-stroke-width:1.67]`)
 fn icon_check_node(parent : view::View, icon : comma_icons::Icon, side : Double, ink : () -> Int64) -> view::View {
-  parent.box(fn(b : view::View) -> Unit {
-    let _ = b
-    .width(view::Live::Is(Some(side)))
-    .height(view::Live::Is(Some(side)))
-    .shrink(view::Live::Is(0.0))
-    .points(view::Live::Is(false))
-    .lines(view::Live::By(fn() {
-      let (ls, _) = icon_paint(icon, side, ink(), b.pixel_scale())
-      let out : Array[paint::Line] = []
-      for l in ls {
-        out.push(paint::line(l.points, width=1.67, color=l.color))
-      }
-      out
-    }))
-  })
+  icon_node(parent, icon, side, ink, stroke=1.67)
 }
 
 ///|
@@ -276,8 +261,16 @@ pub fn toggle_node(
   hint~ : String = "",
   disabled~ : () -> Bool = fn() { false },
   under~ : () -> Int64 = fn() { colors().bg_primary },
+  slim~ : Bool = false,
 ) -> view::View {
-  let (w, h, knob, inset) = if size == ControlSize::ControlSm { (tw(9.0), tw(5.0), 16.0, 2.0) } else { (tw(11.0), tw(6.0), 20.0, 2.0) }
+  // (ToggleBase.tsx trackStyles: default sm `h-5 w-9` knob 16 inset 2, md `h-6 w-11` knob 20 inset 2; slim sm `h-4 w-8`
+  // knob 16 inset 0, md `h-5.5 w-9` knob 18 inset 2)
+  let (w, h, knob, inset) = match (slim, size) {
+    (false, ControlSize::ControlSm) => (tw(9.0), tw(5.0), 16.0, 2.0)
+    (false, _) => (tw(11.0), tw(6.0), 20.0, 2.0)
+    (true, ControlSize::ControlSm) => (tw(8.0), tw(4.0), 16.0, 0.0)
+    (true, _) => (tw(9.0), tw(5.5), 18.0, 2.0)
+  }
   // (styles.css .comma-toggle: --comma-toggle-thumb-hover-stretch: 2px; --comma-toggle-thumb-lag: feedback-in / 4)
   let stretch = 2.0
   let lag = comma_tokens::ms_feedback_in / 4.0
@@ -312,11 +305,24 @@ pub fn toggle_node(
       left.go(v, l, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { lag } else { 0.0 })
       right.go(v, r, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out, delay=if selected { 0.0 } else { lag })
     })
+    // (slim: the track's `ring-1 ring-inset ring-primary` and the knob's `border border-primary`, both hidden by colour
+    // alone while selected or under the pointer)
+    let hairline = fn() -> (Double, Int64) {
+      if !slim {
+        return (0.0, 0L)
+      }
+      let f = fill.shown(v)
+      let hv = hand.shown(v)
+      let gone = if f > hv { f } else { hv }
+      let c = colors().border_primary
+      (1.0, dimmed(alpha(c, 1.0 - gone)))
+    }
     let _ = v
     .width(view::Live::Is(Some(w)))
     .height(view::Live::Is(Some(h)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(h / 2.0))
+    .edge(view::Live::By(hairline))
     .ground(view::Live::By(fn() {
       let c = colors()
       let track = mix(c.bg_brand_solid, fill.shown(v), c.bg_toggle)
@@ -337,8 +343,10 @@ pub fn toggle_node(
       }))
       .radius(view::Live::Is(knob / 2.0))
       .ground(view::Live::By(fn() { dimmed(if disabled() { colors().toggle_button_fg_disabled } else { colors().fg_white }) }))
+      .edge(view::Live::By(hairline))
       .shadow(view::Live::By(fn() {
-        let l = elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)
+        // (`shadow-sm`; slim's `shadow-xs` after it)
+        let l = if slim { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }
         let big = l[l.length() - 1]
         (big.blur / 2.0, big.y, alpha(big.color, if disabled() { comma_tokens::opacity_disabled } else { 1.0 }))
       }))

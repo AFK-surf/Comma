@@ -172,7 +172,7 @@ fn drive_toolbar(parent : view::View, f : Frame) -> Unit {
     let _ = h.box(fn(lead : view::View) -> Unit {
       let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
       // (the type filter: its menu, the chosen one checked; the button lit while one is on)
-      let fb = toolbar_icon_button(lead, "Filter2Icon", fn() { msg("drive_filters") }, fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) })
+      let fb = toolbar_icon_button(lead, "Filter2Icon", fn() { msg("drive_filters") }, fn() { comma_ui::cause(fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) }) })
       let _ = fb.ground(view::Live::By(fn() { if m.ui.drive_filter.get() != comma_app_state::DriveFilter::FilterAll { comma_ui::colors().bg_tertiary } else { 0L } })).radius(view::Live::Is(comma_tokens::radius_md))
       comma_ui::menu_node(f.layer, fb, filter_open, fn() {
         let now = m.ui.drive_filter.get()
@@ -189,7 +189,7 @@ fn drive_toolbar(parent : view::View, f : Frame) -> Unit {
     let _ = h.box(fn(tail : view::View) -> Unit {
       let _ = tail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
       let _ = drive_button(tail, msg("drive_toolbar_transfer"), false, lead="ArrowTopBottomIcon", fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleTransfers)) })
-      let add = drive_button(tail, msg("drive_toolbar_add_files"), true, trail="ChevronDownSmallIcon", fn() { add_open.set(!signals::untracked(fn() { add_open.get() })) })
+      let add = drive_button(tail, msg("drive_toolbar_add_files"), true, trail="ChevronDownSmallIcon", fn() { comma_ui::cause(fn() { add_open.set(!signals::untracked(fn() { add_open.get() })) }) })
       comma_ui::menu_node(f.layer, add, add_open, fn() {
         [
           comma_ui::menu_item(msg("drive_add_menu_upload_folder"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder))) }, icon=ic("FolderUploadIcon")),
@@ -271,11 +271,21 @@ fn space_rail(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   })
 }
 
+fn space_label(m : comma_app_state::AppModel, id : String) -> String {
+  for sp in m.drive_spaces.get() {
+    if sp.id == id {
+      return sp.name
+    }
+  }
+  id
+}
+
 fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app_state::DriveAt) -> Unit {
-  let space_name = { let mut n = at.space; for sp in m.spaces { if sp.id == at.space { n = sp.name } }; n }
-  let crumbs : Array[String] = [space_name]
+  let space_name = fn() { space_label(m, at.space) }
+  let crumbs : Array[() -> String] = [space_name]
   for p in at.path {
-    crumbs.push(p)
+    let seg = p
+    crumbs.push(fn() { seg })
   }
   let _ = parent.box(fn(nav : view::View) -> Unit {
     let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_breadcrumb_label")))))
@@ -287,9 +297,9 @@ fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app
         let _ = comma_ui::icon_node(nav, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
       }
       if d == crumbs.length() - 1 {
-        let _ = words_node(nav, fn() { crumb }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(nav, crumb, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
       } else {
-        let _ = plain_button(nav, fn() { crumb }, fn() {
+        let _ = plain_button(nav, crumb, fn() {
           let p : Array[String] = []
           let mut i = 0
           while i < d {
@@ -298,7 +308,7 @@ fn breadcrumb(parent : view::View, m : comma_app_state::AppModel, at : comma_app
           }
           m.act(comma_app_state::AppAction::OpenDrivePath(p))
         }, fn(b : view::View) {
-          let _ = words_node(b, fn() { crumb }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          let _ = words_node(b, crumb, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
         })
       }
       depth += 1
@@ -456,7 +466,7 @@ fn file_pane(parent : view::View, m : comma_app_state::AppModel) -> Unit {
 
 // (DrivePreviewMetaRow: `items-baseline gap-3xl`, the label `w-[60px] text-sm font-medium text-quaternary`, the value
 // `text-sm text-primary` at the end, one line)
-fn meta_row(parent : view::View, label : String, value : String) -> Unit {
+fn meta_row_by(parent : view::View, label : String, value : () -> String) -> Unit {
   let _ = parent.box(fn(r : view::View) -> Unit {
     let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_3xl))
     let _ = r.box(fn(l : view::View) -> Unit {
@@ -465,9 +475,13 @@ fn meta_row(parent : view::View, label : String, value : String) -> Unit {
     })
     let _ = r.box(fn(v : view::View) -> Unit {
       let _ = v.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::End)))
-      let _ = words_node(v, fn() { value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      let _ = words_node(v, value, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
     })
   })
+}
+
+fn meta_row(parent : view::View, label : String, value : String) -> Unit {
+  meta_row_by(parent, label, fn() { value })
 }
 
 ///|
@@ -548,7 +562,7 @@ fn extension(name : String) -> String {
 fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String) -> Unit {
   let fl = match comma_app_state::find_file(m.files.get(), id) { Some(x) => x; None => return }
   let _ = parent.box(fn(p : view::View) -> Unit {
-    let _ = p.width(view::Live::Is(Some(comma_app_state::chat_sidebar_default_width))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_preview_sidebar")))))
+    let _ = p.fill().width(view::Live::Is(Some(comma_app_state::chat_sidebar_default_width))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_preview_sidebar")))))
     // (FilePreviewPanel's header: the file's glyph and name, download and close)
     let _ = content_header(p, fn(h : view::View) {
       let _ = h.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).gap(view::Live::Is(comma_tokens::space_sm))
@@ -576,12 +590,12 @@ fn preview_panel(parent : view::View, m : comma_app_state::AppModel, id : String
         })
         let _ = s.box(fn(dl : view::View) -> Unit {
           let _ = dl.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-          let space_name = { let mut n = fl.space; for sp in m.spaces { if sp.id == fl.space { n = sp.name } }; n }
+          let space_id = fl.space
           let mut path = "/"
           for x in fl.path {
             path = path + x + "/"
           }
-          meta_row(dl, msg("drive_preview_meta_space"), space_name)
+          meta_row_by(dl, msg("drive_preview_meta_space"), fn() { space_label(m, space_id) })
           meta_row(dl, msg("drive_preview_meta_path"), path + fl.name)
           meta_row(dl, msg("drive_preview_meta_size"), comma_app_state::size_label(fl.size))
           meta_row(dl, msg("drive_preview_meta_modified"), comma_app_state::stamp(fl.modified_ms))
@@ -616,12 +630,18 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
         })
       })
     })
-    page.switch_by(fn() { m.drive.get().preview }, fn(side : view::View, id : Option[String]) -> Unit {
-      let _ = side.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-      match id {
-        Some(i) => preview_panel(side, m, i)
-        None => ()
-      }
+    // (the preview slides in from the page's edge as a file is chosen and out as it is closed, the Chat Sidebar's way
+    // (FilePreviewPanel in the right sidebar: RightSidebar.tsx); the file it shows kept while it slides out)
+    let shown : signals::Signal[Option[String]] = signals::signal(None)
+    page.reacts(fn() { m.drive.get().preview }, fn(p : Option[String]) { if p != None { shown.set(p) } })
+    comma_ui::side_panel_node(page, fn() { m.drive.get().preview != None }, fn() { comma_app_state::chat_sidebar_default_width }, fn(side : view::View) {
+      side.switch_by(fn() { shown.get() }, fn(pv : view::View, id : Option[String]) -> Unit {
+        let _ = pv.fill()
+        match id {
+          Some(i) => preview_panel(pv, m, i)
+          None => ()
+        }
+      })
     })
   })
 }

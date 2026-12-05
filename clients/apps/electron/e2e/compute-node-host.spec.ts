@@ -122,6 +122,10 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
         window.location.hash = "#/settings";
       });
       await page.getByRole("button", { name: "Devices", exact: true }).click();
+      const panel = page.locator('[data-slot="device-settings"]');
+      await panel
+        .getByRole("button", { name: "Open This device", exact: true })
+        .click();
       // Enabling binds the one workspace the card names: there is no dialog.
       await page.getByRole("button", { name: "Enable this Mac", exact: true }).click();
       await expect
@@ -132,17 +136,10 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
             ).length
         )
         .toBe(1);
-      // The card shows setup progress in place; the workloads stay on the same page.
-      await expect(
-        page.getByRole("button", { name: "Refresh workloads", exact: true })
-      ).toBeVisible();
-      await page
-        .getByRole("button", { name: "Refresh workloads", exact: true })
-        .click();
-      await page
-        .getByRole("button", { name: "Shell Node actions", exact: true })
-        .click();
-      await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+      // Go back to the devices list to open the created Shell and rename it.
+      await panel.getByRole("button", { name: "Devices", exact: true }).click();
+      await panel.getByRole("button", { name: "Open Shell", exact: true }).click();
+      await page.getByRole("button", { name: "Rename", exact: true }).click();
       await page
         .getByRole("dialog", { name: "Rename", exact: true })
         .getByRole("textbox")
@@ -151,7 +148,18 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
         .getByRole("dialog", { name: "Rename", exact: true })
         .getByRole("button", { name: "Save name", exact: true })
         .click();
-      await page.getByRole("button", { name: "New Shell", exact: true }).click();
+      await page
+        .locator('[data-compute-screen="workload"]')
+        .getByRole("button", { name: "Devices", exact: true })
+        .click();
+      await panel.getByRole("button", { name: "Add device", exact: true }).click();
+      const addDialog = page.getByRole("dialog", { name: "Add device", exact: true });
+      await addDialog
+        .getByRole("button", { name: "More options", exact: true })
+        .click();
+      await addDialog
+        .getByRole("button", { name: "Create Shell", exact: true })
+        .click();
       await page
         .getByRole("textbox", { name: "Name", exact: true })
         .fill("Keep neighbor");
@@ -173,17 +181,14 @@ let stdin = ''; process.stdin.on('data', chunk => stdin += chunk); process.stdin
           )
           .toBe("written");
       await native("fixture-disconnect");
-      await page
-        .getByRole("button", { name: "Refresh workloads", exact: true })
+      // Delete the named target from its own page, independent of row order.
+      await panel
+        .getByRole("button", { name: "Open Delete target", exact: true })
         .click();
-      // Delete the named target through its actions menu, independent of row order.
+      await page.getByRole("button", { name: "Delete Shell", exact: true }).click();
       await page
-        .getByRole("button", { name: "Delete target Node actions", exact: true })
-        .click();
-      await page.getByRole("menuitem", { name: "Delete Shell", exact: true }).click();
-      await page
-        .getByRole("dialog", { name: "Delete Shell", exact: true })
-        .getByRole("button", { name: "Delete workload", exact: true })
+        .getByRole("dialog", { name: "Delete Delete target", exact: true })
+        .getByRole("button", { name: "Delete", exact: true })
         .click();
       await expect
         .poll(

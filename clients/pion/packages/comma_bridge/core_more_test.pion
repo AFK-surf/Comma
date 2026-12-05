@@ -1,0 +1,180 @@
+// The core's remaining capabilities through the bridge over the demo core (core_more.pion), ported from
+// clients/packages/app/src/test: IMessageSettings, LineSettings, TailscaleSettings, InboundApiSettings,
+// TelegramSettingsLateResponses (a sign-in page opened once), TeamWorkspaceSettings and TeamSettingsGovernanceTabs
+// (the overview and members as the server shaped them), LostWorkspaceDialog (the notice and its switch) and the
+// composer's paste and drop attachments.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+test "bridge channels: iMessage waits for its code, Tailscale runs with its peers, an Inbound API key's secret shows once" {
+  let r = signed_in()
+  r.b.connector(comma_core::ConnectorCmd::Open("imessage"))
+  r.b.connector(comma_core::ConnectorCmd::StartIMessage(""))
+  let v = r.app.host.core.connectors()
+  match v.imessage {
+    Some(i) =>
+      match i.pending {
+        Some(a) => debug_assert(a.code == "CM-4821" && a.line_handle == Some("+15550199"), "the code and the line to send it to")
+        None => debug_assert(false, "waiting")
+      }
+    None => debug_assert(false, "imessage")
+  }
+  r.b.connector(comma_core::ConnectorCmd::CancelIMessage)
+  debug_assert(asked(r, "DELETE", "/v1/comma/workspaces/ws_demo/integrations/imessage/connect") == 1, "cancelled by its code")
+  r.b.connector(comma_core::ConnectorCmd::Open("tailnet"))
+  r.b.connector(comma_core::ConnectorCmd::ConnectTailnet(["tag:comma"].to_imm(), false, ""))
+  let t = r.app.host.core.connectors()
+  debug_assert(tn_state(t.tailnet) == "running" && n_of(t.peers) == 1, "running, its peers")
+  r.b.connector(comma_core::ConnectorCmd::Open("inbound"))
+  r.b.connector(comma_core::ConnectorCmd::CreateRouterKey("CI"))
+  let k = r.app.host.core.connectors()
+  debug_assert(secret_of(k.created_key).starts_with("cmk_demo_secret_") && n_of(k.router_keys) == 2, "the secret once, the list read again")
+  r.b.connector(comma_core::ConnectorCmd::ForgetCreatedKey)
+  debug_assert(r.app.host.core.connectors().created_key.is_none(), "let go")
+}
+
+test "bridge channels: Telegram's and Linear's sign-in pages open once each" {
+  let r = signed_in()
+  r.b.connector(comma_core::ConnectorCmd::Open("telegram"))
+  r.b.connector(comma_core::ConnectorCmd::ConnectTelegram("staging"))
+  r.b.sync()
+  r.b.sync()
+  debug_assert(r.opened == ["https://login.example.com/telegram?state=tg-demo"], "opened once")
+  r.b.connector(comma_core::ConnectorCmd::CancelTelegram(false))
+  r.b.connector(comma_core::ConnectorCmd::Open("linear"))
+  r.b.connector(comma_core::ConnectorCmd::ConnectLinear("staging"))
+  debug_assert(r.opened.length() == 2 && r.opened[1] == "https://linear.example.com/oauth?state=ln-demo", "Linear's too")
+}
+
+test "bridge team: a Task's link published and revoked, the Team Workspace's overview and members, a sandbox kept on, System Files" {
+  let r = signed_in()
+  let core = r.app.host.core
+  r.b.team(comma_core::TeamCmd::ReadTaskShare("g_demo", "t-smoke"))
+  match core.task_share("g_demo", "t-smoke") {
+    Some(comma_core::ShareLink::NoLink) => ()
+    _ => debug_assert(false, "not shared yet")
+  }
+  r.b.team(comma_core::TeamCmd::PublishTaskShare("g_demo", "t-smoke"))
+  match core.task_share("g_demo", "t-smoke") {
+    Some(comma_core::ShareLink::Linked(s)) => debug_assert(s.url == "https://share.example.com/t/demo", "published")
+    _ => debug_assert(false, "linked")
+  }
+  r.b.team(comma_core::TeamCmd::RevokeTaskShare("g_demo", "t-smoke"))
+  match core.task_share("g_demo", "t-smoke") {
+    Some(comma_core::ShareLink::NoLink) => ()
+    _ => debug_assert(false, "revoked")
+  }
+  r.b.team(comma_core::TeamCmd::OpenTeamAdmin("ws_demo", 50, 0, ""))
+  match core.team_overview("ws_demo") {
+    Some(o) => debug_assert(o.name == "Smoke Team" && o.capabilities.can_manage_members && !o.capabilities.can_leave_org, "as the server shaped it")
+    None => debug_assert(false, "overview")
+  }
+  debug_assert(members_of(core.team_members("ws_demo")) == 2, "members")
+  r.b.team(comma_core::TeamCmd::SetMemberRole("ws_demo", "bu_kai", "admin"))
+  debug_assert(core.team_change("admin:ws_demo:role:bu_kai") == Some(comma_core::SendState::Sent) && asked(r, "GET", "/v1/comma/workspaces/ws_demo/team-admin/overview") == 2, "saved, then read again")
+  r.b.team(comma_core::TeamCmd::SetTaskKeepalive("ws_demo", "t-smoke", 7))
+  match core.task_keepalive("ws_demo", "t-smoke") {
+    Some(k) => debug_assert(k.active && k.until == Some("2030-01-08T00:00:00Z"), "kept on")
+    None => debug_assert(false, "keepalive")
+  }
+  r.b.team(comma_core::TeamCmd::ListSystemFiles("/memory", ""))
+  r.b.team(comma_core::TeamCmd::ReadSystemFile("/memory/notes.md"))
+  r.b.team(comma_core::TeamCmd::WriteSystemFile("/memory/notes.md", "# Notes\nmore\n", "h1"))
+  debug_assert(core.system_file("/memory/notes.md") == Some(("# Notes\nmore\n", Some("h2"))), "the text written, under its hash")
+}
+
+test "bridge chat: skills for the / menu and a Task searched through the demo" {
+  let r = signed_in()
+  let core = r.app.host.core
+  r.b.chat_more(comma_core::ChatMoreCmd::OpenSkills(""))
+  debug_assert(n_of(core.skills().skills) == 1, "the workspace's skills")
+  r.b.chat_more(comma_core::ChatMoreCmd::Search("g_demo", "t-smoke", "deploy"))
+  match core.conversation_search("t-smoke") {
+    Some(s) => debug_assert(s.ids == ["m2", "m5"] && s.at == 0, "its matches")
+    None => debug_assert(false, "searched")
+  }
+}
+
+test "bridge lost workspace: the team workspace worked in gone offers the person's own; the switch selects it and ends the notice" {
+  let r = signed_in()
+  let core = r.app.host.core
+  match r.b.lost_workspace() {
+    comma_app_state::LostWorkspace::Clear => ()
+    _ => debug_assert(false, "nothing lost yet")
+  }
+  // (a Team Workspace made: the list read again and the new one worked in)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", "smoke-team"))
+  debug_assert(core.current_workspace() == Some("ws_team") && core.workspace_kind("ws_team") == "team", "working in the team")
+  // (the person leaves it: the list read again without it)
+  r.b.team(comma_core::TeamCmd::LeaveTeam("ws_team"))
+  match r.b.lost_workspace() {
+    comma_app_state::LostWorkspace::Lost(l, Some(w), false) => debug_assert(l.id == "ws_team" && w.id == "ws_demo" && w.own, "the person's own offered")
+    _ => debug_assert(false, "lost")
+  }
+  r.b.lost_workspace_act()
+  debug_assert(core.current_workspace() == Some("ws_demo"), "selected")
+  match r.b.lost_workspace() {
+    comma_app_state::LostWorkspace::Clear => ()
+    _ => debug_assert(false, "the notice ended")
+  }
+}
+
+test "bridge attachments: a pasted image and dropped files go to the workspace's files once each; the message waits for them" {
+  let r = signed_in()
+  r.b.attach([("p1", "shot.png", "PNG".to_bytes())], true)
+  r.b.attach([("p1", "shot.png", "PNG".to_bytes()), ("d1", "plan.txt", "plan".to_bytes()), ("d2", "empty.txt", "".to_bytes())], false)
+  debug_assert(sent(r, "UploadGroupFile") == 2, "each once; an empty one refused")
+  let a = r.b.attachments()
+  debug_assert(a.items.length() == 2 && a.refused == Some("empty"), "two kept, the refusal said")
+  debug_assert(a.ready() && a.paths().length() == 2, "uploaded: ready to send")
+  r.b.clear_attachments()
+  debug_assert(r.b.attachments().items.length() == 0, "sent: let go")
+  // (another workspace, or another account: none of them carried over)
+  r.b.attach([("p2", "next.png", "PNG".to_bytes())], true)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", ""))
+  debug_assert(r.b.attachments().items.length() == 0, "a workspace switch lets them go")
+  r.b.attach([("p3", "again.png", "PNG".to_bytes())], true)
+  r.b.sign_out()
+  r.app.settle()
+  r.b.sync()
+  debug_assert(r.b.attachments().items.length() == 0, "signed out: let go")
+}
+
+test "bridge channels: a sign-in page ended may be opened again" {
+  let r = signed_in()
+  r.b.connector(comma_core::ConnectorCmd::Open("telegram"))
+  r.b.connector(comma_core::ConnectorCmd::ConnectTelegram("staging"))
+  r.b.connector(comma_core::ConnectorCmd::CancelTelegram(false))
+  r.b.connector(comma_core::ConnectorCmd::ConnectTelegram("staging"))
+  debug_assert(r.opened.length() == 2 && r.opened[0] == r.opened[1], "the same page, opened for each sign-in")
+}
+
+fn tn_state(o : Option[comma_protocol::TailnetStatus]) -> String {
+  match o {
+    Some(t) => t.state
+    None => ""
+  }
+}
+
+fn n_of[T](o : Option[Array[T]]) -> Int {
+  match o {
+    Some(xs) => xs.length()
+    None => -1
+  }
+}
+
+fn secret_of(o : Option[comma_protocol::RouterKeyCreated]) -> String {
+  match o {
+    Some(k) => k.secret
+    None => ""
+  }
+}
+
+fn members_of(o : Option[comma_protocol::TeamMemberPage]) -> Int {
+  match o {
+    Some(p) => p.members.length()
+    None => -1
+  }
+}

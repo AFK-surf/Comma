@@ -38,6 +38,7 @@ import {
   useConfirm,
   useWrite,
 } from "./settingsForm";
+import { TaskKeepaliveSection } from "./TaskKeepaliveSection";
 import { ErrorState, Skeleton, StaleNotice } from "./states";
 import { kindLabel } from "./SwarmTasksPage";
 import { appendNewer, prependOlder, startThread, type Thread } from "./taskThread";
@@ -104,6 +105,7 @@ export const taskTitle = (task: Pick<BftTaskHeader, "title">) =>
  * polling while the tab is visible; scrolling up pages in older ones.
  */
 export function TaskDetailPage({
+  detailRead,
   org,
   project,
   task,
@@ -111,6 +113,7 @@ export function TaskDetailPage({
   onRetry,
   onRefresh,
 }: {
+  detailRead: number;
   org: string;
   project: string;
   task: string;
@@ -170,6 +173,7 @@ export function TaskDetailPage({
     <LoadedTask
       crumb={crumb}
       data={data}
+      detailRead={detailRead}
       onRefresh={onRefresh}
       onRetry={onRetry}
       org={org}
@@ -186,6 +190,7 @@ function LoadedTask({
   project,
   task,
   data,
+  detailRead,
   stale,
   crumb,
   tasksHref,
@@ -196,6 +201,7 @@ function LoadedTask({
   project: string;
   task: string;
   data: BftSwarmTaskDetail;
+  detailRead: number;
   stale: boolean;
   crumb: ReactNode;
   tasksHref: string;
@@ -372,16 +378,25 @@ function LoadedTask({
           >
             <div className="bft-rail-body">
               {header.schedulable ? (
-                <ScheduleSection
-                  manage={manage}
-                  onApplied={applySchedule}
-                  onRetry={onRefresh}
-                  org={org}
-                  project={project}
-                  schedule={schedule}
-                  task={task}
-                  tasksHref={tasksHref}
-                />
+                <>
+                  <ScheduleSection
+                    manage={manage}
+                    onApplied={applySchedule}
+                    onRetry={onRefresh}
+                    org={org}
+                    project={project}
+                    schedule={schedule}
+                    task={task}
+                    tasksHref={tasksHref}
+                  />
+                  <TaskKeepaliveSection
+                    key={`${org}:${project}:${task}`}
+                    org={org}
+                    project={project}
+                    refreshKey={`${detailRead}:${header.status}`}
+                    task={task}
+                  />
+                </>
               ) : null}
               <Participants participants={data.participants} />
             </div>

@@ -76,6 +76,15 @@ pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
 }
 
 ///|
+/// All toasts gone.
+pub fn Toaster::dismiss_all(self : Toaster) -> Unit {
+  for t in signals::untracked(fn() { self.shown.get() }) {
+    let _ = self.stays.remove(t.id)
+  }
+  self.shown.set([])
+}
+
+///|
 /// Where `toaster`'s toasts are drawn in `layer`. Read out a region "Notifications".
 pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
   let _ = layer.node().box(fn(col : view::View) -> Unit {
@@ -139,7 +148,6 @@ fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid]) -> Unit {
 /// A toast's card in `card`, saying what `said` says now; its close button calls `close` (and `holds` is told its node,
 /// the toaster's hold on time while it has the focus).
 pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
-  let has_description = signals::untracked(fn() { said().description != "" })
   let _ = card.box(fn(shell : view::View) -> Unit {
     let _ = shell
     .width(view::Live::Is(Some(comma_tokens::toast_width_single)))
@@ -148,20 +156,20 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
     let _ = shell.box(fn(r : view::View) -> Unit {
       let _ = r
       .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(if has_description { view::Along::Start } else { view::Along::Middle })))
+      .lines_up(view::Live::By(fn() { Some(if said().description != "" { view::Along::Start } else { view::Along::Middle }) }))
       .gap(view::Live::Is(comma_tokens::space_md))
-      let intent = signals::untracked(fn() { said().intent })
-      let _ = icon_node(r, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(said().intent).1 })
+      let _ = r.pick(fn() { said().intent }, fn(g : view::View, intent : Intent) -> Unit {
+        let _ = g.shrink(view::Live::Is(0.0))
+        let _ = icon_node(g, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(intent).1 })
+      }, along_row=true)
       let _ = r.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = col.box(fn(w : view::View) -> Unit {
           let _ = w.words(view::Live::By(fn() { said().title }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_primary }))
         })
-        if has_description {
-          let _ = col.box(fn(w : view::View) -> Unit {
-            let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
-          })
-        }
+        col.show(fn() { said().description != "" }, fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { said().description }), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().toast_text_secondary }))
+        })
       })
       let _ = headless::button(r, fn() { "Close" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
         holds(x)

@@ -1,0 +1,369 @@
+// Controls and primitive surfaces ported from Button, Badge, Tag, Avatar, Checkbox, CheckboxBase, Toggle, Text,
+// Surface, Divider, Slider and Icon tests in packages/ui.
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+test "button: all sizes, icon-only square, leading/trailing icons, dot and adornment" {
+  let t = case(fn(p : view::View) {
+    let _ = button_node(p, fn() { "XS" }, fn() { () }, size=Size::Xs)
+    let _ = button_node(p, fn() { "SM" }, fn() { () }, size=Size::Sm)
+    let _ = button_node(p, fn() { "MD" }, fn() { () }, size=Size::Md, leading=comma_icons::outlined_plus_large, trailing=comma_icons::outlined_chevron_down_small)
+    let _ = button_node(p, fn() { "LG" }, fn() { () }, size=Size::Lg, dot=true, adornment=fn(v : view::View) {
+      let _ = badge_node(v, fn() { "Beta" }, size=BadgeSize::BadgeXs)
+    })
+    let _ = icon_button_node(p, comma_icons::outlined_plus_large, fn() { "Add" }, fn() { () }, size=Size::Sm)
+    let _ = button_node(p, fn() { "FallbackIcon" }, fn() { () }, size=Size::Md, icon_only=true)
+  })
+  debug_assert((rect_of(t, view::Role::Button, "XS").3 - 32.0).abs() < 0.01, "xs height 32")
+  debug_assert((rect_of(t, view::Role::Button, "SM").3 - 36.0).abs() < 0.01, "sm height 36")
+  debug_assert((rect_of(t, view::Role::Button, "MD").3 - 40.0).abs() < 0.01, "md height 40")
+  debug_assert((rect_of(t, view::Role::Button, "LG").3 - 44.0).abs() < 0.01, "lg height 44")
+  let (_, _, aw, ah) = rect_of(t, view::Role::Button, "Add")
+  debug_assert((aw - 36.0).abs() < 0.01 && (ah - 36.0).abs() < 0.01, "sm icon-only button is 36x36 square: \{aw}x\{ah}")
+  let (_, _, fw, fh) = rect_of(t, view::Role::Button, "FallbackIcon")
+  debug_assert((fw - 40.0).abs() < 0.01 && (fh - 40.0).abs() < 0.01, "md icon-only fallback is 40x40 square")
+  debug_assert(t.find("Beta") is Some(_), "adornment renders inside button")
+  t.dispose()
+}
+
+test "button: all 8 hierarchies render with expected surface tiers, insets and disabled colors" {
+  debug_assert(Hierarchy::Primary.surface() == Surface::Lit, "primary is lit")
+  debug_assert(Hierarchy::Destructive.surface() == Surface::Lit, "destructive is lit")
+  debug_assert(Hierarchy::SecondaryColor.surface() == Surface::Flat, "secondary-color is flat")
+  debug_assert(Hierarchy::SecondaryGray.surface() == Surface::Flat, "secondary-gray is flat")
+  debug_assert(Hierarchy::TertiaryColor.surface() == Surface::Bare, "tertiary-color is bare")
+  debug_assert(Hierarchy::TertiaryGray.surface() == Surface::Bare, "tertiary-gray is bare")
+  debug_assert(Hierarchy::LinkColor.surface() == Surface::Bare, "link-color is bare")
+  debug_assert(Hierarchy::LinkGray.surface() == Surface::Bare, "link-gray is bare")
+  debug_assert(surface_insets(Surface::Lit, false, false).length() == 1, "lit rest inset")
+  debug_assert(surface_insets(Surface::Lit, true, false).length() == 1, "lit held inset")
+  debug_assert(surface_insets(Surface::Flat, false, false).length() == 1, "flat light rest inset")
+  debug_assert(surface_insets(Surface::Flat, false, true).length() == 1, "flat dark rest inset")
+  debug_assert(surface_insets(Surface::Flat, true, false).length() == 1, "flat held inset")
+  debug_assert(surface_insets(Surface::Bare, false, false).length() == 0, "bare has no inset")
+
+  let t = case(fn(p : view::View) {
+    let _ = button_node(p, fn() { "Primary" }, fn() { () }, hierarchy=Hierarchy::Primary)
+    let _ = button_node(p, fn() { "SecColor" }, fn() { () }, hierarchy=Hierarchy::SecondaryColor)
+    let _ = button_node(p, fn() { "SecGray" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    let _ = button_node(p, fn() { "TerColor" }, fn() { () }, hierarchy=Hierarchy::TertiaryColor)
+    let _ = button_node(p, fn() { "TerGray" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray)
+    let _ = button_node(p, fn() { "LinkColor" }, fn() { () }, hierarchy=Hierarchy::LinkColor)
+    let _ = button_node(p, fn() { "LinkGray" }, fn() { () }, hierarchy=Hierarchy::LinkGray)
+    let _ = button_node(p, fn() { "Delete" }, fn() { () }, hierarchy=Hierarchy::Destructive)
+    let _ = button_node(p, fn() { "DeleteOff" }, fn() { () }, hierarchy=Hierarchy::Destructive, disabled=fn() { true })
+  })
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Delete")
+  let mut del_bg = 0L
+  let (ox, _, ow, oh) = rect_of(t, view::Role::Button, "DeleteOff")
+  let mut off_bg = 0L
+  for d in t.drawn() {
+    if (d.x - dx).abs() < 0.5 && (d.y - dy).abs() < 0.5 && (d.w - dw).abs() < 0.5 && (d.h - dh).abs() < 0.5 && d.ground != 0L {
+      del_bg = d.ground
+    }
+    if (d.x - ox).abs() < 0.5 && (d.w - ow).abs() < 0.5 && (d.h - oh).abs() < 0.5 && d.ground != 0L {
+      off_bg = d.ground
+    }
+  }
+  debug_assert(del_bg == colors().button_primary_error_bg, "destructive uses error bg")
+  debug_assert(off_bg == comma_tokens::palette_error_200, "disabled destructive uses error-200 bg")
+  debug_assert(t.query(view::Role::Button, label="LinkColor") is Some(_), "link-color renders as button")
+  debug_assert(t.query(view::Role::Button, label="LinkGray") is Some(_), "link-gray renders as button")
+  t.dispose()
+}
+
+test "button group: radio selection by pointer and arrow keys" {
+  let chosen = signals::signal(0)
+  let t = case(fn(p : view::View) {
+    let _ = button_group_node(p, ["Day", "Week", "Month"], chosen, dot=1, label="Range")
+  })
+  debug_assert(t.query(view::Role::RadioGroup, label="Range") is Some(_), "radio group role exposed")
+  t.tab()
+  t.run_shown(200.0)
+  t.key(ui::key_code_right)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == 1, "ArrowRight moves selection to Week")
+  t.key(ui::key_code_right)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == 2, "ArrowRight moves selection to Month")
+  t.key(ui::key_code_left)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == 1, "ArrowLeft moves selection back to Week")
+  t.click(view::Role::Radio, label="Day")
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == 0, "clicking Day selects index 0")
+  t.dispose()
+}
+
+test "badge: all kinds, tones, sizes, dot and dark mode colors" {
+  for dark in [false, true] {
+    let t = case(fn(p : view::View) {
+      let _ = badge_node(p, fn() { "pill-brand" }, tone=Tone::Brand, kind=BadgeKind::PillColor, size=BadgeSize::BadgeXs, dot=true)
+      let _ = badge_node(p, fn() { "outline-err" }, tone=Tone::Error, kind=BadgeKind::PillOutline, size=BadgeSize::BadgeSm)
+      let _ = badge_node(p, fn() { "box-warn" }, tone=Tone::Warning, kind=BadgeKind::BadgeColor, size=BadgeSize::BadgeMd)
+      let _ = badge_node(p, fn() { "modern-ok" }, tone=Tone::Success, kind=BadgeKind::BadgeModern, size=BadgeSize::BadgeLg)
+      let _ = badge_node(p, fn() { "status-blue" }, tone=Tone::Blue, kind=BadgeKind::Status)
+      let _ = badge_node(p, fn() { "indigo" }, tone=Tone::Indigo)
+      let _ = badge_node(p, fn() { "purple" }, tone=Tone::Purple)
+      let _ = badge_node(p, fn() { "pink" }, tone=Tone::Pink)
+      let _ = badge_node(p, fn() { "orange" }, tone=Tone::Orange)
+      let _ = badge_node(p, fn() { "gray" }, tone=Tone::Gray)
+    }, dark=dark)
+    let c = colors()
+    let mut saw_brand = false
+    let mut saw_err = false
+    let mut saw_status = false
+    for d in t.drawn() {
+      if d.words == "pill-brand" {
+        saw_brand = d.ink == comma_tokens::css_comma_badge_brand_fg(dark)
+      }
+      if d.words == "outline-err" {
+        saw_err = d.ink == c.utility_error_700
+      }
+      if d.words == "status-blue" {
+        saw_status = d.ink == c.utility_blue_700
+      }
+    }
+    debug_assert(saw_brand && saw_err && saw_status, "badge colors match dark=\{dark}")
+    t.dispose()
+  }
+}
+
+test "tag: removable button invokes callback and non-removable omits Remove button" {
+  let removed = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = tag_node(p, fn() { "StaticTag" }, tone=Tone::Gray, size=BadgeSize::BadgeSm)
+    let _ = tag_node(p, fn() { "RemovableTag" }, tone=Tone::Brand, size=BadgeSize::BadgeLg, remove=fn() { removed.v = removed.v + 1 }, remove_label=fn() { "Remove tag" })
+  })
+  debug_assert(t.find("StaticTag") is Some(_), "static tag renders")
+  debug_assert(t.query(view::Role::Button, label="Remove") is None, "non-removable tag has no Remove button")
+  t.click(view::Role::Button, label="Remove tag")
+  t.run_shown(200.0)
+  debug_assert(removed.v == 1, "clicking tag remove button calls callback")
+  t.dispose()
+}
+
+test "avatar: sizes, online indicator, CJK/surrogate initials and reactive mode switching" {
+  debug_assert(initials("Lin Example") == "LE", "Latin two words")
+  debug_assert(initials("  kai   zen   extra ") == "KZ", "first two words only")
+  debug_assert(initials("   \t  ") == "", "whitespace-only yields empty initials")
+  debug_assert(initials("林 小明") == "林", "Han yields one character")
+  debug_assert(initials("たろう 山田") == "た", "Kana yields one character")
+  debug_assert(initials("김 철수") == "김", "Hangul yields one character")
+  debug_assert(initials("𠮷野 家") == "𠮷", "4-byte UTF-8 CJK Extension B surrogate yields one scalar")
+
+  let name = signals::signal("")
+  let online : signals::Signal[Option[Bool]] = signals::signal(Some(true))
+  let t = case(fn(p : view::View) {
+    let _ = avatar_node(p, fn() { name.get() }, size=AvatarSize::AvatarMd, online=fn() { online.get() })
+    let _ = avatar_node(p, fn() { "Lin Example" }, size=AvatarSize::AvatarXs, square=true)
+    let _ = avatar_node(p, fn() { "Kai Example" }, size=AvatarSize::Avatar2xl)
+  })
+  let (_, _, w_xs, h_xs) = rect_of(t, view::Role::Image, "Lin Example")
+  debug_assert((w_xs - 24.0).abs() < 0.01 && (h_xs - 24.0).abs() < 0.01, "xs avatar is 24x24")
+  // Initially empty: no initials text drawn for the reactive avatar
+  debug_assert(t.find("LE") is Some(_), "static avatar initials drawn")
+  // Reactive update: "" -> "Mia Park" should switch from placeholder icon to initials "MP"
+  name.set("Mia Park")
+  t.run_shown(200.0)
+  debug_assert(t.find("MP") is Some(_), "reactive avatar updates from empty placeholder to initials")
+  // Reactive update: "Mia Park" -> "@" (email seat) should replace "MP" with person icon
+  name.set(email_seat_name)
+  t.run_shown(200.0)
+  debug_assert(t.find("MP") is None, "reactive avatar switches to email seat icon")
+  // Reactive update: "@" -> "   " (whitespace only) should render placeholder, not empty text
+  name.set("   ")
+  t.run_shown(200.0)
+  debug_assert(t.find("MP") is None, "whitespace-only name falls back to placeholder")
+  // Online dot switches color from success green to offline quaternary and disappears on None
+  let mut saw_green = false
+  for d in t.drawn() {
+    if d.ground == colors().fg_success_primary && (d.w - 10.0).abs() < 0.5 {
+      saw_green = true
+    }
+  }
+  debug_assert(saw_green, "online=Some(true) draws green status dot")
+  online.set(Some(false))
+  t.run_shown(200.0)
+  let mut saw_green_after = false
+  for d in t.drawn() {
+    if d.ground == colors().fg_success_primary && (d.w - 10.0).abs() < 0.5 {
+      saw_green_after = true
+    }
+  }
+  debug_assert(!saw_green_after, "online=Some(false) switches dot off green")
+  online.set(None)
+  t.run_shown(200.0)
+  t.dispose()
+}
+
+test "checkbox: sm/md sizing, indeterminate mixed state, hint and disabled guard" {
+  let on = signals::signal(false)
+  let mixed = signals::signal(true)
+  let disabled_hits = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = check_node(p, fn() { on.get() }, fn(v : Bool) { on.set(v); mixed.set(false) }, fn() { "Select all" }, size=ControlSize::ControlMd, show_label=true, hint="Applies to all items", mixed=fn() { mixed.get() })
+    let _ = check_node(p, fn() { false }, fn(_v : Bool) { disabled_hits.v = disabled_hits.v + 1 }, fn() { "Locked" }, size=ControlSize::ControlSm, show_label=true, disabled=fn() { true })
+  })
+  let is_mixed = match t.get(view::Role::Checkbox, label="Select all").check {
+    Some(view::Check::Mixed) => true
+    _ => false
+  }
+  debug_assert(is_mixed, "indeterminate checkbox exposes Check::Mixed")
+  debug_assert(t.find("Applies to all items") is Some(_), "hint text renders")
+  t.click(view::Role::Checkbox, label="Select all")
+  t.run_shown(300.0)
+  debug_assert(on.get() && !mixed.get(), "clicking mixed checkbox transitions to checked")
+  let is_on = match t.get(view::Role::Checkbox, label="Select all").check {
+    Some(view::Check::On) => true
+    _ => false
+  }
+  debug_assert(is_on, "checked state exposes Check::On")
+  let (lx, ly, lw, lh) = rect_of(t, view::Role::Checkbox, "Locked")
+  t.tap(lx + lw / 2.0, ly + lh / 2.0)
+  t.run_shown(200.0)
+  debug_assert(disabled_hits.v == 0 && t.get(view::Role::Checkbox, label="Locked").disabled, "disabled checkbox ignores taps")
+  t.dispose()
+}
+
+test "checkbox group and radio group: independent checks, vertical arrow nav and lone radio" {
+  let checks = signals::signal([false, true, false])
+  let lone = signals::signal(false)
+  let t = case(fn(p : view::View) {
+    let _ = check_group_node(p, [("Alpha", "first"), ("Beta", ""), ("Gamma", "")], checks, label="Features")
+    let _ = radio_node(p, fn() { lone.get() }, fn() { lone.set(true) }, fn() { "Single choice" })
+  })
+  debug_assert(t.query(view::Role::Group, label="Features") is Some(_), "checkbox group exposes Group role")
+  t.click(view::Role::Checkbox, label="Alpha")
+  t.click(view::Role::Checkbox, label="Beta")
+  t.run_shown(300.0)
+  let after = checks.get()
+  debug_assert(after[0] && !after[1] && !after[2], "checkbox group toggles items independently")
+  t.click(view::Role::Radio, label="Single choice")
+  t.run_shown(200.0)
+  debug_assert(lone.get(), "lone radio selects on click")
+  t.dispose()
+
+  let radio_sel = signals::signal(0)
+  let t2 = case(fn(p : view::View) {
+    let _ = radio_group_node(p, [("Fast", "low latency"), ("Balanced", ""), ("Deep", "")], radio_sel, label="Mode")
+  })
+  t2.tab()
+  t2.run_shown(200.0)
+  t2.key(ui::key_code_down)
+  t2.run_shown(200.0)
+  debug_assert(radio_sel.get() == 1, "ArrowDown moves vertical radio group to Balanced")
+  t2.key(ui::key_code_down)
+  t2.run_shown(200.0)
+  debug_assert(radio_sel.get() == 2, "ArrowDown moves vertical radio group to Deep")
+  t2.key(ui::key_code_up)
+  t2.run_shown(200.0)
+  debug_assert(radio_sel.get() == 1, "ArrowUp moves back to Balanced")
+  t2.click(view::Role::Radio, label="Fast")
+  t2.run_shown(200.0)
+  debug_assert(radio_sel.get() == 0, "clicking Fast selects index 0")
+  t2.dispose()
+}
+
+test "toggle: sm/md/slim dimensions, label & hint, Space/click toggle and disabled guard" {
+  let a = signals::signal(false)
+  let b = signals::signal(true)
+  let off_hits = ui::ref_new(0)
+  let t = case(fn(p : view::View) {
+    let _ = toggle_node(p, fn() { a.get() }, fn(v : Bool) { a.set(v) }, fn() { "Compact" }, size=ControlSize::ControlSm, slim=true)
+    let _ = toggle_node(p, fn() { b.get() }, fn(v : Bool) { b.set(v) }, fn() { "Large" }, size=ControlSize::ControlMd, show_label=true, hint="Extra space")
+    let _ = toggle_node(p, fn() { false }, fn(_v : Bool) { off_hits.v = off_hits.v + 1 }, fn() { "DisabledSwitch" }, disabled=fn() { true })
+  })
+  let (_, _, sw, sh) = rect_of(t, view::Role::Switch, "Compact")
+  debug_assert((sw - 32.0).abs() < 0.01 && (sh - 16.0).abs() < 0.01, "slim sm toggle is 32x16: \{sw}x\{sh}")
+  debug_assert(t.find("Extra space") is Some(_), "toggle hint renders")
+  t.click(view::Role::Switch, label="Compact")
+  t.run_shown(400.0)
+  debug_assert(a.get(), "clicking toggle turns it on")
+  t.click(view::Role::Switch, label="Large")
+  t.run_shown(400.0)
+  debug_assert(!b.get(), "clicking checked toggle turns it off")
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Switch, "DisabledSwitch")
+  t.tap(dx + dw / 2.0, dy + dh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(off_hits.v == 0 && t.get(view::Role::Switch, label="DisabledSwitch").disabled, "disabled toggle ignores taps")
+  t.dispose()
+}
+
+test "surface, text and horizontal/vertical dividers render with Comma tokens" {
+  let t = case(fn(p : view::View) {
+    let _ = surface_node(p, fn(s : view::View) {
+      let _ = s.padding(view::Live::Is((16.0, 16.0, 16.0, 16.0))).gap(view::Live::Is(8.0))
+      let _ = text_node(s, fn() { "Heading copy" }, role=comma_tokens::type_large, weight=comma_tokens::weight_semibold)
+      let _ = divider_node(s, inset=comma_tokens::space_xs)
+      let _ = s.box(fn(r : view::View) {
+        let _ = r.row(view::Live::Is(true)).height(view::Live::Is(Some(20.0))).gap(view::Live::Is(8.0))
+        let _ = text_node(r, fn() { "Left" }, one_line=true)
+        let _ = divider_node(r, vertical=true)
+        let _ = text_node(r, fn() { "Right" }, one_line=true)
+      })
+    })
+  })
+  debug_assert(t.find("Heading copy") is Some(_), "text_node inside surface renders")
+  debug_assert(t.find("Left") is Some(_) && t.find("Right") is Some(_), "row texts around vertical divider render")
+  let mut h_div = false
+  let mut v_div = false
+  for d in t.drawn() {
+    if d.ground == colors().border_primary {
+      if (d.h - comma_tokens::border_width_0_5).abs() < 0.05 && d.w > 10.0 {
+        h_div = true
+      }
+      if (d.w - comma_tokens::border_width_0_5).abs() < 0.05 && d.h > 10.0 {
+        v_div = true
+      }
+    }
+  }
+  debug_assert(h_div && v_div, "both horizontal and vertical 0.5px dividers drawn")
+  t.dispose()
+}
+
+test "slider: keyboard stepping, clamping, dragging and disabled guard" {
+  let v = signals::signal(50.0)
+  let off_v = signals::signal(20.0)
+  let t = case(fn(p : view::View) {
+    let _ = slider_node(p, v, fn() { "Volume" }, least=0.0, most=100.0, step=10.0, width=220.0)
+    let _ = slider_node(p, off_v, fn() { "Muted" }, least=0.0, most=100.0, step=10.0, width=220.0, disabled=fn() { true })
+  })
+  debug_assert(t.query(view::Role::Slider, label="Volume") is Some(_), "slider exposes Slider role")
+  t.tab()
+  t.key(ui::key_code_right)
+  t.run_shown(200.0)
+  debug_assert((v.get() - 60.0).abs() < 0.01, "ArrowRight steps slider up by step=10: \{v.get()}")
+  t.key(ui::key_code_left)
+  t.run_shown(200.0)
+  debug_assert((v.get() - 50.0).abs() < 0.01, "ArrowLeft steps slider down by step=10: \{v.get()}")
+  t.key(ui::key_code_end)
+  t.run_shown(200.0)
+  debug_assert((v.get() - 100.0).abs() < 0.01, "End jumps slider to max: \{v.get()}")
+  t.key(ui::key_code_home)
+  t.run_shown(200.0)
+  debug_assert((v.get() - 0.0).abs() < 0.01, "Home jumps slider to min: \{v.get()}")
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::Slider, "Volume")
+  t.tap(sx + sw / 2.0, sy + sh / 2.0)
+  t.run_shown(200.0)
+  debug_assert(v.get() >= 40.0 && v.get() <= 60.0, "tapping midpoint moves slider near 50: \{v.get()}")
+  let (ox, oy, ow, oh) = rect_of(t, view::Role::Slider, "Muted")
+  t.tap(ox + ow * 0.8, oy + oh / 2.0)
+  t.run_shown(200.0)
+  debug_assert((off_v.get() - 20.0).abs() < 0.01 && t.get(view::Role::Slider, label="Muted").disabled, "disabled slider ignores pointer")
+  t.dispose()
+}
+
+test "icon nodes: product mark and labeled glyphs are read out as images" {
+  let t = case(fn(p : view::View) {
+    let _ = product_mark_node(p, side=24.0, label="Comma Brand")
+    let _ = icon_node(p, comma_icons::outlined_checkmark_1, 18.0, fn() { colors().fg_primary }, label="Done glyph")
+  })
+  debug_assert(t.query(view::Role::Image, label="Comma Brand") is Some(_), "product_mark_node exposes Image role")
+  debug_assert(t.query(view::Role::Image, label="Done glyph") is Some(_), "labeled icon_node exposes Image role")
+  t.dispose()
+}

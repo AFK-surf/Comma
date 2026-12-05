@@ -1,0 +1,147 @@
+// comma_app's containers in motion (W10): the Chat Sidebar and Drive's preview slide in from the panel's edge and out
+// over the route, Apps' details and a running app's question open their way down the column (the Tester holds every
+// frame steady: no step of a height, no words over words), the Running dock folds, Settings and the palette come and go
+// as dialogs, a route's page comes in; with Reduce motion each is at its end at once.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn moving(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+// (where words `w` are drawn now: their left edge and opacity; (-1, 0) where they are not)
+fn drawn_of(t : ui::Tester, w : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == w {
+      return (d.x, d.alpha)
+    }
+  }
+  (-1.0, 0.0)
+}
+
+fn reduce_motion(m : comma_app_state::AppModel, on : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", if on { "true" } else { "false" }))))
+}
+
+test "Chat Sidebar: slides in from the panel's edge over panel-enter and back out; Reduce motion opens it at once" {
+  let m = comma_app_state::AppModel::new()
+  let t = moving(m)
+  t.run_shown(600.0)
+  let label = tab_label_of(comma_app_state::SidebarTab::Context)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(50.0)
+  let (mid, _) = drawn_of(t, label)
+  t.run_shown(400.0)
+  let (rest, _) = drawn_of(t, label)
+  debug_assert(rest > 0.0 && mid > rest + 1.0, "on its way in at 50 ms: \{mid} then \{rest}")
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(50.0)
+  let (going, _) = drawn_of(t, label)
+  debug_assert(going > rest + 1.0, "on its way out at 50 ms: \{going}")
+  t.run_shown(400.0)
+  debug_assert(drawn_of(t, label).0 < 0.0, "gone once it is out")
+  reduce_motion(m, true)
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_shown(20.0)
+  debug_assert(drawn_of(t, label).0 == rest, "at once with Reduce motion: \{drawn_of(t, label).0} vs \{rest}")
+  reduce_motion(m, false)
+  t.dispose()
+}
+
+test "Drive: the preview slides in as a file is chosen and out as it closes, the file kept while it goes" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t = moving(m)
+  t.run_shown(600.0)
+  t.tap_text("greet.ts")
+  t.run_shown(50.0)
+  let (mid, _) = drawn_of(t, msg("drive_preview_meta_path"))
+  t.run_shown(400.0)
+  let (rest, _) = drawn_of(t, msg("drive_preview_meta_path"))
+  debug_assert(rest > 0.0 && mid > rest + 1.0, "on its way in: \{mid} then \{rest}")
+  m.act(comma_app_state::AppAction::PreviewFile(None))
+  t.run_shown(50.0)
+  debug_assert(drawn_of(t, msg("drive_preview_meta_path")).0 > rest + 1.0, "the file still shown as it slides out")
+  t.run_shown(400.0)
+  debug_assert(drawn_of(t, msg("drive_preview_meta_path")).0 < 0.0, "gone")
+  t.dispose()
+}
+
+test "Apps: a running app's details open and close their way down the column; the slot under them never steps" {
+  set_apps_host(Some(AppsHost::{
+    status: fn(_id : String) { None },
+    details: fn(_id : String) { [("Version", "3"), ("Who can open", "Everyone"), ("Uses", "Storage"), ("Made by", "Lin")] },
+    prompt: fn() { None },
+    answer: fn(_a : Bool) { () },
+    reload: fn(_id : String) { () },
+    windows: fn() { false },
+    open_window: fn(_id : String) { () },
+    elsewhere: fn(_id : String) { false },
+  }))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+  let t = moving(m)
+  t.run_shown(600.0)
+  t.tap_text("Standup Board")
+  t.run_shown(600.0)
+  let _ = t.drive("tap " + msg("mini_app_settings") + "\nwait 40")
+  let (_, mid) = drawn_of(t, "Everyone")
+  t.run_shown(600.0)
+  let (_, rest) = drawn_of(t, "Everyone")
+  debug_assert(mid < rest && rest > 0.99, "the details fading in: \{mid} then \{rest}")
+  let _ = t.drive("tap " + msg("mini_app_settings") + "\nwait 600")
+  debug_assert(drawn_of(t, "Everyone").1 == 0.0, "closed")
+  t.dispose()
+  set_apps_host(None)
+}
+
+test "Home: the Running dock folds and unfolds steadily, its chevron turning" {
+  let m = comma_app_state::AppModel::new()
+  let t = moving(m)
+  t.run_shown(800.0)
+  let _ = t.drive("tap " + msg("home_workers_dock_collapse") + "\nwait 600")
+  debug_assert(drawn_of(t, "整理 Q4 季度报告").1 == 0.0, "folded")
+  let _ = t.drive("tap Expand\nwait 40")
+  let (_, mid) = drawn_of(t, "整理 Q4 季度报告")
+  t.run_shown(600.0)
+  debug_assert(mid < 1.0 && drawn_of(t, "整理 Q4 季度报告").1 > 0.99, "the rows fading in: \{mid}")
+  t.dispose()
+}
+
+test "Settings and the palette come and go as dialogs: on their way at 40 ms, there after, gone after closing" {
+  let m = comma_app_state::AppModel::new()
+  let t = moving(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(40.0)
+  let title = msg("nav_settings")
+  let (_, mid) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(500.0)
+  let (_, rest) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
+  debug_assert(mid > 0.0 && mid < rest, "Settings fading in: \{mid} then \{rest} (\{title})")
+  let _ = t.drive("key esc\nwait 40")
+  debug_assert(m.settings.get() == None && drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance)).1 > 0.0, "still leaving at 40 ms")
+  t.run_shown(500.0)
+  debug_assert(drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance)).1 == 0.0, "gone")
+  let _ = t.drive("key cmd+k\nwait 600\nkey esc\nwait 600")
+  debug_assert(m.palette.get() == None, "the palette closed")
+  t.dispose()
+}
+
+test "a route's page comes in: Drive from nothing over state-swap-enter" {
+  let m = comma_app_state::AppModel::new()
+  let t = moving(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(40.0)
+  let (_, mid) = drawn_of(t, "greet.ts")
+  t.run_shown(400.0)
+  let (_, rest) = drawn_of(t, "greet.ts")
+  debug_assert(mid < rest && rest > 0.99, "Drive coming in: \{mid} then \{rest}")
+  t.dispose()
+}

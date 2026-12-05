@@ -46,16 +46,9 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
          :ok <- verify_subject(user, team, expected_subject),
          after_date = now |> DateTime.add(-604_800, :second) |> DateTime.to_date(),
          since = now |> DateTime.add(-86_400, :second) |> DateTime.to_date(),
-         {:ok, [mentions, direct, threads], failures} <-
-           slack_searches(request, [
-             {"<@#{user}> after:#{after_date}", 40, @max_search_pages,
-              &(length(mention_candidates(&1, user)) >= @mentions_limit)},
-             {"to:me after:#{after_date}", 100, @max_search_pages,
-              &(length(direct_candidates(&1, user)) >= @direct_limit)},
-             {"is:thread with:<@#{user}> after:#{after_date}", 100, @max_search_pages,
-              &(length(thread_candidates(&1, user)) >= @threads_limit)}
-           ]),
-         _ = SlackLocalMirror.register_channels(team, user, mentions ++ direct ++ threads),
+         {:ok, [mentions, direct, threads, own], failures} <-
+           slack_read_searches(request, user, after_date),
+         _ = SlackLocalMirror.register_channels(team, user, mentions ++ direct ++ threads ++ own),
          {:ok, in_places, place_failures} <-
            target_searches(
              request,
@@ -66,10 +59,12 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
              user
            ) do
       failures = failures ++ place_failures
+      own_activity = own_reply_index(own ++ threads ++ direct, user)
 
       mentions =
         mentions
         |> mention_candidates(user)
+        |> Enum.reject(&already_replied?(&1, own_activity))
         |> Enum.take(@mentions_limit)
         |> Enum.map(&Map.put(&1, "memberRelation", "mentioned_you"))
 
@@ -77,21 +72,35 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       direct =
         direct
         |> direct_candidates(user)
+        |> Enum.reject(&already_replied?(&1, own_activity, match_mpim_channel: true))
         |> Enum.take(@direct_limit)
         |> Enum.map(&Map.put(&1, "memberRelation", "direct_message_to_you"))
+
+      # All threads the member already participates in (including ones where
+      # they spoke last, so `targeted/7` never resurfaces closed threads).
+      joined =
+        (threads ++ own)
+        |> Enum.flat_map(fn message ->
+          case {get_in(message, ["channel", "id"]), slack_thread(message)} do
+            {channel, thread} when is_binary(channel) and is_binary(thread) ->
+              [{channel, thread}]
+
+            _ ->
+              []
+          end
+        end)
+        |> MapSet.new()
 
       threads =
         threads
         |> thread_candidates(user)
+        |> Enum.reject(&already_replied?(&1, own_activity))
         |> Enum.take(@threads_limit)
         |> Enum.map(&Map.put(&1, "memberRelation", "replied_in_your_thread"))
 
-      # The member's own threads already reach them through `threads`.
-      joined = MapSet.new(threads, &{get_in(&1, ["channel", "id"]), slack_thread(&1)})
-
       targeted_items =
         in_places
-        |> targeted(request, user, joined, targets["terms"] || [], team)
+        |> targeted(request, user, joined, own_activity, targets["terms"] || [], team)
         |> Enum.take(@targets_total)
 
       # A message in two lists keeps its stronger relation and its full text:
@@ -409,8 +418,9 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   defp direct_candidates(matches, user) do
     im =
       matches
-      |> Enum.filter(&(get_in(&1, ["channel", "is_im"]) == true and &1["user"] != user))
+      |> Enum.filter(&(get_in(&1, ["channel", "is_im"]) == true))
       |> Enum.uniq_by(&get_in(&1, ["channel", "id"]))
+      |> Enum.reject(&(&1["user"] == user))
 
     mpim =
       matches
@@ -426,6 +436,83 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
     |> Enum.filter(&is_binary(slack_thread(&1)))
     |> Enum.uniq_by(&{get_in(&1, ["channel", "id"]), slack_thread(&1)})
     |> Enum.reject(&(&1["user"] == user))
+  end
+
+  # Latest timestamp the member spoke in each Slack thread, 1:1 DM, or top-level
+  # group DM, built from the member's own sent messages and thread history so
+  # already-answered mentions, DMs, and threads are never resurfaced as awaiting
+  # action. Group DM (`is_mpim`) channel-level messages are tracked separately so
+  # unrelated chatter in a group DM does not suppress an unanswered `@mention`.
+  defp own_reply_index(messages, user) do
+    Enum.reduce(messages, %{threads: %{}, ims: %{}, mpims: %{}}, fn message, acc ->
+      channel_id = get_in(message, ["channel", "id"])
+      ts = message["ts"]
+
+      if message["user"] == user and is_binary(channel_id) and is_binary(ts) do
+        thread = slack_thread(message)
+
+        acc =
+          if is_binary(thread),
+            do: put_latest_ts(acc, :threads, {channel_id, thread}, ts),
+            else: acc
+
+        cond do
+          get_in(message, ["channel", "is_im"]) == true ->
+            put_latest_ts(acc, :ims, channel_id, ts)
+
+          get_in(message, ["channel", "is_mpim"]) == true and is_nil(thread) ->
+            put_latest_ts(acc, :mpims, channel_id, ts)
+
+          true ->
+            acc
+        end
+      else
+        acc
+      end
+    end)
+  end
+
+  defp put_latest_ts(acc, bucket, key, ts) do
+    update_in(acc, [bucket, key], fn
+      nil -> ts
+      existing -> if ts_after?(ts, existing), do: ts, else: existing
+    end)
+  end
+
+  defp already_replied?(message, %{threads: threads, ims: ims, mpims: mpims}, opts \\ []) do
+    channel_id = get_in(message, ["channel", "id"])
+    ts = message["ts"]
+
+    if is_binary(channel_id) and is_binary(ts) do
+      thread = slack_thread(message)
+      thread_key = {channel_id, thread || ts}
+
+      replied_in_thread? =
+        case Map.get(threads, thread_key) do
+          own_ts when is_binary(own_ts) -> ts_after?(own_ts, ts)
+          _ -> false
+        end
+
+      replied_in_im? =
+        get_in(message, ["channel", "is_im"]) == true and
+          case Map.get(ims, channel_id) do
+            own_ts when is_binary(own_ts) -> ts_after?(own_ts, ts)
+            _ -> false
+          end
+
+      replied_in_mpim? =
+        Keyword.get(opts, :match_mpim_channel, false) and
+          get_in(message, ["channel", "is_mpim"]) == true and
+          is_nil(thread) and
+          case Map.get(mpims, channel_id) do
+            own_ts when is_binary(own_ts) -> ts_after?(own_ts, ts)
+            _ -> false
+          end
+
+      replied_in_thread? or replied_in_im? or replied_in_mpim?
+    else
+      false
+    end
   end
 
   # The thread a message belongs to; with replies, also the one it starts.
@@ -531,13 +618,17 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   # #{@target_bytes} characters. Priority items (bots, asks, watched terms)
   # always rank ahead of link-only posts, which are capped at #{@per_target_links}
   # per channel so casual link shares cannot crowd out real alerts.
-  defp targeted(results, request, user, joined, terms, team) do
+  defp targeted(results, request, user, joined, own_activity, terms, team) do
     channel_candidates =
       Enum.map(results, fn matches ->
         matches
-        |> Enum.reject(&(&1["user"] == user))
         |> Enum.uniq_by(&{get_in(&1, ["channel", "id"]), slack_thread(&1) || &1["ts"]})
-        |> Enum.reject(&MapSet.member?(joined, {get_in(&1, ["channel", "id"]), slack_thread(&1)}))
+        |> Enum.reject(&(&1["user"] == user))
+        |> Enum.reject(fn match ->
+          channel_id = get_in(match, ["channel", "id"])
+          thread_id = slack_thread(match) || match["ts"]
+          MapSet.member?(joined, {channel_id, thread_id}) or already_replied?(match, own_activity)
+        end)
       end)
 
     bot_ids = resolve_targeted_mention_bots(request, team, user, channel_candidates, terms)
@@ -1011,7 +1102,43 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       else: {:error, :member_source_identity_mismatch}
   end
 
-  # The three relationships are independent searches. One that fails leaves
+  # Runs the 3 core relationship searches together with a best-effort single-page
+  # query of the member's own messages (most recent 100 within the 7-day window)
+  # so already-replied mentions and 1:1 DMs are suppressed without adding warnings
+  # if the auxiliary query fails. Replies posted as the workspace bot or beyond
+  # the 100-message window rely on the member's client-side `handled` marker.
+  defp slack_read_searches(request, user, after_date) do
+    queries = [
+      {"<@#{user}> after:#{after_date}", 40, @max_search_pages,
+       &(length(mention_candidates(&1, user)) >= @mentions_limit)},
+      {"to:me after:#{after_date}", 100, @max_search_pages,
+       &(length(direct_candidates(&1, user)) >= @direct_limit)},
+      {"is:thread with:<@#{user}> after:#{after_date}", 100, @max_search_pages,
+       &(length(thread_candidates(&1, user)) >= @threads_limit)},
+      {"from:<@#{user}> after:#{after_date}", 100, 1, fn _ -> true end}
+    ]
+
+    [mentions_res, direct_res, threads_res, own_res] =
+      RecommendationMemberRead.map(queries, &slack_search(request, &1), 4)
+
+    core = [mentions_res, direct_res, threads_res]
+
+    case for {:error, reason} <- core, do: reason do
+      failures when length(failures) == length(core) ->
+        {:error, hd(failures)}
+
+      failures ->
+        matches =
+          Enum.map(core ++ [own_res], fn
+            {:ok, list} -> list
+            {:error, _} -> []
+          end)
+
+        {:ok, matches, failures}
+    end
+  end
+
+  # Runs searches in parallel; one failing search leaves
   # the others readable; the source fails only when none can be read.
   defp slack_searches(request, queries) do
     results = RecommendationMemberRead.map(queries, &slack_search(request, &1), 3)

@@ -1554,6 +1554,7 @@
     "call": "chatView.send",
     "params": {
      "text": "请完成冒烟任务",
+     "clientRequestId": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
      "skills": [],
      "workspace": "ws-smoke",
      "group": "grp-smoke",
@@ -1631,7 +1632,7 @@
        "state",
        "awaitingTurnKey"
       ],
-      "set": "c2453e1b-3f28-4d0c-851f-a96280876845"
+      "set": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013"
      },
      {
       "path": [
@@ -1656,11 +1657,11 @@
        "messageId"
       ],
       "put": {
-       "clientRequestId": "c2453e1b-3f28-4d0c-851f-a96280876845",
+       "clientRequestId": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
        "attachments": [],
        "createdAt": 1768478400128,
        "delivery": "sending",
-       "messageId": "pending:c2453e1b-3f28-4d0c-851f-a96280876845",
+       "messageId": "pending:8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
        "display": {
         "body": "请完成冒烟任务",
         "quotes": [],
@@ -1689,7 +1690,7 @@
        "clientRequestId"
       ],
       "put": {
-       "clientRequestId": "c2453e1b-3f28-4d0c-851f-a96280876845",
+       "clientRequestId": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
        "createdAt": 1768478400128,
        "status": "sending",
        "text": "请完成冒烟任务"
@@ -1780,7 +1781,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"请完成冒烟任务\"}]",
-        "clientRequestId": "c2453e1b-3f28-4d0c-851f-a96280876845",
+        "clientRequestId": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -1885,7 +1886,7 @@
         "actorType": "user",
         "attachments": [],
         "blocksKey": "[{\"type\":\"text\",\"text\":\"请完成冒烟任务\"}]",
-        "clientRequestId": "c2453e1b-3f28-4d0c-851f-a96280876845",
+        "clientRequestId": "8e4894c8-5eb3-4cad-8c33-e4ca97b2e013",
         "createdAt": 1720000001,
         "delivery": "sent",
         "display": {
@@ -2425,7 +2426,7 @@
      "revision": 17,
      "draftEpoch": 0,
      "lease": {
-      "leaseId": "fd2184d3-bbfa-46d6-9e46-d720d3b8b82d",
+      "leaseId": "c2453e1b-3f28-4d0c-851f-a96280876845",
       "subscriberId": "web:45d8dd2b-b49f-4e99-b93d-2868c4975b1e:grp-smoke/cnv_public_task_smoke"
      },
      "state": {

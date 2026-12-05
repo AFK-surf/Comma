@@ -3,7 +3,7 @@ import { useCommaMessages } from "@comma/i18n/react";
 import { Dialog } from "@comma/ui/components/dialog";
 import { toast } from "@comma/ui/components/toast";
 import { useEffect, useState } from "react";
-import { useWorkspacePreference } from "../activeWorkspace";
+import { useActiveWorkspace, useWorkspaces } from "../activeWorkspace";
 
 type Preview = {
   workspace: { name: string | null; owner: TaskRequestPerson | null };
@@ -25,14 +25,31 @@ export function AcceptInviteDialog({
 }) {
   const m = useCommaMessages();
   const call = useCall();
-  // The person's own Workspace, where the inviter may send back: People's, else the one the app works in, else the one
-  // being made for a new account (following it makes it, as Join does). Without one, accepting connects one way only.
-  const active = useWorkspacePreference();
+  // The person's own Personal Workspace, where the inviter may send back: personal invite links are personal-only, so
+  // never pass a Team Workspace ID even if a Team Workspace is currently active. Without a personal workspace, follow
+  // onboardingWorkspace (or connect one way only).
+  const activeResolved = useActiveWorkspace();
+  const active =
+    !activeResolved || activeResolved.status === "loading"
+      ? undefined
+      : (activeResolved.workspace?.id ?? "");
+  const workspaces = useWorkspaces()?.workspaces;
+  const personal = workspaces?.find((w) => w.kind !== "team" && w.kind !== "guest")?.id;
+  const activeIsTeam =
+    activeResolved?.workspace?.kind === "team" ||
+    (active ? workspaces?.some((w) => w.id === active && w.kind === "team") : false);
+  const givenIsTeam = workspace
+    ? (workspace === active && activeIsTeam) ||
+      Boolean(workspaces?.some((w) => w.id === workspace && w.kind === "team"))
+    : false;
+  const resolvedOwn =
+    (workspace && !givenIsTeam ? workspace : undefined) ||
+    (active && !activeIsTeam ? active : undefined) ||
+    personal;
   const made = useTopic(
-    !workspace && active === "" ? { topic: "onboardingWorkspace" } : null
+    !resolvedOwn && active === "" ? { topic: "onboardingWorkspace" } : null
   ).value;
-  const own =
-    workspace || active || (made?.status === "ready" ? made.workspaceId : undefined);
+  const own = resolvedOwn || (made?.status === "ready" ? made.workspaceId : undefined);
   const [link, setLink] = useState("");
   const [preview, setPreview] = useState<Preview | "gone" | "unread">();
   const [busy, setBusy] = useState(false);

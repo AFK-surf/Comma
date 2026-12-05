@@ -170,7 +170,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
          false <- read_past?(workspace_id, reminder_seq),
          targets when targets != [] <-
            ready_targets(workspace, owner_id)
-           |> Enum.reject(&already_sent_to_connect?(messages, &1["connect_id"])) do
+           |> Enum.reject(
+             &already_sent_to_connect?(messages, &1["connect_id"], key, reminder_seq)
+           ) do
       dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)
       bounded_text = bound_text(text)
 
@@ -302,7 +304,8 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end)
   end
 
-  defp find_reminder_message(messages, router_agent_id, key) when is_binary(router_agent_id) do
+  @doc false
+  def find_reminder_message(messages, router_agent_id, key) when is_binary(router_agent_id) do
     case Enum.split_while(messages, &(not own_mail_notify?(&1, key))) do
       {before_notify, [_own_notify | after_notify]} ->
         case find_reply_after_notify(after_notify, router_agent_id, key) do
@@ -315,7 +318,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end
   end
 
-  defp find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
+  def find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
 
   defp find_reply_after_notify(messages, router_agent_id, key) do
     Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
@@ -335,22 +338,26 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end)
   end
 
+  # Out-of-order reply before `mail.notify(key)` can only be attributed when no
+  # other matter's `mail.notify` landed between `mail.present(key)` and
+  # `mail.notify(key)`; scan backward to pick the reply closest to `notify(key)`.
   defp find_reply_before_notify(messages, router_agent_id, key) do
-    Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
-      cond do
-        different_mail_notify?(msg, key) ->
-          {:halt, :not_found}
-
-        visible_router_reply?(msg, router_agent_id) ->
+    if Enum.any?(messages, &different_mail_notify?(&1, key)) do
+      :not_found
+    else
+      messages
+      |> Enum.reverse()
+      |> Enum.reduce_while(:not_found, fn msg, :not_found ->
+        if visible_router_reply?(msg, router_agent_id) do
           case extract_text(msg["content"]) do
             text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
             _ -> {:cont, :not_found}
           end
-
-        true ->
+        else
           {:cont, :not_found}
-      end
-    end)
+        end
+      end)
+    end
   end
 
   defp own_mail_notify?(
@@ -426,8 +433,11 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end
   end
 
-  defp already_sent_to_connect?(messages, connect_id) do
-    Enum.any?(messages, fn
+  @doc false
+  def already_sent_to_connect?(messages, connect_id, key, reminder_seq) do
+    messages
+    |> turn_window_for(key, reminder_seq)
+    |> Enum.any?(fn
       %{
         "actor_type" => "system",
         "kind" => "app_event",
@@ -440,6 +450,31 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         false
     end)
   end
+
+  defp turn_window_for(messages, key, reminder_seq) when is_integer(reminder_seq) do
+    case Enum.split_while(messages, &(&1["seq"] != reminder_seq)) do
+      {before_rem, [_rem | after_rem]} ->
+        left =
+          before_rem
+          |> Enum.reverse()
+          |> Enum.take_while(
+            &(not own_mail_notify?(&1, key) and not different_mail_present?(&1, key))
+          )
+
+        right =
+          Enum.take_while(
+            after_rem,
+            &(not different_mail_present?(&1, key) and not different_mail_notify?(&1, key))
+          )
+
+        left ++ right
+
+      {all_messages, []} ->
+        all_messages
+    end
+  end
+
+  defp turn_window_for(messages, _key, _reminder_seq), do: messages
 
   defp bound_text(text) do
     if String.length(text) <= @max_text_chars do

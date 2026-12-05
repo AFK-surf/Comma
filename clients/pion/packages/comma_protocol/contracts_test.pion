@@ -1,0 +1,263 @@
+// Ported tests covering session-contract (contracts, reducer, expectations, leases, auth error mapping),
+// visibleReplyPresentation (draft streaming state machine), incremental markdown streaming, and SSE framing.
+
+import "json"
+
+fn cj(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn df(kind : DraftFrameKind, key : String, text : String, rev : Option[Int64], delta : Option[String], srcs : Array[String]) -> DraftFrame {
+  DraftFrame::{
+    conversation_id: "c1",
+    delta,
+    draft_id: "d1",
+    kind,
+    response_key: key,
+    revision: rev,
+    source_message_ids: srcs,
+    text,
+  }
+}
+
+fn snap(phase : SessionPhase, gen : Int, rev : Int) -> SessionSnapshot {
+  SessionSnapshot::{
+    authority_instance_id: "auth-1",
+    authority_kind: AuthorityKind::ElectronMain,
+    cleanup: Cleanup::Idle,
+    generation: gen,
+    revision: rev,
+    phase,
+  }
+}
+
+test "session contract: problem policy, recovery actions, leases and expectations" {
+  // Every ProblemCode has a deterministic recovery action and retryable policy (session-contract/contracts.test.ts).
+  let p_probe = session_problem(ProblemCode::SessionProbeUnavailable, ProblemOperation::Reconcile)
+  debug_assert(p_probe.retryable && p_probe.code.name() == "session_probe_unavailable", "probe retryable")
+  debug_assert(match p_probe.recovery { RecoveryAction::RetryOperation => true; _ => false }, "probe recovery")
+
+  let p_mut = session_problem(ProblemCode::CredentialMutationUncertain, ProblemOperation::SignOut)
+  debug_assert(!p_mut.retryable && p_mut.code.name() == "credential_mutation_uncertain", "mutation non-retryable")
+  debug_assert(match p_mut.recovery { RecoveryAction::ReconcileFirst => true; _ => false }, "mutation reconcile")
+
+  for code in [ProblemCode::CredentialStoreUnavailable, ProblemCode::CredentialStoreUnreadable, ProblemCode::ProtocolMismatch] {
+    let p = session_problem(code, ProblemOperation::Initialize)
+    debug_assert(!p.retryable, "host problem non-retryable")
+    debug_assert(match p.recovery { RecoveryAction::AfterHostChange => true; _ => false }, "after host change")
+    debug_assert(problem_op_error(code).code() == code.name(), "op error code matches")
+  }
+
+  // AuthorityKind & SignedOutReason wire names.
+  debug_assert(AuthorityKind::WebCookie.name() == "web_cookie", "web_cookie")
+  debug_assert(AuthorityKind::ElectronMain.name() == "electron_main", "electron_main")
+  debug_assert(AuthorityKind::SwiftuiKeychain.name() == "swiftui_keychain", "swiftui_keychain")
+  debug_assert(AuthorityKind::AndroidKeystore.name() == "android_keystore", "android_keystore")
+  debug_assert(SignedOutReason::NoSession.name() == "no_session", "no_session")
+  debug_assert(SignedOutReason::UserSignedOut.name() == "user_signed_out", "user_signed_out")
+  debug_assert(SignedOutReason::Unauthorized.name() == "unauthorized", "unauthorized")
+  debug_assert(SignedOutReason::Expired.name() == "expired", "expired")
+  debug_assert(SignedOutReason::GuestHandoff.name() == "guest_handoff", "guest_handoff")
+
+  // Cleanup equality.
+  debug_assert(cleanup_eq(Cleanup::Idle, Cleanup::Idle) && cleanup_eq(Cleanup::Pending(2), Cleanup::Pending(2)), "cleanup eq")
+  debug_assert(!cleanup_eq(Cleanup::Pending(1), Cleanup::Pending(2)) && !cleanup_eq(Cleanup::Idle, Cleanup::Unknown), "cleanup neq")
+
+  // product_lease and expectation_of across all snapshot phases.
+  let principal = Principal::{ display_name: Some("Lin"), email: "lin@example.com", guest: false, user_id: "u1" }
+  let desc = SessionDescriptor::{ audience: "https://api.example.com", expires_at_epoch_seconds: 2000000000L, session_id: "s1" }
+  let s_in = snap(SessionPhase::SignedIn(principal, desc), 3, 7)
+  let s_out = snap(SessionPhase::SignedOut(SignedOutReason::NoSession), 3, 8)
+  let s_init = snap(SessionPhase::Transient(TransientPhase::Initializing), 0, 0)
+  let s_ind = snap(SessionPhase::Indeterminate(p_probe), 3, 9)
+
+  debug_assert(s_in.is_signed_in() && s_in.phase_name() == "signed_in", "signed in")
+  debug_assert(!s_out.is_signed_in() && s_out.phase_name() == "signed_out", "signed out")
+  debug_assert(s_init.phase_name() == "initializing" && s_ind.phase_name() == "indeterminate", "transient & indeterminate")
+
+  match product_lease(s_in) {
+    Some(l) => {
+      debug_assert(l.audience == "https://api.example.com" && l.generation == 3 && l.session_id == "s1", "lease fields")
+      debug_assert(lease_eq(l, SessionLease::{ ..l }), "lease_eq true")
+      debug_assert(!lease_eq(l, SessionLease::{ ..l, generation: 4 }), "lease_eq gen diff")
+    }
+    None => debug_assert(false, "signed in must have lease")
+  }
+  debug_assert(product_lease(s_out).is_none() && product_lease(s_init).is_none() && product_lease(s_ind).is_none(), "non-signed-in has no lease")
+
+  match (expectation_of(s_in), expectation_of(s_out)) {
+    (Some(ein), Some(eout)) => {
+      debug_assert(expectation_eq(ein, ein) && expectation_eq(eout, eout), "expectation reflexive")
+      debug_assert(!expectation_eq(ein, eout), "presence != absence")
+      debug_assert(!expectation_eq(ein, SessionExpectation::{ ..ein, expected_audience: Some("https://other.example.com") }), "audience diff")
+      debug_assert(!expectation_eq(ein, SessionExpectation::{ ..ein, generation: 9 }), "gen diff")
+    }
+    _ => debug_assert(false, "terminal phases yield expectations")
+  }
+  debug_assert(expectation_of(s_init).is_none() && expectation_of(s_ind).is_none(), "non-terminal has no expectation")
+}
+
+test "session contract: remote_error matrix, retry-after parsing, projection and auth bodies" {
+  // All error codes take precedence over status.
+  debug_assert(remote_error(400, None, Some(cj("{\"error\":\"invalid_google_attempt\"}"))).error.code() == "challenge_expired", "google attempt")
+  debug_assert(remote_error(400, None, Some(cj("{\"error\":\"invalid_apple_attempt\"}"))).error.code() == "challenge_expired", "apple attempt")
+  debug_assert(remote_error(400, None, Some(cj("{\"error\":\"disabled\"}"))).error.code() == "account_disabled", "disabled")
+  for c in ["auth_unavailable", "email_delivery_unavailable", "google_not_configured", "google_provider_unavailable", "apple_not_configured", "apple_provider_unavailable"] {
+    let r = remote_error(500, Some("3"), Some(cj("{\"error\":\"" + c + "\"}")))
+    debug_assert(r.error.code() == "provider_unavailable" && r.retry_after_ms == Some(3000L), "provider unavailable: " + c)
+  }
+  for c in ["google_link_changed", "apple_link_changed", "identity_conflict", "provider_already_linked"] {
+    debug_assert(remote_error(400, None, Some(cj("{\"error\":\"" + c + "\"}"))).error.code() == "conflict", "conflict: " + c)
+  }
+  // Status fallbacks.
+  debug_assert(remote_error(403, None, None).error.code() == "account_disabled", "403")
+  debug_assert(remote_error(409, None, None).error.code() == "conflict", "409")
+  // Retry-After edge cases: blank, negative, sub-ms, NaN, Infinity, non-numeric.
+  debug_assert(remote_error(429, Some(""), None).retry_after_ms.is_none(), "empty retry-after")
+  debug_assert(remote_error(429, Some("   "), None).retry_after_ms.is_none(), "blank retry-after")
+  debug_assert(remote_error(429, Some("0"), None).retry_after_ms == Some(1L), "zero clamps to 1ms")
+  debug_assert(remote_error(429, Some("-5"), None).retry_after_ms == Some(1L), "negative clamps to 1ms")
+  debug_assert(remote_error(429, Some("NaN"), None).retry_after_ms.is_none(), "NaN ignored")
+  debug_assert(remote_error(429, Some("Infinity"), None).retry_after_ms.is_none(), "Infinity ignored")
+  debug_assert(remote_error(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), None).retry_after_ms.is_none(), "HTTP date ignored")
+
+  // Projection validation: email edges, expires_at <= 0, guest kind, missing user, google link result.
+  debug_assert(decode_session_projection(cj("{\"expires_at\":0,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "$").is_err(), "expires_at must be > 0")
+  debug_assert(decode_session_projection(cj("{\"expires_at\":100,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@\"}}"), "$").is_err(), "trailing @ invalid")
+  debug_assert(decode_session_projection(cj("{\"expires_at\":100,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"@example.com\"}}"), "$").is_err(), "leading @ invalid")
+  match decode_session_projection(cj("{\"expires_at\":100,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"g@example.com\",\"kind\":\"guest\"}}"), "$") {
+    Ok(p) => debug_assert(p.guest, "guest kind")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_google_result(cj("{\"status\":\"otp_required\",\"challenge_id\":\"ch1\",\"email\":\"lin@example.com\"}"), "$") {
+    Ok(GoogleResult::LinkChallenge(ch, em)) => debug_assert(ch == "ch1" && em == "lin@example.com", "otp_required")
+    _ => debug_assert(false, "expected LinkChallenge")
+  }
+  debug_assert(decode_google_result(cj("{\"status\":\"otp_required\",\"challenge_id\":\"ch1\",\"email\":\"bad\"}"), "$").is_err(), "otp email validated")
+  debug_assert(decode_signed_out(cj("{\"signed_out\":true}"), "$").is_ok(), "signed_out true")
+  debug_assert(decode_signed_out(cj("{\"signed_out\":false}"), "$").is_err(), "signed_out false refused")
+
+  // Request bodies normalize email and attach client metadata.
+  debug_assert(encode(email_login_body("  Lin@Example.COM ", ClientKind::Electron)) == "{\"email\":\"lin@example.com\",\"platform\":\"electron\"}", "email login body")
+  let vb = encode(verify_body("ch1", "123456", ClientKind::Ios, "ios"))
+  debug_assert(vb.contains("\"challenge_id\":\"ch1\"") && vb.contains("\"client_kind\":\"ios\""), vb)
+  let ga = GoogleAttempt::{ attempt_id: "att1", client_id: "cid", nonce: "nn", platform: "electron" }
+  let gg = GoogleGrant::{ authorization_code: "ac", code_verifier: "cv", redirect_uri: "http://127.0.0.1/cb", grant: "g" }
+  let gb = encode(google_complete_body(ga, gg, ClientKind::Electron, "macos"))
+  debug_assert(gb.contains("\"attempt_id\":\"att1\"") && gb.contains("\"code_verifier\":\"cv\""), gb)
+}
+
+test "draft: full visibleReplyPresentation state machine across reconnects, fences, revisions and source ids" {
+  // Stale begin_draft_stream is a no-op.
+  let p1 = begin_draft_stream(idle_draft_presentation(), 2)
+  debug_assert(begin_draft_stream(p1, 1).incarnation == 2 && begin_draft_stream(p1, 2).incarnation == 2, "incarnation monotonic")
+
+  // Snapshot for wrong incarnation is ignored.
+  let stale_snap = reconcile_draft_snapshot(p1, 1, Some(df(DraftFrameKind::Started, "k1", "Hi", Some(0L), None, ["m1"])))
+  debug_assert(!stale_snap.snapshot_ready && stale_snap.active.is_none(), "stale snap ignored")
+
+  // Snapshot with active draft seeds state; delta with mismatched source_message_ids is ignored.
+  let mut p = reconcile_draft_snapshot(p1, 2, Some(df(DraftFrameKind::Started, "k1", "Hel", Some(0L), None, ["m1", "m2"])))
+  debug_assert(p.snapshot_ready && p.active.is_some(), "seeded by snapshot")
+  let wrong_src = reduce_draft(p, 2, df(DraftFrameKind::Delta, "k1", "Hello", Some(1L), Some("lo"), ["m1"]))
+  debug_assert(match wrong_src.presentation.active { Some(a) => a.text == "Hel"; None => false }, "mismatched source_message_ids ignored")
+
+  // Revision jump (0 -> 3) falls back to starts_with cumulative merge.
+  p = reduce_draft(p, 2, df(DraftFrameKind::Delta, "k1", "Hello world", Some(3L), Some("ignored"), ["m1", "m2"])).presentation
+  debug_assert(match p.active { Some(a) => a.text == "Hello world" && a.revision == Some(3L); None => false }, "revision jump fallback")
+
+  // Divergent text never corrupts visible prefix and drops revision tracking.
+  p = reduce_draft(p, 2, df(DraftFrameKind::Delta, "k1", "Different", Some(4L), None, ["m1", "m2"])).presentation
+  debug_assert(match p.active { Some(a) => a.text == "Hello world" && a.revision.is_none(); None => false }, "divergent keeps prefix")
+
+  // New Started frame for another response_key replaces streaming draft.
+  p = reduce_draft(p, 2, df(DraftFrameKind::Started, "k2", "New", Some(0L), None, ["m3"])).presentation
+  debug_assert(match p.active { Some(a) => a.response_key == "k2" && a.text == "New"; None => false }, "new started replaces streaming")
+
+  // Reconnect preserving same draft across incarnations; snapshot merges cumulatively.
+  let p_re = begin_draft_stream(p, 3)
+  debug_assert(!p_re.snapshot_ready && p_re.active.is_some(), "keeps pixels during reconnect")
+  p = reconcile_draft_snapshot(p_re, 3, Some(df(DraftFrameKind::Started, "k2", "New reply", Some(1L), None, ["m3"])))
+  debug_assert(match p.active { Some(a) => a.text == "New reply"; None => false }, "snapshot extends kept draft")
+
+  // Cancelled fence blocks incarnation+1, then clears on incarnation+2.
+  let cancel = reduce_draft(p, 3, df(DraftFrameKind::Cancelled, "k2", "New reply", Some(2L), None, ["m3"]))
+  debug_assert(cancel.restart_stream, "cancel restarts stream")
+  let p_inc4 = reconcile_draft_snapshot(begin_draft_stream(cancel.presentation, 4), 4, Some(df(DraftFrameKind::Started, "k2", "New reply", Some(0L), None, ["m3"])))
+  debug_assert(p_inc4.active.is_none(), "fenced on incarnation 4")
+  let p_inc5 = reconcile_draft_snapshot(begin_draft_stream(p_inc4, 5), 5, Some(df(DraftFrameKind::Started, "k2", "New reply", Some(0L), None, ["m3"])))
+  debug_assert(match p_inc5.active { Some(a) => a.text == "New reply"; None => false }, "fence expired on incarnation 5")
+
+  // Completed draft cannot be displaced by another Started frame on same incarnation.
+  let done = reduce_draft(p_inc5, 5, df(DraftFrameKind::Completed, "k2", "New reply.", Some(1L), Some("."), ["m3"])).presentation
+  let after = reduce_draft(done, 5, df(DraftFrameKind::Started, "k3", "Other", Some(0L), None, ["m4"])).presentation
+  debug_assert(match after.active { Some(a) => a.response_key == "k2" && a.text == "New reply."; None => false }, "completed blocks displacement")
+
+  // draft_frame_kind helper.
+  debug_assert(draft_frame_kind("started").is_some() && draft_frame_kind("delta").is_some() && draft_frame_kind("completed").is_some() && draft_frame_kind("cancelled").is_some() && draft_frame_kind("other").is_none(), "frame kinds")
+}
+
+test "markdown: incremental reuse, non-extending reset, setext upgrade, ref links and GFM" {
+  let md = IncrementalMarkdown::new()
+  // Open paragraph upgraded to setext heading on next chunk.
+  let _ = md.update("Intro\n\nHeading", false)
+  debug_assert(md.stable_count() == 1, "Intro stable, Heading open")
+  let upgraded = md.update("Intro\n\nHeading\n===", false)
+  let h_html = md_blocks_html(upgraded)
+  debug_assert(h_html.contains("<h1>Heading</h1>"), "setext upgrade: " + h_html)
+
+  // Non-extending text forces full reset and reparse cleanly.
+  let reset_blocks = md.update("Completely different text", false)
+  debug_assert(md.stable_count() == 0, "reset clears stable blocks")
+  debug_assert(md_blocks_html(reset_blocks).contains("<p>Completely different text</p>"), "reparsed")
+
+  // Link reference defined at the end resolves when final=true.
+  let md2 = IncrementalMarkdown::new()
+  let _ = md2.update("See [Comma][c] here.\n\nSecond paragraph.", false)
+  debug_assert(md2.stable_count() == 1, "first paragraph stable during stream")
+  let final_html = md_blocks_html(md2.update("See [Comma][c] here.\n\nSecond paragraph.\n\n[c]: https://example.com\n", true))
+  debug_assert(final_html.contains("href=\"https://example.com\""), "ref link resolved on final: " + final_html)
+
+  // GFM table, fenced code block, and CJK UTF-8 content.
+  let md3 = IncrementalMarkdown::new()
+  let gfm = "| A | B |\n| - | - |\n| 1 | 中文 |\n\n```pion\nlet x = 1\n```\n"
+  let gfm_html = md_blocks_html(md3.update(gfm, true))
+  debug_assert(gfm_html.contains("<table>") && gfm_html.contains("中文") && gfm_html.contains("<code"), gfm_html)
+}
+
+test "sse: comments, last-field wins, empty event/id, mixed boundaries, lone CR and split UTF-8" {
+  let r = SseReader::new()
+  let events : Array[(Option[String], String, Option[String])] = []
+  let ids : Array[String] = []
+  let on_ev = fn(e : SseEvent) { events.push((e.event, encode(e.value), e.id)) }
+  let on_id = fn(id : String) { ids.push(id) }
+
+  // Comments and unknown fields ignored; last event/id wins; empty event becomes None.
+  let frame1 = ": keep-alive\nfoo: ignored\nevent: first\nevent: second\nid: 1\nid: 2\ndata: {\"msg\":\"你好\"}\r\n\n"
+  // Split a 3-byte UTF-8 char across two byte chunks!
+  let b1 = frame1.to_bytes()
+  let split_at = frame1.index_of("你") + 1
+  debug_assert(r.feed(b1.slice(0, split_at), on_ev, on_id).is_ok(), "chunk 1")
+  debug_assert(events.length() == 0, "incomplete frame buffered")
+  debug_assert(r.feed(b1.slice(split_at, b1.length()), on_ev, on_id).is_ok(), "chunk 2")
+  debug_assert(events.length() == 1, "one event")
+  debug_assert(events[0].0 == Some("second") && events[0].1 == "{\"msg\":\"你好\"}" && events[0].2 == Some("2"), "split utf8 & last wins")
+  debug_assert(ids == ["2"], "id reported")
+
+  // Empty event: and empty id: normalize to None; lone CR does not split a frame.
+  let frame2 = "event:   \nid:\ndata: \"a\\rb\"\n\r\n"
+  debug_assert(r.feed(frame2.to_bytes(), on_ev, on_id).is_ok(), "frame2")
+  debug_assert(events.length() == 2 && events[1].0.is_none() && events[1].2.is_none(), "empty event/id normalized")
+  debug_assert(ids.length() == 1, "empty id not emitted")
+
+  // Comment-only frame produces neither event nor id.
+  debug_assert(r.feed(": ping\n\n".to_bytes(), on_ev, on_id).is_ok(), "comment frame")
+  debug_assert(events.length() == 2 && ids.length() == 1, "comment ignored")
+  r.finish()
+}

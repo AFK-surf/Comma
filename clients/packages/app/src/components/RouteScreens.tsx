@@ -516,7 +516,7 @@ function HomeConversation({
     [conversationId, groupId, openChat, workspaceId]
   );
   const handleOpenInCommaBrowser = useCallback(
-    (url: string) => {
+    (url: string, options?: { sourceId?: string | undefined }) => {
       if (!conversationId || !groupId || !workspaceId) return;
       if (isStillfailChatLink(url)) {
         openStillfailPreview(
@@ -528,7 +528,12 @@ function HomeConversation({
       if (isMailPreviewLink(url)) {
         openMailPreview(
           { conversationId, groupId, workspaceId },
-          { id: url.trim(), href: url.trim(), workspaceId }
+          {
+            id: url.trim(),
+            href: url.trim(),
+            ...(options?.sourceId ? { sourceId: options.sourceId } : {}),
+            workspaceId,
+          }
         );
         return;
       }
@@ -917,7 +922,9 @@ function HomeConversationSurface({
   groupId?: string | undefined;
   hideRecommendationsRail?: boolean | undefined;
   onOpenConversationRef?: ((conversationRef: ChatConversationRef) => void) | undefined;
-  onOpenInCommaBrowser?: ((url: string) => void) | undefined;
+  onOpenInCommaBrowser?:
+    | ((url: string, options?: { sourceId?: string | undefined }) => void)
+    | undefined;
   recommendationsContent?: ReactNode;
   skills: CommaSkill[];
   state: ConversationViewState;
@@ -1045,7 +1052,7 @@ function HomeReviewQueueHost({
   initialFilter: HomeReviewFilter;
   onBack: () => void;
   onOpenTask: (task: TaskViewModel) => void;
-  onOpenUrl: (url: string) => void;
+  onOpenUrl: (url: string, options?: { sourceId?: string | undefined }) => void;
   onSendPrompt: (text: string) => void;
   onStagePrompt: (prompt: RecommendationComposerPrompt) => void;
   personalRecommendations: boolean;
@@ -1103,7 +1110,12 @@ function HomeReviewQueueHost({
   const handleExecute = useCallback(
     async (item: HomeReviewItem, editedText?: string) => {
       if (item.primaryAction.kind === "open_url") {
-        onOpenUrl(item.primaryAction.href);
+        onOpenUrl(
+          item.primaryAction.href,
+          item.primaryAction.sourceId
+            ? { sourceId: item.primaryAction.sourceId }
+            : undefined
+        );
         return;
       }
       if (item.primaryAction.kind === "approve_task" && item.task) {
@@ -1119,8 +1131,15 @@ function HomeReviewQueueHost({
         return;
       }
       onSendPrompt(buildReviewExecutePrompt(item, { editedText, isZh }));
+      if (item.dismissSource && workspaceId) {
+        void call("recommendations.dismiss", {
+          workspace: workspaceId,
+          ...item.dismissSource,
+          reason: "handled",
+        }).catch(() => undefined);
+      }
     },
-    [call, isZh, onOpenTask, onOpenUrl, onSendPrompt]
+    [call, isZh, onOpenTask, onOpenUrl, onSendPrompt, workspaceId]
   );
 
   const handleDiscuss = useCallback(
@@ -1149,7 +1168,12 @@ function HomeReviewQueueHost({
         onOpenTask(item.task);
         return;
       }
-      if (item.sourceUrl) onOpenUrl(item.sourceUrl);
+      if (item.sourceUrl) {
+        onOpenUrl(
+          item.sourceUrl,
+          item.sourceId ? { sourceId: item.sourceId } : undefined
+        );
+      }
     },
     [onBack, onOpenTask, onOpenUrl]
   );
@@ -1205,7 +1229,9 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   stagedPromptTexts,
 }: {
   onConnectApps?: (() => void) | undefined;
-  onOpenInCommaBrowser?: ((url: string) => void) | undefined;
+  onOpenInCommaBrowser?:
+    | ((url: string, options?: { sourceId?: string | undefined }) => void)
+    | undefined;
   onSendPrompt: (text: string) => void;
   onStagePrompt: (prompt: RecommendationComposerPrompt) => void;
   personalRecommendations: boolean;
@@ -1270,14 +1296,26 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       selectedOption?: RecommendationBriefOption
     ) => {
       if (item.primaryAction.kind === "open_url") {
-        onOpenInCommaBrowser?.(item.primaryAction.href);
+        onOpenInCommaBrowser?.(
+          item.primaryAction.href,
+          item.primaryAction.sourceId
+            ? { sourceId: item.primaryAction.sourceId }
+            : undefined
+        );
         return;
       }
       onSendPrompt(
         buildReviewExecutePrompt(item, { editedText, isZh, selectedOption })
       );
+      if (item.dismissSource && workspaceId) {
+        void call("recommendations.dismiss", {
+          workspace: workspaceId,
+          ...item.dismissSource,
+          reason: "handled",
+        }).catch(() => undefined);
+      }
     },
-    [isZh, onOpenInCommaBrowser, onSendPrompt]
+    [call, isZh, onOpenInCommaBrowser, onSendPrompt, workspaceId]
   );
 
   const handleDiscuss = useCallback(
@@ -1302,7 +1340,12 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
 
   const handleOpenSource = useCallback(
     (item: HomeReviewItem) => {
-      if (item.sourceUrl) onOpenInCommaBrowser?.(item.sourceUrl);
+      if (item.sourceUrl) {
+        onOpenInCommaBrowser?.(
+          item.sourceUrl,
+          item.sourceId ? { sourceId: item.sourceId } : undefined
+        );
+      }
     },
     [onOpenInCommaBrowser]
   );

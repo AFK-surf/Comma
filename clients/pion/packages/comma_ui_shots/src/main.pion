@@ -13,6 +13,7 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_tokens"
 import "comma_ui"
 import "film"
 import "host"
@@ -69,6 +70,9 @@ fn main() -> Int {
         continue
       }
       comma_ui::set_dark(Some(dark))
+      // (the gallery's baseline is the bare stylesheet, no app round it: theme.css's default sample, not the app's
+      // seed)
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
       let path = "\{dir}/\{name}-\{mode}.png"
       // (the toast is the real Toaster's, shown by pressing the gallery's "Show toast" as a person would)
       let script = if open == comma_ui::GalleryOpen::Toast { "tap Show toast\nwait 600" } else { "" }
@@ -181,6 +185,8 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   let files = comma_app_state::fixture_files()
   files.push(comma_app_state::DriveFile::{ id: "f-revenue", space: "s-smoke", path: ["reports"], name: "revenue.xlsx", folder: false, size: 8192L, modified_ms: comma_app_state::fixture_now_ms - 90000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
   files.push(comma_app_state::DriveFile::{ id: "f-deck", space: "s-smoke", path: ["reports"], name: "release-plan.pptx", folder: false, size: 24576L, modified_ms: comma_app_state::fixture_now_ms - 95000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
+  // (Settings' pages, which the baselines draw as the web build does)
+  let settings_page = which >= 5 && which <= 8
   let m = comma_app_state::AppModel::new(
     route=route,
     files=files,
@@ -188,10 +194,20 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     h=h,
     chat=chat,
     threads=threads,
-    platform=comma_app_state::Platform::Linux,
+    // (Settings' baselines are the web build's, which lists the desktop app's macOS rows (Show in menu bar, Show in
+    // dock) to offer the app: AppSettingsRoute.tsx `desktopOnly`)
+    platform=if settings_page { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux },
     clock=if inbox { comma_app_state::parity_clock_ms } else { comma_app_state::fixture_now_ms },
     unread=if which == 11 { [] } else { ["t-smoke"] },
   )
+  if settings_page {
+    // (the baselines' account has custom instructions set and the web build's toggles off: AppSettingsRoute.tsx
+    // `appPreferences?.showInMenuBar ?? false`)
+    let feed = m.settings_feed.get()
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, instructions: Some("Reply in plain words.") })))
+    let _ = m.dispatch(comma_app_state::AppAction::SetMenuBarIcon(false))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInDock", "false"))))
+  }
   match which {
     5 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }
     6 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }

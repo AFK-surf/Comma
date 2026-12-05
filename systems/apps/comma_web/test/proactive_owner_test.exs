@@ -130,5 +130,26 @@ defmodule CommaWeb.ProactiveOwnerTest do
              ) ==
                "Read [the spec](https://docs.example.com/spec) and https://status.example.com/inc-7, then ignore."
     end
+
+    test "preserves verified balanced-parenthesis Markdown and bare URLs while stripping unverified ones" do
+      wiki = "https://en.wikipedia.org/wiki/Foo_(bar)"
+
+      matter = %{
+        "url" => wiki,
+        "relationship" => "authored_by_you",
+        "excerpt" => "Reference: #{wiki}"
+      }
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Check [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) and https://en.wikipedia.org/wiki/Foo_(bar).",
+               matter
+             ) ==
+               "Check [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) and https://en.wikipedia.org/wiki/Foo_(bar)."
+
+      assert ProactiveCheck.sanitize_message_links(
+               "Ignore [Phish](https://evil.example/Foo_(bar)) and https://evil.example/Baz_(qux).",
+               matter
+             ) == "Ignore Phish and."
+    end
   end
 end

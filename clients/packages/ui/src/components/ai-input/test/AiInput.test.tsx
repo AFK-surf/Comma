@@ -1924,6 +1924,83 @@ describe("AiInput", () => {
     );
   });
 
+  it("keeps focus on the editor when clicking or focusing a skill token so typing and IME continue", () => {
+    const onSubmit = vi.fn();
+    const onValueChange = vi.fn();
+    render(
+      <AiInput
+        menuRegistrations={richMenus}
+        onSubmit={onSubmit}
+        onValueChange={onValueChange}
+        size="small"
+      />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "/cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
+    expect(token).not.toBeNull();
+    expect(token).not.toHaveAttribute("tabindex", "-1");
+
+    // Clicking while hovered over the skill selects the pill for deletion
+    // without moving focus off the contenteditable textbox.
+    act(() => editor.blur());
+    fireEvent.mouseOver(token!);
+    expect(screen.getByRole("tooltip")).toHaveAttribute("data-state", "open");
+    fireEvent.mouseDown(token!, { button: 0 });
+    fireEvent.click(token!);
+    expect(document.activeElement).toBe(editor);
+    expect(token).toHaveAttribute("aria-pressed", "true");
+
+    // Starting an IME composition clears the active token state immediately.
+    fireEvent.compositionStart(editor);
+    expect(token).toHaveAttribute("aria-pressed", "false");
+    const composed = document.createTextNode("检查");
+    editor.append(composed);
+    setCaret(composed, composed.data.length);
+    fireEvent.compositionEnd(editor);
+    act(() => vi.advanceTimersByTime(100));
+    expect(onValueChange).toHaveBeenLastCalledWith("/code-review 检查");
+
+    // Even if the token <button> itself receives focus (via Tab), non-Tab keys
+    // transfer focus and a collapsed caret back to the editor so native browser
+    // editing, navigation, and undo handle the keystroke.
+    act(() => token!.focus());
+    expect(document.activeElement).toBe(token);
+    expect(token).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(token!, { key: "!" });
+    expect(document.activeElement).toBe(editor);
+    expect(token).toHaveAttribute("aria-pressed", "false");
+
+    // Clicking an inserted token while a trailing "/" trigger menu is open
+    // closes the stale menu so Enter submits instead of picking a menu item.
+    const trailingTrigger = document.createTextNode(" /cod");
+    editor.append(trailingTrigger);
+    setCaret(trailingTrigger, trailingTrigger.data.length);
+    fireEvent.input(editor, { inputType: "insertText", data: "d" });
+    expect(screen.getByRole("listbox")).toBeInTheDocument();
+    fireEvent.mouseDown(token!, { button: 0 });
+    fireEvent.click(token!);
+    expect(token).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+
+    // Extending selection or moving the caret away from the token clears
+    // activeTokenId so Backspace does not remove the token instead of text.
+    setTextRange(trailingTrigger, 0, 1);
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(editor.querySelector("[data-ai-input-token]")).toBe(token);
+    expect(token).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(token!);
+    expect(token).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(editor, { key: "End" });
+    expect(token).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith("/code-review 检查 /cod");
+  });
+
   it("keeps the highlighted menu option through ArrowDown keyup before selection", () => {
     render(<AiInput menuRegistrations={navigationMenus} />);
     const editor = screen.getByRole("textbox", { name: "AI prompt" });

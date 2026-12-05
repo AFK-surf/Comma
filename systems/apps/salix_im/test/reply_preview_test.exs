@@ -135,6 +135,30 @@ defmodule SalixIM.ReplyPreviewTest do
       },
       %{
         "message_id" => Ids.new_message_id(),
+        "actor_type" => "system",
+        "role_label" => "runtime",
+        "metadata" => %{"message_type" => "task_cancelled"},
+        "content" => [
+          %{
+            "type" => "text",
+            "text" => "The Router cancelled this Task. Stop work now."
+          }
+        ]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "actor_type" => "system",
+        "role_label" => "runtime",
+        "metadata" => %{"message_type" => "task_manual_status"},
+        "content" => [
+          %{
+            "type" => "text",
+            "text" => "A user accepted this Task from review and marked it Done."
+          }
+        ]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
         "actor_type" => "agent",
         "metadata" => %{"station_task_question" => %{"id" => "q1"}},
         "content" => [%{"type" => "text", "text" => "internal question"}]

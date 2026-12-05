@@ -25,6 +25,7 @@ export const settingsPages = [
   "sso",
   "integrations",
   "billing",
+  "always-on",
 ] as const;
 export type SettingsPage = (typeof settingsPages)[number];
 

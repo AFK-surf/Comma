@@ -57,6 +57,8 @@ async function rig(manifest: Json, salix: (request: Json, tasks: Tasks) => Promi
     const { session } = await tasks.handle("salix", { method: "task.invite", task, start: start(branch, miniApp) });
     const workspace = b.store.getSession(session)!.workspace;
     await b.hub.coding!.checkout(session, workspace, repoOf(start(branch, miniApp))!);
+    git(workspace, "config", "--local", "user.name", "Test");
+    git(workspace, "config", "--local", "user.email", "test@example.com");
     return { session, workspace };
   };
   return { b, tasks, bare, join: join_, tools: appTools(tasks) };

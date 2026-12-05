@@ -85,6 +85,9 @@ export function toWorkspaceSummary(workspace: Workspace): WorkspaceSummary {
       : {}),
     ...(workspace.org_role != null ? { orgRole: workspace.org_role } : {}),
     ...(workspace.org_status != null ? { orgStatus: workspace.org_status } : {}),
+    ...(workspace.status !== undefined && workspace.status !== "ready"
+      ? { status: workspace.status }
+      : {}),
     ...(workspace.cft_connected !== undefined
       ? { cftConnected: workspace.cft_connected }
       : {}),

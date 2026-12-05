@@ -1,0 +1,87 @@
+// How Comma's containers come and go, as the React app moves them (and where a page names no motion of its own, on
+// Comma's motion tokens): a side panel sliding in from the trailing edge (RightSidebar.tsx, right-sidebar-tabs.css
+// `.comma-chat-sidebar-surface`), what a fold opens or closes (the collapse content's look, styles.css
+// `.collapse-content`), and a page coming in. Every motion runs on comma_ui's `Eased`, so with motion reduced each is
+// at its end at once.
+
+import "comma_tokens"
+import "signals"
+import "view"
+
+///|
+/// `f` told as a person's act (a press, a key, the pointer leaving): a transition's cause (`view::transition`), so what
+/// it opens or closes in a window that moves only for a cause (Invar's `ui::run`) makes its way there and what leaves
+/// over a time (a `show`'s `leave`) leaves so; outside one it would be at once.
+pub fn cause(f : () -> Unit) -> Unit {
+  view::transition(f)
+}
+
+///|
+/// A panel at the trailing end of `row` while `open` holds, `width()` wide (RightSidebar.tsx's aside and its surface):
+/// its room in the row taken in one step, the panel itself (what `body` makes in it, its own ground) sliding in from
+/// the row's trailing edge over `--motion-duration-panel-enter` on surface-smooth-out, and out the same way over what
+/// the row holds while its room is given back at once (right-sidebar-tabs.css: the aside takes its width in one step,
+/// the surface moves by transform). The row clips it.
+pub fn side_panel_node(row : view::View, open : () -> Bool, width : () -> Double, body : (view::View) -> Unit) -> Unit {
+  let ms = comma_tokens::ms_panel_enter
+  // (its room in the row: there while it is open, given back as it closes)
+  row.show(open, fn(room : view::View) -> Unit {
+    let _ = room.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).width(view::Live::By(fn() { Some(width()) }))
+  })
+  // (the panel over the row's trailing edge, its own way in and out: made in a holder over all of the row, which
+  // keeps it as it leaves)
+  let _ = row.box(fn(holder : view::View) -> Unit {
+    let _ = holder.over(view::Live::Is(true))
+    holder.show(open, leave=ms, fn(s : view::View) -> Unit {
+      let e = opening(s, open, ms, ms, in_ease=comma_tokens::ease_surface_smooth_out, out_ease=comma_tokens::ease_surface_smooth_out)
+      let _ = s
+      .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+      .width(view::Live::By(fn() { Some(width()) }))
+      .offset(view::Live::By(fn() { (width() * (1.0 - e.shown(s)), 0.0) }))
+      .points(view::Live::By(open))
+      body(s)
+    })
+  })
+}
+
+///|
+/// What a fold shows in `v` while `open` holds (the collapse content's look, styles.css `.collapse-content`): coming in
+/// from `--collapse-content-scale-hidden`, `--collapse-content-translate-y-hidden` and opacity
+/// `--collapse-content-opacity-hidden` over `--collapse-content-duration` on its curve, going the same way. The fold's
+/// height is the framework's: `v` is made by a `show` down a column, which makes its way in and closes it.
+pub fn fold_look(v : view::View, open : () -> Bool) -> Unit {
+  let e = Eased::new(if signals::untracked(open) { 0.0 } else { 1.0 })
+  v.reacts(open, fn(now : Bool) -> Unit {
+    e.go(v, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, collapse_content_ease())
+  })
+  let _ = v
+  .alpha(view::Live::By(fn() { let s = e.shown(v); comma_tokens::css_collapse_content_opacity_hidden + (1.0 - comma_tokens::css_collapse_content_opacity_hidden) * s }))
+  .scale(view::Live::By(fn() { let s = e.shown(v); comma_tokens::css_collapse_content_scale_hidden + (1.0 - comma_tokens::css_collapse_content_scale_hidden) * s }))
+  .offset(view::Live::By(fn() { let s = e.shown(v); (0.0, comma_tokens::css_collapse_content_translate_y_hidden * (1.0 - s)) }))
+}
+
+///|
+/// A page coming into `v` as it is made (a route's page, the workspace after sign-in): from opacity 0 and
+/// `--motion-distance-menu-enter` lower over `ms` on surface-smooth-out. Nothing of it moves once it is there.
+pub fn page_enter(v : view::View, ms~ : Double = comma_tokens::ms_state_swap_enter) -> Unit {
+  let e = opening(v, fn() { true }, ms, ms, in_ease=comma_tokens::ease_surface_smooth_out)
+  let _ = v
+  .alpha(view::Live::By(fn() { e.shown(v) }))
+  .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_menu_enter * (1.0 - e.shown(v))) }))
+}
+
+///|
+/// How much of a floating surface's ground shows as it comes in (`s` from 0 to 1): whole by a third of the way, so
+/// what it covers is hidden before its own words show (`words_share`): never words over words as it moves.
+pub fn ground_share(s : Double) -> Double {
+  let a = s * 3.0
+  if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+///|
+/// How much of a floating surface's words show as it comes in (`s` from 0 to 1): none until its ground is whole
+/// (`ground_share`), then all of them by the end; going, they go first.
+pub fn words_share(s : Double) -> Double {
+  let a = (s - 0.34) / 0.66
+  if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}

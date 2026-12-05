@@ -2,11 +2,14 @@
 // Deals the browser component test files to shards of about equal time, one
 // line of files for each shard:
 //
-//   node scripts/browser-shards.mjs <shards>
+//   node scripts/browser-shards.mjs <shards> [<part>/<parts>]
+//
+// With a part, the files are first dealt the same way to <parts> parts, one
+// for each CI job, and only that part's files to its shards.
 //
 // A file's time is what it took on main's CI (e2e/app-shell/browser-durations.json);
 // a file not in it yet counts its size at the seconds per byte of those that
-// are. The longest file goes first, each to the shard with the least so far.
+// are.
 // A file's size alone put the layout specs, which take far longer per byte
 // than the rest, in one shard that ran 100 s longer than the others.
 //
@@ -52,13 +55,25 @@ const perByte =
 const timed = files
   .map(({ file, size }) => ({ file, time: measured[file] ?? size * perByte }))
   .toSorted((a, b) => b.time - a.time || a.file.localeCompare(b.file));
-const shards = Array.from({ length: Number(process.argv[2] ?? 2) }, () => ({
-  time: 0,
-  files: [],
-}));
-for (const { file, time } of timed) {
-  const least = shards.reduce((a, b) => (b.time < a.time ? b : a));
-  least.time += time;
-  least.files.push(file);
+// The longest file first, each to the bin with the least time so far.
+function deal(items, count) {
+  const bins = Array.from({ length: count }, () => ({ time: 0, items: [] }));
+  for (const item of items) {
+    const least = bins.reduce((a, b) => (b.time < a.time ? b : a));
+    least.time += item.time;
+    least.items.push(item);
+  }
+  return bins.map((bin) => bin.items);
 }
-for (const shard of shards) console.log(shard.files.toSorted().join(" "));
+
+const [part, parts] = (process.argv[3] ?? "1/1").split("/").map(Number);
+if (!(parts >= 1 && part >= 1 && part <= parts))
+  throw new Error(`the part must be <part>/<parts>: ${process.argv[3]}`);
+const mine = deal(timed, parts)[part - 1];
+for (const shard of deal(mine, Number(process.argv[2] ?? 2)))
+  console.log(
+    shard
+      .map(({ file }) => file)
+      .toSorted()
+      .join(" ")
+  );

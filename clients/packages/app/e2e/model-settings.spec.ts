@@ -332,9 +332,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   await expect(page.getByRole("button", { name: /^5h · / })).toHaveCount(1);
   await expect(page.getByText("id:gemini-subject")).toHaveCount(0);
 
-  await expect(
-    page.getByText("OpenAI · ChatGPT Pro subscription", { exact: true })
-  ).toBeVisible();
+  await expect(page.getByText("OpenAI · Pro", { exact: true })).toBeVisible();
   const fiveHour = page.getByRole("button", { name: "5h · 62% left", exact: true });
   await expect(page.getByRole("button", { name: "Weekly · 8% left" })).toBeVisible();
   await fiveHour.hover();
@@ -355,9 +353,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   await expect(page.getByRole("textbox", { name: "Profile name" })).toHaveCount(0);
   // Enter connects.
   await page.getByRole("textbox", { name: "API key", exact: true }).press("Enter");
-  await expect(
-    page.getByText("OpenRouter · API key · sk-…or42", { exact: true })
-  ).toBeVisible();
+  await expect(page.getByText("OpenRouter · API key", { exact: true })).toBeVisible();
   expect(writes.at(-1)).toEqual({
     method: "POST",
     path: `/v1/comma/workspaces/${workspaceId}/subscription-accounts`,
@@ -471,9 +467,7 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   await authorizationPage.close();
   expect(popups).toBe(1);
   await expect(
-    page.getByText("GitHub Copilot · GitHub Copilot Business subscription", {
-      exact: true,
-    })
+    page.getByText("GitHub Copilot · Business", { exact: true })
   ).toBeVisible();
   expect(writes).toContainEqual({
     method: "POST",
@@ -481,18 +475,14 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
     body: { provider: "github-copilot", mode: "device" },
   });
   await page
-    .getByRole("button", { name: "Actions for octo@example.com", exact: true })
+    .getByRole("button", { name: "Open octo@example.com", exact: true })
     .click();
-  await page.getByRole("menuitem", { name: "View models", exact: true }).click();
+  await page.getByRole("button", { name: "Choose", exact: true }).click();
   await expect(page.getByText("Opus 5", { exact: true })).toBeVisible();
   await expect(page.getByText("GPT-5.5", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "Model & API", exact: true }).last().click();
 
-  // A profile's name is one field, asked in a dialog from its actions menu.
-  await page
-    .getByRole("button", { name: "Actions for octo@example.com", exact: true })
-    .click();
-  await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+  // A profile's name is one field, asked in a dialog from its page.
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
   const renameProfile = page.getByRole("dialog", {
     name: "Rename profile",
     exact: true,
@@ -506,33 +496,38 @@ test("adds, switches off and removes profiles, and shows subscription quota", as
   await profileName.press("Enter");
   await expect(renameProfile).toHaveCount(0);
   await expect(
-    page.getByRole("button", { name: "Actions for Octo work", exact: true })
+    page.getByRole("heading", { name: "Octo work", exact: true })
   ).toBeVisible();
   expect(writes.at(-1)).toMatchObject({
     method: "PATCH",
     path: `/v1/comma/workspaces/${workspaceId}/subscription-accounts/profile-copilot`,
     body: { version: "v1", name: "Octo work" },
   });
+  await page.getByRole("button", { name: "Model & API", exact: true }).last().click();
+  await expect(
+    page.getByRole("button", { name: "Open Octo work", exact: true })
+  ).toBeVisible();
 
-  // Off keeps the credential but serves nothing.
-  await page
-    .getByRole("switch", { name: "Use OpenRouter", exact: true })
-    .press("Space");
+  // Off keeps the credential but serves nothing; key hint and removal live on its page.
+  await page.getByRole("button", { name: "Open OpenRouter", exact: true }).click();
+  await expect(
+    page.getByText("OpenRouter · API key · sk-…or42", { exact: true })
+  ).toBeVisible();
+  await page.getByRole("switch", { name: "Enabled", exact: true }).press("Space");
   await expect
     .poll(() => writes.at(-1)?.body)
     .toEqual({ version: "v1", disabled: true });
-  await expect(page.getByRole("switch", { name: "Use OpenRouter" })).not.toBeChecked();
+  await expect(
+    page.getByRole("switch", { name: "Enabled", exact: true })
+  ).not.toBeChecked();
 
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
   await page
-    .getByRole("button", { name: "Actions for OpenRouter", exact: true })
-    .click();
-  await page.getByRole("menuitem", { name: "Remove", exact: true }).click();
-  await page
-    .getByRole("dialog")
+    .getByRole("dialog", { name: "Remove OpenRouter?", exact: true })
     .getByRole("button", { name: "Remove", exact: true })
     .click();
   await expect(
-    page.getByRole("button", { name: "Actions for OpenRouter", exact: true })
+    page.getByRole("button", { name: "Open OpenRouter", exact: true })
   ).toHaveCount(0);
   expect(writes.at(-1)).toMatchObject({ method: "DELETE", body: { version: "v2" } });
 });

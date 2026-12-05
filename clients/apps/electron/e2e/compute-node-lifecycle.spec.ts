@@ -105,10 +105,10 @@ esac
     });
     await expect(
       page.getByRole("button", { name: "Restart & repair…", exact: true })
-    ).toBeVisible();
+    ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Reset environment…", exact: true })
-    ).toBeEnabled();
+    ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Uninstall…", exact: true })
     ).toBeEnabled();
@@ -134,16 +134,16 @@ esac
     const promptPromise = app.evaluate(
       () => (globalThis as MaintenancePromptGlobal).commaMaintenancePrompt
     );
-    await page.getByRole("button", { name: "Reset environment…", exact: true }).click();
+    await page.getByRole("button", { name: "Uninstall…", exact: true }).click();
     expect(await promptPromise).toEqual({
-      buttons: ["Cancel", "Delete data"],
+      buttons: ["Cancel", "Uninstall and delete data"],
       cancelId: 0,
       defaultId: 0,
-      message: "Delete shared local Host data?",
+      message: "Uninstall Host software and delete shared local data?",
       type: "warning",
     });
     await expect(
-      page.getByRole("dialog", { name: "Reset sandbox environment", exact: true })
+      page.getByRole("dialog", { name: "Uninstall sandbox components", exact: true })
     ).toHaveCount(0);
   } finally {
     await closeElectronTestApp(app).catch(() => {});

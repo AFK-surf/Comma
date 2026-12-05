@@ -38,6 +38,8 @@ struct ChatRow: Identifiable, Equatable {
     var reply: ChatReply?
     /// Status shown while the draft row has no text yet.
     var activityLabel: String?
+    /// Tasks presented under this message: 1–2 as cards, 3+ as a compact list view.
+    var taskPresentation: ChatTaskPresentation? = nil
 
     init(id: String, relationshipID: String, content: Content, isUser: Bool, actorRole: ChatActorRole?,
          actorID: String? = nil, participantID: String? = nil, createdBy: String? = nil, threadRoot: String, createdAt: Double? = nil) {
@@ -174,6 +176,12 @@ enum ChatTranscriptModel {
             }
         }
         var related = relate(rows, hidesRouterIdentity: !isTask)
+        let presentations = ChatTaskPresentations.compute(for: related)
+        for index in related.indices {
+            if let messageID = related[index].message?.id {
+                related[index].taskPresentation = presentations[messageID]
+            }
+        }
         if hasDraft, let last = related.indices.last {
             related[last].activityLabel = String(localized: "Typing…")
         } else if let activity {

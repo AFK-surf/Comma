@@ -482,7 +482,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             val menu = ActionMenu(activity)
             if (req.isPending) {
                 menu.item(activity.getString(R.string.ds_requests_withdraw), destructive = true) {
-                    model.scope.launch("taskRequests.withdraw", json("request" to req.id), workspaceParameter = false)
+                    model.scope.launch("taskRequests.withdraw", json("request" to req.id))
                 }
             } else {
                 menu.item(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear) {
@@ -495,7 +495,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         val trailingAction = if (req.isPending) {
             SwipeAction(activity.getString(R.string.ds_requests_withdraw), R.drawable.ic_action_close,
                 activity.getColor(R.color.token_text_error_primary), android.graphics.Color.WHITE) {
-                model.scope.launch("taskRequests.withdraw", json("request" to req.id), workspaceParameter = false)
+                model.scope.launch("taskRequests.withdraw", json("request" to req.id))
             }
         } else {
             SwipeAction(activity.getString(R.string.inbox_clear), R.drawable.ic_inbox_clear,

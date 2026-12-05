@@ -442,12 +442,14 @@ export function useComposerMentionSources({
         ? { items: EMPTY_ITEMS, status: "ready" }
         : shownRequests?.people
           ? {
-              items: shownRequests.people.map((person) => ({
-                userId: person.id,
-                name: person.name || person.email || person.id,
-                email: person.email,
-                avatar: person.avatar,
-              })),
+              items: shownRequests.people
+                .filter((person) => !person.blocked)
+                .map((person) => ({
+                  userId: person.id,
+                  name: person.name || person.email || person.id,
+                  email: person.email,
+                  avatar: person.avatar,
+                })),
               status: "ready",
             }
           : {

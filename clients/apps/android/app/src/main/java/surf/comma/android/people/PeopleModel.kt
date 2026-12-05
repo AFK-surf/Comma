@@ -26,6 +26,8 @@ internal data class PeoplePerson(
     val sendsMode: String,
     /** The grant of a workspace of theirs the member may send a request to now; null when they take none. */
     val requestGrant: String?,
+    /** Whether the owner has blocked this colleague in a Team Workspace. */
+    val blocked: Boolean = false,
 ) {
     companion object {
         fun of(contact: JSONObject): PeoplePerson? {
@@ -41,6 +43,7 @@ internal data class PeoplePerson(
                 sendsGrant = sends?.string("grant"),
                 sendsMode = sends?.string("mode") ?: "review",
                 requestGrant = (receives.firstOrNull { !it.optBoolean("full") } ?: receives.firstOrNull())?.string("grant"),
+                blocked = contact.optBoolean("blocked"),
             )
         }
     }
@@ -101,7 +104,11 @@ internal data class PeopleCollaboration(
  * People: the account's People (the selected workspace's `taskRequests` topic) and the Collaborative Tasks it was
  * invited to or joined (`collaborations`), for one page scope; the scope retires with the account or workspace.
  */
-internal class PeopleModel(val scope: WorkspaceScope, private val self: String?) {
+internal class PeopleModel(
+    val scope: WorkspaceScope,
+    private val self: String?,
+    val isTeamWorkspace: Boolean = false,
+) {
     val requests = TaskRequestsModel(scope)
     var collaborations: List<PeopleCollaboration> = emptyList()
         private set
@@ -161,6 +168,16 @@ internal class PeopleModel(val scope: WorkspaceScope, private val self: String?)
     suspend fun answer(item: PeopleCollaboration, join: Boolean): Boolean =
         scope.perform("collaborations.answer", json("id" to item.id, "answer" to if (join) "accept" else "decline"),
             workspaceParameter = false) != null
+
+    /** Blocks a colleague in a Team Workspace. */
+    suspend fun block(userId: String) {
+        scope.perform("taskRequests.block", json("user" to userId))
+    }
+
+    /** Unblocks a colleague in a Team Workspace. */
+    suspend fun unblock(userId: String) {
+        scope.perform("taskRequests.unblock", json("user" to userId))
+    }
 
     fun hostedTasks(tasks: List<TaskSummary>, person: String) = tasks.filter { person in it.together }
 

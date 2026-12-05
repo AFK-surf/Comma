@@ -1042,6 +1042,9 @@ const SettingsRowView = ({
           {item.onOpen ? (
             <button
               type="button"
+              // Global press feedback sets `scale: 1`, which makes the button a containing block
+              // and traps `after:inset-0` inside the title line instead of covering the whole row.
+              data-no-press-feedback=""
               className="max-w-full truncate text-left font-medium text-primary outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-brand focus-visible:after:ring-inset"
               onClick={item.onOpen}
               {...(item.onPressTitleLabel

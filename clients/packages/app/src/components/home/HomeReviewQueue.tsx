@@ -731,6 +731,7 @@ function HomeReviewCardInner({
           draftValue={draftValue}
           item={item}
           onDraftChange={onDraftChange}
+          onOpenSource={onOpenSource}
           onOpenUrl={onOpenUrl}
         />
       </div>
@@ -818,11 +819,13 @@ function ReviewCardDomainBody({
   draftValue,
   item,
   onDraftChange,
+  onOpenSource,
   onOpenUrl,
 }: {
   draftValue: string | undefined;
   item: HomeReviewItem;
   onDraftChange: (value: string) => void;
+  onOpenSource?: (() => void) | undefined;
   onOpenUrl?: ((url: string) => void) | undefined;
 }): ReactNode {
   const messages = useCommaMessages();
@@ -838,10 +841,17 @@ function ReviewCardDomainBody({
               <span className="comma-review-mail-kind">
                 {messages.home_review_draft_reply_tag()}
               </span>
-              {draft.originalUrl && onOpenUrl ? (
+              {draft.originalUrl &&
+              ((onOpenSource && draft.originalUrl === item.sourceUrl) || onOpenUrl) ? (
                 <button
                   className="comma-review-inline-link"
-                  onClick={() => onOpenUrl(draft.originalUrl!)}
+                  onClick={() => {
+                    if (onOpenSource && draft.originalUrl === item.sourceUrl) {
+                      onOpenSource();
+                      return;
+                    }
+                    onOpenUrl?.(draft.originalUrl!);
+                  }}
                   type="button"
                 >
                   <span>{draft.originalLabel ?? messages.home_review_original()}</span>

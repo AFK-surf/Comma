@@ -1734,6 +1734,57 @@ describe("CommaApp", () => {
     expect(screen.getByTestId("home-responsive-layout")).toBeVisible();
   });
 
+  it("steps back and forward through the Settings pages the user opened", async () => {
+    seedAppShortcutOverrides({
+      "history-back": chordKeybinding("KeyH", { control: true }),
+      "history-forward": chordKeybinding("KeyJ", { control: true }),
+    });
+    seedCommaSession();
+    renderCommaApp();
+    await settle();
+
+    await user.click(screen.getByRole("button", { name: "Account" }));
+    await user.click(screen.getByRole("menuitem", { name: "Settings" }));
+    await settle();
+    expect(settingsPage("General")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Appearance" }));
+    await user.click(screen.getByRole("button", { name: "Privacy" }));
+    expect(settingsPage("Privacy")).toBeVisible();
+
+    settingsBack();
+    await settle();
+    expect(settingsPage("Appearance")).toBeVisible();
+    settingsBack();
+    await settle();
+    expect(settingsPage("General")).toBeVisible();
+    // The modal opened over Home with nothing behind it to go back to: the
+    // first page stays.
+    settingsBack();
+    await settle();
+    expect(settingsPage("General")).toBeVisible();
+    settingsForward();
+    await settle();
+    expect(settingsPage("Appearance")).toBeVisible();
+    settingsForward();
+    await settle();
+    expect(settingsPage("Privacy")).toBeVisible();
+
+    // A new page drops the pages ahead of it.
+    settingsBack();
+    await settle();
+    await user.click(screen.getByRole("button", { name: "General" }));
+    settingsForward();
+    await settle();
+    expect(settingsPage("General")).toBeVisible();
+
+    // The modal stays over the location the user was on.
+    expect(
+      screen.getByRole("dialog", { name: "Settings sections" })
+    ).toBeInTheDocument();
+    expect(["", "#/"]).toContain(window.location.hash);
+  });
+
   it("mounts the development layout inspector at the app root", async () => {
     seedCommaSession();
     renderCommaApp();
@@ -1876,7 +1927,7 @@ describe("CommaApp", () => {
     // The slot gives up its width; the rail keeps its own and slides under
     // the content panel.
     expect(slot).toHaveStyle({
-      "--comma-sidebar-layout-width": "var(--spacing-md)",
+      "--comma-sidebar-layout-width": "var(--comma-window-gutter)",
       "--comma-sidebar-rail-width": "68px",
     });
     expect(content).toHaveAttribute("data-sidebar-collapsed", "true");
@@ -2695,4 +2746,17 @@ function createTestStateBridge<Snapshot>(
       return () => undefined;
     }),
   });
+}
+
+// The history chords "steps back and forward through the Settings pages" binds.
+function settingsBack() {
+  fireEvent.keyDown(window, { code: "KeyH", ctrlKey: true });
+}
+
+function settingsForward() {
+  fireEvent.keyDown(window, { code: "KeyJ", ctrlKey: true });
+}
+
+function settingsPage(name: string) {
+  return screen.getByRole("heading", { level: 1, name });
 }

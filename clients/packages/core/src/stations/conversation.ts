@@ -1030,6 +1030,14 @@ export class StationConversations
     const workspace = this.#workspaceOf(account, group);
     const task = workspace ? this.#tasks.task(account, workspace, id) : null;
     if (!task) return null;
+    const model =
+      task.model || task.runtime
+        ? {
+            kind: "runtime" as const,
+            ...(task.runtime ? { provider: task.runtime } : {}),
+            ...(task.model ? { name: task.model } : {}),
+          }
+        : undefined;
     return {
       id,
       group_id: group,
@@ -1037,6 +1045,7 @@ export class StationConversations
       status: this.#tasks.shownStatus(task).status,
       title: task.title ?? "",
       labels: task.labels,
+      ...(model ? { model } : {}),
       ...(task.lastActivityAt ? { updated_at: task.lastActivityAt } : {}),
     };
   }

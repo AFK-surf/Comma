@@ -55,7 +55,7 @@ function StoryAppBackdrop() {
   return (
     <div
       aria-hidden="true"
-      className="fixed inset-0 flex bg-window pr-md pb-md text-primary"
+      className="fixed inset-0 flex bg-window pr-xs pb-xs text-primary"
     >
       <div className="flex w-16 flex-col items-center gap-xl pt-7xl">
         {Array.from({ length: 6 }, (_, index) => (

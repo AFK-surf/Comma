@@ -11,6 +11,7 @@ const CHAT_MESSAGE_ARTICLE_SELECTOR = [
  */
 const CHAT_MESSAGE_CHROME_SELECTOR = [
   ".comma-chat-block-extras",
+  ".comma-chat-task-cards",
   ".comma-chat-message-actions",
   ".comma-chat-failed-row",
   ".comma-chat-user-bubble-toggle-row",
@@ -25,6 +26,7 @@ const CHAT_MESSAGE_INTERACTIVE_SELECTOR = [
   '[contenteditable="true"]',
   ".comma-chat-message-actions",
   ".comma-chat-block-extras",
+  ".comma-chat-task-cards",
 ].join(", ");
 
 function eventTargetElement(target: EventTarget | null): Element | null {

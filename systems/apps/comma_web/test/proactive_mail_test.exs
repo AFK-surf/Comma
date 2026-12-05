@@ -578,7 +578,7 @@ defmodule CommaWeb.ProactiveMailTest do
     assert [%{state: "scheduled"} = next] =
              Enum.filter(checks.(), &(&1.state != "completed"))
 
-    assert_in_delta DateTime.diff(next.scheduled_at, SystemsClock.utc_now()), 900, 60
+    assert_in_delta DateTime.diff(next.scheduled_at, SystemsClock.utc_now()), 86_400, 60
 
     enter.()
     assert [%{id: id}] = Enum.filter(checks.(), &(&1.state != "completed"))

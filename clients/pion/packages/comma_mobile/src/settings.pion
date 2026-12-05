@@ -154,13 +154,34 @@ pub fn settings_page(parent : view::View, m : comma_app_state::AppModel, nav : M
       }
     }
   })
-  parent.switch_by(top_of, fn(holder : view::View, top : Option[SettingsPage]) -> Unit {
-    let _ = holder.fill()
-    match top {
-      Some(SettingsPage::Profile) => profile_page(holder, m, nav)
-      Some(SettingsPage::Category(t)) => category_page(holder, m, nav, t)
-      None => settings_root(holder, m, nav)
-    }
+  // (a page pushed slides in from the trailing edge over the list on the iOS drawer curve, the list moving back a
+  // third of the way and dimming under it; back, the same way out: UINavigationController's push and pop)
+  let pushed = fn() { top_of() != None }
+  let kept : signals::Signal[Option[SettingsPage]] = signals::signal(None)
+  parent.reacts(top_of, fn(t : Option[SettingsPage]) { if t != None { kept.set(t) } })
+  let depth = comma_ui::Eased::new(if signals::untracked(pushed) { 1.0 } else { 0.0 })
+  parent.reacts(pushed, fn(now : Bool) { depth.go(parent, if now { 1.0 } else { 0.0 }, drawer_ms, comma_tokens::ease_drawer) })
+  let screen = fn() { m.window.get().0 }
+  let _ = parent.box(fn(base : view::View) -> Unit {
+    let _ = base.fill().offset(view::Live::By(fn() { (-screen() * push_parallax * depth.shown(base), 0.0) }))
+    settings_root(base, m, nav)
+    let _ = base.box(fn(dim : view::View) -> Unit {
+      let _ = dim.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::alpha(0x000000FFL, push_dim * depth.shown(dim)) }))
+    })
+  })
+  let _ = parent.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true))
+    over.show(pushed, leave=drawer_ms, fn(top : view::View) -> Unit {
+      let _ = top.over(view::Live::Is(true)).ground(view::Live::By(page)).offset(view::Live::By(fn() { (screen() * (1.0 - depth.shown(top)), 0.0) }))
+      top.switch_by(fn() { kept.get() }, fn(holder : view::View, t : Option[SettingsPage]) -> Unit {
+        let _ = holder.fill()
+        match t {
+          Some(SettingsPage::Profile) => profile_page(holder, m, nav)
+          Some(SettingsPage::Category(c)) => category_page(holder, m, nav, c)
+          None => ()
+        }
+      })
+    })
   })
 }
 

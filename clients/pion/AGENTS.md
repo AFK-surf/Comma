@@ -126,12 +126,22 @@ root `AGENTS.md` also apply.
 - What floats (tooltip, menu, dropdown, popup, dialog, toast) is made in the root's `Layer` (`layer_node`). Make the
   layer before the parts that use it.
 - Something that enters or leaves by its size keeps its opacity on its scale (`seen_at`, `clients/AGENTS.md`).
+- Invar's `ui::run` moves the window only for a cause: what a `show` makes or lets go outside `view::transition` is
+  there or gone at once, its `leave` and its way down a column skipped. A person's act is that cause: through the
+  model (`AppModel::act`, told as one once `comma_app::follow_device_prefs` sets `set_act_within`), or a view's own
+  signal set in a handler through `comma_ui::cause`. The Tester (`Tester::tree`) moves only for one too, so the tests
+  see what the app does. Containers move as `comma_ui`'s `presence.pion` and the phone's `motion.pion` say (the React
+  and iOS sources' tokens and springs); a floating surface shows its ground before its words (`ground_share`,
+  `words_share`), never words over words.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
   never glass there. The phone app (`comma_mobile`, iOS and Android) follows the iOS app: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
-  round buttons and capsules, the tab bar's menu) is Liquid Glass, as `.commaGlass` (`Shared/Design/CommaGlass.swift`)
-  is, through Invar's `lg` (`floating_face`: `lg::liquid_capsule_decorate`); its content (pages, rows, cards, bubbles)
-  stays solid. Never call `paint::Glass::liquid` directly, and never put glass in glass.
+  round buttons and capsules, the tab bar's menu and pull menus) is Liquid Glass, as `.commaGlass`
+  (`Shared/Design/CommaGlass.swift`) is, built directly from Invar's native `lg` components
+  (`lg::liquid_bottom_tabs_node`, `lg::liquid_segmented_node`, `lg::liquid_icon_button_node`,
+  `lg::liquid_bar_pill_group_node`, `lg::liquid_pill_group_node`, `lg::liquid_panel_shell_node`, and
+  `lg::liquid_scroll_edge_node`); its content (pages, rows, cards, bubbles) stays solid. Never call
+  `paint::Glass::liquid` or `lg::liquid_capsule_decorate` directly, and never put glass in glass.
 - Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
   on Invar's pure packages, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. Test the
   packages one by one; never run a workspace-wide `pionc test .`.
@@ -158,4 +168,6 @@ PIONC=<pionc2> PION_SRC=<pion src> clients/pion/packages/comma_mobile/scripts/bu
 
 The Invar pin is one `rev` in `pion.toml`. Change all of its lines together, with the same `rev` in the `pion.toml` of the
 packages outside the workspace (`comma_core`, `comma_bridge`, `comma_host`, `comma_desktop`, `comma_web`, `comma_mobile` and
-its `app`).
+its `app`) and the `INVAR_REV` of `comma-pion-windows.yml` and `comma-pion-desktop-staging.yml`. The Pion compiler is one
+`PION_SHA` in `comma-pion-ci.yml`, `comma-pion-windows.yml` and `comma-pion-desktop-staging.yml`. `comma-pion-ci.yml` checks
+both.

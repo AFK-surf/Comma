@@ -1,0 +1,205 @@
+// MarkdownBlock and ChatBubble behavioral contracts ported from MarkdownStream.test.tsx,
+// MarkdownDocumentRenderer.test.tsx, MarkdownStream.bubbles.test.tsx and plainTextLinks.test.tsx.
+
+import "comma_tokens"
+import "markdown"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+test "markdown inline_runs: bold, italic, strikethrough, inline code, formatted links and image alt" {
+  let doc = markdown::parse_document(
+    "Plain **bold** *italic* ~~gone~~ `code` [**bold link** `code link`](https://example.com) ![chart alt](https://example.com/a.png)",
+    markdown::Options::gfm(),
+  )
+  let inl = match doc.blocks[0] {
+    markdown::Block::Paragraph(xs) => xs
+    _ => []
+  }
+  let runs : Array[text::Run] = []
+  inline_runs(inl, runs, comma_tokens::weight_regular, false, false)
+  let mut saw_bold = false
+  let mut saw_italic = false
+  let mut saw_strike = false
+  let mut saw_code = false
+  let mut saw_bold_link = false
+  let mut saw_code_link = false
+  let mut saw_img_alt = false
+  for r in runs {
+    if r.text == "bold" && r.weight == comma_tokens::weight_semibold {
+      saw_bold = true
+    }
+    if r.text == "italic" && r.italic {
+      saw_italic = true
+    }
+    if r.text == "gone" && r.strike {
+      saw_strike = true
+    }
+    if r.text == "code" && r.code {
+      saw_code = true
+    }
+    if r.text == "bold link" && r.link == "https://example.com" && r.weight == comma_tokens::weight_semibold {
+      saw_bold_link = true
+    }
+    if r.text == "code link" && r.link == "https://example.com" && r.code {
+      saw_code_link = true
+    }
+    if r.text == "chart alt" {
+      saw_img_alt = true
+    }
+  }
+  debug_assert(saw_bold, "strong sets semibold")
+  debug_assert(saw_italic, "emphasis sets italic")
+  debug_assert(saw_strike, "strikethrough sets strike=true")
+  debug_assert(saw_code, "inline code sets code=true")
+  debug_assert(saw_bold_link, "link preserves bold weight")
+  debug_assert(saw_code_link, "link preserves inline code run")
+  debug_assert(saw_img_alt, "image renders alt text fallback")
+}
+
+test "markdown block: headings H1-H4 hierarchy, paragraphs, blockquote bar and thematic break" {
+  let src = "# Title One\n\n## Section Two\n\n### Sub Three\n\n> Quoted insight\n\n---\n\nAfter rule."
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      let _ = markdown_block_node(w, src)
+    })
+  })
+  debug_assert(t.find("Title One") is Some(_), "H1 renders")
+  debug_assert(t.find("Section Two") is Some(_), "H2 renders")
+  debug_assert(t.find("Sub Three") is Some(_), "H3 renders")
+  debug_assert(t.find("Quoted insight") is Some(_), "blockquote renders")
+  debug_assert(t.find("After rule.") is Some(_), "paragraph after hr renders")
+  let mut saw_bar = false
+  let mut saw_hr = false
+  for d in t.drawn() {
+    if d.ground == colors().markdown_border_table {
+      if (d.w - comma_tokens::space_xs).abs() < 0.2 && d.h > 4.0 {
+        saw_bar = true
+      }
+      if (d.h - comma_tokens::border_width_0_5).abs() < 0.1 && d.w > 100.0 {
+        saw_hr = true
+      }
+    }
+  }
+  debug_assert(saw_bar, "blockquote draws vertical indicator bar")
+  debug_assert(saw_hr, "thematic break draws horizontal rule")
+  t.dispose()
+}
+
+test "markdown block: unordered, ordered with custom start, nested and GFM task lists" {
+  let src = "- Bullet one\n- Bullet two\n\n3. Third step\n4. Fourth step\n\n- [x] Shipped feature\n- [ ] Pending check"
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      let _ = markdown_block_node(w, src)
+    })
+  })
+  debug_assert(t.find("•") is Some(_) && t.find("Bullet one") is Some(_), "unordered bullet renders")
+  debug_assert(t.find("3.") is Some(_) && t.find("Third step") is Some(_), "ordered start=3 renders")
+  debug_assert(t.find("4.") is Some(_) && t.find("Fourth step") is Some(_), "ordered increments to 4.")
+  debug_assert(t.find("☑") is Some(_) && t.find("Shipped feature") is Some(_), "checked GFM task renders ☑")
+  debug_assert(t.find("☐") is Some(_) && t.find("Pending check") is Some(_), "unchecked GFM task renders ☐")
+  t.dispose()
+}
+
+test "markdown block: GFM table renders header fill, dividers and all cells" {
+  let src = "| Package | Status | Owner |\n| --- | --- | --- |\n| comma_ui | Ready | Lin |\n| comma_icons | Ready | Kai |"
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      let _ = markdown_block_node(w, src)
+    })
+  })
+  for cell in ["Package", "Status", "Owner", "comma_ui", "comma_icons", "Ready", "Lin", "Kai"] {
+    debug_assert(t.find(cell) is Some(_), "table cell renders: \{cell}")
+  }
+  let mut saw_head_bg = false
+  let mut saw_surface = false
+  let mut rules = 0
+  for d in t.drawn() {
+    if d.ground == colors().markdown_bg_table && d.w > 100.0 {
+      saw_head_bg = true
+    }
+    if d.ground == colors().markdown_bg_tool && d.w > 100.0 {
+      saw_surface = true
+    }
+    if d.ground == colors().markdown_border_table && (d.h - comma_tokens::border_width_0_5).abs() < 0.1 && d.w > 100.0 {
+      rules += 1
+    }
+  }
+  debug_assert(saw_head_bg && saw_surface && rules == 2, "table draws surface, header band and 2 row rules: rules=\{rules}")
+  t.dispose()
+}
+
+test "markdown block: fenced code block strips trailing newline and renders on tool surface" {
+  let src = "```ts\nconst answer = 42;\nconsole.log(answer);\n```"
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      let _ = markdown_block_node(w, src)
+    })
+  })
+  debug_assert(t.find("const answer = 42;") is Some(_), "code block line 1 renders")
+  debug_assert(t.find("console.log(answer);") is Some(_), "code block line 2 renders")
+  let mut saw_tool_bg = false
+  for d in t.drawn() {
+    if d.ground == colors().markdown_bg_tool && d.w > 100.0 {
+      saw_tool_bg = true
+    }
+  }
+  debug_assert(saw_tool_bg, "code block draws on markdown_bg_tool surface")
+  t.dispose()
+}
+
+test "markdown block: incremental streaming chunks and raw HTML do not crash" {
+  let stream = signals::signal("# Streaming")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      w.switch_by(fn() { stream.get() }, fn(v : view::View, src : String) {
+        let _ = markdown_block_node(v, src)
+      })
+    })
+  })
+  debug_assert(t.find("Streaming") is Some(_), "initial chunk renders")
+  // Incomplete fence mid-stream
+  stream.set("# Streaming\n\n```js\nlet x = 1")
+  t.run_shown(100.0)
+  debug_assert(t.find("let x = 1") is Some(_), "unclosed code fence renders safely mid-stream")
+  // Complete stream with raw HTML script tag
+  stream.set("# Streaming\n\n<script>alert(1)</script>\n\nDone.")
+  t.run_shown(100.0)
+  debug_assert(t.find("Done.") is Some(_), "content after raw HTML renders safely")
+  t.dispose()
+}
+
+test "chat bubble: Mine right-aligned brand fill vs Others left-aligned message fill, with tail and min width" {
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(col : view::View) {
+      let _ = col.width(view::Live::Is(Some(500.0))).gap(view::Live::Is(16.0))
+      let _ = chat_bubble_node(col, fn() { "Hi" }, side=BubbleSide::Mine, tail=true)
+      let _ = chat_bubble_node(col, fn() { "Hello back" }, side=BubbleSide::Others, tail=true)
+    })
+  })
+  let mine_at = t.find("Hi")
+  let other_at = t.find("Hello back")
+  debug_assert(mine_at is Some(_) && other_at is Some(_), "both bubbles render")
+  match (mine_at, other_at) {
+    (Some((mx, _)), Some((ox, _))) => debug_assert(mx > ox + 100.0, "Mine bubble aligns right of Others bubble: \{mx} vs \{ox}")
+    _ => ()
+  }
+  let mut saw_mine_bg = false
+  let mut saw_other_bg = false
+  for d in t.drawn() {
+    if d.ground == colors().bg_brand_solid && d.w >= 50.0 {
+      saw_mine_bg = true
+    }
+    if d.ground == colors().markdown_bg_message && d.w >= 50.0 {
+      saw_other_bg = true
+    }
+  }
+  debug_assert(saw_mine_bg && saw_other_bg, "Mine uses bg_brand_solid (>=50px min width) and Others uses markdown_bg_message")
+  t.dispose()
+}

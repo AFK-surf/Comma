@@ -3,7 +3,7 @@ test "registry names resolve to drawn glyphs" {
   debug_assert(all.length() > 200, "the registry is there")
   for e in all {
     let (n, i) = e
-    debug_assert(i.layers.length() > 0, "\{n} draws something")
+    debug_assert(i.svg.starts_with("<svg ") && i.svg.contains("currentColor"), "\{n} is an SVG in currentColor")
   }
   let unknown = match icon_named("NoSuchIcon") {
     Some(_) => false
@@ -14,7 +14,70 @@ test "registry names resolve to drawn glyphs" {
 
 test "glyph data is Central's" {
   let c = outlined_checkmark_1
-  debug_assert(c.view == 24.0 && c.layers.length() == 1, "one layer in a 24 box")
-  debug_assert(c.layers[0].d == "M5 12.75L10 19L19 5" && !c.layers[0].fill && c.layers[0].width == 2.0, "the tick")
-  debug_assert(comma_product_mark.view == 20.0 && comma_product_mark.layers[0].fill, "product mark")
+  debug_assert(c.view == 24.0 && c.svg.contains("viewBox=\"0 0 24 24\""), "a 24 box")
+  debug_assert(c.svg.contains("<path d=\"M5 12.75L10 19L19 5\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"), "the tick, with Central's stroke, caps and joins")
+  // (Inbox's tray keeps Central's square caps: a stroke's end runs half its width past the path's end, as the browser draws it)
+  debug_assert(outlined_box_2.svg.contains("stroke-linecap=\"square\""), "square caps kept")
+  debug_assert(comma_product_mark.view == 20.0 && comma_product_mark.svg.contains("viewBox=\"0 0 20 20\"") && comma_product_mark.svg.contains("fill=\"currentColor\""), "product mark")
+}
+
+test "registry names are unique and every entry round-trips via icon_named" {
+  let all = registry()
+  let seen : Map[String, Bool] = Map::new()
+  for e in all {
+    let (name, _) = e
+    debug_assert(name != "", "registry name is non-empty")
+    debug_assert(seen.get(name) is None, "duplicate registry icon name: \{name}")
+    seen.set(name, true)
+  }
+  for key in ["CloudIcon", "PlusIcon", "PaperclipIcon", "CirclePlusIcon", "OpenAiIcon", "ClaudeAiIcon"] {
+    let found = match icon_named(key) {
+      Some(ic) => ic.svg.length() > 0 && ic.view == 24.0
+      None => false
+    }
+    debug_assert(found, "registry contains \{key}")
+  }
+}
+
+test "every registry glyph is one SVG document in its view box, drawn only in currentColor" {
+  for e in registry() {
+    let (name, ic) = e
+    debug_assert(ic.view == 24.0 || ic.view == 20.0, "\{name} has valid viewBox: \{ic.view}")
+    debug_assert(ic.svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \{ic.view.to_int()} \{ic.view.to_int()}\"") && ic.svg.ends_with("</svg>"), "\{name} is one svg in its view box")
+    debug_assert(!ic.svg.contains("=\"#"), "\{name} names no colour of its own")
+  }
+}
+
+test "brand marks and model vendor icons resolve from the registry" {
+  let vendor_keys = [
+    "brandMarks.openai",
+    "brandMarks.anthropic",
+    "brandMarks.claude",
+    "brandMarks.gemini",
+    "brandMarks.deepseek",
+    "brandMarks.qwen",
+    "brandMarks.kimi",
+    "brandMarks.mistral",
+    "brandMarks.cursor",
+    "brandMarks.windsurf",
+    "AnthropicBrandIcon",
+    "GeminiBrandIcon",
+    "DeepSeekBrandIcon",
+    "CodexBrandIcon",
+  ]
+  for k in vendor_keys {
+    let ok = match icon_named(k) {
+      Some(ic) => ic.view == 24.0 && ic.svg.length() > 0
+      None => false
+    }
+    debug_assert(ok, "brand/vendor mark resolves: \{k}")
+  }
+  debug_assert(central_versions.length() >= 3, "central package versions recorded")
+}
+
+test "product mark and chat message tail geometry contracts" {
+  debug_assert(comma_product_mark.view == 20.0, "product mark viewBox is 20")
+  debug_assert(comma_product_mark.svg.contains("<path d=\"M") && comma_product_mark.svg.contains("fill=\"currentColor\""), "product mark is a filled path")
+  let (tw, th, td) = chat_message_tail
+  debug_assert(tw > 0.0 && th > 0.0 && td.length() > 10, "chat message tail has non-empty SVG geometry")
 }

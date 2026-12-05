@@ -29,6 +29,17 @@ const mobileCoreSources = [
   "clients/packages/mesh/",
   "clients/packages/i18n/",
 ];
+// The messages change only the text in that bundle. Unit Test starts the bundle in
+// Hermes (packages/core/scripts/mobile-check.ts), so a pull request that changes only
+// messages does not build the phone apps. On main they still build and publish.
+const mobileMessages = "clients/packages/i18n/messages/";
+
+function mobileCoreChanged(path, { pullRequest }) {
+  return (
+    mobileCoreSources.some((root) => path.startsWith(root)) &&
+    !(pullRequest && path.startsWith(mobileMessages))
+  );
+}
 
 export function isClientCiPath(path) {
   return (
@@ -37,6 +48,7 @@ export function isClientCiPath(path) {
       !path.startsWith(androidRoot) &&
       !path.startsWith(pionRoot)) ||
     path.startsWith("systems/station/computer-use/") ||
+    path.startsWith(".github/actions/cache-i18n-catalogs/") ||
     // How every macOS client job installs its dependencies and caches.
     path.startsWith(".github/actions/setup-macos-cache/")
   );
@@ -142,7 +154,7 @@ export function raycastCiChanged(paths) {
   );
 }
 
-export function appleCiChanged(paths) {
+export function appleCiChanged(paths, { pullRequest = false } = {}) {
   return paths.some(
     (path) =>
       path === ".github/workflows/ios-testflight.yml" ||
@@ -150,13 +162,13 @@ export function appleCiChanged(paths) {
       path === "pnpm-lock.yaml" ||
       ((path.startsWith("clients/apps/apple/") ||
         path.startsWith("clients/packages/apple-core/") ||
-        mobileCoreSources.some((root) => path.startsWith(root)) ||
+        mobileCoreChanged(path, { pullRequest }) ||
         path.startsWith(".github/actions/setup-apple-build/")) &&
         !path.endsWith(".md"))
   );
 }
 
-export function androidCiChanged(paths) {
+export function androidCiChanged(paths, { pullRequest = false } = {}) {
   return paths.some(
     (path) =>
       path === ".github/workflows/client-checks.yml" ||
@@ -177,9 +189,15 @@ export function androidCiChanged(paths) {
         "clients/package.json",
       ].includes(path) ||
       path === "pnpm-lock.yaml" ||
-      ((path.startsWith(androidRoot) ||
-        mobileCoreSources.some((root) => path.startsWith(root))) &&
+      ((path.startsWith(androidRoot) || mobileCoreChanged(path, { pullRequest })) &&
         !path.endsWith(".md"))
+  );
+}
+
+// The macOS Electron deliverable: a client build change in what the Electron app bundles.
+export function electronBuildChanged(paths) {
+  return clientBuildChanged(
+    paths.filter((path) => !outsideElectron.some((prefix) => path.startsWith(prefix)))
   );
 }
 
@@ -278,6 +296,7 @@ const gateOutputs = {
   "storybook-e2e": "storybook",
   "website-smoke": "website",
   "build-website": "website",
+  "build-electron": "electron",
   "workflow-checks": "workflows",
 };
 

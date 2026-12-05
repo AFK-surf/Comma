@@ -106,10 +106,11 @@ extension CommaStore {
         }
     }
 
-    /// The summaries of `ids` in the Workspace's Group, as they are read and whenever they change.
-    func followSummaries(_ ids: [String]) -> AsyncStream<[TaskSummary]> {
-        guard let workspace, !ids.isEmpty else { return AsyncStream { $0.finish() } }
-        let updates = core.subscribe(["topic": "taskSummaries", "group": workspace.groupID, "ids": ids.joined(separator: ",")]) {
+    /// The summaries of `ids` in `group` (defaulting to the Workspace's home Group), as they are read and whenever they change.
+    func followSummaries(_ ids: [String], group: String? = nil) -> AsyncStream<[TaskSummary]> {
+        let targetGroup = (group?.isEmpty == false ? group : nil) ?? workspace?.groupID
+        guard let targetGroup, !ids.isEmpty else { return AsyncStream { $0.finish() } }
+        let updates = core.subscribe(["topic": "taskSummaries", "group": targetGroup, "ids": ids.joined(separator: ",")]) {
             value in (value as? NSDictionary)?.objects("summaries").compactMap(TaskSummary.init(summary:)) ?? []
         }
         return AsyncStream { continuation in

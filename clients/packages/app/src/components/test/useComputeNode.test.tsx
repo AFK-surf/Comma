@@ -1,32 +1,29 @@
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, renderHook } from "@comma/test-utils/render";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import type { ComputeNodeState } from "@comma/native-bridge";
 
-const mock = vi.hoisted(() => ({
+import { useComputeNode } from "../useComputeNode";
+
+const mock = {
   listener: undefined as ((state: ComputeNodeState) => void) | undefined,
   configure: vi.fn(),
   get: vi.fn(),
-}));
-vi.mock("@comma/native-bridge", async (original) => ({
-  ...(await original<object>()),
-  getNativeBridge: () => bridge,
-}));
-const bridge = {
-  platform: "electron",
-  computeNode: {
-    state: {
-      subscribe: (listener: (state: ComputeNodeState) => void) => {
-        mock.listener = listener;
-        return () => {
-          mock.listener = undefined;
-        };
-      },
-      get: mock.get,
-    },
-    configure: mock.configure,
-  },
 };
-import { useComputeNode } from "../useComputeNode";
+beforeEach(() => {
+  const bridge = installNativeBridgeMock({
+    platform: "electron",
+    computeNode: { configure: mock.configure },
+  });
+  bridge.computeNode.state.get = mock.get;
+  bridge.computeNode.state.subscribe = (listener) => {
+    mock.listener = listener;
+    return () => {
+      mock.listener = undefined;
+    };
+  };
+});
+
 const state = (confirmationId: string, revision: number, bindingWorkspaceId?: string) =>
   ({
     confirmationId,

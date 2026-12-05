@@ -237,11 +237,19 @@ defmodule SalixIM.TaskRun do
        when map_size(place) == 2 and is_binary(device) and device != "",
        do: {:ok, place}
 
+  # One station of a Monoid workspace (`station`, checked with the place).
+  defp requested_place(
+         _conversation,
+         %{"kind" => "station", "device_id" => device, "station" => station} = place
+       )
+       when map_size(place) == 3 and is_binary(device) and device != "" and is_binary(station),
+       do: {:ok, place}
+
   defp requested_place(_conversation, _place),
     do:
       {:error,
        {:bad_request,
-        "runs_on must be {kind: salix}, {kind: cloud_vm} or {kind: station, device_id}"}}
+        "runs_on must be {kind: salix}, {kind: cloud_vm} or {kind: station, device_id, station?}"}}
 
   defp worker(group_id, conversation_id, agent_id) do
     with {:ok, %{"participant_id" => participant_id}} <-
@@ -370,7 +378,12 @@ defmodule SalixIM.TaskRun do
   defp invite(scope, conversation_id, worker_agent_id, placement, stations) do
     device = placement.runs_on["device_id"]
     sandbox? = placement.runs_on["kind"] == "sandbox"
-    start = TaskConversationInput.station_start(worker_agent_id, placement.session_model)
+
+    start =
+      TaskConversationInput.station_start(worker_agent_id, placement.session_model, nil, nil,
+        station: placement.runs_on["station"]
+      )
+
     before = Map.get(stations, device)
 
     case TaskStations.invite(%{

@@ -10,8 +10,9 @@ defmodule CommaWeb.WindowTasks do
       Without `runs_on`, the Task runs in Comma's cloud on `model` (`{id,
       effort?}`) or the Workspace's Task model. A Team Workspace can choose
       the built-in model explicitly with `{kind: "platform"}`. With `runs_on: {kind: "station",
-      device_id}` naming a connected Monoid (`stillfail`) station of this
-      Workspace's Group, the Task runs there on the workspace's default model or
+      device_id, station?}` naming a connected Monoid (`stillfail`) station of this
+      Workspace's Group, the Task runs there (on the workspace's station
+      `station` names by id, else the one Comma reaches it through) on the workspace's default model or
       on `model: {kind: "runtime", provider, model?}`. Answers `{task_id,
       group_id}` as soon as the Task is made, so the window opens it at once:
       nothing is posted to Home. Made once per `client_request_id`.
@@ -120,6 +121,23 @@ defmodule CommaWeb.WindowTasks do
     if byte_size(device_id) in 1..256,
       do: {:ok, %{"kind" => "station", "device_id" => device_id}},
       else: {:error, {:bad_request, "runs_on device_id is required"}}
+  end
+
+  # One station of the Monoid workspace, by the id the workspace gave it
+  # (`SalixEnv.StillfailDevices`): its relay station gives the Task to it.
+  defp runs_on(%{"kind" => "station", "device_id" => _, "station" => nil} = place)
+       when map_size(place) == 3,
+       do: runs_on(Map.delete(place, "station"))
+
+  defp runs_on(%{"kind" => "station", "device_id" => _, "station" => station} = place)
+       when map_size(place) == 3 and is_binary(station) do
+    station = String.trim(station)
+
+    with true <-
+           byte_size(station) in 1..256 ||
+             {:error, {:bad_request, "runs_on station must name a station"}},
+         {:ok, runs_on} <- runs_on(Map.delete(place, "station")),
+         do: {:ok, Map.put(runs_on, "station", station)}
   end
 
   defp runs_on(_runs_on),

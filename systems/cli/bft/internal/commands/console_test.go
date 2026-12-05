@@ -75,6 +75,12 @@ func TestConsoleCommandsSendTheDashboardRoutes(t *testing.T) {
 		{"org usage audit filters", []string{"org", "billing", "usage-audit", "--org", "acme", "--source", "swarm", "--swarm", swarm, "--member", "u1", "--from", "2026-11-01T00:00:00Z"}, "GET", "/dashboard/api/v1/orgs/acme/billing/usage-audit", map[string]string{"source": "swarm", "project_id": swarm, "member_user_id": "u1", "from": "2026-11-01T00:00:00Z"}, nil},
 		{"swarms list", []string{"swarms", "list", "--org", "acme", "--query", "sup"}, "GET", "/dashboard/api/v1/orgs/acme/projects", map[string]string{"query": "sup"}, nil},
 		{"swarms create", []string{"swarms", "create", "--org", "acme", "--name", "Support", "--kind", "standard", "--confirm-mutating"}, "POST", "/dashboard/api/v1/orgs/acme/projects", nil, map[string]any{"name": "Support", "kind": "standard"}},
+		{"org sandbox seats", []string{"org", "sandboxes", "list", "--org", "acme"}, "GET", "/dashboard/api/v1/orgs/acme/sandboxes/always-on", nil, nil},
+		{"org sandbox release", []string{"org", "sandboxes", "release", "--org", "acme", "--workload", "wl_acme", "--confirm-mutating"}, "POST", "/dashboard/api/v1/orgs/acme/sandboxes/always-on/wl_acme/release", nil, map[string]any{}},
+		{"task keepalive status", []string{"swarms", "tasks", "keepalive", "status", "--org", "acme", "--swarm", swarm, "--task", "cnv_acme"}, "GET", "/dashboard/api/v1/orgs/acme/projects/" + swarm + "/tasks/cnv_acme/keepalive", nil, nil},
+		{"task keepalive default", []string{"swarms", "tasks", "keepalive", "set", "--org", "acme", "--swarm", swarm, "--task", "cnv_acme", "--confirm-mutating"}, "PUT", "/dashboard/api/v1/orgs/acme/projects/" + swarm + "/tasks/cnv_acme/keepalive", nil, map[string]any{"days": 7}},
+		{"task keepalive explicit days", []string{"swarms", "tasks", "keepalive", "set", "--org", "acme", "--swarm", swarm, "--task", "cnv_acme", "--days", "14", "--confirm-mutating"}, "PUT", "/dashboard/api/v1/orgs/acme/projects/" + swarm + "/tasks/cnv_acme/keepalive", nil, map[string]any{"days": 14}},
+		{"task keepalive release", []string{"swarms", "tasks", "keepalive", "release", "--org", "acme", "--swarm", swarm, "--task", "cnv_acme", "--confirm-mutating"}, "DELETE", "/dashboard/api/v1/orgs/acme/projects/" + swarm + "/tasks/cnv_acme/keepalive", nil, nil},
 		{"swarms tasks via --project alias", []string{"swarms", "tasks", "--org", "acme", "--project", swarm}, "GET", "/dashboard/api/v1/orgs/acme/projects/" + swarm + "/tasks", nil, nil},
 		{"swarms governance off", []string{"swarms", "governance", "update", "--org", "acme", "--strict=false", "--confirm-mutating"}, "PUT", "/dashboard/api/v1/orgs/acme/settings/swarm-governance", nil, map[string]any{"strict_swarm_governance": false}},
 		{"members update role", []string{"members", "update", "--org", "acme", "--user", "u1", "--role", "admin", "--confirm-mutating"}, "PATCH", "/dashboard/api/v1/orgs/acme/members/u1", nil, map[string]any{"role": "admin"}},
@@ -139,6 +145,10 @@ func TestConsoleWritesNeedConfirmationAndValidInput(t *testing.T) {
 		args []string
 		code string
 	}{
+		{[]string{"swarms", "tasks", "keepalive", "set", "--org", "acme", "--swarm", "swarm-acme", "--task", "cnv_acme", "--days", "0", "--confirm-mutating"}, "invalid_days"},
+		{[]string{"swarms", "tasks", "keepalive", "set", "--org", "acme", "--swarm", "swarm-acme", "--task", "cnv_acme", "--days", "31", "--confirm-mutating"}, "invalid_days"},
+		{[]string{"swarms", "tasks", "keepalive", "set", "--org", "acme", "--swarm", "swarm-acme", "--task", "cnv_acme", "--days", "7.5", "--confirm-mutating"}, "invalid_days"},
+		{[]string{"org", "sandboxes", "release", "--org", "acme", "--workload", "wl_acme"}, "confirm_mutating_required"},
 		{[]string{"members", "remove", "--org", "acme", "--user", "u1"}, "confirm_mutating_required"},
 		{[]string{"members", "remove", "--org", "acme", "--user", "../admin", "--confirm-mutating"}, "invalid_user"},
 		{[]string{"members", "update", "--org", "acme", "--user", "u1", "--role", "root", "--confirm-mutating"}, "invalid_role"},

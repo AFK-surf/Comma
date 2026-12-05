@@ -64,7 +64,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
           briefs =
             Enum.map(items, fn item ->
-              if brief_mode == :suppress_fyi and String.contains?(item["title"] || "", "FYI") do
+              merged_pre_merge_review? =
+                brief_mode == :respect_linked and
+                  String.contains?(item["title"] || "", "before merge") and
+                  Enum.any?(item["linked"] || [], &(&1["merged"] == true))
+
+              if (brief_mode == :suppress_fyi and String.contains?(item["title"] || "", "FYI")) or
+                   merged_pre_merge_review? do
                 %{"id" => item["id"], "decisionNeeded" => false, "options" => []}
               else
                 %{
@@ -357,6 +363,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                   do: {"high", candidate},
                   else: {"normal", candidate}
 
+              candidate["excerpt"] =~ "already resolved" ->
+                {"resolved", candidate}
+
               candidate["excerpt"] =~ "verification code" ->
                 {"critical", candidate}
 
@@ -407,6 +416,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     end
 
     defp decision("unclear"), do: "unclear"
+    defp decision("resolved"), do: "resolved"
     defp decision(level) when level in ~w(critical high), do: "interrupt"
     defp decision(_level), do: "briefing"
 
@@ -503,14 +513,32 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   end
 
   defmodule CrashedSource do
-    def execute_tool(_settings, "NOTION_FETCH_DATA", _group, _args, _opts),
+    def get_connected_account(settings, id),
+      do: SalixWeb.LocalComposioMock.get_connected_account(settings, id)
+
+    def create_proxy_session(_settings, _group, _id, "googledrive", _opts),
       do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
+
+    def create_proxy_session(settings, group, id, toolkit, opts),
+      do: SalixWeb.LocalComposioMock.create_proxy_session(settings, group, id, toolkit, opts)
+
+    def proxy_execute(settings, session_id, params, opts),
+      do: SalixWeb.LocalComposioMock.proxy_execute(settings, session_id, params, opts)
+
+    def delete_proxy_session(settings, session_id),
+      do: SalixWeb.LocalComposioMock.delete_proxy_session(settings, session_id)
 
     def execute_tool(settings, tool, group, args, opts),
       do: SalixWeb.LocalComposioMock.execute_tool(settings, tool, group, args, opts)
   end
 
   defmodule AllCrashedSources do
+    def get_connected_account(_settings, _id),
+      do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
+
+    def create_proxy_session(_settings, _group, _id, _toolkit, _opts),
+      do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
+
     def execute_tool(_settings, _tool, _group, _args, _opts),
       do: SystemsRuntime.Proc.exit(SystemsRuntime.Proc.self(), :kill)
   end
@@ -781,19 +809,21 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           %{"ok" => false, "error" => state.search_error}
 
         {"/api/search.messages", "<@UCOMMALOCAL> after:" <> _} ->
-          search([
-            %{
-              "text" => "https://example.com/plan\n<@UCOMMALOCAL> review the plan",
-              "next" => %{"text" => "The revised plan is ready for review.", "ts" => "101"},
-              "user" => "U999",
-              "permalink" => "https://team.slack.com/archives/C123/p100"
-            },
-            %{
-              "text" => "Unrelated team chatter",
-              "user" => "U999",
-              "permalink" => "https://team.slack.com/archives/C123/p200"
-            }
-          ])
+          search(
+            Map.get(state, :mentions, [
+              %{
+                "text" => "https://example.com/plan\n<@UCOMMALOCAL> review the plan",
+                "next" => %{"text" => "The revised plan is ready for review.", "ts" => "101"},
+                "user" => "U999",
+                "permalink" => "https://team.slack.com/archives/C123/p100"
+              },
+              %{
+                "text" => "Unrelated team chatter",
+                "user" => "U999",
+                "permalink" => "https://team.slack.com/archives/C123/p200"
+              }
+            ])
+          )
 
         {"/api/search.messages", "to:me after:" <> _} when is_map_key(state, :direct_error) ->
           :unavailable
@@ -1023,22 +1053,12 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
   test "one source crash publishes healthy work with a warning through the HTTP boundary" do
     {_user, workspace, profile, token} = generation_fixture!()
-    previous = SystemsRuntime.get_env(:comma_web, :recommendation_composio_client_mod)
-    SystemsRuntime.put_env(:comma_web, :recommendation_composio_client_mod, CrashedSource)
-    on_exit(fn -> restore_env(:comma_web, :recommendation_composio_client_mod, previous) end)
+    previous = SystemsRuntime.get_env(:salix_web, :composio_client_mod)
+    SystemsRuntime.put_env(:salix_web, :composio_client_mod, CrashedSource)
+    on_exit(fn -> restore_env(:salix_web, :composio_client_mod, previous) end)
 
-    failed = %{
-      "appId" => "notion",
-      "appName" => "Notion",
-      "toolkit" => "notion",
-      "kind" => "composio",
-      "connectionId" => "crashed-notion",
-      "label" => "Notion",
-      "enabled" => true
-    }
-
-    {:ok, _} =
-      Recommendations.reconcile_discovered_sources(profile.id, profile.sources ++ [failed])
+    drive_source = Enum.find(profile.sources, &(&1["appId"] == "googledrive"))
+    assert drive_source != nil
 
     response = request(:post, workspace, token, "/refresh")
     run_id = Jason.decode!(response.resp_body)["run"]["id"]
@@ -1047,14 +1067,16 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     envelope = request(:get, workspace, token, "") |> then(&Jason.decode!(&1.resp_body))
     assert envelope["snapshot"]["cards"] != []
 
-    assert [%{"code" => "partial_sources", "sourceIds" => ["crashed-notion"]}] =
+    assert [%{"code" => "partial_sources", "sourceIds" => warning_sources}] =
              envelope["snapshot"]["warnings"]
+
+    assert warning_sources == [drive_source["connectionId"]]
 
     assert length(DraftLLM.requests()) == 1
 
     # Every source fails: the Composio ones through the client, the managed
     # Slack one at the Web API.
-    SystemsRuntime.put_env(:comma_web, :recommendation_composio_client_mod, AllCrashedSources)
+    SystemsRuntime.put_env(:salix_web, :composio_client_mod, AllCrashedSources)
     previous_http = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
     Req.Test.set_req_test_to_shared()
     Req.Test.stub(AllCrashedSources, fn conn -> Plug.Conn.send_resp(conn, 500, "") end)
@@ -1067,6 +1089,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       restore_env(:comma_web, :recommendation_oauth_http_options, previous_http)
     end)
 
+    SystemsClock.advance(61_000)
     retry = request(:post, workspace, token, "/refresh")
     retry_id = Jason.decode!(retry.resp_body)["run"]["id"]
     assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => retry_id}})
@@ -1077,7 +1100,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert length(DraftLLM.requests()) == 1
   end
 
-  test "Responses Routine generation sends its closed content schema in the provider wire shape" do
+  test "Responses Routine generation sends the member selection schema in-prompt without tools" do
     {_user, workspace, _profile, token} = generation_fixture!("responses")
     response = request(:post, workspace, token, "/refresh")
     assert response.status == 202
@@ -1095,14 +1118,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       )
       |> Jason.decode!()
 
-    assert body["text"]["format"] == %{
-             "type" => "json_schema",
-             "name" => "routine_content",
-             "strict" => true,
-             "schema" => Comma.RecommendationDraft.schema()
-           }
-
+    refute get_in(body, ["text", "format"])
     refute Map.has_key?(body, "tools")
+    input = Jason.decode!(List.last(messages).content)
+    assert input["contentSchema"] == Comma.RecommendationMemberSelection.schema()
   end
 
   test "HTTP refresh durably queues work before collection and publishes one stateless model response" do
@@ -1119,12 +1138,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     # The settled run keeps the counts of what it read, sent, and published.
     assert %{
-             "variant" => "generic",
+             "variant" => "member",
              "sources" => %{"collected" => collected},
              "model" => %{"inputBytes" => input_bytes},
-             "projection" => %{"cards" => 1}
+             "projection" => %{"cards" => cards_count}
            } = metrics
 
+    assert cards_count >= 1
     assert collected >= 1 and map_size(metrics["bound"]) == collected
     assert Enum.all?(Map.values(metrics["bound"]), &is_integer(&1["kept"]))
     assert input_bytes > 0
@@ -1135,7 +1155,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert is_nil(profile.agent_id)
     assert {:ok, envelope} = Recommendations.get(user, %{}, workspace["id"])
     assert Comma.RecommendationContract.validate(envelope["snapshot"]) == :ok
-    assert [%{"title" => "Slack", "sourceIds" => [_]}] = envelope["snapshot"]["cards"]
+    assert Enum.any?(envelope["snapshot"]["cards"], &(&1["title"] == "Slack"))
     refute Enum.any?(envelope["snapshot"]["summary"], &String.contains?(&1["text"] || "", "\\n"))
     # Replaying durable work after its commit must not buy another model call.
     assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run_id}})
@@ -1160,6 +1180,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert envelope["lastError"] == "insufficient_credits"
 
     restore_env(:salix_agent, :llm_metering_mod, previous)
+    SystemsClock.advance(61_000)
     retry = request(:post, workspace, token, "/refresh") |> then(&Jason.decode!(&1.resp_body))
 
     assert :ok =
@@ -1193,7 +1214,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert envelope["lastError"] == "failed"
   end
 
-  test "DeepSeek generic refresh publishes through its supported chat response format" do
+  test "DeepSeek member refresh publishes through its supported chat response format" do
     {user, workspace, _profile, token} = generation_fixture!()
     configure_platform_llm!("deepseek-flash", "chat_completions", "https://api.deepseek.com")
 
@@ -1206,7 +1227,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(run_id)
     assert {:ok, %{"snapshot" => snapshot}} = Recommendations.get(user, %{}, workspace["id"])
     assert Comma.RecommendationContract.validate(snapshot) == :ok
-    assert [%{"title" => "Slack"}] = snapshot["cards"]
+    assert snapshot["cards"] != []
     assert length(DraftLLM.requests()) == 1
   end
 
@@ -1657,6 +1678,264 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     {messages, [], _} = List.last(DraftLLM.requests())
     candidates = Jason.decode!(List.last(messages).content)["candidates"]
     assert Enum.map(candidates, & &1["title"]) == ["First"]
+
+    # Marking an item as handled hides it across reads without marking it as negative feedback.
+    first = Enum.find(links, &(&1["href"] == "https://linear.app/team/issue/First"))
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => handled_snapshot}} =
+             Recommendations.dismiss(
+               user,
+               %{},
+               workspace["id"],
+               first["sourceId"],
+               first["href"],
+               reason: "handled"
+             )
+
+    assert handled_snapshot["cards"] == []
+
+    assert {:ok, %{"snapshot" => ^handled_snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
+    assert Recommendations.dismissed?(profile, second["sourceId"], second["href"])
+    assert Recommendations.dismissed_as_negative?(profile, second["sourceId"], second["href"])
+    assert Recommendations.dismissed?(profile, first["sourceId"], first["href"])
+    refute Recommendations.dismissed_as_negative?(profile, first["sourceId"], first["href"])
+
+    # A handled container URL (e.g. a Linear issue or Lark chat) stays hidden while
+    # unchanged, then re-surfaces when a newer version arrives after handled_at.
+    # An explicitly dismissed item stays hidden even after updates.
+    SystemsClock.advance(:timer.minutes(2))
+
+    member_response([
+      %{
+        "id" => "First",
+        "title" => "First — new blocker comment",
+        "url" => "https://linear.app/team/issue/First",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"}
+      },
+      %{
+        "id" => "Second",
+        "title" => "Second — updated too",
+        "url" => "https://linear.app/team/issue/Second",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"}
+      }
+    ])
+
+    DraftLLM.mode(:normal)
+    {:ok, %{run: resurface_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+
+    assert :ok =
+             RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => resurface_run["id"]}})
+
+    assert {:ok, %{run: %{status: "published"}}} =
+             Recommendations.run_context(resurface_run["id"])
+
+    {resurface_messages, [], _} = List.last(DraftLLM.requests())
+    resurface_candidates = Jason.decode!(List.last(resurface_messages).content)["candidates"]
+    assert Enum.map(resurface_candidates, & &1["title"]) == ["First — new blocker comment"]
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => resurfaced_snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    assert Enum.map(resurfaced_snapshot["attentionItems"], & &1["sourceUrl"]) == [
+             "https://linear.app/team/issue/First"
+           ]
+
+    # Over 200 handled items must not evict an explicit dismissal.
+    for idx <- 1..205 do
+      assert {:ok, _} =
+               Recommendations.dismiss(
+                 user,
+                 %{},
+                 workspace["id"],
+                 first["sourceId"],
+                 "https://linear.app/team/issue/Handled-#{idx}",
+                 reason: "handled"
+               )
+    end
+
+    {:ok, profile_after_burst} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
+    assert Recommendations.dismissed?(profile_after_burst, second["sourceId"], second["href"])
+
+    assert Recommendations.dismissed_as_negative?(
+             profile_after_burst,
+             second["sourceId"],
+             second["href"]
+           )
+  end
+
+  test "an in-flight run started before handled cannot resurrect the handled card on publish" do
+    {user, workspace, _profile, _token, _connection} = member_fixture!()
+
+    member_response([
+      %{
+        "id" => "First",
+        "title" => "First",
+        "url" => "https://linear.app/team/issue/First",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"}
+      },
+      %{
+        "id" => "Second",
+        "title" => "Second",
+        "url" => "https://linear.app/team/issue/Second",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"}
+      }
+    ])
+
+    {:ok, %{run: first_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run["id"]}})
+
+    assert {:ok, %{"snapshot" => initial}} = Recommendations.get(user, %{}, workspace["id"])
+    source_id = hd(initial["attentionItems"])["sourceId"]
+
+    # Start a new run, record its evidence while First is still unhandled, then
+    # mark First handled BEFORE publish/3 commits the already-built snapshot.
+    SystemsClock.advance(:timer.minutes(2))
+    {:ok, %{run: inflight_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+    {:ok, %{profile: profile, run: run_struct}} = Recommendations.run_context(inflight_run["id"])
+
+    assert {:ok, _} =
+             Recommendations.record_evidence(
+               inflight_run["id"],
+               %{
+                 source_id => [
+                   "https://linear.app/team/issue/First",
+                   "https://linear.app/team/issue/Second"
+                 ]
+               },
+               profile.published_member_subjects,
+               []
+             )
+
+    SystemsClock.advance(500)
+
+    assert {:ok, _} =
+             Recommendations.dismiss(
+               user,
+               %{},
+               workspace["id"],
+               source_id,
+               "https://linear.app/team/issue/First",
+               reason: "handled"
+             )
+
+    SystemsClock.advance(500)
+
+    inflight_snapshot =
+      initial
+      |> Map.put("generation", run_struct.generation)
+      |> Map.put("generatedAt", SystemsClock.system_time(:millisecond))
+
+    assert {:ok, {:published, after_publish}} =
+             Recommendations.publish(inflight_run["id"], inflight_snapshot, %{})
+
+    assert Enum.map(after_publish["snapshot"]["attentionItems"], & &1["sourceUrl"]) == [
+             "https://linear.app/team/issue/Second"
+           ]
+  end
+
+  test "a handled Slack message stays hidden even when later neighbor messages change its context" do
+    {user, workspace, profile, _token} = generation_fixture!()
+
+    previous =
+      for key <- [:composio_client_mod, :composio_settings_mod],
+          do: {key, SystemsRuntime.get_env(:salix_web, key)}
+
+    for {key, _} <- previous, do: SystemsRuntime.put_env(:salix_web, key, MemberSlack)
+
+    on_exit(fn ->
+      for {key, value} <- previous, do: restore_env(:salix_web, key, value)
+      SystemsRuntime.delete_env(:comma_web, :member_slack_test)
+    end)
+
+    member_slack_http!()
+    source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
+    account = source["connectionId"]
+    handled_url = "https://team.slack.com/archives/C123/p100"
+    open_url = "https://team.slack.com/archives/C123/p300"
+
+    slack_state = fn next_text ->
+      %{
+        workspace: workspace,
+        account: account,
+        mentions: [
+          %{
+            "text" => "<@UCOMMALOCAL> confirm PR merge",
+            "next" => %{"text" => next_text, "ts" => "101"},
+            "user" => "U999",
+            "ts" => "100.000100",
+            "channel" => %{"id" => "C123", "name" => "general"},
+            "permalink" => handled_url
+          },
+          %{
+            "text" => "<@UCOMMALOCAL> review deployment checklist",
+            "user" => "U998",
+            "ts" => "300.000100",
+            "channel" => %{"id" => "C123", "name" => "general"},
+            "permalink" => open_url
+          }
+        ]
+      }
+    end
+
+    SystemsRuntime.put_env(:comma_web, :member_slack_test, slack_state.("Initial context"))
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+    {:ok, %{run: first_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run["id"]}})
+
+    handled_at_ms = SystemsClock.system_time(:millisecond)
+
+    assert {:ok, _} =
+             Recommendations.dismiss(
+               user,
+               %{},
+               workspace["id"],
+               account,
+               handled_url,
+               reason: "handled"
+             )
+
+    # A later bot reply or neighbor message changes Slack search_neighbors context,
+    # bumping MemberSourceItem.changed_at past handled_at. Because Slack permalinks
+    # identify one immutable message, the handled card must not reappear.
+    SystemsClock.advance(:timer.minutes(2))
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :member_slack_test,
+      slack_state.("Comma bot posted reply in #general")
+    )
+
+    DraftLLM.mode(:normal)
+    {:ok, %{run: second_run}} = Recommendations.request_refresh(user, %{}, workspace["id"])
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => second_run["id"]}})
+    assert {:ok, %{run: %{status: "published"}}} = Recommendations.run_context(second_run["id"])
+
+    [updated_item] =
+      Comma.Repo.all(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.url == ^handled_url
+        )
+      )
+
+    assert DateTime.to_unix(updated_item.changed_at, :millisecond) > handled_at_ms
+
+    {messages, [], _} = List.last(DraftLLM.requests())
+    candidates = Jason.decode!(List.last(messages).content)["candidates"]
+    refute Enum.any?(candidates, &(&1["url"] == handled_url))
+    assert Enum.any?(candidates, &(&1["url"] == open_url))
+
+    assert {:ok, %{"snapshot" => snapshot}} = Recommendations.get(user, %{}, workspace["id"])
+    refute Enum.any?(snapshot["attentionItems"] || [], &(&1["sourceUrl"] == handled_url))
+    assert Enum.any?(snapshot["attentionItems"] || [], &(&1["sourceUrl"] == open_url))
   end
 
   test "matters the member adds lead the briefing until they remove them" do
@@ -1873,9 +2152,30 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     {:ok, %{run: queued}} = Recommendations.request_refresh(user, %{}, workspace["id"])
 
-    assert {:ok, changed} =
+    # Legacy generic mode requests coerce to member; turning sources off still
+    # supersedes queued work and hides the snapshot while keeping the schedule.
+    assert {:ok, coerced} =
              Recommendations.set_relevance_mode(user, %{}, workspace["id"], "generic")
 
+    assert coerced.relevance_mode == "member"
+
+    assert {:ok, _} =
+             Recommendations.update_settings(user, %{}, workspace["id"], %{
+               "autoEnableNewSources" => profile.auto_enable_new_sources,
+               "schedule" => %{
+                 "enabled" => profile.schedule_enabled,
+                 "hour" => profile.schedule_hour,
+                 "minute" => profile.schedule_minute,
+                 "timezone" => profile.timezone
+               },
+               "sources" =>
+                 Enum.map(
+                   profile.sources,
+                   &%{"connectionId" => &1["connectionId"], "enabled" => false}
+                 )
+             })
+
+    changed = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile.id)
     assert changed.schedule_hour == profile.schedule_hour
     assert changed.timezone == profile.timezone
     assert changed.snapshot == nil
@@ -1884,6 +2184,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
   test "a lost source collection resumes and schedules its successor without replacing live work" do
     {user, workspace, _profile, _token} = generation_fixture!()
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
     args = %{"group_id" => workspace["default_group_id"], "user_id" => user["id"]}
     worker = "CommaWeb.MemberSourceIngest"
     assert :ok = CommaWeb.MemberSourceIngest.enqueue(user, %{}, args["group_id"])
@@ -2753,7 +3054,19 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            end)
 
     # Turning the source off deletes its threads with its items.
-    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "generic")
+    {:ok, _} =
+      Recommendations.update_settings(user, %{}, workspace["id"], %{
+        "autoEnableNewSources" => profile.auto_enable_new_sources,
+        "schedule" => %{
+          "enabled" => profile.schedule_enabled,
+          "hour" => profile.schedule_hour,
+          "minute" => profile.schedule_minute,
+          "timezone" => profile.timezone
+        },
+        "sources" =>
+          Enum.map(profile.sources, &%{"connectionId" => &1["connectionId"], "enabled" => false})
+      })
+
     assert Comma.OpenThreads.list(profile.id) == []
   end
 
@@ -3084,10 +3397,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
         idempotency_key: "notebook-test:#{workspace["id"]}"
       })
 
-    render = %{"group_id" => group, "owner_id" => user["id"]}
-    assert_enqueued(worker: CommaWeb.ProactiveNotebook, args: render)
-    assert :ok = perform_job(CommaWeb.ProactiveNotebook, render)
-    {:ok, notebook} = SalixAgent.AgentWorkspace.read(agent, "/Comma/Notebook.md")
+    # The notebook renders lazily on demand (zero ProactiveNotebook Oban jobs, zero VFS writes).
+    refute_enqueued(worker: CommaWeb.ProactiveNotebook)
+
+    assert {:ok, %{"content" => notebook}} =
+             Comma.SystemFiles.read(user, %{}, group, "/Comma/Notebook.md")
+
+    assert {:error, :not_found} = SalixAgent.AgentWorkspace.entry(agent, "/Comma/Notebook.md")
 
     [needs_you, quiet] =
       notebook |> String.split(["## Needs you", "## Did not interrupt you"]) |> tl()
@@ -3102,17 +3418,17 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert notebook =~ "Automatic messages are on. Until "
     assert notebook =~ ", only urgent matters can interrupt you."
 
-    # A render that changes nothing writes no new version, and the Router can
-    # point the owner to the notebook.
-    {:ok, written} = SalixAgent.AgentWorkspace.entry(agent, "/Comma/Notebook.md")
-    assert :ok = perform_job(CommaWeb.ProactiveNotebook, render)
-    assert {:ok, ^written} = SalixAgent.AgentWorkspace.entry(agent, "/Comma/Notebook.md")
+    # Repeated on-demand reads are deterministic and the Router can point the owner to the notebook.
+    assert {:ok, %{"hash" => hash_1}} =
+             Comma.SystemFiles.read(user, %{}, group, "/Comma/Notebook.md")
+
+    assert {:ok, %{"hash" => ^hash_1}} =
+             Comma.SystemFiles.read(user, %{}, group, "/Comma/Notebook.md")
 
     assert {:ok, %{"notebook" => "/Comma/Notebook.md"}} =
              CommaWeb.Proactive.state(%{}, ctx)
 
-    # Every member's Router turn reads the Router's VFS. Once another member
-    # joins, the owner's private notebook is deleted.
+    # Once another member joins, the owner's private notebook is hidden immediately.
     {:ok, member} =
       Comma.Accounts.create_user(%{
         "email" => "notebook-member-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
@@ -3125,8 +3441,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       status: "active"
     })
 
-    assert :ok = perform_job(CommaWeb.ProactiveNotebook, render)
-    assert {:error, :not_found} = SalixAgent.AgentWorkspace.entry(agent, "/Comma/Notebook.md")
+    assert {:error, :not_found} =
+             Comma.SystemFiles.read(user, %{}, group, "/Comma/Notebook.md")
+
+    assert {:ok, %{"notebook" => nil}} = CommaWeb.Proactive.state(%{}, ctx)
 
     # The scheduled Routine reads the same pool. Collection ran within its
     # interval, so the run makes no provider read and offers the pooled items.
@@ -3314,11 +3632,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                router_ctx
              )
 
-    render = %{"group_id" => group, "owner_id" => f.user["id"]}
-    assert :ok = perform_job(CommaWeb.ProactiveNotebook, render)
-
-    {:ok, stored} =
-      SalixAgent.AgentWorkspace.read(f.workspace["router_agent_id"], "/Comma/Notebook.md")
+    assert {:ok, %{"content" => stored}} =
+             Comma.SystemFiles.read(f.user, %{}, group, "/Comma/Notebook.md")
 
     assert [_, quiet] = String.split(stored, "## Did not interrupt you")
     assert quiet =~ "approve the launch"
@@ -3337,8 +3652,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     refute notebook =~ "Did not interrupt you"
     refute notebook =~ "approve the launch"
 
-    # Once another member joins, the screening leaves the owner's notebook
-    # out, also before the next render deletes it.
+    # Once another member joins, the screening leaves the owner's notebook out immediately.
     {:ok, member} =
       Comma.Accounts.create_user(%{
         "email" => "notebook-reader-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
@@ -3359,8 +3673,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert :ok = f.check.()
 
-    assert {:ok, _} =
-             SalixAgent.AgentWorkspace.entry(f.workspace["router_agent_id"], "/Comma/Notebook.md")
+    assert {:error, :not_found} =
+             Comma.SystemFiles.read(f.user, %{}, group, "/Comma/Notebook.md")
 
     assert [{messages, _tools, _meta}] = Enum.drop(DraftLLM.requests(), requests)
     refute Map.has_key?(Jason.decode!(List.last(messages).content), "notebook")
@@ -3749,8 +4063,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                })
     end
 
-    # An approval due in 30 hours: not in the reserve window yet.
-    due = SystemsClock.utc_now() |> DateTime.add(30, :hour) |> DateTime.truncate(:second)
+    # An approval due in 25 hours: not in the 6-hour reversible reserve window yet.
+    due = SystemsClock.utc_now() |> DateTime.add(25, :hour) |> DateTime.truncate(:second)
 
     approval =
       f.approval.("710")
@@ -3783,7 +4097,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     end
 
     due_ms = DateTime.to_unix(due, :millisecond)
-    window_ms = due_ms - 24 * hour
+    window_ms = due_ms - 6 * hour
 
     assert %{
              "outcome" => "deferred",
@@ -4681,7 +4995,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     # A new grant is a new source. Slack reports method errors with HTTP 200;
     # the failure keeps the code.
     reconnected = connect_slack!(user, workspace)
-    assert {:ok, [source]} = CommaWeb.RecommendationSources.discover(workspace)
+    assert {:ok, discovered} = CommaWeb.RecommendationSources.discover(workspace)
+    source = Enum.find(discovered, &(&1["appId"] == "slack"))
     assert source["connectionId"] == reconnected["binding_id"]
     {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, [source])
 
@@ -5111,8 +5426,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     workspace = create_ready_workspace!(user)
     connect_slack!(user, workspace)
     assert {:ok, _} = RecommendationRuntime.ensure(user, %{}, workspace, "UTC")
-    # This fixture exercises the retained generic recipe; member tests opt in below.
-    assert {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "generic")
     assert {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
     assert :ok = RecommendationRuntime.sync_sources(profile.id)
     assert {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
@@ -5260,7 +5573,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            )
 
     assert {:ok, %{facts: facts, failures: failures}} =
-             RecommendationSourceCollector.collect(workspace, profile.sources)
+             RecommendationSourceCollector.collect(workspace, profile.sources,
+               member_user_id: user["id"]
+             )
 
     assert Enum.any?(facts, &(&1["sourceId"] == supported_account_id))
 
@@ -5812,6 +6127,343 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     end
   end
 
+  defmodule MultiMailPreviewClient do
+    def get(_tenant), do: {:ok, %{}}
+
+    def get_connected_account(_settings, id) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :multi_mail_preview_fixture)
+      account = Map.fetch!(fixture.accounts, id)
+
+      {:ok,
+       %{
+         "id" => id,
+         "user_id" => fixture.group,
+         "toolkit" => %{"slug" => account.toolkit},
+         "status" => Map.get(account, :status, "ACTIVE")
+       }}
+    end
+
+    def create_proxy_session(_settings, _group, id, toolkit, _opts),
+      do: {:ok, "#{toolkit}:#{id}"}
+
+    def delete_proxy_session(_settings, _session), do: :ok
+
+    def proxy_execute(_settings, session, %{"endpoint" => endpoint}, _opts) do
+      fixture = SystemsRuntime.fetch_env!(:comma_web, :multi_mail_preview_fixture)
+      [toolkit, id] = String.split(session, ":", parts: 2)
+      account = Map.fetch!(fixture.accounts, id)
+
+      data =
+        case toolkit do
+          "gmail" ->
+            cond do
+              String.ends_with?(endpoint, "/profile") ->
+                %{"emailAddress" => account.mailbox}
+
+              String.contains?(endpoint, "/messages/") ->
+                %{
+                  "id" => account.message_id,
+                  "internalDate" => "1700000000000",
+                  "snippet" => "Account #{id} snippet",
+                  "payload" => %{
+                    "headers" => [
+                      %{"name" => "Subject", "value" => "Mail from #{id}"},
+                      %{"name" => "From", "value" => "Sender <sender@example.com>"},
+                      %{"name" => "To", "value" => account.mailbox}
+                    ],
+                    "mimeType" => "text/plain",
+                    "body" => %{
+                      "data" => Base.url_encode64("Body for #{id}", padding: false)
+                    }
+                  }
+                }
+            end
+
+          "outlook" ->
+            cond do
+              String.ends_with?(endpoint, "/me?$select=id") ->
+                %{"id" => account.provider_user}
+
+              String.contains?(endpoint, "/me/messages/") ->
+                %{
+                  "id" => account.message_id,
+                  "webLink" => account.url,
+                  "subject" => "Outlook mail from #{id}",
+                  "bodyPreview" => "Outlook body for #{id}"
+                }
+            end
+        end
+
+      {:ok, %{"status" => 200, "data" => data}}
+    end
+  end
+
+  test "multi-account Gmail and Outlook previews resolve unique URL without source_id and fail closed on mismatch or ambiguity" do
+    {user, workspace, profile, _token} = generation_fixture!()
+
+    gmail_work = "ca-gmail-work"
+    gmail_personal = "ca-gmail-personal"
+    outlook_a = "ca-outlook-a"
+    outlook_b = "ca-outlook-b"
+
+    for {toolkit, id} <- [
+          {"gmail", gmail_work},
+          {"gmail", gmail_personal},
+          {"outlook", outlook_a},
+          {"outlook", outlook_b}
+        ] do
+      {:ok, :ok} = Comma.MemberSourceConsents.record(user, %{}, workspace["id"], toolkit, id)
+    end
+
+    profile =
+      profile
+      |> Ecto.Changeset.change(%{
+        relevance_mode: "member",
+        sources:
+          for {toolkit, id} <- [
+                {"gmail", gmail_work},
+                {"gmail", gmail_personal},
+                {"outlook", outlook_a},
+                {"outlook", outlook_b}
+              ] do
+            %{
+              "appId" => toolkit,
+              "toolkit" => toolkit,
+              "kind" => "composio",
+              "enabled" => true,
+              "connectionId" => id
+            }
+          end
+      })
+      |> Comma.Repo.update!()
+
+    now = SystemsClock.utc_now()
+    url_gmail_work = "https://mail.google.com/mail/?authuser=work%40example.com#inbox/msg-work"
+
+    url_gmail_personal =
+      "https://mail.google.com/mail/?authuser=personal%40example.com#inbox/msg-personal"
+
+    url_gmail_dup = "https://mail.google.com/mail/?authuser=shared%40example.com#inbox/msg-dup"
+    url_outlook_a = "https://outlook.office.com/mail/id/AAMk-a"
+    url_outlook_b = "https://outlook.office.com/mail/id/AAMk-b"
+    url_outlook_dup = "https://outlook.office.com/mail/id/AAMk-dup"
+
+    insert_source = fn toolkit, id, extra_subject, items ->
+      binding = Comma.MemberSourceConsents.binding(workspace["id"], user["id"], toolkit, id)
+
+      subject =
+        Map.merge(
+          binding,
+          Map.merge(%{"user_id" => user["id"], "toolkit" => toolkit}, extra_subject)
+        )
+
+      keys =
+        Enum.map(items, fn {url, _ids} ->
+          Base.encode16(:crypto.hash(:sha256, url), case: :lower)
+        end)
+
+      Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+        profile_id: profile.id,
+        source_id: id,
+        toolkit: toolkit,
+        subject: subject,
+        current_keys: keys,
+        collected_at: now,
+        attempted_at: now
+      })
+
+      for {{url, ids}, key} <- Enum.zip(items, keys) do
+        Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+          profile_id: profile.id,
+          source_id: id,
+          item_key: key,
+          toolkit: toolkit,
+          url: url,
+          provider_ids: ids,
+          fingerprint: key,
+          first_seen_at: now,
+          changed_at: now,
+          last_seen_at: now
+        })
+      end
+    end
+
+    insert_source.("gmail", gmail_work, %{"provider_mailbox" => "work@example.com"}, [
+      {url_gmail_work, %{"messageId" => "msg-work"}},
+      {url_gmail_dup, %{"messageId" => "msg-dup"}}
+    ])
+
+    insert_source.("gmail", gmail_personal, %{"provider_mailbox" => "personal@example.com"}, [
+      {url_gmail_personal, %{"messageId" => "msg-personal"}},
+      {url_gmail_dup, %{"messageId" => "msg-dup"}}
+    ])
+
+    insert_source.("outlook", outlook_a, %{"provider_user_id" => "graph-a"}, [
+      {url_outlook_a, %{"messageId" => "AAMk-a"}},
+      {url_outlook_dup, %{"messageId" => "AAMk-dup"}}
+    ])
+
+    insert_source.("outlook", outlook_b, %{"provider_user_id" => "graph-b"}, [
+      {url_outlook_b, %{"messageId" => "AAMk-b"}},
+      {url_outlook_dup, %{"messageId" => "AAMk-dup"}}
+    ])
+
+    old_client = SystemsRuntime.get_env(:salix_web, :composio_client_mod)
+    old_settings = SystemsRuntime.get_env(:salix_web, :composio_settings_mod)
+    SystemsRuntime.put_env(:salix_web, :composio_client_mod, MultiMailPreviewClient)
+    SystemsRuntime.put_env(:salix_web, :composio_settings_mod, MultiMailPreviewClient)
+
+    on_exit(fn ->
+      restore_env(:salix_web, :composio_client_mod, old_client)
+      restore_env(:salix_web, :composio_settings_mod, old_settings)
+      SystemsRuntime.delete_env(:comma_web, :multi_mail_preview_fixture)
+    end)
+
+    fixture = %{
+      group: workspace["default_group_id"],
+      accounts: %{
+        gmail_work => %{
+          toolkit: "gmail",
+          mailbox: "work@example.com",
+          message_id: "msg-work"
+        },
+        gmail_personal => %{
+          toolkit: "gmail",
+          mailbox: "personal@example.com",
+          message_id: "msg-personal"
+        },
+        outlook_a => %{
+          toolkit: "outlook",
+          provider_user: "graph-a",
+          message_id: "AAMk-a",
+          url: url_outlook_a
+        },
+        outlook_b => %{
+          toolkit: "outlook",
+          provider_user: "graph-b",
+          message_id: "AAMk-b",
+          url: url_outlook_b
+        }
+      }
+    }
+
+    SystemsRuntime.put_env(:comma_web, :multi_mail_preview_fixture, fixture)
+
+    # Multi-account Gmail preview succeeds when source_id is nil or empty,
+    # and bounds member_source_consents queries instead of fanning out per mailbox.
+    for omitted <- [nil, ""] do
+      counter = start_supervised!({Agent, fn -> 0 end}, id: {:consent_queries, omitted})
+      handler_id = {:multi_mail_preview_consent_queries, omitted, make_ref()}
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:comma, :repo, :query],
+          fn _event, _measurements, metadata, agent ->
+            if is_binary(metadata[:query]) and metadata[:query] =~ "member_source_consents" do
+              Agent.update(agent, &(&1 + 1))
+            end
+          end,
+          counter
+        )
+
+      try do
+        assert {:ok,
+                %{
+                  "kind" => "gmail_message",
+                  "href" => ^url_gmail_personal,
+                  "title" => "Mail from ca-gmail-personal",
+                  "body" => "Body for ca-gmail-personal"
+                }} =
+                 CommaWeb.RecommendationGmailPreview.preview(
+                   workspace,
+                   user["id"],
+                   url_gmail_personal,
+                   omitted
+                 )
+      after
+        :telemetry.detach(handler_id)
+      end
+
+      # 1 batch toolkit_bindings read + 1 post-fetch binding recheck (no per-mailbox fan-out).
+      assert Agent.get(counter, & &1) <= 2
+    end
+
+    # Explicit matching source_id succeeds; explicit wrong source_id fails closed.
+    assert {:ok, %{"title" => "Mail from ca-gmail-personal"}} =
+             CommaWeb.RecommendationGmailPreview.preview(
+               workspace,
+               user["id"],
+               url_gmail_personal,
+               gmail_personal
+             )
+
+    assert {:error, :not_found} =
+             CommaWeb.RecommendationGmailPreview.preview(
+               workspace,
+               user["id"],
+               url_gmail_personal,
+               gmail_work
+             )
+
+    # Ambiguous URL present in two Gmail accounts fails closed when source_id is omitted.
+    assert {:error, :not_found} =
+             CommaWeb.RecommendationGmailPreview.preview(
+               workspace,
+               user["id"],
+               url_gmail_dup,
+               nil
+             )
+
+    # Multi-account Outlook preview succeeds when source_id is omitted and fails closed on ambiguity.
+    assert {:ok,
+            %{
+              "kind" => "outlook_message",
+              "href" => ^url_outlook_b,
+              "title" => "Outlook mail from ca-outlook-b"
+            }} =
+             CommaWeb.RecommendationOutlookPreview.preview(
+               workspace,
+               user["id"],
+               url_outlook_b,
+               ""
+             )
+
+    assert {:error, :not_found} =
+             CommaWeb.RecommendationOutlookPreview.preview(
+               workspace,
+               user["id"],
+               url_outlook_dup,
+               nil
+             )
+
+    # Rebound Gmail mailbox fails closed because provider_mailbox is verified against /profile.
+    mismatched_fixture =
+      put_in(fixture, [:accounts, gmail_personal, :mailbox], "other@example.com")
+
+    SystemsRuntime.put_env(:comma_web, :multi_mail_preview_fixture, mismatched_fixture)
+
+    assert {:error, :not_found} =
+             CommaWeb.RecommendationGmailPreview.preview(
+               workspace,
+               user["id"],
+               url_gmail_personal,
+               nil
+             )
+
+    # Revoking consent fails closed even when another Gmail account remains connected.
+    SystemsRuntime.put_env(:comma_web, :multi_mail_preview_fixture, fixture)
+    Comma.MemberSourceConsents.forget_connection(workspace["id"], gmail_personal)
+
+    assert {:error, :not_found} =
+             CommaWeb.RecommendationGmailPreview.preview(
+               workspace,
+               user["id"],
+               url_gmail_personal,
+               nil
+             )
+  end
+
   defmodule PregateDecidePlug do
     @behaviour Plug
     def init(opts), do: opts
@@ -6099,13 +6751,50 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:ok, %Oban.Job{}} = CommaWeb.ProactiveCheck.enqueue(profile_id)
     refute CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id, now)
 
-    # Record a recent cancelled ProactiveCheck job for `profile_id` (e.g. :insufficient_credits).
+    # Non-billing cancels (manual cancel with empty errors, or permanent LLM http_401 cancel)
+    # must NOT trigger billing cooldown.
     %Oban.Job{
       queue: "comma_external",
       worker: "CommaWeb.ProactiveCheck",
       args: %{"profile_id" => profile_id},
       state: "cancelled",
-      cancelled_at: DateTime.add(now, -30 * 60, :second)
+      cancelled_at: DateTime.add(now, -20 * 60, :second),
+      errors: []
+    }
+    |> Comma.Repo.insert!()
+
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile_id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -15 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, {:provider_unavailable, \"http_401\", nil}}"
+        }
+      ]
+    }
+    |> Comma.Repo.insert!()
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id, now)
+
+    # Record a recent billing-denied cancelled ProactiveCheck job for `profile_id` (:insufficient_credits).
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile_id},
+      state: "cancelled",
+      cancelled_at: DateTime.add(now, -30 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, :insufficient_credits}"
+        }
+      ]
     }
     |> Comma.Repo.insert!()
 
@@ -6215,7 +6904,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       worker: "CommaWeb.ProactiveCheck",
       args: %{"profile_id" => profile.id},
       state: "cancelled",
-      cancelled_at: DateTime.add(now, -20 * 60, :second)
+      cancelled_at: DateTime.add(now, -20 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, :insufficient_credits}"
+        }
+      ]
     }
     |> Comma.Repo.insert!()
 
@@ -6318,7 +7014,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       worker: "CommaWeb.ProactiveCheck",
       args: %{"profile_id" => profile.id},
       state: "cancelled",
-      cancelled_at: DateTime.add(now, -15 * 60, :second)
+      cancelled_at: DateTime.add(now, -15 * 60, :second),
+      errors: [
+        %{
+          "attempt" => 1,
+          "error" =>
+            "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, :insufficient_credits}"
+        }
+      ]
     }
     |> Comma.Repo.insert!()
 
@@ -6419,6 +7122,833 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert [fallback_card] = fallback_snapshot["cards"]
     assert length(fallback_card["items"]) == 2
     refute Map.has_key?(fallback_snapshot, "briefs")
+  end
+
+  test "card authoring checks live GitHub/Slack state inside run subject fences, keeps post-merge Slack follow-ups, and deterministically drops closed native GitHub work" do
+    {user, workspace, profile, token} = generation_fixture!()
+    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+    Req.Test.set_req_test_to_shared()
+
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+      restore_env(:comma_web, :recommendation_oauth_http_options, previous)
+    end)
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+
+    slack_conn_id = "slack-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    github_conn_id = "github-live-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(slack_conn_id, %{
+        "connection_id" => slack_conn_id,
+        "provider" => "slack",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "slack-token",
+        "scopes" => ["search:read", "channels:history", "chat:write"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{
+          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
+        }
+      })
+
+    :ok =
+      SalixStore.OAuth.put(github_conn_id, %{
+        "connection_id" => github_conn_id,
+        "provider" => "github",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "github-token",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
+      })
+
+    {:ok, slack_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "slack",
+        "slack",
+        slack_conn_id
+      )
+
+    {:ok, github_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "github",
+        "github",
+        github_conn_id
+      )
+
+    sources = [
+      %{
+        "appId" => "slack",
+        "appName" => "Slack",
+        "label" => "Slack",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => slack_binding["binding_id"]
+      },
+      %{
+        "appId" => "github",
+        "appName" => "GitHub",
+        "label" => "GitHub",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => github_binding["binding_id"]
+      }
+    ]
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+    pre_merge_review_url =
+      "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000"
+
+    pre_merge_release_url =
+      "https://acme.slack.com/archives/C1/p1796407680000200?thread_ts=1796407100.000000"
+
+    github_pr_url = "https://github.com/acme/app/pull/44"
+    now_iso = DateTime.to_iso8601(SystemsClock.utc_now())
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user_id" => "UMEMBER",
+            "team_id" => "TWORKSPACE"
+          })
+
+        "/api/search.messages" ->
+          query = conn.query_params["query"] || ""
+
+          matches =
+            if String.starts_with?(query, "<@UMEMBER>") do
+              [
+                %{
+                  "text" =>
+                    "<@UMEMBER> Check PR #42 screenshots before merge\nhttps://github.com/acme/app/pull/42",
+                  "ts" => "1796407680.000100",
+                  "user" => "UBOT",
+                  "username" => "Agent",
+                  "permalink" => pre_merge_review_url,
+                  "channel" => %{"id" => "C1", "name" => "app"}
+                },
+                %{
+                  "text" =>
+                    "<@UMEMBER> Once PR #42 merges, decide whether to release today\nhttps://github.com/acme/app/pull/42",
+                  "ts" => "1796407680.000200",
+                  "user" => "UOTHER",
+                  "username" => "Lin",
+                  "permalink" => pre_merge_release_url,
+                  "channel" => %{"id" => "C1", "name" => "app"}
+                }
+              ]
+            else
+              []
+            end
+
+          Req.Test.json(conn, %{"ok" => true, "messages" => %{"matches" => matches}})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "has_more" => true,
+            "messages" => [
+              %{"ts" => conn.query_params["ts"], "user" => "UOTHER", "text" => "Thread root"}
+            ]
+          })
+
+        "/api/conversations.info" ->
+          Req.Test.json(conn, %{"ok" => true, "channel" => %{"id" => "C1", "name" => "app"}})
+
+        "/api/users.info" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user" => %{
+              "id" => conn.query_params["user"],
+              "name" => "lin",
+              "real_name" => "Lin",
+              "is_bot" => false
+            }
+          })
+
+        "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member"})
+
+        "/issues" ->
+          Req.Test.json(conn, [])
+
+        "/search/issues" ->
+          items =
+            if String.contains?(conn.query_params["q"] || "", "review-requested:") do
+              [
+                %{
+                  "id" => 44,
+                  "number" => 44,
+                  "title" => "Fix stale review queue",
+                  "state" => "open",
+                  "html_url" => github_pr_url,
+                  "updated_at" => now_iso,
+                  "pull_request" => %{},
+                  "body" => "Please review"
+                }
+              ]
+            else
+              []
+            end
+
+          Req.Test.json(conn, %{"items" => items, "incomplete_results" => false})
+
+        "/notifications" ->
+          Req.Test.json(conn, [])
+
+        "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        "/repos/acme/app/pulls/42" ->
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/pull/42",
+            "title" => "Simplify devices UI",
+            "state" => "closed",
+            "merged" => true,
+            "merged_at" => "2026-12-04T19:42:18Z",
+            "closed_at" => "2026-12-04T19:42:18Z"
+          })
+
+        "/repos/acme/app/pulls/44" ->
+          Req.Test.json(conn, %{
+            "html_url" => github_pr_url,
+            "title" => "Fix stale review queue",
+            "state" => "closed",
+            "merged" => true,
+            "merged_at" => now_iso,
+            "closed_at" => now_iso
+          })
+
+        other ->
+          flunk("unexpected provider request: #{other}")
+      end
+    end)
+
+    # 1. Native GitHub review request #44 is deterministically suppressed before Stage 2;
+    #    both Slack mentions referencing #42 reach Stage 2 with live `linked` state (incl. `truncated: true`),
+    #    where Stage 2 suppresses the pre-merge screenshot review while keeping the post-merge release decision.
+    DraftLLM.brief_mode(:respect_linked)
+    first = request(:post, workspace, token, "/refresh")
+    assert first.status == 202
+    first_run_id = Jason.decode!(first.resp_body)["run"]["id"]
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run_id}})
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    assert [card] = snapshot["cards"]
+    assert [only_row] = card["items"]
+    prompt_id = only_row["action"]["promptId"]
+    assert snapshot["prompts"][prompt_id]["sourceUrl"] == pre_merge_release_url
+
+    assert [{brief_messages, _tools, _opts}] = DraftLLM.brief_requests()
+    brief_input = Jason.decode!(List.last(brief_messages).content)
+    assert length(brief_input["items"]) == 2
+    refute Enum.any?(brief_input["items"], &(&1["toolkit"] == "github"))
+
+    assert Enum.all?(brief_input["items"], fn item ->
+             is_binary(item["itemTime"]) and
+               Enum.any?(item["linked"], fn entry ->
+                 entry["kind"] == "github_pull_request" and entry["ref"] == "acme/app#42" and
+                   entry["merged"] == true and not Map.has_key?(entry, "url")
+               end) and
+               Enum.any?(item["linked"], fn entry ->
+                 entry["kind"] == "slack_thread" and entry["truncated"] == true
+               end)
+           end)
+
+    # 2. When Stage 2 LLM fails, native closed GitHub PR #44 stays suppressed
+    #    while both Slack items degrade cleanly to PR1 cards.
+    DraftLLM.brief_mode(:failed)
+    second = request(:post, workspace, token, "/refresh")
+    assert second.status == 202
+    second_run_id = Jason.decode!(second.resp_body)["run"]["id"]
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => second_run_id}})
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => fallback_snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    fallback_urls =
+      fallback_snapshot["prompts"]
+      |> Map.values()
+      |> Enum.map(& &1["sourceUrl"])
+      |> MapSet.new()
+
+    refute MapSet.member?(fallback_urls, github_pr_url)
+    assert MapSet.member?(fallback_urls, pre_merge_release_url)
+    refute Map.has_key?(fallback_snapshot, "briefs")
+  end
+
+  test "card authoring never reads live evidence from a GitHub source absent from run.member_subjects" do
+    {user, workspace, profile, token} = generation_fixture!()
+    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+    Req.Test.set_req_test_to_shared()
+
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+      restore_env(:comma_web, :recommendation_oauth_http_options, previous)
+    end)
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+
+    slack_conn_id = "slack-fence-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    github_conn_id = "github-fence-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(slack_conn_id, %{
+        "connection_id" => slack_conn_id,
+        "provider" => "slack",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "slack-token",
+        "scopes" => ["search:read", "channels:history", "chat:write"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{
+          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
+        }
+      })
+
+    :ok =
+      SalixStore.OAuth.put(github_conn_id, %{
+        "connection_id" => github_conn_id,
+        "provider" => "github",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "github-token",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
+      })
+
+    {:ok, slack_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "slack",
+        "slack",
+        slack_conn_id
+      )
+
+    {:ok, github_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "github",
+        "github",
+        github_conn_id
+      )
+
+    sources = [
+      %{
+        "appId" => "slack",
+        "appName" => "Slack",
+        "label" => "Slack",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => slack_binding["binding_id"]
+      },
+      %{
+        "appId" => "github",
+        "appName" => "GitHub",
+        "label" => "GitHub",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => github_binding["binding_id"]
+      }
+    ]
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+    slack_url =
+      "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000"
+
+    github_pr_hits = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/search.messages" ->
+          matches =
+            if String.starts_with?(conn.query_params["query"] || "", "<@UMEMBER>") do
+              [
+                %{
+                  "text" =>
+                    "<@UMEMBER> Check PR #42 screenshots before merge\nhttps://github.com/acme/app/pull/42",
+                  "ts" => "1796407680.000100",
+                  "user" => "UOTHER",
+                  "username" => "Lin",
+                  "permalink" => slack_url,
+                  "channel" => %{"id" => "C1", "name" => "app"}
+                }
+              ]
+            else
+              []
+            end
+
+          Req.Test.json(conn, %{"ok" => true, "messages" => %{"matches" => matches}})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "messages" => [
+              %{"ts" => conn.query_params["ts"], "user" => "UOTHER", "text" => "Thread root"}
+            ]
+          })
+
+        "/api/conversations.info" ->
+          Req.Test.json(conn, %{"ok" => true, "channel" => %{"id" => "C1", "name" => "app"}})
+
+        "/api/users.info" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user" => %{
+              "id" => conn.query_params["user"],
+              "name" => "lin",
+              "real_name" => "Lin",
+              "is_bot" => false
+            }
+          })
+
+        # GitHub collection fails -> GitHub is omitted from run.member_subjects.
+        "/user" ->
+          Plug.Conn.send_resp(conn, 500, "unavailable")
+
+        "/repos/acme/app/pulls/42" ->
+          :atomics.add(github_pr_hits, 1, 1)
+
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/pull/42",
+            "title" => "Secret private PR title",
+            "state" => "closed",
+            "merged" => true
+          })
+
+        other ->
+          flunk("unexpected provider request: #{other}")
+      end
+    end)
+
+    DraftLLM.brief_mode(:normal)
+    first = request(:post, workspace, token, "/refresh")
+    assert first.status == 202
+    first_run_id = Jason.decode!(first.resp_body)["run"]["id"]
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run_id}})
+
+    assert :atomics.get(github_pr_hits, 1) == 0
+
+    assert {:ok, %{"state" => "fresh", "snapshot" => snapshot}} =
+             Recommendations.get(user, %{}, workspace["id"])
+
+    assert [_card] = snapshot["cards"]
+    assert [{brief_messages, _tools, _opts}] = DraftLLM.brief_requests()
+    brief_input = Jason.decode!(List.last(brief_messages).content)
+    assert [brief_item] = brief_input["items"]
+    refute Enum.any?(brief_item["linked"] || [], &(&1["kind"] == "github_pull_request"))
+  end
+
+  test "card authoring skips live GitHub reads when the same binding is rebound to another account before Stage 2" do
+    {user, workspace, profile, token} = generation_fixture!()
+    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+    Req.Test.set_req_test_to_shared()
+
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+      restore_env(:comma_web, :recommendation_oauth_http_options, previous)
+    end)
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+
+    slack_conn_id = "slack-rebind-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    github_conn_a = "github-rebind-a-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    github_conn_b = "github-rebind-b-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(slack_conn_id, %{
+        "connection_id" => slack_conn_id,
+        "provider" => "slack",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "slack-token",
+        "scopes" => ["search:read", "channels:history", "chat:write"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{
+          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TWORKSPACE"}
+        }
+      })
+
+    :ok =
+      SalixStore.OAuth.put(github_conn_a, %{
+        "connection_id" => github_conn_a,
+        "provider" => "github",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "github-token-a",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member-a"}}
+      })
+
+    :ok =
+      SalixStore.OAuth.put(github_conn_b, %{
+        "connection_id" => github_conn_b,
+        "provider" => "github",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "github-token-b",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{"metadata" => %{"user_id" => 99, "login" => "member-b"}}
+      })
+
+    {:ok, slack_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "slack",
+        "slack",
+        slack_conn_id
+      )
+
+    {:ok, github_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "github",
+        "github",
+        github_conn_a
+      )
+
+    sources = [
+      %{
+        "appId" => "slack",
+        "appName" => "Slack",
+        "label" => "Slack",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => slack_binding["binding_id"]
+      },
+      %{
+        "appId" => "github",
+        "appName" => "GitHub",
+        "label" => "GitHub",
+        "kind" => "managed_oauth",
+        "enabled" => true,
+        "connectionId" => github_binding["binding_id"]
+      }
+    ]
+
+    {:ok, _} = Recommendations.reconcile_discovered_sources(profile.id, sources)
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+
+    slack_url =
+      "https://acme.slack.com/archives/C1/p1796407680000100?thread_ts=1796407000.000000"
+
+    account_b_hits = :atomics.new(1, signed: false)
+    github_pr_hits = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      if Plug.Conn.get_req_header(conn, "authorization") == ["Bearer github-token-b"] do
+        :atomics.add(account_b_hits, 1, 1)
+      end
+
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/search.messages" ->
+          matches =
+            if String.starts_with?(conn.query_params["query"] || "", "<@UMEMBER>") do
+              [
+                %{
+                  "text" =>
+                    "<@UMEMBER> Check PR #42 screenshots before merge\nhttps://github.com/acme/app/pull/42",
+                  "ts" => "1796407680.000100",
+                  "user" => "UOTHER",
+                  "username" => "Lin",
+                  "permalink" => slack_url,
+                  "channel" => %{"id" => "C1", "name" => "app"}
+                }
+              ]
+            else
+              []
+            end
+
+          Req.Test.json(conn, %{"ok" => true, "messages" => %{"matches" => matches}})
+
+        "/api/conversations.replies" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "messages" => [
+              %{"ts" => conn.query_params["ts"], "user" => "UOTHER", "text" => "Thread root"}
+            ]
+          })
+
+        "/api/conversations.info" ->
+          Req.Test.json(conn, %{"ok" => true, "channel" => %{"id" => "C1", "name" => "app"}})
+
+        "/api/users.info" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user" => %{
+              "id" => conn.query_params["user"],
+              "name" => "lin",
+              "real_name" => "Lin",
+              "is_bot" => false
+            }
+          })
+
+        "/user" ->
+          Req.Test.json(conn, %{"id" => 42, "login" => "member-a"})
+
+        "/issues" ->
+          Req.Test.json(conn, [])
+
+        "/search/issues" ->
+          Req.Test.json(conn, %{"items" => [], "incomplete_results" => false})
+
+        "/notifications" ->
+          Req.Test.json(conn, [])
+
+        "/graphql" ->
+          Req.Test.json(conn, %{"data" => %{"search" => %{"nodes" => []}}})
+
+        "/repos/acme/app/pulls/42" ->
+          :atomics.add(github_pr_hits, 1, 1)
+
+          Req.Test.json(conn, %{
+            "html_url" => "https://github.com/acme/app/pull/42",
+            "title" => "Account B private PR title",
+            "state" => "closed",
+            "merged" => true
+          })
+
+        other ->
+          flunk("unexpected provider request: #{other}")
+      end
+    end)
+
+    DraftLLM.mode(:hold)
+    DraftLLM.brief_mode(:normal)
+    first = request(:post, workspace, token, "/refresh")
+    assert first.status == 202
+    first_run_id = Jason.decode!(first.resp_body)["run"]["id"]
+
+    task =
+      SystemsRuntime.Task.async(fn ->
+        RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => first_run_id}})
+      end)
+
+    # Collection already recorded Account A in run.member_subjects; now rebind
+    # the exact same binding_id in place to Account B before Stage 2 runs.
+    settle_receive({:model_waiting, model})
+
+    {:ok, rebound_binding, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "github",
+        "github",
+        github_conn_b
+      )
+
+    assert rebound_binding["binding_id"] == github_binding["binding_id"]
+
+    SystemsRuntime.Proc.send(model, :continue)
+    assert :ok = settled_await(task)
+
+    assert Comma.Repo.get!(Comma.Data.RecommendationRun, first_run_id).status == "superseded"
+    assert :atomics.get(account_b_hits, 1) == 0
+    assert :atomics.get(github_pr_hits, 1) == 0
+
+    assert [{brief_messages, _tools, _opts}] = DraftLLM.brief_requests()
+    brief_raw = List.last(brief_messages).content
+    refute String.contains?(brief_raw, "Account B private PR title")
+    brief_input = Jason.decode!(brief_raw)
+    assert [brief_item] = brief_input["items"]
+    refute Enum.any?(brief_item["linked"] || [], &(&1["kind"] == "github_pull_request"))
+  end
+
+  test "MemberSourceIngest.perform/1 backs off zero-source profiles to 24h and wake/2 pulls them forward" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    group = workspace["default_group_id"]
+
+    # First run with active sources -> normal 15m schedule.
+    assert :ok =
+             perform_job(CommaWeb.MemberSourceIngest, %{
+               "group_id" => group,
+               "user_id" => user["id"]
+             })
+
+    [active_job] =
+      all_enqueued(
+        worker: CommaWeb.MemberSourceIngest,
+        args: %{"group_id" => group, "user_id" => user["id"]}
+      )
+
+    Comma.Repo.delete!(active_job)
+
+    # Disabling all sources backs the next schedule off to 24h (~23h45m later than active 15m).
+    {:ok, _profile} =
+      profile
+      |> Ecto.Changeset.change(sources: [], relevance_mode: "member")
+      |> Comma.Repo.update()
+
+    assert :ok =
+             perform_job(CommaWeb.MemberSourceIngest, %{
+               "group_id" => group,
+               "user_id" => user["id"]
+             })
+
+    [scheduled] =
+      all_enqueued(
+        worker: CommaWeb.MemberSourceIngest,
+        args: %{"group_id" => group, "user_id" => user["id"]}
+      )
+
+    assert scheduled.state == "scheduled"
+    assert DateTime.diff(scheduled.scheduled_at, active_job.scheduled_at, :second) >= 23 * 3_600
+
+    assert :ok = CommaWeb.MemberSourceIngest.wake(group, user["id"])
+
+    woken = Comma.Repo.get!(Oban.Job, scheduled.id)
+    assert woken.state == "available"
+  end
+
+  test "ProactiveCheck external resolution reconciles active automatic unlinked MailInteraction to handled" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    source = hd(profile.sources)
+    source_id = source["connectionId"]
+    group = workspace["default_group_id"]
+    now = SystemsClock.utc_now()
+
+    {:ok, _workspace, ctx, home} = CommaWeb.HomeMail.context(user, %{}, group)
+
+    toolkit = source["toolkit"] || "gmail"
+
+    present = fn item_key, extra ->
+      url = "https://example.com/" <> item_key
+      ref = CommaWeb.ProactiveRoutine.reference(source_id, url, nil, nil, nil, nil, toolkit)
+      key = SalixIM.MailInteraction.key(source_id, ref["source_ref"])
+
+      {:ok, _result} =
+        SalixIM.ConversationServer.mail_interaction(
+          ctx.group_id,
+          home,
+          user["id"],
+          workspace["router_agent_id"],
+          Map.merge(
+            %{
+              "action" => "present",
+              "key" => key,
+              "account_id" => source_id,
+              "thread_id" => ref["source_ref"],
+              "message_id" => "msg-" <> item_key,
+              "subject" => "Resolved matter " <> item_key,
+              "text" => "Resolved matter " <> item_key,
+              "source_url" => url,
+              "automatic" => true,
+              "request_id" => "req:" <> item_key
+            },
+            extra
+          )
+        )
+
+      key
+    end
+
+    auto_key = present.("item-auto-resolved", %{})
+    manual_key = present.("item-manual-resolved", %{"automatic" => false})
+    task_key = present.("item-task-resolved", %{})
+
+    {:ok, _} =
+      SalixIM.ConversationServer.mail_interaction(
+        ctx.group_id,
+        home,
+        user["id"],
+        workspace["router_agent_id"],
+        %{
+          "action" => "link_task",
+          "key" => task_key,
+          "generation" => 1,
+          "task_id" => "conv_linked_task_1",
+          "request_id" => "req:task-link"
+        }
+      )
+
+    keys = ["item-auto-resolved", "item-manual-resolved", "item-task-resolved"]
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: source_id,
+      toolkit: source["toolkit"] || "gmail",
+      current_keys: keys,
+      attempted_at: now,
+      collected_at: now,
+      baseline_at: now
+    })
+
+    for item_key <- keys do
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        profile_id: profile.id,
+        source_id: source_id,
+        toolkit: source["toolkit"] || "gmail",
+        item_key: item_key,
+        title: "Thread " <> item_key,
+        excerpt: "Update: this thread is already resolved.",
+        url: "https://example.com/" <> item_key,
+        facts: %{"sender" => "Milo"},
+        context: %{"text" => "already resolved"},
+        fingerprint: "fp-resolved-" <> item_key,
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+    end
+
+    assert :ok = perform_job(CommaWeb.ProactiveCheck, %{"profile_id" => profile.id})
+
+    {:ok, conversation} =
+      SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    entries = SalixIM.MailInteraction.entries(conversation)
+
+    assert entries[auto_key]["state"] == "handled"
+    assert entries[manual_key]["state"] == "active"
+    assert entries[task_key]["state"] == "active"
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

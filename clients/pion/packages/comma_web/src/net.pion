@@ -185,10 +185,14 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::StorePut(k, v) => self.store.set(k, v)
     comma_core::Effect::StoreDelete(k) => self.store.remove(k)
     comma_core::Effect::StoreDeletePrefix(p) => {
+      let gone : Array[String] = []
       for k in self.store.keys() {
         if k.starts_with(p) {
-          self.store.remove(k)
+          gone.push(k)
         }
+      }
+      for k in gone {
+        self.store.remove(k)
       }
     }
   }
@@ -213,7 +217,19 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
     }
   }
   let pairs : Array[(String, json::Json)] = []
+  let mut has_content_type = false
   for h in req.headers {
+    let lower = comma_protocol::ascii_lower(h.0)
+    // A credential never comes from the core: one the core named is dropped here (Main strips renderer auth).
+    if lower == "authorization" || lower == "cookie" {
+      continue
+    }
+    if stream && lower == "accept" {
+      continue
+    }
+    if lower == "content-type" {
+      has_content_type = true
+    }
     pairs.push((h.0, json::Json::Str(h.1)))
   }
   match auth {
@@ -225,7 +241,9 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
   }
   let body = match req.body {
     Some(b) => {
-      pairs.push(("content-type", json::Json::Str("application/json")))
+      if !has_content_type {
+        pairs.push(("content-type", json::Json::Str("application/json")))
+      }
       b.to_bytes()
     }
     None => Bytes::new(0)

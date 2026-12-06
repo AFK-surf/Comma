@@ -278,6 +278,28 @@ defmodule SalixIM.OpenQuestionCards do
     :exit, _reason -> :ok
   end
 
+  @doc """
+  Whether a message answers a card still open in its thread, as
+  `close_on_reply/3` would take it. Ingress reads it before the delivery, so
+  before `observe_reply/4` closes that card. Any failure reads as `false`.
+  """
+  @spec answers_open_card?(provider(), map(), map()) :: boolean()
+  def answers_open_card?(provider, connect, envelope) do
+    case reply(provider, connect, envelope) do
+      {:ok, reply} ->
+        provider
+        |> open(connect, reply["chat"], reply["thread"])
+        |> Enum.any?(&answers?(&1, reply))
+
+      :ignore ->
+        false
+    end
+  rescue
+    _error -> false
+  catch
+    :exit, _reason -> false
+  end
+
   defp delivered?(:slack, {:ok, :accepted}), do: true
   defp delivered?(:feishu, {:ok, %{status: "queued"}}), do: true
   defp delivered?(:lark, {:ok, :queued}), do: true

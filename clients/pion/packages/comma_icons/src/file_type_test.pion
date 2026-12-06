@@ -1,0 +1,8 @@
+test "file types: the extension, then the MIME type, picks the artwork; none without; the page and edge filled" {
+  debug_assert(file_type_of("release-plan.md") == "md" && file_type_of("photo-1.JPG") == "jpg", "by extension")
+  debug_assert(file_type_of("notes", mime="text/markdown; charset=utf-8") == "md", "a MIME subtype's alias")
+  debug_assert(file_type_of("report.bin", mime="application/pdf") == "pdf", "the MIME type backs an extension without artwork")
+  debug_assert(file_type_of("README") == "none" && file_type_of("a.qqq") == "none", "the blank document")
+  let svg = file_type_icon_svg("a.md", page="#101010", edge="#202020")
+  debug_assert(svg.contains("fill=\"#101010\"") && svg.contains("fill=\"#202020\"") && !svg.contains("@page"), "colors put in")
+}

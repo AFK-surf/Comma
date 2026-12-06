@@ -13,8 +13,13 @@ defmodule SalixAgent.Browser.Commands do
   @snapshot_chars 12_000
   @max_snapshot_chars 40_000
   @batch_ms 30_000
-  @max_steps 10
+  @max_steps 20
+  @max_branch_steps 10
+  @max_total_steps 60
+  @max_depth 2
+  @max_extracted_chars 16_000
   @step_ops ~w(click fill press scroll select wait navigate)
+  @batch_leaf_ops ~w(click fill press scroll select wait navigate extract)
   # Failures before any input reached the page. A batch reports them as its
   # failed step; every other failure is an unknown outcome and fails the batch.
   @local_failures ~w(target_not_found ambiguous_target stale_element invalid_input invalid_url wait_timeout dialog_open)
@@ -23,7 +28,17 @@ defmodule SalixAgent.Browser.Commands do
   def local_failures, do: @local_failures
 
   def new(conn, timeout),
-    do: %{conn: conn, timeout: timeout, tabs: %{}, refs: %{}, viewers: %{}, cookies: %{}}
+    do: %{
+      conn: conn,
+      timeout: timeout,
+      tabs: %{},
+      refs: %{},
+      viewers: %{},
+      cookies: %{},
+      worlds: %{},
+      frames: %{},
+      snapshots: %{}
+    }
 
   def execute(state, "storage_export", _), do: SalixAgent.Browser.Storage.export(state)
 
@@ -41,11 +56,16 @@ defmodule SalixAgent.Browser.Commands do
       Connection.command(state.conn, "Target.detachFromTarget", %{sessionId: session})
     end)
 
+    kept_sessions = Enum.map(keep, &elem(&1, 1))
+
     state = %{
       state
       | tabs: Map.new(keep),
         refs: Map.take(state.refs, MapSet.to_list(ids)),
-        viewers: Map.take(state.viewers, MapSet.to_list(ids))
+        viewers: Map.take(state.viewers, MapSet.to_list(ids)),
+        worlds: Map.take(state.worlds, kept_sessions),
+        frames: Map.take(state.frames, kept_sessions),
+        snapshots: Map.take(state.snapshots, MapSet.to_list(ids))
     }
 
     state = Enum.reduce(selected, state, fn info, acc -> attach(acc, info["targetId"]) end)
@@ -108,11 +128,11 @@ defmodule SalixAgent.Browser.Commands do
         receipt(state, tab, session, mark, %{"handled_dialog" => dialog})
 
       "actions" ->
-        batch(state, tab, session, mark, args["steps"])
+        batch(state, tab, session, mark, args["steps"], args["diff"] == true)
 
       op when op in @step_ops ->
-        {state, extra} = act(state, tab, session, op, args, deadline(state.timeout))
-        receipt(state, tab, session, mark, extra)
+        {state, extra} = act(state, tab, session, op, args, deadline(state.timeout), true)
+        receipt(state, tab, session, mark, extra, args["diff"] == true)
 
       "input" ->
         Input.dispatch(state, session, args["input"])
@@ -160,7 +180,7 @@ defmodule SalixAgent.Browser.Commands do
   defp perform(_, _, _), do: fail("invalid_input")
 
   # One step of a batch or a single action. Returns the state and receipt extras.
-  defp act(state, tab, session, "navigate", args, deadline) do
+  defp act(state, tab, session, "navigate", args, deadline, _check_popups?) do
     url = Input.text(args["url"], 4096)
     uri = URI.parse(url)
 
@@ -169,22 +189,34 @@ defmodule SalixAgent.Browser.Commands do
 
     no_dialog!(state, session)
 
+    # Drop any cached isolated world for the old document before navigating.
+    state = drop_world(state, session)
+
     # A dialog (beforeunload, or one the new document opens) holds the
     # navigation: the receipt reports it.
-    try do
-      result = cdp(state, "Page.navigate", %{url: url}, session)
-      if result["errorText"], do: fail("browser_operation_failed")
-      # The loader identity prevents a previous document's readyState from
-      # completing this navigation before the new document commits.
-      wait_until(remaining(deadline, state.timeout), fn ->
-        tree = cdp(state, "Page.getFrameTree", %{}, session)["frameTree"]["frame"]
+    state =
+      try do
+        result = cdp(state, "Page.navigate", %{url: url}, session)
+        if result["errorText"], do: fail("browser_operation_failed")
+        # The loader identity prevents a previous document's readyState from
+        # completing this navigation before the new document commits.
+        wait_until_state(remaining(deadline, state.timeout), state, fn acc ->
+          tree = cdp(acc, "Page.getFrameTree", %{}, session)["frameTree"]["frame"]
 
-        (is_nil(result["loaderId"]) or tree["loaderId"] == result["loaderId"]) and
-          evaluate(state, session, "document.readyState !== 'loading'") == true
-      end)
-    catch
-      {:browser_error, "dialog_open"} -> :ok
-    end
+          if is_nil(result["loaderId"]) or tree["loaderId"] == result["loaderId"] do
+            acc = put_in(acc.frames[session], tree["id"])
+
+            case eval_call(acc, session, "document.readyState !== 'loading'") do
+              {true, next_state} -> {:halt, next_state}
+              {_, next_state} -> {:cont, next_state}
+            end
+          else
+            {:cont, acc}
+          end
+        end)
+      catch
+        {:browser_error, "dialog_open"} -> state
+      end
 
     # Refs of the old document are stale, but the counter continues so a new
     # snapshot never reuses a ref the agent may still hold.
@@ -192,26 +224,46 @@ defmodule SalixAgent.Browser.Commands do
     {put_in(state.refs[tab], %{generation: :stale, next: next}), %{}}
   end
 
-  defp act(state, tab, session, "click", args, deadline) do
+  defp act(state, tab, session, "click", args, deadline, check_popups?) do
     target = target_of(args)
 
     {x, y, state} =
       cond do
         target ->
-          {object, state} = resolve(state, tab, session, target)
+          no_dialog!(state, session)
+          check_stale_ref!(state, tab, session, target)
 
-          point =
-            wait_until(remaining(deadline, state.timeout), fn ->
-              point = call_object(state, session, object, Page.method("clickPoint"))
+          {point, state} =
+            wait_until_state(remaining(deadline, state.timeout), {state, target}, fn {acc, lookup} ->
+              {opts, generation} = ref_context(acc, tab, session)
 
-              case point["error"] do
-                "browser_operation_failed" -> false
-                nil -> point
-                reason -> fail(reason)
+              case eval_call(acc, session, Page.resolve_click_call(lookup, opts)) do
+                {%{"error" => "browser_operation_failed"} = result, acc} ->
+                  acc = maybe_keep_refs(acc, tab, generation, result)
+
+                  next_lookup =
+                    if is_binary(result["ref"]), do: %{ref: result["ref"]}, else: lookup
+
+                  {:cont, {acc, next_lookup}}
+
+                {%{"error" => reason, "candidates" => _} = result, acc} ->
+                  acc = maybe_keep_refs(acc, tab, generation, result)
+                  throw({:browser_error, reason, Map.take(result, ["count", "candidates"]), acc})
+
+                {%{"error" => reason} = result, acc} ->
+                  _ = maybe_keep_refs(acc, tab, generation, result)
+                  fail(reason)
+
+                {%{"x" => x, "y" => y} = result, acc} when is_number(x) and is_number(y) ->
+                  acc = maybe_keep_refs(acc, tab, generation, result)
+                  {:halt, {{x, y}, acc}}
+
+                _ ->
+                  fail("browser_operation_failed")
               end
             end)
 
-          {point["x"], point["y"], state}
+          {elem(point, 0), elem(point, 1), state}
 
         is_number(args["x"]) and is_number(args["y"]) ->
           {Input.number(args["x"], 0, 1280), Input.number(args["y"], 0, 720), state}
@@ -222,18 +274,18 @@ defmodule SalixAgent.Browser.Commands do
 
     no_dialog!(state, session)
     Input.click(state, session, x, y)
-    popups(state, tab)
+    if check_popups?, do: popups(state, tab), else: {state, %{}}
   end
 
-  defp act(state, tab, session, "fill", args, _deadline) do
+  defp act(state, tab, session, "fill", args, _deadline, _check_popups?) do
     text = Input.text(args["text"], 4096)
-    {object, state} = resolve(state, tab, session, target_of(args) || fail("invalid_input"))
+    target = target_of(args) || fail("invalid_input")
     no_dialog!(state, session)
+    check_stale_ref!(state, tab, session, target)
+    {opts, generation} = ref_context(state, tab, session)
 
-    if reason = call_object(state, session, object, Page.method("numberFill", [text])),
-      do: fail(reason)
-
-    if reason = call_object(state, session, object, Page.method("prepareFill")), do: fail(reason)
+    {_, state} =
+      resolve_action(state, tab, session, generation, Page.resolve_fill_call(target, opts, text))
 
     if text == "",
       do: Input.press(state, session, "Backspace"),
@@ -242,7 +294,7 @@ defmodule SalixAgent.Browser.Commands do
     {state, %{}}
   end
 
-  defp act(state, tab, session, "press", args, _deadline) do
+  defp act(state, tab, session, "press", args, _deadline, check_popups?) do
     key = Input.text(args["key"], 128)
 
     state =
@@ -251,124 +303,425 @@ defmodule SalixAgent.Browser.Commands do
           state
 
         target ->
-          {object, state} = resolve(state, tab, session, target)
-          call_object(state, session, object, "function() { this.focus(); }")
+          no_dialog!(state, session)
+          check_stale_ref!(state, tab, session, target)
+          {opts, generation} = ref_context(state, tab, session)
+
+          {_, state} =
+            resolve_action(state, tab, session, generation, Page.resolve_focus_call(target, opts))
+
           state
       end
 
     no_dialog!(state, session)
     Input.press(state, session, key)
-    popups(state, tab)
+    if check_popups?, do: popups(state, tab), else: {state, %{}}
   end
 
-  defp act(state, tab, session, "scroll", args, _deadline) do
+  defp act(state, tab, session, "scroll", args, _deadline, _check_popups?) do
     case target_of(args) do
       nil ->
         y = Input.number(args["y"] || fail("invalid_input"), -4000, 4000)
         x = Input.number(args["x"] || 0, -4000, 4000)
         no_dialog!(state, session)
-        evaluate(state, session, Page.scroll_by(x, y))
+        {_, state} = eval_call(state, session, Page.scroll_by_call(x, y))
         {state, %{}}
 
       target ->
-        {object, state} = resolve(state, tab, session, target)
-        if reason = call_object(state, session, object, Page.method("scrollTo")), do: fail(reason)
+        no_dialog!(state, session)
+        check_stale_ref!(state, tab, session, target)
+        {opts, generation} = ref_context(state, tab, session)
+
+        {_, state} =
+          resolve_action(
+            state,
+            tab,
+            session,
+            generation,
+            Page.resolve_scroll_to_call(target, opts)
+          )
+
         {state, %{}}
     end
   end
 
-  defp act(state, tab, session, "select", args, _deadline) do
+  defp act(state, tab, session, "select", args, _deadline, _check_popups?) do
     value = Input.text(args["value"], 1024)
-    {object, state} = resolve(state, tab, session, target_of(args) || fail("invalid_input"))
+    target = target_of(args) || fail("invalid_input")
     no_dialog!(state, session)
+    check_stale_ref!(state, tab, session, target)
+    {opts, generation} = ref_context(state, tab, session)
 
     # A dialog opened by the change handler means the option was selected.
-    try do
-      if reason = call_object(state, session, object, Page.method("selectOption", [value])),
-        do: fail(reason)
-    catch
-      {:browser_error, "dialog_open"} -> :ok
-    end
+    state =
+      try do
+        {_, state} =
+          resolve_action(
+            state,
+            tab,
+            session,
+            generation,
+            Page.resolve_select_call(target, opts, value)
+          )
+
+        state
+      catch
+        {:browser_error, "dialog_open"} -> state
+      end
 
     {state, %{}}
   end
 
-  defp act(state, _tab, session, "wait", args, deadline) do
+  defp act(state, _tab, session, "wait", args, deadline, _check_popups?) do
     timeout = Input.integer(args["timeout_ms"] || 5000, 1, 10_000)
     timeout = min(timeout, remaining(deadline, timeout))
+    {condition, negate} = parse_condition(args)
+
+    state =
+      poll_state(SystemsClock.monotonic_time(:millisecond) + timeout, state, fn acc ->
+        case eval_condition(acc, session, condition, negate) do
+          {true, acc} -> {:halt, acc}
+          {false, acc} -> {:cont, acc}
+        end
+      end)
+
+    unless state, do: fail("wait_timeout")
+    {state, %{}}
+  end
+
+  defp act(state, _tab, session, "extract", args, _deadline, _check_popups?) do
+    selector = Input.text(args["selector"], 1024)
+    max_items = Input.integer(args["max_items"] || 50, 1, 100)
+    max_chars = Input.integer(args["max_chars"] || 4000, 200, 12_000)
+    fields = parse_extract_fields(args["fields"])
+    label = if is_binary(args["label"]), do: Input.text(args["label"], 64), else: nil
+    no_dialog!(state, session)
+
+    opts = %{selector: selector, maxItems: max_items, maxChars: max_chars, fields: fields}
+
+    case eval_call(state, session, Page.extract_call(opts)) do
+      {%{"error" => reason}, _state} ->
+        fail(reason)
+
+      {%{"items" => items} = result, state} when is_list(items) ->
+        entry = %{
+          "selector" => selector,
+          "items" => items,
+          "count" => result["count"] || length(items),
+          "truncated" => result["truncated"] == true
+        }
+
+        entry = if label, do: Map.put(entry, "label", label), else: entry
+        {state, %{"extracted" => [entry]}}
+
+      _ ->
+        fail("browser_operation_failed")
+    end
+  end
+
+  defp batch(state, tab, session, mark, steps, diff?)
+       when is_list(steps) and steps != [] and length(steps) <= @max_steps do
+    deadline = deadline(@batch_ms)
+
+    ctx = %{
+      tab: tab,
+      session: session,
+      deadline: deadline,
+      state: state,
+      completed: 0,
+      leaf_count: 0,
+      extracted_chars: 0,
+      failure: nil,
+      extra: %{},
+      check_popups?: false
+    }
+
+    ctx = run_steps(ctx, steps, 0, nil)
+
+    {state, extra} =
+      if ctx.check_popups? and is_nil(Connection.dialog(ctx.state.conn, session)) do
+        {state, popup_extra} = popups(ctx.state, tab)
+        {state, merge_extra(ctx.extra, popup_extra)}
+      else
+        {ctx.state, ctx.extra}
+      end
+
+    extra = Map.put(extra, "steps_completed", ctx.completed)
+    extra = if ctx.failure, do: Map.put(extra, "failed_step", ctx.failure), else: extra
+    receipt(state, tab, session, mark, extra, diff?)
+  end
+
+  defp batch(_, _, _, _, _, _), do: fail("invalid_input")
+
+  defp run_steps(ctx, steps, depth, parent_index) do
+    steps
+    |> Enum.with_index()
+    |> Enum.reduce_while(ctx, fn {step, idx}, acc ->
+      top_index = if depth == 0, do: idx, else: parent_index
+      op = if is_map(step), do: step["op"], else: nil
+
+      case run_step(acc, step, op, depth, top_index) do
+        {:ok, next} ->
+          next = if depth == 0, do: %{next | completed: idx + 1}, else: next
+          {:cont, next}
+
+        {:failed, next} ->
+          {:halt, next}
+      end
+    end)
+  end
+
+  defp run_step(acc, step, "if_visible", depth, top_index) do
+    try do
+      if depth >= @max_depth or not is_map(step), do: fail("invalid_input")
+      {condition, negate} = parse_condition(step)
+      then_steps = validate_branch_steps(Map.get(step, "then"))
+      else_steps = validate_branch_steps(Map.get(step, "else"))
+      if then_steps == [] and else_steps == [], do: fail("invalid_input")
+      {matched, state} = eval_condition(acc.state, acc.session, condition, negate)
+      acc = %{acc | state: state}
+      chosen = if matched, do: then_steps, else: else_steps
+
+      if chosen == [] do
+        {:ok, acc}
+      else
+        next = run_steps(acc, chosen, depth + 1, top_index)
+        if next.failure, do: {:failed, next}, else: {:ok, next}
+      end
+    catch
+      {:browser_error, reason} when reason in @local_failures ->
+        {:failed,
+         %{acc | failure: %{"index" => top_index, "op" => "if_visible", "error" => reason}}}
+
+      {:browser_error, reason, details} when reason in @local_failures ->
+        failed =
+          Map.merge(details, %{"index" => top_index, "op" => "if_visible", "error" => reason})
+
+        {:failed, %{acc | failure: failed}}
+    end
+  end
+
+  defp run_step(acc, step, "repeat_until", depth, top_index) do
+    try do
+      if depth >= @max_depth or not is_map(step), do: fail("invalid_input")
+      max_iters = Input.integer(step["max_iterations"] || 5, 1, 10)
+      body = validate_branch_steps(Map.get(step, "steps"))
+      if body == [], do: fail("invalid_input")
+
+      until =
+        case Map.get(step, "until") do
+          nil -> nil
+          cond_map -> parse_condition(cond_map)
+        end
+
+      run_repeat(acc, body, until, max_iters, 0, depth + 1, top_index)
+    catch
+      {:browser_error, reason} when reason in @local_failures ->
+        {:failed,
+         %{acc | failure: %{"index" => top_index, "op" => "repeat_until", "error" => reason}}}
+
+      {:browser_error, reason, details} when reason in @local_failures ->
+        failed =
+          Map.merge(details, %{"index" => top_index, "op" => "repeat_until", "error" => reason})
+
+        {:failed, %{acc | failure: failed}}
+    end
+  end
+
+  defp run_step(acc, step, op, _depth, top_index) do
+    try do
+      unless is_map(step) and op in @batch_leaf_ops, do: fail("invalid_input")
+      if acc.leaf_count >= @max_total_steps, do: fail("invalid_input")
+      if SystemsClock.monotonic_time(:millisecond) >= acc.deadline, do: fail("wait_timeout")
+
+      {acc, more} =
+        if op == "extract" do
+          remaining_budget = @max_extracted_chars - acc.extracted_chars
+
+          if remaining_budget < 200 do
+            selector = Input.text(step["selector"], 1024)
+            entry = %{"selector" => selector, "items" => [], "count" => 0, "truncated" => true}
+
+            entry =
+              if is_binary(step["label"]),
+                do: Map.put(entry, "label", Input.text(step["label"], 64)),
+                else: entry
+
+            {acc, %{"extracted" => [entry]}}
+          else
+            capped =
+              Map.put(
+                step,
+                "max_chars",
+                min(Input.integer(step["max_chars"] || 4000, 200, 12_000), remaining_budget)
+              )
+
+            {state, more} =
+              act(acc.state, acc.tab, acc.session, "extract", capped, acc.deadline, false)
+
+            added = byte_size(Jason.encode!(more["extracted"]))
+            {%{acc | state: state, extracted_chars: acc.extracted_chars + added}, more}
+          end
+        else
+          step_mark =
+            if op in ["click", "press", "select"],
+              do: mark(acc.state, acc.tab, acc.session),
+              else: nil
+
+          {state, more} =
+            act(acc.state, acc.tab, acc.session, op, step, acc.deadline, false)
+
+          state =
+            if step_mark do
+              {starts, _} = Connection.load(state.conn, acc.session, acc.tab)
+
+              if starts != step_mark.starts,
+                do: settle(state, acc.tab, acc.session, step_mark),
+                else: state
+            else
+              state
+            end
+
+          {%{acc | state: state}, more}
+        end
+
+      {:ok,
+       %{
+         acc
+         | leaf_count: acc.leaf_count + 1,
+           extra: merge_extra(acc.extra, more),
+           check_popups?: acc.check_popups? or op in ["click", "press"]
+       }}
+    catch
+      {:browser_error, reason} when reason in @local_failures ->
+        {:failed, %{acc | failure: %{"index" => top_index, "op" => op, "error" => reason}}}
+
+      {:browser_error, reason, details} when reason in @local_failures ->
+        failed = Map.merge(details, %{"index" => top_index, "op" => op, "error" => reason})
+        {:failed, %{acc | failure: failed}}
+
+      # An ambiguous target carries the state that keeps its candidates' refs.
+      {:browser_error, reason, details, state} when reason in @local_failures ->
+        failed = Map.merge(details, %{"index" => top_index, "op" => op, "error" => reason})
+        {:failed, %{acc | state: state, failure: failed}}
+    end
+  end
+
+  defp run_repeat(acc, _body, _until, max_iters, iter, _depth, _top_index)
+       when iter >= max_iters,
+       do: {:ok, acc}
+
+  defp run_repeat(acc, body, until, max_iters, iter, depth, top_index) do
+    case eval_repeat_guard(acc, until, iter, top_index) do
+      {:stop, acc} ->
+        {:ok, acc}
+
+      {:failed, failed_acc} ->
+        {:failed, failed_acc}
+
+      {:cont, acc} ->
+        next = run_steps(acc, body, depth, top_index)
+
+        if next.failure do
+          {:failed, %{next | failure: Map.put_new(next.failure, "iteration", iter)}}
+        else
+          run_repeat(next, body, until, max_iters, iter + 1, depth, top_index)
+        end
+    end
+  end
+
+  defp eval_repeat_guard(acc, until, iter, top_index) do
+    try do
+      if SystemsClock.monotonic_time(:millisecond) >= acc.deadline, do: fail("wait_timeout")
+
+      {stop?, state} =
+        case until do
+          nil -> {false, acc.state}
+          {condition, negate} -> eval_condition(acc.state, acc.session, condition, negate)
+        end
+
+      acc = %{acc | state: state}
+      if stop?, do: {:stop, acc}, else: {:cont, acc}
+    catch
+      {:browser_error, reason} when reason in @local_failures ->
+        {:failed,
+         %{
+           acc
+           | failure: %{
+               "index" => top_index,
+               "op" => "repeat_until",
+               "iteration" => iter,
+               "error" => reason
+             }
+         }}
+
+      {:browser_error, reason, details} when reason in @local_failures ->
+        failed =
+          Map.merge(details, %{
+            "index" => top_index,
+            "op" => "repeat_until",
+            "iteration" => iter,
+            "error" => reason
+          })
+
+        {:failed, %{acc | failure: failed}}
+    end
+  end
+
+  defp validate_branch_steps(nil), do: []
+
+  defp validate_branch_steps(steps) when is_list(steps) and length(steps) <= @max_branch_steps,
+    do: steps
+
+  defp validate_branch_steps(_), do: fail("invalid_input")
+
+  defp parse_condition(args) when is_map(args) do
     url = args["url_contains"] && Input.text(args["url_contains"], 4096)
 
     condition =
       cond do
         is_binary(args["text"]) -> %{text: Input.text(args["text"], 256)}
         is_binary(args["selector"]) -> %{selector: Input.text(args["selector"], 1024)}
-        is_binary(url) -> nil
+        is_binary(url) -> %{}
         true -> fail("invalid_input")
       end
 
-    satisfied =
-      poll(SystemsClock.monotonic_time(:millisecond) + timeout, fn ->
-        no_dialog!(state, session)
-
-        url_ok =
-          is_nil(url) or
-            String.contains?(
-              cdp(state, "Page.getFrameTree", %{}, session)["frameTree"]["frame"]["url"],
-              url
-            )
-
-        url_ok and
-          (is_nil(condition) or
-             case evaluate(state, session, Page.check(condition)) do
-               true -> true
-               %{"error" => reason} -> fail(reason)
-               _ -> false
-             end)
-      end)
-
-    unless satisfied, do: fail("wait_timeout")
-    {state, %{}}
+    condition = if is_binary(url), do: Map.put(condition, :urlContains, url), else: condition
+    {condition, args["negate"] == true}
   end
 
-  defp batch(state, tab, session, mark, steps)
-       when is_list(steps) and steps != [] and length(steps) <= @max_steps do
-    deadline = deadline(@batch_ms)
+  defp parse_condition(_), do: fail("invalid_input")
 
-    {state, completed, failure, extra} =
-      steps
-      |> Enum.with_index()
-      |> Enum.reduce_while({state, 0, nil, %{}}, fn {step, index}, {state, _, _, extra} ->
-        op = if is_map(step), do: step["op"], else: nil
+  defp eval_condition(state, session, condition, negate) do
+    no_dialog!(state, session)
 
-        try do
-          unless op in @step_ops, do: fail("invalid_input")
-          {state, more} = act(state, tab, session, op, step, deadline)
-          {:cont, {state, index + 1, nil, merge_extra(extra, more)}}
-        catch
-          {:browser_error, reason} when reason in @local_failures ->
-            {:halt, {state, index, %{"index" => index, "op" => op, "error" => reason}, extra}}
+    case eval_call(state, session, Page.check_call(condition)) do
+      {%{"error" => reason}, _state} ->
+        fail(reason)
 
-          {:browser_error, reason, details} when reason in @local_failures ->
-            failed = Map.merge(details, %{"index" => index, "op" => op, "error" => reason})
-            {:halt, {state, index, failed, extra}}
+      {matched, state} when is_boolean(matched) ->
+        {if(negate, do: not matched, else: matched), state}
 
-          # An ambiguous target carries the state that keeps its candidates' refs.
-          {:browser_error, reason, details, state} when reason in @local_failures ->
-            failed = Map.merge(details, %{"index" => index, "op" => op, "error" => reason})
-            {:halt, {state, index, failed, extra}}
-        end
-      end)
-
-    extra = Map.put(extra, "steps_completed", completed)
-    extra = if failure, do: Map.put(extra, "failed_step", failure), else: extra
-    receipt(state, tab, session, mark, extra)
+      _ ->
+        fail("browser_operation_failed")
+    end
   end
 
-  defp batch(_, _, _, _, _), do: fail("invalid_input")
+  defp parse_extract_fields(nil), do: ["text"]
+
+  defp parse_extract_fields(fields)
+       when is_list(fields) and fields != [] and length(fields) <= 3 do
+    if Enum.all?(fields, &(&1 in ["text", "href", "value"])),
+      do: Enum.uniq(fields),
+      else: fail("invalid_input")
+  end
+
+  defp parse_extract_fields(_), do: fail("invalid_input")
 
   defp merge_extra(extra, more) do
     Map.merge(extra, more, fn
       "new_tabs", old, new -> old ++ new
+      "extracted", old, new -> old ++ new
       _, _, new -> new
     end)
   end
@@ -421,31 +774,37 @@ defmodule SalixAgent.Browser.Commands do
     end
   end
 
-  # Resolves a target to a page object. Refs need the snapshot that issued
-  # them to belong to the current document.
-  defp resolve(state, tab, session, target) do
-    no_dialog!(state, session)
+  defp check_stale_ref!(state, tab, session, target) do
     generation = Connection.generation(state.conn, session)
     entry = state.refs[tab]
 
     if Map.has_key?(target, :ref) and (is_nil(entry) or entry.generation != generation),
       do: fail("stale_element")
+  end
 
-    opts = ref_opts(entry, generation)
+  defp ref_context(state, tab, session) do
+    generation = Connection.generation(state.conn, session)
+    {ref_opts(state.refs[tab], generation), generation}
+  end
 
-    case evaluate(state, session, Page.resolve(target, opts)) do
-      %{"error" => reason, "candidates" => _, "next" => next} = result ->
-        # The candidates carry refs the agent may use next: keep their counter.
-        state = put_in(state.refs[tab], %{generation: generation, next: next})
+  defp maybe_keep_refs(state, tab, generation, %{"next" => next}) when is_integer(next) do
+    put_in(state.refs[tab], %{generation: generation, next: next})
+  end
+
+  defp maybe_keep_refs(state, _tab, _generation, _), do: state
+
+  defp resolve_action(state, tab, session, generation, call) do
+    case eval_call(state, session, call) do
+      {%{"error" => reason, "candidates" => _} = result, state} ->
+        state = maybe_keep_refs(state, tab, generation, result)
         throw({:browser_error, reason, Map.take(result, ["count", "candidates"]), state})
 
-      %{"error" => reason} ->
+      {%{"error" => reason} = result, state} ->
+        _ = maybe_keep_refs(state, tab, generation, result)
         fail(reason)
 
-      %{"ref" => ref, "next" => next} ->
-        state = put_in(state.refs[tab], %{generation: generation, next: next})
-        object = evaluate(state, session, Page.element(ref), %{returnByValue: false})
-        {object || fail("stale_element"), state}
+      {%{"ref" => _} = result, state} ->
+        {result, maybe_keep_refs(state, tab, generation, result)}
 
       _ ->
         fail("browser_operation_failed")
@@ -480,7 +839,7 @@ defmodule SalixAgent.Browser.Commands do
 
   # The receipt of an action: tab, URL, title and a viewport snapshot. A
   # failed observation never fails the action that already happened.
-  defp receipt(state, tab, session, mark, extra) do
+  defp receipt(state, tab, session, mark, extra, diff? \\ false) do
     state = settle(state, tab, session, mark)
 
     {value, state} =
@@ -494,7 +853,11 @@ defmodule SalixAgent.Browser.Commands do
 
         true ->
           try do
-            observe(state, tab, session, %{"scope" => "viewport", "max_chars" => @receipt_chars})
+            observe(state, tab, session, %{
+              "scope" => "viewport",
+              "max_chars" => @receipt_chars,
+              "diff" => diff?
+            })
           catch
             {:browser_error, reason} -> {%{"tab_id" => tab, "snapshot_error" => reason}, state}
             {:browser_error, reason, _} -> {%{"tab_id" => tab, "snapshot_error" => reason}, state}
@@ -526,21 +889,33 @@ defmodule SalixAgent.Browser.Commands do
   # dialog is open.
   defp settle(state, tab, session, mark) do
     try do
-      wait_until(min(state.timeout, 5000), fn ->
-        {starts, phase} = Connection.load(state.conn, session, tab)
+      poll_state(
+        SystemsClock.monotonic_time(:millisecond) + min(state.timeout, 5000),
+        state,
+        fn acc ->
+          {starts, phase} = Connection.load(acc.conn, session, tab)
 
-        cond do
-          Connection.dialog(state.conn, session) -> true
-          starts == mark.starts or phase == :idle -> true
-          phase == :navigating -> false
-          true -> evaluate(state, session, "document.readyState !== 'loading'") == true
+          cond do
+            Connection.dialog(acc.conn, session) ->
+              {:halt, acc}
+
+            starts == mark.starts or phase == :idle ->
+              {:halt, acc}
+
+            phase == :navigating ->
+              {:cont, acc}
+
+            true ->
+              case eval_call(acc, session, "document.readyState !== 'loading'") do
+                {true, acc} -> {:halt, acc}
+                {_, acc} -> {:cont, acc}
+              end
+          end
         end
-      end)
+      ) || state
     catch
-      {:browser_error, _} -> :ok
+      {:browser_error, _} -> state
     end
-
-    state
   end
 
   # The browser answers for a tab even while a dialog blocks its page.
@@ -584,12 +959,24 @@ defmodule SalixAgent.Browser.Commands do
         opts
       end
 
-    case evaluate(state, session, Page.snapshot(opts)) do
-      %{"error" => reason} ->
+    case eval_call(state, session, Page.snapshot_call(opts)) do
+      {%{"error" => reason}, _state} ->
         fail(reason)
 
-      %{"text" => text, "next" => next} = result ->
+      {%{"text" => text, "next" => next} = result, state} ->
         state = put_in(state.refs[tab], %{generation: generation, next: next})
+        lines = if text == "", do: [], else: String.split(text, "\n")
+        truncated = result["truncated"] == true
+        cache_key = {generation, scope, opts.interactiveOnly, Map.get(opts, :root)}
+        prev = Map.get(state.snapshots, tab)
+
+        state =
+          put_in(state.snapshots[tab], %{
+            key: cache_key,
+            lines: lines,
+            truncated: truncated,
+            max_chars: max_chars
+          })
 
         value = %{
           "tab_id" => tab,
@@ -597,8 +984,15 @@ defmodule SalixAgent.Browser.Commands do
           "title" => result["title"],
           "scope" => scope,
           "snapshot" => text,
-          "truncated" => result["truncated"] == true
+          "truncated" => truncated
         }
+
+        value =
+          if args["diff"] == true do
+            apply_snapshot_diff(value, prev, cache_key, lines, text, truncated, max_chars)
+          else
+            value
+          end
 
         value =
           if scope == "viewport" and result["pageHeight"] > result["viewportHeight"],
@@ -617,6 +1011,47 @@ defmodule SalixAgent.Browser.Commands do
     end
   end
 
+  defp apply_snapshot_diff(
+         value,
+         %{key: key, lines: prev_lines, truncated: prev_trunc},
+         key,
+         curr_lines,
+         full_text,
+         curr_trunc,
+         _curr_max
+       )
+       when not prev_trunc and not curr_trunc do
+    cond do
+      prev_lines == curr_lines ->
+        Map.merge(value, %{"snapshot" => "(unchanged)", "diff" => true, "unchanged" => true})
+
+      length(prev_lines) + length(curr_lines) > 800 ->
+        Map.put(value, "diff", false)
+
+      true ->
+        diff_text = format_myers_diff(List.myers_difference(prev_lines, curr_lines))
+
+        if byte_size(diff_text) < trunc(byte_size(full_text) * 0.75) do
+          Map.merge(value, %{"snapshot" => diff_text, "diff" => true, "unchanged" => false})
+        else
+          Map.put(value, "diff", false)
+        end
+    end
+  end
+
+  defp apply_snapshot_diff(value, _prev, _key, _curr_lines, _full_text, _trunc, _max),
+    do: Map.put(value, "diff", false)
+
+  defp format_myers_diff(hunks) do
+    hunks
+    |> Enum.flat_map(fn
+      {:eq, eq_lines} -> ["  ... (#{length(eq_lines)} unchanged)"]
+      {:del, del_lines} -> Enum.map(del_lines, &("- " <> &1))
+      {:ins, ins_lines} -> Enum.map(ins_lines, &("+ " <> &1))
+    end)
+    |> Enum.join("\n")
+  end
+
   defp no_dialog!(state, session) do
     if dialog = Connection.dialog(state.conn, session),
       do: fail("dialog_open", %{"dialog" => dialog})
@@ -630,6 +1065,9 @@ defmodule SalixAgent.Browser.Commands do
 
       {:ok, value} ->
         value
+
+      {:error, :stale_context} ->
+        fail("browser_operation_failed")
 
       {:error, reason} ->
         fail(reason)
@@ -655,47 +1093,98 @@ defmodule SalixAgent.Browser.Commands do
     end
   end
 
-  defp world(state, session) do
-    frame = cdp(state, "Page.getFrameTree", %{}, session)["frameTree"]["frame"]["id"]
+  defp drop_world(state, session),
+    do: %{state | worlds: Map.delete(state.worlds, session)}
 
-    cdp(state, "Page.createIsolatedWorld", %{frameId: frame, worldName: "salix-browser"}, session)[
-      "executionContextId"
-    ]
+  defp eval_call(state, session, call) do
+    generation = Connection.generation(state.conn, session)
+
+    case Map.get(state.worlds, session) do
+      %{generation: ^generation, context_id: context_id} ->
+        guarded = "(typeof __salix === 'object' ? (#{call}) : {__need_script: true})"
+
+        case eval_in_context(state, session, context_id, guarded) do
+          {:ok, %{"__need_script" => true}} ->
+            eval_fresh(state, session, call, true)
+
+          {:ok, value} ->
+            {value, state}
+
+          :retry ->
+            eval_fresh(state, session, call, true)
+        end
+
+      _ ->
+        eval_fresh(state, session, call, false)
+    end
   end
 
-  defp evaluate(state, session, expression, extra \\ %{}) do
-    params =
-      Map.merge(
-        %{
-          expression: expression,
-          contextId: world(state, session),
+  defp eval_fresh(state, session, call, refresh_frame?) do
+    generation = Connection.generation(state.conn, session)
+
+    {frame_id, state} =
+      case {refresh_frame?, Map.get(state.frames, session)} do
+        {false, id} when is_binary(id) ->
+          {id, state}
+
+        _ ->
+          id = cdp(state, "Page.getFrameTree", %{}, session)["frameTree"]["frame"]["id"]
+          {id, put_in(state.frames[session], id)}
+      end
+
+    case Connection.command(
+           state.conn,
+           "Page.createIsolatedWorld",
+           %{frameId: frame_id, worldName: "salix-browser"},
+           session,
+           state.timeout
+         ) do
+      {:ok, %{"dialog" => true}} ->
+        fail("dialog_open")
+
+      {:ok, %{"executionContextId" => context_id}} ->
+        params = %{
+          expression: Page.expression(call),
+          contextId: context_id,
           returnByValue: true,
           awaitPromise: true
-        },
-        extra
-      )
+        }
 
-    value(cdp(state, "Runtime.evaluate", params, session), params[:returnByValue])
+        val = value(cdp(state, "Runtime.evaluate", params, session))
+        state = put_in(state.worlds[session], %{generation: generation, context_id: context_id})
+        {val, state}
+
+      {:error, "browser_operation_failed"} when not refresh_frame? ->
+        eval_fresh(%{state | frames: Map.delete(state.frames, session)}, session, call, true)
+
+      {:error, :stale_context} ->
+        fail("browser_operation_failed")
+
+      {:error, reason} ->
+        fail(reason)
+    end
   end
 
-  defp call_object(state, session, object, function, extra \\ %{}) do
-    params =
-      Map.merge(
-        %{
-          objectId: object,
-          functionDeclaration: function,
-          returnByValue: true,
-          awaitPromise: true
-        },
-        extra
-      )
+  defp eval_in_context(state, session, context_id, expression) do
+    params = %{
+      expression: expression,
+      contextId: context_id,
+      returnByValue: true,
+      awaitPromise: true
+    }
 
-    value(cdp(state, "Runtime.callFunctionOn", params, session), params[:returnByValue])
+    case Connection.command(state.conn, "Runtime.evaluate", params, session, state.timeout) do
+      {:ok, %{"dialog" => true}} -> fail("dialog_open")
+      {:ok, %{"exceptionDetails" => _}} -> fail("browser_operation_failed")
+      {:ok, %{"result" => result}} -> {:ok, result["value"]}
+      {:error, "dialog_open"} -> fail("dialog_open")
+      {:error, :stale_context} -> :retry
+      {:error, reason} -> fail(reason)
+    end
   end
 
-  defp value(%{"exceptionDetails" => _}, _), do: fail("browser_operation_failed")
-  defp value(%{"result" => result}, true), do: result["value"]
-  defp value(%{"result" => result}, false), do: result["objectId"]
+  defp value(%{"exceptionDetails" => _}), do: fail("browser_operation_failed")
+  defp value(%{"result" => result}), do: result["value"]
 
   defp deadline(ms), do: SystemsClock.monotonic_time(:millisecond) + ms
 
@@ -705,6 +1194,26 @@ defmodule SalixAgent.Browser.Commands do
   defp wait_until(timeout, fun) do
     poll(SystemsClock.monotonic_time(:millisecond) + timeout, fun) ||
       fail("browser_operation_failed")
+  end
+
+  defp wait_until_state(timeout, acc, fun) do
+    poll_state(SystemsClock.monotonic_time(:millisecond) + timeout, acc, fun) ||
+      fail("browser_operation_failed")
+  end
+
+  defp poll_state(deadline, acc, fun) do
+    case fun.(acc) do
+      {:halt, result} ->
+        result
+
+      {:cont, next_acc} ->
+        if SystemsClock.monotonic_time(:millisecond) < deadline do
+          SystemsClock.sleep(100)
+          poll_state(deadline, next_acc, fun)
+        else
+          nil
+        end
+    end
   end
 
   # Polls until `fun` returns a truthy value or the deadline passes (then nil).

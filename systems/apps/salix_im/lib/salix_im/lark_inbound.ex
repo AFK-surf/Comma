@@ -364,6 +364,8 @@ defmodule SalixIM.LarkInbound do
           SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
         end
 
+        # Its author still wrote in the thread (`SalixIM.ThreadPeople`).
+        LarkMessageAck.record_dropped(:lark, connect, envelope)
         {:ignored, :not_for_bot}
 
       # A group message that is not for the Router may still be one the
@@ -371,6 +373,7 @@ defmodule SalixIM.LarkInbound do
       # stays the same.
       not for_bot?(connect, message, sender) ->
         SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
+        LarkMessageAck.record_dropped(:lark, connect, envelope)
         {:ignored, :not_for_bot}
 
       true ->
@@ -383,14 +386,9 @@ defmodule SalixIM.LarkInbound do
         if command?(connect, message, sender) do
           at_most_once(connect, message_id, deliver)
         else
-          # Every message that reaches here is for the bot (`for_bot?/3`);
-          # a bot's message is left unmarked.
-          with {:ok, :queued} = delivered <- until_received(connect, message_id, deliver) do
-            if LarkMessageAck.marked?(sender["sender_type"]),
-              do: LarkMessageAck.acknowledge(:lark, connect, message_id)
-
-            delivered
-          end
+          # A request for the bot gets `OnIt` from its progress card
+          # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
+          until_received(connect, message_id, deliver)
         end
     end
   end
@@ -887,16 +885,48 @@ defmodule SalixIM.LarkInbound do
 
     # A person's message of a thread the Router handed to a Task enters that
     # Task. A control command still goes to the Router funnel, which runs it.
+    assigned? =
+      LarkMessageAck.assigned?(:lark, connect, envelope, metadata["bot_mentioned"] == true)
+
     case SalixIM.ControlCommand.parse(command) == :none and bound_task(connect, message) do
       {:ok, binding} ->
-        route_to_task(connect, message, sender, message_id, binding, body, metadata, lifecycle)
+        route_to_task(
+          connect,
+          message,
+          sender,
+          message_id,
+          binding,
+          body,
+          metadata,
+          lifecycle,
+          assigned?
+        )
 
       _router ->
-        route_to_router(connect, message, sender, message_id, body, metadata, lifecycle)
+        route_to_router(
+          connect,
+          message,
+          sender,
+          message_id,
+          body,
+          metadata,
+          lifecycle,
+          assigned?
+        )
     end
   end
 
-  defp route_to_task(connect, message, sender, message_id, binding, body, metadata, lifecycle) do
+  defp route_to_task(
+         connect,
+         message,
+         sender,
+         message_id,
+         binding,
+         body,
+         metadata,
+         lifecycle,
+         assigned?
+       ) do
     sender_id = map(sender["sender_id"])
 
     connect
@@ -911,8 +941,19 @@ defmodule SalixIM.LarkInbound do
       "attachments" => attachments(connect, message, message_id)
     })
     |> case do
-      {:ok, _result} ->
+      {:ok, result} ->
         lifecycle.(:delivered)
+
+        # A request for the bot gets `OnIt` until the Worker's turn ends.
+        if assigned?,
+          do:
+            SalixIM.LarkSuiteProgressCard.record_conversation_inbound(
+              connect["group_id"],
+              metadata,
+              source_id(connect, message_id),
+              result["conversation_id"]
+            )
+
         {:ok, :queued}
 
       {:error, reason} = error ->
@@ -927,7 +968,7 @@ defmodule SalixIM.LarkInbound do
     end
   end
 
-  defp route_to_router(connect, message, sender, message_id, body, metadata, lifecycle) do
+  defp route_to_router(connect, message, sender, message_id, body, metadata, lifecycle, assigned?) do
     sender_id = map(sender["sender_id"])
     source_id = source_id(connect, message_id)
     command = command_text(connect, message, sender)
@@ -946,7 +987,8 @@ defmodule SalixIM.LarkInbound do
       source_id,
       trusted_source_text: body,
       command_text: command,
-      attachments: attachments(connect, message, message_id)
+      attachments: attachments(connect, message, message_id),
+      assigned: assigned?
     )
     |> case do
       {:error, reason} = error ->

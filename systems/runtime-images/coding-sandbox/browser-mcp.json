@@ -3,7 +3,7 @@
     "browserName": "chromium",
     "isolated": true,
     "launchOptions": {
-      "executablePath": "/usr/bin/chromium",
+      "executablePath": "/usr/local/bin/comma-chromium",
       "headless": false,
       "chromiumSandbox": true,
       "args": ["--window-position=0,0", "--window-size=1280,720"]

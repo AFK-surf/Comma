@@ -24,6 +24,11 @@ export async function commaClientCommand(args: string[]): Promise<number> {
       exit: (code) => {
         exitCode = code;
       },
+      readStdin: async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        return Buffer.concat(chunks).toString("utf8");
+      },
     }).pipe(Effect.provide(Layer.merge(liveClientControl(endpoint), liveStationMcp()))),
   );
   if (Exit.isSuccess(ran)) return exitCode;

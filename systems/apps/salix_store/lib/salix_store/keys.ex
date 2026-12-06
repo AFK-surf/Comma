@@ -624,6 +624,11 @@ defmodule SalixStore.Keys do
   def ctl_im_question_cards(connect_id, thread_ref),
     do: "ctl/im_question_cards/#{Crypto.hex(connect_id)}/#{Crypto.hex(thread_ref)}.json"
 
+  # Who wrote in one Slack, Feishu or Lark thread (`SalixIM.ThreadPeople`):
+  # `thread_ref` names the provider, the channel or chat, and the thread's root.
+  def ctl_im_thread_people(connect_id, thread_ref),
+    do: "ctl/im_thread_people/#{Crypto.hex(connect_id)}/#{Crypto.hex(thread_ref)}.json"
+
   def ctl_im_wechat_quote(connect_id, message_id),
     do: "ctl/im_wechat_quotes/#{Crypto.hex(connect_id)}/#{Crypto.hex(message_id)}.json"
 

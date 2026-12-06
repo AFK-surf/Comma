@@ -8,18 +8,32 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Effect } from "effect";
+import { wall } from "../ops/fibers.ts";
 import type { DaemonResponse } from "./computer-use.ts";
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
 
+const WINDOWS_SESSION_IDLE_TIMEOUT_MS = 15 * 60_000;
+const WINDOWS_USER_TOOK_CONTROL_ERROR =
+  "user_took_control: The user took control of the screen in Comma. Pause and wait for the user to return control before acting, then call get_app_state to refresh before continuing.";
+
+class WindowsUserTookControlError extends Error {
+  readonly code = "user_took_control";
+  constructor() {
+    super(WINDOWS_USER_TOOK_CONTROL_ERROR);
+  }
+}
+
 /** What a snapshot remembers: the window it read and its elements, by the index the agent sees. */
-type Snapshot = { pid: number; windowId: number; captureId?: string; elements: Map<number, Element> };
+type Snapshot = { id: string; pid: number; windowId: number; captureId?: string; treeMarkdown: string; elements: Map<number, Element> };
 type Element = { token: string; actions: string[]; frame?: { x: number; y: number; w: number; h: number } };
 
 // The model's image limits (Anthropic's long edge): the driver scales the screenshot to fit.
 const MAX_IMAGE_DIMENSION = 1568;
 const SNAPSHOTS_KEPT = 32;
+const SPARSE_TREE_ELEMENT_THRESHOLD = 3;
+const MAX_BATCH_STEPS = 20;
 // The agent cursor in the brand blue (clients/apps/electron/native/windows/cua-driver).
 const CURSOR_THEME = "comma.brand";
 
@@ -42,6 +56,16 @@ export type WindowsComputerUseDeps = {
   env: Record<string, string>;
   /** Stores a screenshot as a temporary device image (computer-use.ts). */
   storeImage(response: DaemonResponse): Effect.Effect<Result, Error>;
+  /** Whether a person currently holds desktop Control in Comma. */
+  isHeld?(): boolean;
+  /** Notified on desktop hold transitions (`false <-> true`). */
+  watchHold?(listener: (held: boolean) => void): () => void;
+  /** Clock for fail-open idle session expiry (default `wall.now`). */
+  nowMs?(): number;
+  /** Idle lease expiry window (default 15 minutes, matching macOS SessionRegistry). */
+  idleTimeoutMs?: number;
+  /** Timer for cancellable batch waits (default `wall.after`). */
+  after?(ms: number, f: () => void): () => void;
 };
 
 /** A connected driver: one tool call at a time. */
@@ -95,6 +119,62 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
   let driver: Promise<DriverConnection> | undefined;
   const snapshots = new Map<string, Snapshot>();
   let sequence = 0;
+  const nowMs = deps.nowMs ?? wall.now;
+  const idleTimeoutMs = deps.idleTimeoutMs ?? WINDOWS_SESSION_IDLE_TIMEOUT_MS;
+  const after = deps.after ?? wall.after;
+  let activeSessionId: string | null = null;
+  let lastActivityAt: number | null = null;
+  const cancelWaits = new Set<() => void>();
+
+  const assertNotHeld = () => {
+    if (deps.isHeld?.()) throw new WindowsUserTookControlError();
+  };
+
+  const expireIfIdle = () => {
+    if (activeSessionId === null || idleTimeoutMs <= 0 || lastActivityAt === null) return;
+    if (nowMs() - lastActivityAt < idleTimeoutMs) return;
+    activeSessionId = null;
+    lastActivityAt = null;
+    snapshots.clear();
+  };
+
+  const normalizeSession = (sessionId?: string): string | null => {
+    const trimmed = (sessionId ?? "").trim();
+    return trimmed ? trimmed : null;
+  };
+
+  const ensureSessionOwner = (caller: string | null, verb: string) => {
+    expireIfIdle();
+    if (activeSessionId !== null && caller !== null && activeSessionId !== caller) {
+      throw new Error(`Computer Use is currently used by another session; cannot ${verb} its session`);
+    }
+    if (activeSessionId !== null) lastActivityAt = nowMs();
+  };
+
+  const unwatchHold = deps.watchHold?.((held) => {
+    if (!held) return;
+    snapshots.clear();
+    for (const cancel of [...cancelWaits]) cancel();
+  });
+
+  const waitUnlessHeld = (ms: number): Promise<void> => {
+    if (ms <= 0) return Promise.resolve();
+    assertNotHeld();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (err?: Error) => {
+        if (done) return;
+        done = true;
+        cancelWaits.delete(onHold);
+        unarm();
+        if (err) reject(err);
+        else resolve();
+      };
+      const onHold = () => finish(new WindowsUserTookControlError());
+      cancelWaits.add(onHold);
+      const unarm = after(ms, () => finish(deps.isHeld?.() ? new WindowsUserTookControlError() : undefined));
+    });
+  };
 
   const connection = () => (driver ??= connect().catch((error) => ((driver = undefined), Promise.reject(error))));
 
@@ -104,16 +184,34 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     return result;
   };
 
-  /** Reads one window: its elements become a snapshot, its screenshot a device image. `acted`: after an action. */
-  const state = async (pid: number, windowId: number, acted: boolean): Promise<Result> => {
-    const read = await tool("get_window_state", {
+  /** Reads one window: its elements become a snapshot, its screenshot a device image (when enabled). `acted`: after an action. */
+  const state = async (
+    pid: number,
+    windowId: number,
+    acted: boolean,
+    opts: { screenshot?: boolean; preferScreenshot?: boolean; full?: boolean; previous?: Snapshot } = {},
+  ): Promise<Result> => {
+    const initialScreenshot = opts.screenshot ?? (opts.preferScreenshot ?? !acted);
+    let read = await tool("get_window_state", {
       pid,
       window_id: windowId,
       tree_format: "both",
-      include_screenshot: true,
-      max_image_dimension: MAX_IMAGE_DIMENSION,
+      include_screenshot: initialScreenshot,
+      ...(initialScreenshot ? { max_image_dimension: MAX_IMAGE_DIMENSION } : {}),
     });
-    const s = read.structured;
+    let s = read.structured;
+    const rawElements = Array.isArray(s.elements) ? (s.elements as Args[]) : [];
+    // Sparse/empty UIA tree (canvas, game, custom renderer): auto-fallback to screenshot unless caller disabled it.
+    if (!initialScreenshot && opts.screenshot !== false && rawElements.length <= SPARSE_TREE_ELEMENT_THRESHOLD) {
+      read = await tool("get_window_state", {
+        pid,
+        window_id: windowId,
+        tree_format: "both",
+        include_screenshot: true,
+        max_image_dimension: MAX_IMAGE_DIMENSION,
+      });
+      s = read.structured;
+    }
     const elements = new Map<number, Element>();
     for (const item of Array.isArray(s.elements) ? (s.elements as Args[]) : []) {
       if (typeof item.element_index !== "number" || typeof item.element_token !== "string") continue;
@@ -122,15 +220,27 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
       elements.set(item.element_index, { token: item.element_token, actions, ...(frame ? { frame } : {}) });
     }
     const id = `w${++sequence}`;
-    snapshots.set(id, { pid, windowId, ...(typeof s.capture_id === "string" ? { captureId: s.capture_id } : {}), elements });
+    const treeMarkdown = String(s.tree_markdown ?? "").trimEnd();
+    const inheritedCaptureId =
+      typeof s.capture_id === "string"
+        ? s.capture_id
+        : opts.previous && opts.previous.pid === pid && opts.previous.windowId === windowId
+          ? opts.previous.captureId
+          : undefined;
+    snapshots.set(id, { id, pid, windowId, ...(inheritedCaptureId ? { captureId: inheritedCaptureId } : {}), treeMarkdown, elements });
     for (const old of snapshots.keys()) if (snapshots.size > SNAPSHOTS_KEPT) snapshots.delete(old);
+    const diff =
+      !opts.full && opts.previous && opts.previous.pid === pid && opts.previous.windowId === windowId
+        ? formatTreeDiff(opts.previous.treeMarkdown, treeMarkdown)
+        : null;
     const lines = [
       `Computer Use state (Snapshot: ${id})`,
       `Window: "${String(s.window_title ?? "")}", App: ${String(s.app_name ?? "")} (pid ${pid}).`,
-      "<app_state>",
-      String(s.tree_markdown ?? "").trimEnd(),
-      "</app_state>",
+      ...(diff !== null
+        ? [`<app_state_diff base="${opts.previous!.id}">`, diff, "</app_state_diff>"]
+        : ["<app_state>", treeMarkdown, "</app_state>"]),
     ];
+    assertNotHeld();
     if (read.image) {
       const width = Number(s.screenshot_width) || undefined;
       const height = Number(s.screenshot_height) || undefined;
@@ -176,23 +286,45 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
 
   const target = (snapshot: Snapshot) => ({ pid: snapshot.pid, window_id: snapshot.windowId });
 
-  /**
-   * One action on a snapshot's window, then that window's new state. An action that can be delivered either way goes
-   * to the window in the background first, and in the foreground only when the driver says the background failed.
-   */
-  const act = async (snapshot: Snapshot, name: string, args: Args, delivery: "auto" | "foreground" | "none" = "auto") => {
+  const deliver = async (name: string, args: Args, delivery: "auto" | "foreground" | "none" = "auto"): Promise<boolean> => {
+    assertNotHeld();
     let foreground = delivery === "foreground";
     if (delivery === "none") await tool(name, args);
     else if (foreground) await tool(name, { ...args, delivery_mode: "foreground" });
     else if (escalatesToForeground((await tool(name, { ...args, delivery_mode: "background" })).structured)) {
+      assertNotHeld();
       await tool(name, { ...args, delivery_mode: "foreground" });
       foreground = true;
     }
-    const next = await state(snapshot.pid, snapshot.windowId, true);
+    return foreground;
+  };
+
+  /**
+   * One action on a snapshot's window, then that window's new state. An action that can be delivered either way goes
+   * to the window in the background first, and in the foreground only when the driver says the background failed.
+   */
+  const act = async (
+    snapshot: Snapshot,
+    name: string,
+    args: Args,
+    delivery: "auto" | "foreground" | "none" = "auto",
+    stateOpts: { screenshot?: boolean; preferScreenshot?: boolean; full?: boolean } = {},
+  ) => {
+    assertNotHeld();
+    const foreground = await deliver(name, args, delivery);
+    assertNotHeld();
+    const next = await state(snapshot.pid, snapshot.windowId, true, { ...stateOpts, previous: snapshot });
+    assertNotHeld();
     return foreground
       ? { ...next, text: `The app did not take this in the background; it was sent in the foreground (the window came to the front for it).\n${String(next.text)}` }
       : next;
   };
+
+  const stateOptions = (args: Args, preferScreenshot: boolean) => ({
+    ...(typeof args.screenshot === "boolean" ? { screenshot: args.screenshot } : {}),
+    ...(typeof args.full === "boolean" ? { full: args.full } : {}),
+    preferScreenshot,
+  });
 
   const getAppState = async (args: Args) => {
     const wanted = text(args.app).trim().toLowerCase();
@@ -208,7 +340,70 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
       (title ? undefined : [...windows].sort((a, b) => Number(a.z_index ?? 0) - Number(b.z_index ?? 0))[0]);
     if (!window || typeof window.window_id !== "number")
       throw new Error(title ? `no window of ${text(app.name)} is titled ${JSON.stringify(text(args.window_title))}` : `${text(app.name)} has no open window`);
-    return state(app.pid, window.window_id, false);
+    return state(app.pid, window.window_id, false, { ...stateOptions(args, true), full: true });
+  };
+
+  const runBatchStep = async (snapshot: Snapshot, step: Args): Promise<{ foreground: boolean; usedCoordinates: boolean }> => {
+    const op = text(step.op ?? step.action).trim().replaceAll("-", "_").toLowerCase();
+    if (!op) throw new Error("step is missing 'op'");
+    switch (op) {
+      case "click": {
+        const element = elementOf(snapshot, step, false);
+        if (element) {
+          const expand = clickAction(element);
+          if (!expand.action) return { foreground: await deliver("click", { ...target(snapshot), element_token: element.token }), usedCoordinates: false };
+          const fg = await deliver("click", { ...target(snapshot), element_token: element.token, ...expand }).catch(() =>
+            deliver("click", { ...target(snapshot), element_token: element.token }, "foreground"),
+          );
+          return { foreground: fg, usedCoordinates: false };
+        }
+        return { foreground: await deliver("click", { ...target(snapshot), ...point(step, "x", "y"), ...capture(snapshot) }), usedCoordinates: true };
+      }
+      case "perform_secondary_action": {
+        const element = elementOf(snapshot, step, true)!;
+        return { foreground: await deliver("click", { ...target(snapshot), element_token: element.token, action: required(step, "action") }), usedCoordinates: false };
+      }
+      case "type_text": {
+        const element = elementOf(snapshot, step, false);
+        return {
+          foreground: await deliver("type_text", { ...target(snapshot), text: required(step, "text"), ...(element ? { element_token: element.token } : {}) }),
+          usedCoordinates: false,
+        };
+      }
+      case "set_value": {
+        const element = elementOf(snapshot, step, true)!;
+        return { foreground: await deliver("set_value", { element_token: element.token, value: text(step.value) }, "none"), usedCoordinates: false };
+      }
+      case "press_key": {
+        const keys = windowsKeys(required(step, "key"));
+        const fg =
+          keys.length > 1
+            ? await deliver("hotkey", { ...target(snapshot), keys })
+            : await deliver("press_key", { ...target(snapshot), key: keys[0] });
+        return { foreground: fg, usedCoordinates: false };
+      }
+      case "scroll": {
+        const element = elementOf(snapshot, step, true)!;
+        const at = element.frame ? { x: element.frame.x + element.frame.w / 2, y: element.frame.y + element.frame.h / 2 } : {};
+        const pages = Number(step.pages) > 0 ? Number(step.pages) : 1;
+        return {
+          foreground: await deliver("scroll", { ...target(snapshot), ...at, direction: required(step, "direction"), by: "page", amount: pages }),
+          usedCoordinates: false,
+        };
+      }
+      case "drag":
+        return {
+          foreground: await deliver("drag", { target: { kind: "window", ...target(snapshot) }, ...point(step, "from_x", "from_y"), ...point(step, "to_x", "to_y") }),
+          usedCoordinates: true,
+        };
+      case "wait": {
+        const ms = Math.max(0, Math.min(5000, Number(step.ms ?? step.milliseconds ?? 200) || 0));
+        if (ms > 0) await waitUnlessHeld(ms);
+        return { foreground: false, usedCoordinates: false };
+      }
+      default:
+        throw new Error(`unsupported batch op ${JSON.stringify(op)} on Windows`);
+    }
   };
 
   const listApps = async (): Promise<Result> => {
@@ -217,18 +412,44 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     return { ok: true, text: lines.join("\n") };
   };
 
-  const run = async (action: string, args: Args): Promise<Result> => {
+  const run = async (action: string, args: Args, sessionId?: string): Promise<Result> => {
+    const caller = normalizeSession(sessionId);
     switch (action) {
-      case "start":
+      case "start": {
         if (text(args.mode) === "foreground") throw new Error("Windows runs computer use in background mode only");
+        expireIfIdle();
+        if (activeSessionId !== null) {
+          if (caller !== null && activeSessionId === caller) {
+            throw new Error("session already active in mode=background; call `stop` first");
+          }
+          if (caller !== null) {
+            throw new Error("Computer Use is busy with another session; wait for it to finish before starting a new session");
+          }
+        }
+        snapshots.clear();
         // The connection's own session, which every action's cursor is drawn for.
         await tool("start_session", { cursor_theme: { theme_id: CURSOR_THEME } });
+        if (caller !== null) {
+          activeSessionId = caller;
+          lastActivityAt = nowMs();
+        }
         return { ok: true, message: "session started", mode: "background" };
+      }
       case "end":
-      case "stop":
+      case "stop": {
+        expireIfIdle();
+        if (activeSessionId !== null && caller !== null && activeSessionId !== caller) {
+          throw new Error("Computer Use is currently used by another session; cannot stop its session");
+        }
+        if (activeSessionId === null && caller !== null) {
+          return { ok: true, text: "no active session" };
+        }
+        activeSessionId = null;
+        lastActivityAt = null;
         snapshots.clear();
         if (driver) await tool("end_session", {}).catch(() => undefined);
         return { ok: true, text: "session stopped" };
+      }
       case "status":
       case "permissions_status":
         return { ok: true, text: "Windows needs no permission grants for computer use." };
@@ -236,53 +457,120 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
       case "list_applications":
         return listApps();
       case "get_app_state":
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         return getAppState(args);
+      case "actions": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
+        const snapshot = snapshotOf(args);
+        if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error("'steps' must be a non-empty array");
+        if (args.steps.length > MAX_BATCH_STEPS) throw new Error(`at most ${MAX_BATCH_STEPS} steps are allowed`);
+        let completed = 0;
+        let anyForeground = false;
+        let anyCoordinates = false;
+        for (let i = 0; i < args.steps.length; i++) {
+          assertNotHeld();
+          const raw = args.steps[i];
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`steps[${i}] must be an object`);
+          try {
+            const stepResult = await runBatchStep(snapshot, raw as Args);
+            anyForeground ||= stepResult.foreground;
+            anyCoordinates ||= stepResult.usedCoordinates;
+            completed++;
+          } catch (error) {
+            if (error instanceof WindowsUserTookControlError || deps.isHeld?.()) throw new WindowsUserTookControlError();
+            if (completed === 0) throw error;
+            const settled = await state(snapshot.pid, snapshot.windowId, true, { ...stateOptions(args, anyCoordinates), previous: snapshot });
+            const op = text((raw as Args).op ?? (raw as Args).action) || "step";
+            const prefix = `Batch stopped at step ${i + 1}/${args.steps.length} (${op}): ${error instanceof Error ? error.message : String(error)}\nCompleted ${completed}/${args.steps.length} steps.`;
+            return { ...settled, text: `${prefix}\n${String(settled.text)}` };
+          }
+        }
+        assertNotHeld();
+        const settled = await state(snapshot.pid, snapshot.windowId, true, { ...stateOptions(args, anyCoordinates), previous: snapshot });
+        assertNotHeld();
+        const prefix = [
+          `Completed ${completed}/${args.steps.length} steps.`,
+          ...(anyForeground ? ["One or more steps were sent in the foreground because the app did not accept them in the background."] : []),
+        ].join("\n");
+        return { ...settled, text: `${prefix}\n${String(settled.text)}` };
+      }
       case "click": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const element = elementOf(snapshot, args, false);
         if (element) {
+          const opts = stateOptions(args, false);
           const expand = clickAction(element);
-          if (!expand.action) return act(snapshot, "click", { ...target(snapshot), element_token: element.token });
+          if (!expand.action) return act(snapshot, "click", { ...target(snapshot), element_token: element.token }, "auto", opts);
           // Some menus list ExpandCollapse and refuse it (a Win32 menu bar's). A click sent behind other windows does
           // not open those, and the driver cannot tell: they get a real click in the foreground.
-          return act(snapshot, "click", { ...target(snapshot), element_token: element.token, ...expand }).catch(() =>
-            act(snapshot, "click", { ...target(snapshot), element_token: element.token }, "foreground"),
-          );
+          return act(snapshot, "click", { ...target(snapshot), element_token: element.token, ...expand }, "auto", opts).catch((error) => {
+            if (error instanceof WindowsUserTookControlError || deps.isHeld?.()) throw new WindowsUserTookControlError();
+            return act(snapshot, "click", { ...target(snapshot), element_token: element.token }, "foreground", opts);
+          });
         }
-        return act(snapshot, "click", { ...target(snapshot), ...point(args, "x", "y"), ...capture(snapshot) });
+        return act(snapshot, "click", { ...target(snapshot), ...point(args, "x", "y"), ...capture(snapshot) }, "auto", stateOptions(args, true));
       }
       case "perform_secondary_action": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const element = elementOf(snapshot, args, true)!;
-        return act(snapshot, "click", { ...target(snapshot), element_token: element.token, action: required(args, "action") });
+        return act(snapshot, "click", { ...target(snapshot), element_token: element.token, action: required(args, "action") }, "auto", stateOptions(args, false));
       }
       case "type_text": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const element = elementOf(snapshot, args, false);
-        return act(snapshot, "type_text", { ...target(snapshot), text: required(args, "text"), ...(element ? { element_token: element.token } : {}) });
+        return act(
+          snapshot,
+          "type_text",
+          { ...target(snapshot), text: required(args, "text"), ...(element ? { element_token: element.token } : {}) },
+          "auto",
+          stateOptions(args, false),
+        );
       }
       case "set_value": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const element = elementOf(snapshot, args, true)!;
-        return act(snapshot, "set_value", { element_token: element.token, value: text(args.value) }, "none");
+        return act(snapshot, "set_value", { element_token: element.token, value: text(args.value) }, "none", stateOptions(args, false));
       }
       case "press_key": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const keys = windowsKeys(required(args, "key"));
+        const opts = stateOptions(args, false);
         return keys.length > 1
-          ? act(snapshot, "hotkey", { ...target(snapshot), keys })
-          : act(snapshot, "press_key", { ...target(snapshot), key: keys[0] });
+          ? act(snapshot, "hotkey", { ...target(snapshot), keys }, "auto", opts)
+          : act(snapshot, "press_key", { ...target(snapshot), key: keys[0] }, "auto", opts);
       }
       case "scroll": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
         const element = elementOf(snapshot, args, true)!;
         const at = element.frame ? { x: element.frame.x + element.frame.w / 2, y: element.frame.y + element.frame.h / 2 } : {};
         const pages = Number(args.pages) > 0 ? Number(args.pages) : 1;
-        return act(snapshot, "scroll", { ...target(snapshot), ...at, direction: required(args, "direction"), by: "page", amount: pages });
+        return act(snapshot, "scroll", { ...target(snapshot), ...at, direction: required(args, "direction"), by: "page", amount: pages }, "auto", stateOptions(args, false));
       }
       case "drag": {
+        ensureSessionOwner(caller, "perform actions on");
+        assertNotHeld();
         const snapshot = snapshotOf(args);
-        return act(snapshot, "drag", { target: { kind: "window", ...target(snapshot) }, ...point(args, "from_x", "from_y"), ...point(args, "to_x", "to_y") });
+        return act(
+          snapshot,
+          "drag",
+          { target: { kind: "window", ...target(snapshot) }, ...point(args, "from_x", "from_y"), ...point(args, "to_x", "to_y") },
+          "auto",
+          stateOptions(args, true),
+        );
       }
       default:
         throw new Error(`unsupported computer_use action ${JSON.stringify(action)} on Windows`);
@@ -290,12 +578,22 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
   };
 
   /** The `computer_use` method on Windows: failures are results ({ ok: false, error }), as the agent reads them. */
-  const call = (action: string, args: Args): Effect.Effect<Result> =>
-    Effect.promise(() => run(action, args).catch((error: unknown) => ({ ok: false, error: error instanceof Error ? error.message : String(error) })));
+  const call = (action: string, args: Args, sessionId?: string): Effect.Effect<Result> =>
+    Effect.promise(() =>
+      run(action, args, sessionId).catch((error: unknown) =>
+        error instanceof WindowsUserTookControlError
+          ? { ok: false, error_code: error.code, error: error.message }
+          : { ok: false, error: error instanceof Error ? error.message : String(error) },
+      ),
+    );
 
   const shutdown = Effect.promise(async () => {
+    unwatchHold?.();
+    for (const cancel of [...cancelWaits]) cancel();
     const open = driver;
     driver = undefined;
+    activeSessionId = null;
+    lastActivityAt = null;
     snapshots.clear();
     if (open) await (await open.catch(() => undefined))?.close().catch(() => undefined);
   });
@@ -348,6 +646,34 @@ export function windowsKeys(combo: string): string[] {
     .map((key) => key.trim().toLowerCase())
     .filter(Boolean)
     .map((key) => aliases[key] ?? key);
+}
+
+function formatTreeDiff(previous: string, current: string): string | null {
+  const prevLines = previous ? previous.split("\n") : [];
+  const currLines = current ? current.split("\n") : [];
+  if (currLines.length <= 15) return null;
+  const prevCounts = new Map<string, number>();
+  for (const line of prevLines) prevCounts.set(line, (prevCounts.get(line) ?? 0) + 1);
+  const diff: string[] = [];
+  let unchanged = 0;
+  for (const line of currLines) {
+    const remaining = prevCounts.get(line) ?? 0;
+    if (remaining > 0) {
+      prevCounts.set(line, remaining - 1);
+      unchanged++;
+    } else {
+      diff.push(`+ ${line}`);
+    }
+  }
+  const currCounts = new Map<string, number>();
+  for (const line of currLines) currCounts.set(line, (currCounts.get(line) ?? 0) + 1);
+  for (const line of prevLines) {
+    const remaining = currCounts.get(line) ?? 0;
+    if (remaining > 0) currCounts.set(line, remaining - 1);
+    else diff.push(`- ${line}`);
+  }
+  if (diff.length >= Math.max(10, Math.floor(currLines.length * 0.6))) return null;
+  return diff.length === 0 ? `(${unchanged} lines unchanged)` : `(${unchanged} lines unchanged)\n${diff.join("\n")}`;
 }
 
 function errorText(result: { structured: Result; text: string }): string {

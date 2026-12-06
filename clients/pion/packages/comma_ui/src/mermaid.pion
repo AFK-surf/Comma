@@ -1,0 +1,1118 @@
+// Mermaid diagrams drawn natively (markdown-stream/MarkdownStream.tsx's CommaMermaidBlock, which runs mermaid.js in a
+// browser): the common kinds read here in Pion (flowchart / graph in any direction, sequenceDiagram, stateDiagram),
+// laid out in layers and drawn as boxes, lines, arrowheads and words, no JS and no browser. The block keeps the
+// source's figure: its header ("Mermaid", a Preview / Source switch, Copy) over the table ground; what is not read
+// here shows its source, as the block does when mermaid.js fails.
+
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "dmath"
+import "mbt_compat"
+import "signals"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// What kind of diagram a source is.
+#derive(Eq, Debug)
+pub enum MermaidKind {
+  Flowchart
+  Sequence
+  State
+  Unknown
+}
+
+///|
+/// A box's shape: `[a]` Rect, `(a)` Round, `([a])` Stadium, `{a}` Diamond, `((a))` Circle; a state diagram's `[*]` a
+/// Start or an End.
+#derive(Eq, Debug)
+pub enum MermaidShape {
+  Rect
+  Round
+  Stadium
+  Diamond
+  Circle
+  Start
+  End
+}
+
+///|
+/// A box: its id, its words, its shape.
+#derive(Eq, Debug)
+pub struct MermaidNode {
+  id : String
+  label : String
+  shape : MermaidShape
+}
+
+///|
+/// A line from one box to another: its words, whether dotted, thick, whether it ends in an arrowhead. In a sequence
+/// diagram a message (`note`: a note over `from` .. `to`).
+#derive(Eq, Debug)
+pub struct MermaidEdge {
+  from : String
+  to : String
+  label : String
+  dashed : Bool
+  thick : Bool
+  arrow : Bool
+  note : Bool
+}
+
+///|
+/// A diagram read from its source.
+pub struct MermaidDiagram {
+  kind : MermaidKind
+  dir : String
+  nodes : Array[MermaidNode]
+  edges : Array[MermaidEdge]
+}
+
+fn is_id_char(c : String) -> Bool {
+  let u = c.code_unit_at(0)
+  (u >= 97 && u <= 122) || (u >= 65 && u <= 90) || (u >= 48 && u <= 57) || u == 95 || u > 127
+}
+
+// (`s` as its characters, each a string of its own)
+fn chars_of(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<s.length() {
+    out.push(s.view(i, i + 1).to_string())
+  }
+  out
+}
+
+fn sub(cs : Array[String], from : Int, to : Int) -> String {
+  let b = StringBuilder::new()
+  let mut i = from
+  while i < to && i < cs.length() {
+    b.write_string(cs[i])
+    i += 1
+  }
+  b.to_string()
+}
+
+// (`s` without any of `set`'s characters at either end)
+fn strip(s : String, set : String) -> String {
+  let cs = chars_of(s)
+  let mut a = 0
+  let mut b = cs.length()
+  while a < b && set.contains(cs[a]) {
+    a += 1
+  }
+  while b > a && set.contains(cs[b - 1]) {
+    b -= 1
+  }
+  sub(cs, a, b)
+}
+
+fn lower(s : String) -> String {
+  let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let low = "abcdefghijklmnopqrstuvwxyz"
+  let b = StringBuilder::new()
+  for c in chars_of(s) {
+    let k = up.index_of(c)
+    b.write_string(if k >= 0 { low.view(k, k + 1).to_string() } else { c })
+  }
+  b.to_string()
+}
+
+// (where `x` first is in `s`, or -1)
+fn at(s : String, x : String) -> Int {
+  s.index_of(x)
+}
+
+fn cut(s : String, a : Int, b : Int) -> String {
+  s.view(a, b).to_string()
+}
+
+fn unquote(s : String) -> String {
+  let t = strip(s, " \t")
+  if t.length() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+    cut(t, 1, t.length() - 1)
+  } else {
+    t
+  }
+}
+
+fn add_node(d : MermaidDiagram, id : String, label : String, shape : MermaidShape, said : Bool) -> Unit {
+  for i in 0..<d.nodes.length() {
+    if d.nodes[i].id == id {
+      if said {
+        d.nodes[i] = MermaidNode::{ id, label, shape }
+      }
+      return
+    }
+  }
+  d.nodes.push(MermaidNode::{ id, label: if label == "" { id } else { label }, shape })
+}
+
+// (a box at `i` of `cs`: its id, then where a shape opens, its words to where it closes) → (id, label, shape, said,
+// where it ends)
+fn read_node(cs : Array[String], i0 : Int) -> Option[(String, String, MermaidShape, Bool, Int)] {
+  let mut i = i0
+  while i < cs.length() && (cs[i] == " " || cs[i] == "\t") {
+    i += 1
+  }
+  let start = i
+  // (kebab-case ids: a `-` between id characters, never one that starts a line's operator: `--`, `-.`, `->`)
+  while i < cs.length() && (is_id_char(cs[i]) || (cs[i] == "-" && i > start && i + 1 < cs.length() && is_id_char(cs[i + 1]))) {
+    i += 1
+  }
+  if i == start {
+    return None
+  }
+  let id = sub(cs, start, i)
+  let opens : Array[(String, String, MermaidShape)] = [("((", "))", MermaidShape::Circle), ("([", "])", MermaidShape::Stadium), ("[[", "]]", MermaidShape::Rect), ("[(", ")]", MermaidShape::Round), ("{{", "}}", MermaidShape::Diamond), ("[", "]", MermaidShape::Rect), ("(", ")", MermaidShape::Round), ("{", "}", MermaidShape::Diamond), (">", "]", MermaidShape::Rect)]
+  for o in opens {
+    let (open, close, shape) = o
+    if sub(cs, i, i + open.length()) == open {
+      let from = i + open.length()
+      let mut j = from
+      // (what is quoted is words, whatever brackets it holds: `A["f(x)"]`, `A["arr[0]"]`)
+      let mut quoted = false
+      while j < cs.length() && (quoted || sub(cs, j, j + close.length()) != close) {
+        if cs[j] == "\"" {
+          quoted = !quoted
+        }
+        j += 1
+      }
+      return Some((id, unquote(sub(cs, from, j)), shape, true, if j < cs.length() { j + close.length() } else { j }))
+    }
+  }
+  Some((id, id, MermaidShape::Rect, false, i))
+}
+
+// (an edge's operator at `i`: `-->`, `---`, `-.->`, `==>`, `--o`, with `|words|` after it or `-- words -->` in it) →
+// (label, dashed, thick, arrow, where it ends)
+fn read_edge(cs : Array[String], i0 : Int) -> Option[(String, Bool, Bool, Bool, Int)] {
+  let mut i = i0
+  while i < cs.length() && (cs[i] == " " || cs[i] == "\t") {
+    i += 1
+  }
+  let start = i
+  while i < cs.length() && (cs[i] == "-" || cs[i] == "=" || cs[i] == "." || cs[i] == ">" || cs[i] == "<") {
+    i += 1
+  }
+  if i == start || i - start < 2 {
+    return None
+  }
+  let mut op = sub(cs, start, i)
+  let mut label = ""
+  // (`-- words -->`: the words up to the operator's end)
+  if (op == "--" || op == "==" || op == "-.") && i < cs.length() && cs[i] == " " {
+    let mut j = i
+    while j < cs.length() && !(cs[j] == "-" && sub(cs, j, j + 2) == "--") && !(cs[j] == "=" && sub(cs, j, j + 2) == "==") && !(cs[j] == "." && sub(cs, j, j + 2) == ".-") {
+      j += 1
+    }
+    if j < cs.length() {
+      label = strip(sub(cs, i, j), " ")
+      i = j
+      let s2 = i
+      while i < cs.length() && (cs[i] == "-" || cs[i] == "=" || cs[i] == "." || cs[i] == ">") {
+        i += 1
+      }
+      op = op + sub(cs, s2, i)
+    }
+  }
+  while i < cs.length() && cs[i] == " " {
+    i += 1
+  }
+  if i < cs.length() && cs[i] == "|" {
+    let mut j = i + 1
+    while j < cs.length() && cs[j] != "|" {
+      j += 1
+    }
+    label = unquote(sub(cs, i + 1, j))
+    i = if j < cs.length() { j + 1 } else { j }
+  }
+  Some((label, op.contains("."), op.contains("="), op.ends_with(">"), i))
+}
+
+fn skipped(line : String) -> Bool {
+  if line == "" || line == "}" || line.starts_with("%%") || line.ends_with("{") {
+    return true
+  }
+  // (a keyword is a whole first word: `end` and `title` are, `endpoint --> db` and `title_bar --> body` are not)
+  for k in ["classDef", "class", "style", "linkStyle", "click", "subgraph", "end", "direction", "accTitle", "accDescr", "title"] {
+    if line == k {
+      return true
+    }
+    if line.starts_with(k) && line.length() > k.length() {
+      let next = line.view(k.length(), k.length() + 1).to_string()
+      if next == " " || next == "\t" || next == ":" {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn read_flow(d : MermaidDiagram, stmt : String) -> Unit {
+  let cs = chars_of(stmt)
+  let mut i = 0
+  let mut before : Array[String] = []
+  let mut pending : Option[(String, Bool, Bool, Bool)] = None
+  while i < cs.length() {
+    // (a group of boxes: `A & B`)
+    let group : Array[String] = []
+    while true {
+      match read_node(cs, i) {
+        Some((id, label, shape, said, at)) => {
+          add_node(d, id, label, shape, said)
+          group.push(id)
+          i = at
+        }
+        None => return
+      }
+      let mut k = i
+      while k < cs.length() && cs[k] == " " {
+        k += 1
+      }
+      if k < cs.length() && cs[k] == "&" {
+        i = k + 1
+        continue
+      }
+      break
+    }
+    match pending {
+      Some((label, dashed, thick, arrow)) => {
+        for a in before {
+          for b in group {
+            d.edges.push(MermaidEdge::{ from: a, to: b, label, dashed, thick, arrow, note: false })
+          }
+        }
+      }
+      None => ()
+    }
+    before = group
+    match read_edge(cs, i) {
+      Some((label, dashed, thick, arrow, at)) => {
+        pending = Some((label, dashed, thick, arrow))
+        i = at
+      }
+      None => return
+    }
+  }
+}
+
+fn read_state(d : MermaidDiagram, line : String) -> Unit {
+  if line.starts_with("state ") {
+    // (`state "Words" as S`)
+    let rest = cut(line, 6, line.length())
+    let k = at(rest, " as ")
+    if k >= 0 {
+      add_node(d, strip(cut(rest, k + 4, rest.length()), " {"), unquote(cut(rest, 0, k)), MermaidShape::Round, true)
+    }
+    return
+  }
+  let k = at(line, "-->")
+  if k >= 0 {
+    let left = strip(cut(line, 0, k), " ")
+    let right0 = cut(line, k + 3, line.length())
+    let c = at(right0, ":")
+    let right = if c >= 0 { strip(cut(right0, 0, c), " ") } else { strip(right0, " ") }
+    let label = if c >= 0 { strip(cut(right0, c + 1, right0.length()), " ") } else { "" }
+    let from = if left == "[*]" { "[*]start" } else { left }
+    let to = if right == "[*]" { "[*]end" } else { right }
+    if left == "[*]" { add_node(d, from, "", MermaidShape::Start, true) } else { add_node(d, from, from, MermaidShape::Round, false) }
+    if right == "[*]" { add_node(d, to, "", MermaidShape::End, true) } else { add_node(d, to, to, MermaidShape::Round, false) }
+    d.edges.push(MermaidEdge::{ from, to, label, dashed: false, thick: false, arrow: true, note: false })
+    return
+  }
+  // (`S : words`: the state's words)
+  let c = at(line, ":")
+  if c >= 0 {
+    add_node(d, strip(cut(line, 0, c), " "), strip(cut(line, c + 1, line.length()), " "), MermaidShape::Round, true)
+  } else {
+    let id = strip(line, " ")
+    if id != "" && !id.contains(" ") {
+      add_node(d, id, id, MermaidShape::Round, false)
+    }
+  }
+}
+
+fn read_sequence(d : MermaidDiagram, line : String) -> Unit {
+  for p in ["participant ", "actor "] {
+    if line.starts_with(p) {
+      let rest = strip(cut(line, p.length(), line.length()), " ")
+      let shape = if p == "actor " { MermaidShape::Stadium } else { MermaidShape::Rect }
+      let k = at(rest, " as ")
+      if k >= 0 {
+        add_node(d, strip(cut(rest, 0, k), " "), strip(cut(rest, k + 4, rest.length()), " "), shape, true)
+      } else {
+        add_node(d, rest, rest, shape, true)
+      }
+      return
+    }
+  }
+  if lower(line).starts_with("note ") {
+    let c = at(line, ":")
+    if c >= 0 {
+      let head = strip(cut(line, 5, c), " ")
+      let words = strip(cut(line, c + 1, line.length()), " ")
+      let who = if head.starts_with("over ") { cut(head, 5, head.length()) } else if head.starts_with("left of ") { cut(head, 8, head.length()) } else if head.starts_with("right of ") { cut(head, 9, head.length()) } else { head }
+      let comma = at(who, ",")
+      let a = if comma >= 0 { strip(cut(who, 0, comma), " ") } else { strip(who, " ") }
+      let b = if comma >= 0 { strip(cut(who, comma + 1, who.length()), " ") } else { a }
+      add_node(d, a, a, MermaidShape::Rect, false)
+      add_node(d, b, b, MermaidShape::Rect, false)
+      d.edges.push(MermaidEdge::{ from: a, to: b, label: words, dashed: false, thick: false, arrow: false, note: true })
+    }
+    return
+  }
+  // (the arrow is in the head, before the message's words: `A->B: map x -->> y` is one message A to B)
+  let colon = at(line, ":")
+  let head = if colon >= 0 { cut(line, 0, colon) } else { line }
+  for arrow in ["-->>", "->>", "--x", "-x", "--)", "-)", "-->", "->"] {
+    let k = at(head, arrow)
+    if k >= 0 {
+      let from = strip(cut(head, 0, k), " ")
+      let to = strip(cut(head, k + arrow.length(), head.length()), " +-")
+      let label = if colon >= 0 { strip(cut(line, colon + 1, line.length()), " ") } else { "" }
+      if from == "" || to == "" {
+        return
+      }
+      add_node(d, from, from, MermaidShape::Rect, false)
+      add_node(d, to, to, MermaidShape::Rect, false)
+      d.edges.push(MermaidEdge::{ from, to, label, dashed: arrow.starts_with("--"), thick: false, arrow: arrow.contains(">"), note: false })
+      return
+    }
+  }
+}
+
+///|
+/// The diagram `source` says: its kind by its first line (`flowchart`/`graph` and a direction, `sequenceDiagram`,
+/// `stateDiagram`/`stateDiagram-v2`), its boxes in the order they are first named and its lines; Unknown, nothing in
+/// it, for any other kind.
+pub fn parse_mermaid(source : String) -> MermaidDiagram {
+  let d = MermaidDiagram::{ kind: MermaidKind::Unknown, dir: "TD", nodes: [], edges: [] }
+  let lines : Array[String] = []
+  for l0 in source.split("\n") {
+    let l = strip(l0.to_string(), " \t\r")
+    if l != "" && !l.starts_with("%%") {
+      lines.push(l)
+    }
+  }
+  if lines.length() == 0 {
+    return d
+  }
+  let head = lines[0]
+  let kind = if head.starts_with("flowchart") || head.starts_with("graph") {
+    MermaidKind::Flowchart
+  } else if head.starts_with("sequenceDiagram") {
+    MermaidKind::Sequence
+  } else if head.starts_with("stateDiagram") {
+    MermaidKind::State
+  } else {
+    MermaidKind::Unknown
+  }
+  let sp = at(head, " ")
+  let dir = if sp >= 0 { strip(cut(head, sp + 1, head.length()), " ;") } else { "TD" }
+  let out = MermaidDiagram::{ kind, dir: if dir == "" { "TD" } else { dir }, nodes: [], edges: [] }
+  if kind == MermaidKind::Unknown {
+    return out
+  }
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    match kind {
+      MermaidKind::Flowchart => {
+        for st in line.split(";") {
+          let s = strip(st.to_string(), " ")
+          if !skipped(s) {
+            read_flow(out, s)
+          }
+        }
+      }
+      MermaidKind::State => {
+        if !skipped(line) || line.starts_with("state ") {
+          read_state(out, strip(line, " {"))
+        }
+      }
+      MermaidKind::Sequence => {
+        // (the blocks and marks a sequence draws nothing of here, by their first word)
+        let low = lower(line)
+        let sp = at(low, " ")
+        let word = if sp >= 0 { cut(low, 0, sp) } else { low }
+        let skip = ["loop", "alt", "else", "opt", "par", "and", "end", "rect", "activate", "deactivate", "autonumber", "title", "critical", "break"].contains(word)
+        if !skip {
+          read_sequence(out, line)
+        }
+      }
+      MermaidKind::Unknown => ()
+    }
+  }
+  out
+}
+
+///|
+/// How wide `s` is set in `role` (an estimate a layout can do without a font: Latin at 0.56 of its size, wide
+/// scripts at 1).
+pub fn mermaid_words_width(s : String, role : comma_tokens::TypeRole) -> Double {
+  let mut w = 0.0
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    // (a surrogate pair's second half adds nothing)
+    if u < 0xDC00 || u > 0xDFFF {
+      w = w + (if u >= 0x2E80 { 1.0 } else { 0.56 }) * role.size
+    }
+  }
+  w
+}
+
+///|
+/// A box placed: its node, where (x, y) and how big (w, h).
+pub struct MermaidBox {
+  node : MermaidNode
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+}
+
+///|
+/// A diagram laid out: its boxes, its lines as points from one box's edge to another's (and where their words go),
+/// and how big all of it is.
+pub struct MermaidLayout {
+  boxes : Array[MermaidBox]
+  lines : Array[(MermaidEdge, Array[(Double, Double)])]
+  width : Double
+  height : Double
+  lifelines : Array[(Double, Double, Double)]
+}
+
+// (the spacing a diagram is laid out on: mermaid's rankSpacing 50, nodeSpacing 50 at its default, tightened to the
+// chat column; a box `px-lg py-sm`)
+let rank_gap : Double = comma_tokens::space_4xl
+let node_gap : Double = comma_tokens::space_3xl
+// (how far a line back against the flow runs clear of the boxes it joins)
+let back_gap : Double = comma_tokens::space_2xl + comma_tokens::space_xxs
+let box_pad_x : Double = comma_tokens::space_lg
+let box_pad_y : Double = comma_tokens::space_sm
+let margin : Double = comma_tokens::space_lg
+
+fn box_size(n : MermaidNode) -> (Double, Double) {
+  let tw0 = mermaid_words_width(n.label, comma_tokens::type_mini)
+  let h0 = comma_tokens::type_mini.line + 2.0 * box_pad_y
+  match n.shape {
+    MermaidShape::Start => (comma_tokens::space_lg, comma_tokens::space_lg)
+    MermaidShape::End => (comma_tokens::space_xl, comma_tokens::space_xl)
+    MermaidShape::Diamond => (tw0 + 4.0 * box_pad_x, h0 + 2.0 * box_pad_y + comma_tokens::space_md)
+    MermaidShape::Circle => {
+      let s = if tw0 + 2.0 * box_pad_x > h0 { tw0 + 2.0 * box_pad_x } else { h0 }
+      (s, s)
+    }
+    _ => (tw0 + 2.0 * box_pad_x, h0)
+  }
+}
+
+// (where a line from the middle of a w×h box at (cx, cy) toward (tx, ty) leaves it)
+fn clip(cx : Double, cy : Double, w : Double, h : Double, tx : Double, ty : Double) -> (Double, Double) {
+  let dx = tx - cx
+  let dy = ty - cy
+  if dx == 0.0 && dy == 0.0 {
+    return (cx, cy)
+  }
+  let sx = if dx == 0.0 { 1.0e9 } else { (w / 2.0) / dx.abs() }
+  let sy = if dy == 0.0 { 1.0e9 } else { (h / 2.0) / dy.abs() }
+  let s = if sx < sy { sx } else { sy }
+  (cx + dx * s, cy + dy * s)
+}
+
+fn index_of(nodes : Array[MermaidNode], id : String) -> Int {
+  for i in 0..<nodes.length() {
+    if nodes[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// The most boxes a diagram is drawn with (an Agent's generated graph past it shows its source: laying it out and
+/// drawing it would hold the frame, and the walk for back lines goes as deep as its longest path).
+pub let mermaid_nodes_max : Int = 80
+
+///|
+/// The most lines (messages, in a sequence diagram) a diagram is drawn with.
+pub let mermaid_edges_max : Int = 160
+
+///|
+/// Whether `d` is small enough to lay out and draw (`mermaid_nodes_max`, `mermaid_edges_max`).
+pub fn mermaid_fits(d : MermaidDiagram) -> Bool {
+  d.nodes.length() <= mermaid_nodes_max && d.edges.length() <= mermaid_edges_max
+}
+
+///|
+/// A flowchart or state diagram laid out in layers (mermaid's dagre, its essentials): each box a layer below the
+/// deepest box that leads to it (lines that come back up left out of that), the boxes of a layer side by side in the
+/// order their predecessors stand, the layers across for `LR`/`RL` and reversed for `BT`/`RL`; a sequence diagram as
+/// its participants side by side over their lifelines and a row for each message.
+pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
+  // (past the bound nothing is laid out: the figure shows the source instead)
+  if !mermaid_fits(d) {
+    return MermaidLayout::{ boxes: [], lines: [], width: 0.0, height: 0.0, lifelines: [] }
+  }
+  if d.kind == MermaidKind::Sequence {
+    return layout_sequence(d)
+  }
+  let n = d.nodes.length()
+  let ends : Array[(Int, Int)] = mbt_compat::arr_map(d.edges, fn(e : MermaidEdge) { (index_of(d.nodes, e.from), index_of(d.nodes, e.to)) })
+  // (back lines: found walking from each box in its order, a line to a box still on the walk)
+  let state : Array[Int] = mbt_compat::arr_makei(n, fn(_i : Int) { 0 })
+  let back : Array[Bool] = mbt_compat::arr_makei(d.edges.length(), fn(_i : Int) { false })
+  let rec_walk : Array[(Int) -> Unit] = []
+  let walk = fn(v : Int) -> Unit {
+    state[v] = 1
+    for k in 0..<ends.length() {
+      let (a, b) = ends[k]
+      if a == v && b >= 0 {
+        if state[b] == 1 {
+          back[k] = true
+        } else if state[b] == 0 {
+          (rec_walk[0])(b)
+        }
+      }
+    }
+    state[v] = 2
+  }
+  rec_walk.push(walk)
+  for v in 0..<n {
+    if state[v] == 0 {
+      walk(v)
+    }
+  }
+  let rank : Array[Int] = mbt_compat::arr_makei(n, fn(_i : Int) { 0 })
+  let mut changed = true
+  let mut rounds = 0
+  while changed && rounds <= n {
+    changed = false
+    rounds += 1
+    for k in 0..<ends.length() {
+      let (a, b) = ends[k]
+      if !back[k] && a >= 0 && b >= 0 && a != b && rank[b] < rank[a] + 1 {
+        rank[b] = rank[a] + 1
+        changed = true
+      }
+    }
+  }
+  // (the items laid out: the boxes, then a waypoint in each layer a line passes over (dagre's virtual nodes), so a
+  // line from one layer to one further down goes round what lies between, not through it)
+  let item_rank : Array[Int] = rank.copy()
+  let sizes : Array[(Double, Double)] = mbt_compat::arr_map(d.nodes, box_size)
+  let preds : Array[Array[Int]] = mbt_compat::arr_makei(n, fn(_i : Int) { [] })
+  let chains : Array[Array[Int]] = []
+  for k in 0..<ends.length() {
+    let (a, b) = ends[k]
+    if a < 0 || b < 0 || a == b {
+      chains.push([])
+      continue
+    }
+    let chain = [a]
+    if !back[k] && rank[b] - rank[a] > 1 {
+      for r in (rank[a] + 1)..<rank[b] {
+        let id = item_rank.length()
+        item_rank.push(r)
+        sizes.push((0.0, 0.0))
+        preds.push([])
+        chain.push(id)
+      }
+    }
+    chain.push(b)
+    for i in 1..<chain.length() {
+      if !back[k] {
+        preds[chain[i]].push(chain[i - 1])
+      }
+    }
+    chains.push(chain)
+  }
+  let m = item_rank.length()
+  let mut ranks = 0
+  for r in item_rank {
+    if r + 1 > ranks {
+      ranks = r + 1
+    }
+  }
+  // (each layer's items, by where their predecessors stand, else in the order they were named)
+  let layers : Array[Array[Int]] = []
+  let pos : Array[Double] = mbt_compat::arr_makei(m, fn(_i : Int) { 0.0 })
+  for r in 0..<ranks {
+    let these : Array[Int] = []
+    for v in 0..<m {
+      if item_rank[v] == r {
+        let mut sum = 0.0
+        let mut cnt = 0
+        for p in preds[v] {
+          sum = sum + pos[p]
+          cnt += 1
+        }
+        pos[v] = if cnt > 0 { sum / cnt.to_double() } else { 1.0e6 + v.to_double() }
+        these.push(v)
+      }
+    }
+    mbt_compat::arr_sort_by(these, fn(a : Int, b : Int) { if pos[a] < pos[b] { -1 } else if pos[a] > pos[b] { 1 } else { a - b } })
+    for i in 0..<these.length() {
+      pos[these[i]] = i.to_double()
+    }
+    layers.push(these)
+  }
+  let across = d.dir == "LR" || d.dir == "RL"
+  let flipped = d.dir == "BT" || d.dir == "RL"
+  // (each layer's depth along the flow, and its length across it)
+  let depth : Array[Double] = []
+  let length : Array[Double] = []
+  for l in layers {
+    let mut most = 0.0
+    let mut sum = 0.0
+    for v in l {
+      let (w, h) = sizes[v]
+      let along = if across { w } else { h }
+      let side = if across { h } else { w }
+      if along > most {
+        most = along
+      }
+      sum = sum + side
+    }
+    depth.push(most)
+    length.push(sum + node_gap * (if l.length() > 1 { (l.length() - 1).to_double() } else { 0.0 }))
+  }
+  let mut widest = 0.0
+  for x in length {
+    if x > widest {
+      widest = x
+    }
+  }
+  let mut total = 0.0
+  for x in depth {
+    total = total + x
+  }
+  total = total + rank_gap * (if ranks > 1 { (ranks - 1).to_double() } else { 0.0 })
+  let boxes : Array[MermaidBox] = []
+  let centres : Array[(Double, Double)] = mbt_compat::arr_makei(m, fn(_i : Int) { (0.0, 0.0) })
+  let mut at_depth = 0.0
+  for r in 0..<ranks {
+    let li = if flipped { ranks - 1 - r } else { r }
+    let l = layers[li]
+    let mut along_side = (widest - length[li]) / 2.0
+    for v in l {
+      let (w, h) = sizes[v]
+      let side = if across { h } else { w }
+      let mid_side = along_side + side / 2.0
+      let mid_depth = at_depth + depth[li] / 2.0
+      let (cx, cy) = if across { (margin + mid_depth, margin + mid_side) } else { (margin + mid_side, margin + mid_depth) }
+      centres[v] = (cx, cy)
+      if v < n {
+        boxes.push(MermaidBox::{ node: d.nodes[v], x: cx - w / 2.0, y: cy - h / 2.0, w, h })
+      }
+      along_side = along_side + side + node_gap
+    }
+    at_depth = at_depth + depth[li] + rank_gap
+  }
+  let lines : Array[(MermaidEdge, Array[(Double, Double)])] = []
+  let mut reach_y = 0.0
+  let mut reach_x = 0.0
+  for k in 0..<d.edges.length() {
+    let chain = chains[k]
+    if chain.length() < 2 {
+      continue
+    }
+    let pts : Array[(Double, Double)] = []
+    for v in chain {
+      pts.push(centres[v])
+    }
+    // (its ends where it leaves its boxes, toward the next point along it)
+    let a = chain[0]
+    let b = chain[chain.length() - 1]
+    let (aw, ah) = sizes[a]
+    let (bw, bh) = sizes[b]
+    let last = pts.length() - 1
+    if back[k] {
+      // (a line back against the flow goes round under the boxes (across) or past their right (down), its own
+      // stretch `back_gap` clear of both, so it never lies over the line forward between them)
+      let (ax, ay) = pts[0]
+      let (bx, by) = pts[last]
+      if across {
+        let below = (if ay + ah / 2.0 > by + bh / 2.0 { ay + ah / 2.0 } else { by + bh / 2.0 }) + back_gap
+        lines.push((d.edges[k], [(ax, ay + ah / 2.0), (ax, below), (bx, below), (bx, by + bh / 2.0)]))
+        if below > reach_y {
+          reach_y = below
+        }
+      } else {
+        let right = (if ax + aw / 2.0 > bx + bw / 2.0 { ax + aw / 2.0 } else { bx + bw / 2.0 }) + back_gap
+        lines.push((d.edges[k], [(ax + aw / 2.0, ay), (right, ay), (right, by), (bx + bw / 2.0, by)]))
+        if right > reach_x {
+          reach_x = right
+        }
+      }
+      continue
+    }
+    let start = clip(pts[0].0, pts[0].1, aw, ah, pts[1].0, pts[1].1)
+    let end = clip(pts[last].0, pts[last].1, bw, bh, pts[last - 1].0, pts[last - 1].1)
+    pts[0] = start
+    pts[last] = end
+    lines.push((d.edges[k], pts))
+  }
+  let (w0, h0) = if across { (total, widest) } else { (widest, total) }
+  // (room for the lines back and their words past the boxes)
+  let h = if reach_y + comma_tokens::type_mini.line > h0 + margin { reach_y + comma_tokens::type_mini.line - margin } else { h0 }
+  let w = if reach_x + comma_tokens::space_xs > w0 + margin { reach_x + comma_tokens::space_xs - margin } else { w0 }
+  MermaidLayout::{ boxes, lines, width: w + 2.0 * margin, height: h + 2.0 * margin, lifelines: [] }
+}
+
+fn layout_sequence(d : MermaidDiagram) -> MermaidLayout {
+  let boxes : Array[MermaidBox] = []
+  let xs : Array[Double] = []
+  let mut x = margin
+  let row = comma_tokens::type_mini.line + comma_tokens::space_2xl
+  let mut top_h = 0.0
+  for p in d.nodes {
+    let (w, h) = box_size(MermaidNode::{ ..p, shape: MermaidShape::Rect })
+    // (room between lifelines for the widest message between neighbours)
+    boxes.push(MermaidBox::{ node: p, x, y: margin, w, h })
+    xs.push(x + w / 2.0)
+    if h > top_h {
+      top_h = h
+    }
+    x = x + w + rank_gap
+  }
+  // (widen the gaps for the messages' words)
+  for e in d.edges {
+    let a = index_of(d.nodes, e.from)
+    let b = index_of(d.nodes, e.to)
+    if a >= 0 && b >= 0 && a != b {
+      let lo = if a < b { a } else { b }
+      let hi = if a < b { b } else { a }
+      let need = mermaid_words_width(e.label, comma_tokens::type_mini) + comma_tokens::space_2xl
+      let have = xs[hi] - xs[lo]
+      if need > have {
+        let extra = need - have
+        for k in (lo + 1)..<xs.length() {
+          xs[k] = xs[k] + extra
+          boxes[k] = MermaidBox::{ ..boxes[k], x: boxes[k].x + extra }
+        }
+      }
+    }
+  }
+  let lines : Array[(MermaidEdge, Array[(Double, Double)])] = []
+  let mut y = margin + top_h + comma_tokens::space_xl
+  for e in d.edges {
+    let a = index_of(d.nodes, e.from)
+    let b = index_of(d.nodes, e.to)
+    if a >= 0 && b >= 0 {
+      y = y + row
+      lines.push((e, [(xs[a], y), (xs[b], y)]))
+    }
+  }
+  let foot = y + comma_tokens::space_xl
+  let lifelines : Array[(Double, Double, Double)] = []
+  let mut right = 0.0
+  for i in 0..<boxes.length() {
+    let bx = boxes[i]
+    lifelines.push((xs[i], margin + bx.h, foot))
+    if bx.x + bx.w > right {
+      right = bx.x + bx.w
+    }
+  }
+  MermaidLayout::{ boxes, lines, width: right + margin, height: foot + margin, lifelines }
+}
+
+fn f(v : Double) -> String {
+  ((v * 100.0).round() / 100.0).to_string()
+}
+
+///|
+/// What of a laid-out diagram is drawn in strokes as an SVG document (`width` × `height`): each line (dotted
+/// `4 3`, thick 2px, else 1px) with its arrowhead, a sequence diagram's dotted lifelines and a self message's loop;
+/// in currentColor. (A diamond is drawn with the boxes, in their fill and edge: `diamond_svg`.)
+pub fn mermaid_strokes_svg(l : MermaidLayout) -> String {
+  let b = StringBuilder::new()
+  b.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \{f(l.width)} \{f(l.height)}\" fill=\"none\">")
+  for ll in l.lifelines {
+    let (x, y0, y1) = ll
+    b.write_string("<path d=\"M\{f(x)} \{f(y0)}V\{f(y1)}\" stroke=\"currentColor\" stroke-width=\"1\" stroke-dasharray=\"3 3\"/>")
+  }
+  for line in l.lines {
+    let (e, pts) = line
+    let (x0, y0) = pts[pts.length() - 2]
+    let (x1, y1) = pts[pts.length() - 1]
+    if e.note {
+      continue
+    }
+    let width = if e.thick { 2.0 } else { 1.0 }
+    let dash = if e.dashed { " stroke-dasharray=\"4 3\"" } else { "" }
+    if x0 == x1 && y0 == y1 {
+      // (a message to itself: a loop out to the right and back)
+      let r = comma_tokens::space_2xl
+      b.write_string("<path d=\"M\{f(x0)} \{f(y0 - r / 2.0)}H\{f(x0 + r)}V\{f(y0 + r / 2.0)}H\{f(x0 + 4.0)}\" stroke=\"currentColor\" stroke-width=\"\{f(width)}\"\{dash}/>")
+      if e.arrow {
+        b.write_string(arrowhead(x0 + r, y0 + r / 2.0, x0, y0 + r / 2.0))
+      }
+      continue
+    }
+    // (through its waypoints as a smooth curve, dagre's `basis`: a quadratic to each midpoint between them)
+    let d0 = StringBuilder::new()
+    d0.write_string("M" + f(pts[0].0) + " " + f(pts[0].1))
+    if pts.length() == 2 {
+      d0.write_string("L" + f(pts[1].0) + " " + f(pts[1].1))
+    } else {
+      for i in 1..<(pts.length() - 1) {
+        let last = i == pts.length() - 2
+        let (ex, ey) = if last { pts[i + 1] } else { ((pts[i].0 + pts[i + 1].0) / 2.0, (pts[i].1 + pts[i + 1].1) / 2.0) }
+        d0.write_string("Q" + f(pts[i].0) + " " + f(pts[i].1) + " " + f(ex) + " " + f(ey))
+      }
+    }
+    b.write_string("<path d=\"\{d0.to_string()}\" stroke=\"currentColor\" stroke-width=\"\{f(width)}\" stroke-linejoin=\"round\"\{dash}/>")
+    if e.arrow {
+      b.write_string(arrowhead(x0, y0, x1, y1))
+    }
+  }
+  b.write_string("</svg>")
+  b.to_string()
+}
+
+// (an arrowhead 8 long and 8 across at (x1, y1), pointing from (x0, y0))
+fn arrowhead(x0 : Double, y0 : Double, x1 : Double, y1 : Double) -> String {
+  let dx = x1 - x0
+  let dy = y1 - y0
+  let len0 = dmath::sqrt(dx * dx + dy * dy)
+  let len = if len0 == 0.0 { 1.0 } else { len0 }
+  let ux = dx / len
+  let uy = dy / len
+  let s = comma_tokens::space_md
+  let bx = x1 - ux * s
+  let by = y1 - uy * s
+  let px = -uy * s / 2.0
+  let py = ux * s / 2.0
+  "<path d=\"M\{f(x1)} \{f(y1)}L\{f(bx + px)} \{f(by + py)}L\{f(bx - px)} \{f(by - py)}Z\" fill=\"currentColor\"/>"
+}
+
+// (the diagram's colours (MarkdownStream's mermaidThemeConfig): light, Mermaid's own `default` theme (its nodes
+// `#ECECFF` with `#9370DB` edges, lines and words `#333333`: mermaid's theme-default.js, not Comma's tokens); dark,
+// the `base` theme over the markdown tokens: nodes `bg-tool` edged `border-table`, lines `icon-primary`, words
+// `text-primary`)
+let mermaid_default_node_fill : Int64 = 0xECECFFFFL
+let mermaid_default_node_border : Int64 = 0x9370DBFFL
+let mermaid_default_ink : Int64 = 0x333333FFL
+
+fn node_fill() -> Int64 {
+  if is_dark() { colors().markdown_bg_tool } else { mermaid_default_node_fill }
+}
+
+fn node_border() -> Int64 {
+  if is_dark() { colors().markdown_border_table } else { mermaid_default_node_border }
+}
+
+// (a colour as SVG's `#rrggbb`)
+fn svg_hex(c : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  sb.write_string("#")
+  for shift in [28, 24, 20, 16, 12, 8] {
+    let d = ((c >> shift) & 15L).to_int()
+    sb.write_string(digits.slice(d, d + 1))
+  }
+  sb.to_string()
+}
+
+///|
+/// A decision's diamond `w` × `h` as an SVG document: filled `fill`, edged 1px `edge`.
+pub fn diamond_svg(w : Double, h : Double, fill : Int64, edge : Int64) -> String {
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \{f(w)} \{f(h)}\"><path d=\"M\{f(w / 2.0)} 0.5L\{f(w - 0.5)} \{f(h / 2.0)}L\{f(w / 2.0)} \{f(h - 0.5)}L0.5 \{f(h / 2.0)}Z\" fill=\"" + svg_hex(fill) + "\" stroke=\"" + svg_hex(edge) + "\" stroke-width=\"1\"/></svg>"
+}
+
+fn line_ink() -> Int64 {
+  if is_dark() { colors().markdown_icon_primary } else { mermaid_default_ink }
+}
+
+fn line_ink_or_text() -> Int64 {
+  if is_dark() { colors().markdown_text_primary } else { mermaid_default_ink }
+}
+
+// (a laid-out diagram's drawing in `parent`: the boxes' grounds and edges (MarkdownStream's mermaid theme: the node
+// fill `bg-tool`, its border `border-table`, words `text-primary`; lines `icon-primary`), the strokes over them, then
+// the words; a note a `bg-inline-code` box)
+fn diagram_node(parent : view::View, l : MermaidLayout) -> view::View {
+  parent.box(fn(dg : view::View) -> Unit {
+    let _ = dg.width(view::Live::Is(Some(l.width))).height(view::Live::Is(Some(l.height))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    for bx in l.boxes {
+      let shape = bx.node.shape
+      let _ = dg.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(bx.x), Some(bx.y), None, None)).width(view::Live::Is(Some(bx.w))).height(view::Live::Is(Some(bx.h)))
+        let corner = match shape {
+          MermaidShape::Rect => comma_tokens::radius_xs
+          MermaidShape::Round => comma_tokens::radius_md
+          MermaidShape::Diamond => 0.0
+          _ => bx.h / 2.0
+        }
+        match shape {
+          MermaidShape::Diamond => {
+            let _ = ui_svg::svg_node(b, view::Live::By(fn() { diamond_svg(bx.w, bx.h, node_fill(), node_border()) }), width=bx.w, height=bx.h)
+          }
+          MermaidShape::Start => { let _ = b.radius(view::Live::Is(corner)).ground(view::Live::By(fn() { colors().markdown_text_primary })) }
+          MermaidShape::End => { let _ = b.radius(view::Live::Is(corner)).edge(view::Live::By(fn() { (2.0, colors().markdown_text_primary) })) }
+          _ => { let _ = b.radius(view::Live::Is(corner)).ground(view::Live::By(fn() { node_fill() })).edge(view::Live::By(fn() { (comma_tokens::border_width_default, node_border()) })) }
+        }
+      })
+    }
+    let svg = ui_svg::svg_node(dg, view::Live::Is(mermaid_strokes_svg(l)), width=l.width, height=l.height, tint=view::Live::By(fn() { line_ink() }))
+    let _ = svg.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false))
+    for bx in l.boxes {
+      if bx.node.shape == MermaidShape::Start || bx.node.shape == MermaidShape::End {
+        continue
+      }
+      let _ = dg.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true), edges=(Some(bx.x), Some(bx.y), None, None)).width(view::Live::Is(Some(bx.w))).height(view::Live::Is(Some(bx.h))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = w.box(fn(t : view::View) -> Unit {
+          let _ = t.words(view::Live::Is(bx.node.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { line_ink_or_text() }))
+        })
+      })
+    }
+    for line in l.lines {
+      let (e, pts) = line
+      // (its words at the middle of its middle stretch)
+      let mid = (pts.length() - 1) / 2
+      let (x0, y0) = pts[mid]
+      let (x1, y1) = pts[mid + 1]
+      if e.label == "" {
+        continue
+      }
+      let tw0 = mermaid_words_width(e.label, comma_tokens::type_mini) + 2.0 * comma_tokens::space_xs
+      let th = comma_tokens::type_mini.line
+      // (a line back runs below (or right of) both its ends: its words sit on that stretch)
+      let around = pts.length() == 4 && ((y0 == y1 && y0 > pts[0].1 && y0 > pts[3].1) || (x0 == x1 && x0 > pts[0].0 && x0 > pts[3].0))
+      let (lx, ly) = if around {
+        ((x0 + x1) / 2.0 - tw0 / 2.0, (y0 + y1) / 2.0 - th / 2.0)
+      } else if e.note {
+        (if x0 < x1 { x0 } else { x1 } - tw0 / 2.0 + (x1 - x0).abs() / 2.0, y0 - th / 2.0)
+      } else if y0 == y1 {
+        ((x0 + x1) / 2.0 - tw0 / 2.0, y0 - th - comma_tokens::space_xxs)
+      } else {
+        ((x0 + x1) / 2.0 - tw0 / 2.0, (y0 + y1) / 2.0 - th / 2.0)
+      }
+      let _ = dg.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true), edges=(Some(lx), Some(ly), None, None)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_xxs))
+        .ground(view::Live::By(fn() { let c = colors(); if e.note { c.markdown_bg_inline_code } else { c.markdown_bg_table } }))
+        .words(view::Live::Is(e.label), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { if is_dark() { colors().markdown_text_secondary } else { line_ink() } }))
+      })
+    }
+  })
+}
+
+// (the keywords a source's words are coloured by in Source mode)
+let mermaid_keywords : Array[String] = ["flowchart", "graph", "sequenceDiagram", "stateDiagram", "stateDiagram-v2", "participant", "actor", "Note", "note", "over", "loop", "alt", "else", "end", "subgraph", "state", "as", "classDef", "class", "style", "TD", "TB", "LR", "RL", "BT"]
+
+///|
+/// `source` as runs coloured as Source mode shows it: keywords in the brand's text colour, arrows in the tertiary,
+/// the rest primary.
+pub fn mermaid_source_runs(source : String) -> Array[text::Run] {
+  let runs : Array[text::Run] = []
+  let c = colors()
+  let word : mbt_compat::Ref[String] = mbt_compat::ref_new("")
+  let flush = fn(w : String) {
+    if w == "" {
+      return
+    }
+    let ink = if mermaid_keywords.contains(w) { c.text_brand_secondary } else if w.starts_with("-") || w.starts_with("=") || w.ends_with(">") { c.text_tertiary } else { c.markdown_text_primary }
+    runs.push(text::span(w, color=ink, mono=true))
+  }
+  for ch in chars_of(source) {
+    if ch == " " || ch == "\n" || ch == "\t" {
+      flush(word.v)
+      word.v = ""
+      runs.push(text::span(ch, mono=true))
+    } else {
+      word.v = word.v + ch
+    }
+  }
+  flush(word.v)
+  runs
+}
+
+///|
+/// Comma's Mermaid block in `parent` (CommaMermaidBlock: `figure markdown-stream-code-block markdown-stream-mermaid
+/// overflow-hidden bg-markdown-bg-table`, `.markdown-stream-code-block`'s `rounded-lg` and no border; its header `min-h-5xl px-lg py-xxs
+/// text-sm text-markdown-text-tool-primary` with "Mermaid" `font-medium text-secondary`, the Preview / Source switch
+/// (in `loc`)
+/// and Copy): the diagram drawn natively (`parse_mermaid`, `layout_mermaid`) and scrolled across where wider than the
+/// block, or its source; a source of a kind not read here shows its source and says so. Copy puts the source on the
+/// clipboard and says Copied for 1,400ms. Read out a figure (a group) named "Mermaid diagram". The node.
+pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mermaid diagram", loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> view::View {
+  let d = parse_mermaid(source)
+  let too_large = !mermaid_fits(d)
+  let readable = d.kind != MermaidKind::Unknown && d.nodes.length() > 0 && !too_large
+  let source_shown : signals::Signal[Bool] = signals::signal(!readable)
+  let copied : signals::Signal[Bool] = signals::signal(false)
+  let copies : signals::Signal[Int] = signals::signal(0)
+  parent.box(fn(fig : view::View) -> Unit {
+    let _ = fig.min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    // (`.markdown-stream-code-block`: `border: 0`, `rounded-lg`, the table's ground)
+    face(fig, fn() { comma_tokens::radius_lg }, fn() { colors().markdown_bg_table })
+    let _ = fig.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_tokens::space_5xl))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs)))
+      let _ = head.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is("Mermaid"), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_secondary }))
+      })
+      if readable {
+        let modes = signals::signal(0)
+        head.reacts(fn() { modes.get() }, fn(i : Int) { if signals::untracked(fn() { source_shown.get() }) != (i == 1) { cause(fn() { source_shown.set(i == 1) }) } }, at_start=false)
+        // (the mode switch (`fieldset flex gap-md`): two flat controls, `h-3xl rounded-xs px-md text-xs font-medium`,
+        // the chosen one `bg-markdown-bg-inline-code text-markdown-text-primary` (markdown-stream-control-active), the
+        // other bare `text-secondary`, lit as the chosen under the pointer; no frame, no shadow)
+        let _ = headless::radio_group(head, fn() { comma_i18n::format(loc, comma_i18n::m_markdown_mermaid_display_mode, []) }, fn() { if source_shown.get() { 1 } else { 0 } }, fn(i : Int) { modes.set(i) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+          let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          for m in [(0, comma_i18n::format(loc, comma_i18n::m_markdown_preview, [])), (1, comma_i18n::format(loc, comma_i18n::m_markdown_source, []))] {
+            let (k, name) = m
+            let _ = rg.item(g, fn() { k }, fn() { name }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+              let on = fn() { it.chosen() || lit(b, fn() { true }) }
+              let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .ground(view::Live::By(fn() { if on() { colors().markdown_bg_inline_code } else { 0L } }))
+              let _ = b.box(fn(w : view::View) -> Unit {
+                let _ = w.words(view::Live::Is(name), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { if on() { colors().markdown_text_primary } else { colors().text_secondary } }))
+              })
+              ring_node(b, ink=focus_ink_gray())
+            })
+          }
+        })
+      }
+      let copy = icon_button_node(head, comma_icons::outlined_square_behind_square_6, fn() { comma_i18n::format(loc, if copied.get() { comma_i18n::m_markdown_mermaid_copied } else { comma_i18n::m_markdown_copy_mermaid }, []) }, fn() {
+        ui::clipboard_set(source, label="Mermaid source")
+        cause(fn() { copied.set(true); copies.set(signals::untracked(fn() { copies.get() }) + 1) })
+      }, size=Size::Xs)
+      // (each copy says Copied for 1,400ms from itself: a copy again restarts it, as uiClock.after's reset does)
+      copy.reacts(fn() { copies.get() }, fn(n : Int) {
+        if n > 0 {
+          let _ = copy.at_moment(copy.cause_at() + 1400.0, fn() { if signals::untracked(fn() { copies.get() }) == n { copied.set(false) } })
+        }
+      }, at_start=false)
+    })
+    fig.pick(fn() { source_shown.get() }, fn(body : view::View, src : Bool) {
+      if src || !readable {
+        let _ = body.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_sm))
+        if !readable {
+          let note = if too_large { "This diagram is too large to draw here, so it is shown as its source." } else { "This diagram is shown as its source." }
+          let _ = body.box(fn(w : view::View) -> Unit {
+            let _ = w.words(view::Live::Is(note), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=note))))
+          })
+        }
+        let _ = body.box(fn(w : view::View) -> Unit {
+          let _ = w.words_runs(view::Live::By(fn() { mermaid_source_runs(source) }), look=words_in(comma_tokens::type_small, wrap=true))
+        })
+      } else {
+        let l = layout_mermaid(d)
+        // (.markdown-stream-diagram-preview: `height: 280px`, `contentClassName="px-2xl py-xl"`)
+        let _ = body.box(fn(pv : view::View) -> Unit {
+          let _ = pv.height(view::Live::Is(Some(280.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = scroll_area_node(pv, fn(s : view::View) {
+            let _ = s.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, comma_tokens::space_xl)))
+            let _ = diagram_node(s, l)
+          }, label=label)
+        })
+      }
+    })
+  })
+}

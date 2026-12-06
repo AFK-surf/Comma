@@ -11,6 +11,7 @@ import { Button } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
 import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dialog } from "@comma/ui/components/dialog";
+import { Dropdown } from "@comma/ui/components/dropdown";
 import { PlusIcon } from "@comma/ui/components/icons";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
@@ -18,6 +19,7 @@ import { toast } from "@comma/ui/components/toast";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
 import { useWorkspaces } from "../../activeWorkspace";
+import { TeamWorkspaceAvatar } from "../../TeamWorkspaceAvatar";
 import { openTaskTarget } from "../../tasks/openTaskTarget";
 import { AvatarStack, type Face } from "../../people/AvatarStack";
 import { PeoplePicker } from "../../people/PeoplePicker";
@@ -58,6 +60,7 @@ export function ForwardToCollaborationDialog({
   const [targets, setTargets] = useState<Targets>({ state: "loading" });
   const [attempt, setAttempt] = useState(0);
   const [picked, setPicked] = useState<string | undefined>(undefined);
+  const [newWorkspaceId, setNewWorkspaceId] = useState<string | undefined>(undefined);
   const [withFiles, setWithFiles] = useState(true);
   const [sending, setSending] = useState(false);
   // One send per dialog and Task: sent again (an answer lost on the way), it is the same send.
@@ -72,8 +75,7 @@ export function ForwardToCollaborationDialog({
         if (!current) return;
         setTargets({ state: "ready", targets: found });
         setPicked((was) =>
-          was &&
-          (was.startsWith(NEW) || found.some((target) => targetKey(target) === was))
+          was && (was === NEW || found.some((target) => targetKey(target) === was))
             ? was
             : found[0] && targetKey(found[0])
         );
@@ -92,7 +94,7 @@ export function ForwardToCollaborationDialog({
   const teams = newTaskWorkspaces(workspaces ?? [], source.workspaceId);
   // No Task together yet: a new one is what there is to pick.
   const chosen =
-    picked ?? (targets.state === "ready" && teams[0] ? NEW + teams[0].id : undefined);
+    picked ?? (targets.state === "ready" && teams.length > 0 ? NEW : undefined);
   const target = list.find((item) => targetKey(item) === chosen);
   // From the person's own Workspace, Tasks of more than one organization: each says whose it is.
   const orgs = new Set(list.map((item) => item.workspaceId));
@@ -101,9 +103,10 @@ export function ForwardToCollaborationDialog({
     return workspace ? workspaceLabel(workspace, "") : "";
   };
   const files = source.preview.files;
-  const newIn = chosen?.startsWith(NEW)
-    ? teams.find((workspace) => NEW + workspace.id === chosen)
-    : undefined;
+  const newIn =
+    chosen === NEW
+      ? (teams.find((workspace) => workspace.id === newWorkspaceId) ?? teams[0])
+      : undefined;
   // Picked again in another Workspace, the people picked are of that one's People: none yet.
   const [people, setPeople] = useState<{ workspace: string; ids: readonly string[] }>({
     workspace: "",
@@ -367,37 +370,61 @@ export function ForwardToCollaborationDialog({
                       </span>
                     ),
                   })),
-                  ...teams.map((workspace) => ({
-                    id: NEW + workspace.id,
-                    label: (
-                      <span className="flex items-center gap-xs">
-                        <PlusIcon
-                          aria-hidden
-                          className="size-4 shrink-0 text-tertiary"
-                        />
-                        {teams.length > 1
-                          ? m.collab_forward_new_in({
-                              org: workspaceLabel(workspace, ""),
-                            })
-                          : m.collab_forward_new()}
-                      </span>
-                    ),
-                    description: m.collab_forward_new_hint(),
-                  })),
+                  ...(teams.length > 0
+                    ? [
+                        {
+                          id: NEW,
+                          label: (
+                            <span className="flex items-center gap-xs">
+                              <PlusIcon
+                                aria-hidden
+                                className="size-4 shrink-0 text-tertiary"
+                              />
+                              {m.collab_forward_new()}
+                            </span>
+                          ),
+                          description: m.collab_forward_new_hint(),
+                        },
+                      ]
+                    : []),
                 ]}
                 value={chosen ? [chosen] : []}
               />
             )}
           </section>
           {newIn ? (
-            <NewTaskPeople
-              // Started already with the same recipients: who is in it is settled.
-              disabled={sending || startedMatches}
-              everyone={newTaskEveryone}
-              ids={invited}
-              known={newTaskKnown}
-              onChange={(ids) => setPeople({ workspace: newIn.id, ids })}
-            />
+            <>
+              {teams.length > 1 ? (
+                <section
+                  className="flex flex-col gap-sm"
+                  data-testid="collab-forward-new-workspace"
+                >
+                  <Dropdown
+                    className="w-full"
+                    disabled={sending}
+                    items={teams.map((workspace) => ({
+                      id: workspace.id,
+                      label: workspaceLabel(workspace, ""),
+                      leading: (
+                        <TeamWorkspaceAvatar size="compact" workspace={workspace} />
+                      ),
+                    }))}
+                    label={m.collab_forward_new_workspace_label()}
+                    onChange={setNewWorkspaceId}
+                    size="sm"
+                    value={newIn.id}
+                  />
+                </section>
+              ) : null}
+              <NewTaskPeople
+                // Started already with the same recipients: who is in it is settled.
+                disabled={sending || startedMatches}
+                everyone={newTaskEveryone}
+                ids={invited}
+                known={newTaskKnown}
+                onChange={(ids) => setPeople({ workspace: newIn.id, ids })}
+              />
+            </>
           ) : null}
           {/* Nowhere to send it: what it would carry is not asked about. */}
           {targets.state === "ready" &&
@@ -475,8 +502,8 @@ function TargetFaces({ target }: { target: CollaborationForwardTarget }) {
   );
 }
 
-/** A pick of the list that starts a new Task together in a Workspace, by its id after this. */
-const NEW = "new:";
+/** The list pick that starts a new Task together in the chosen Team Workspace. */
+const NEW = "new";
 /** A new Task's title, from the message's first line: the server keeps at most 200 bytes. */
 const TITLE_MAX = 50;
 // The most a new Task's first message may be, in UTF-8 bytes, as the server takes it.

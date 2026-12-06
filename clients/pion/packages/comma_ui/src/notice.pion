@@ -1,0 +1,132 @@
+// What a panel shows in place of what it moved to a window of its own (in-window-notice/InWindowNotice.tsx): an app, a
+// computer's screen. And the bar that floats over a list once anything in it is checked (selection-bar/SelectionBar.tsx).
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "view"
+
+///|
+/// Comma's in-window notice in `parent` (InWindowNotice.tsx: `flex flex-1 flex-col items-center justify-center gap-sm
+/// px-xl py-3xl text-center`): the picture-in-picture glyph (`size-5 text-fg-quaternary`), `title` (`text-sm
+/// font-semibold text-primary`), `description` (`max-w-(--container-xs) text-sm text-tertiary`), then its two buttons
+/// a toolbar's size (`flex flex-wrap justify-center gap-sm pt-xs`; `h-auto px-md py-xs text-xs`): Show window
+/// (secondary-gray) and Move back (tertiary-gray). Read out a status named `title`. The node.
+pub fn in_window_notice_node(
+  parent : view::View,
+  title : () -> String,
+  description : () -> String,
+  show_window : () -> Unit,
+  move_back : () -> Unit,
+  show_label~ : () -> String = fn() { "Show window" },
+  back_label~ : () -> String = fn() { "Move back" },
+) -> view::View {
+  parent.box(fn(n : view::View) -> Unit {
+    let _ = n
+    .grow(view::Live::Is(1.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=title())) }))
+    let _ = icon_node(n, comma_icons::outlined_picture_in_picture, tw(5.0), fn() { colors().fg_quaternary })
+    let _ = n.box(fn(w : view::View) -> Unit {
+      let _ = w.words(view::Live::By(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { colors().text_primary }))
+    })
+    let _ = n.box(fn(w : view::View) -> Unit {
+      // (`max-w-(--container-xs)`: 20rem)
+      let _ = w
+      .max_width(view::Live::Is(Some(320.0)))
+      .words(view::Live::By(description), look=words_in(comma_tokens::type_small, wrap=true))
+      .words_centered(view::Live::Is(true))
+      .ink(view::Live::By(fn() { colors().text_tertiary }))
+    })
+    let _ = n.box(fn(row : view::View) -> Unit {
+      let _ = row
+      .row(view::Live::Is(true))
+      .wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      .padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      for b in [(show_label, show_window, Hierarchy::SecondaryGray), (back_label, move_back, Hierarchy::TertiaryGray)] {
+        let (label, press, hy) = b
+        let btn = button_node(row, label, press, hierarchy=hy, size=Size::Xs)
+        // (compactButton: `h-auto px-md py-xs text-xs`)
+        let _ = btn.height(view::Live::Is(None)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+      }
+    })
+  })
+}
+
+///|
+/// Comma's selection bar in `parent` while `shown` (SelectionBar.tsx, Figma 1371:19684): over the list's foot,
+/// `bottom-3xl` up and in its middle, a pill (`rounded-full border-0-5 border-primary bg-popup-secondary py-sm pl-xl
+/// pr-lg shadow-xs`, `gap-md`): the `count` words (`text-sm text-primary`), what `actions` makes (its pills:
+/// `selection_bar_button_node`), then a close (`size-6 text-quaternary`, `hover:text-secondary`) read out `clear_label`
+/// that calls `clear`. It comes from 8px below and opacity 0 over 160ms on `cubic-bezier(0.23,1,0.32,1)` (smooth-out).
+/// Read out a toolbar named `label`.
+pub fn selection_bar_node(
+  parent : view::View,
+  shown : () -> Bool,
+  count : () -> String,
+  clear : () -> Unit,
+  actions~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  label~ : String = "Selection",
+  clear_label~ : String = "Clear selection",
+) -> Unit {
+  let _ = parent.box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_3xl)))
+    h.show(shown, leave=comma_tokens::ms_state_change, fn(bar : view::View) -> Unit {
+      // (`duration-[160ms]`: the state-change token)
+      let e = opening(bar, shown, comma_tokens::ms_state_change, comma_tokens::ms_state_change, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_smooth_out)
+      let _ = bar
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+      // (taking presses only while shown: leaving, what is under it is pressed again)
+      .points(view::Live::By(shown))
+      .on_press(fn() { () })
+      .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=label))))
+      .alpha(view::Live::By(fn() { e.shown(bar) }))
+      .offset(view::Live::By(fn() { (0.0, tw(2.0) * (1.0 - e.shown(bar))) }))
+      face(bar, fn() { comma_tokens::radius_full }, fn() { colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      let _ = bar.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::By(count), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      actions(bar)
+      let _ = headless::button(bar, fn() { clear_label }, fn(_v : view::View) { clear() }, fn(x : view::View, _b : headless::Button) -> Unit {
+        let _ = x.width(view::Live::Is(Some(tw(6.0)))).height(view::Live::Is(Some(tw(6.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let hand = eased_by(x, fn() { lit(x, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = icon_node(x, comma_icons::outlined_cross_small, tw(6.0), fn() { let c = colors(); mix(c.text_secondary, hand.shown(x), c.text_quaternary) })
+        ring_node(x, ink=focus_ink_gray())
+      })
+    })
+  })
+}
+
+///|
+/// A pill of the selection bar (selectionBarButtonClasses: `rounded-full border border-button-secondary-border
+/// bg-button-secondary-bg py-xs text-sm font-medium text-button-secondary-fg shadow-xs gap-xs`, `hover:bg-secondary`,
+/// `active:scale-[0.97]`; the bar's callers give it `px-md`): `label`, its `icon` before it. The node.
+pub fn selection_bar_button_node(parent : view::View, label : () -> String, press : () -> Unit, icon? : comma_icons::Icon) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+    face(b, fn() { comma_tokens::radius_full }, fn() { let c = colors(); mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, colors().button_secondary_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    press_scale(b, 0.97)
+    match icon {
+      Some(i) => { let _ = icon_node(b, i, tw(4.0), fn() { colors().button_secondary_fg }) }
+      None => ()
+    }
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().button_secondary_fg }))
+    })
+    ring_node(b, ink=focus_ink_gray())
+  })
+}

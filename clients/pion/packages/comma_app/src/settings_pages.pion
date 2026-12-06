@@ -8,6 +8,7 @@
 
 import "comma_app_state"
 import "comma_i18n"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "signals"
@@ -118,44 +119,15 @@ fn privacy_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
     row(card, msg("settings_share_location"), msg("settings_share_location_description"), fn(x : view::View) { pref_toggle(x, m, "shareLocation", false, msg("settings_share_location")) })
     row(card, msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), fn(x : view::View) { pref_toggle(x, m, "usageAnalyticsEnabled", true, msg("settings_usage_analytics")) }, last=true)
   })
-  // (Signed-in devices: account-sessions.ts, this one first, then the most recently active)
-  let _ = c.box(fn(sec : view::View) -> Unit {
-    sec.switch_by(fn() { let f = m.settings_feed.get(); (f.sessions, f.sessions_failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::DeviceSession]], Bool)) -> Unit {
-      let (rows, failed) = k
-      section(s, en_zh("Signed-in devices", "已登录的设备"), fn(card : view::View) {
-        match rows {
-          None => if failed { note_row(card, msg("common_retry"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("privacy")) }) } else { note_row(card, msg("common_loading")) }
-          Some(list) => {
-            if list.length() == 0 {
-              note_row(card, en_zh("No other device is signed in", "没有其他已登录的设备"))
-            }
-            for i, d in list {
-              let id = d.id
-              let desc = (if d.platform == "" { "" } else { d.platform + " · " }) + (if d.current { en_zh("This device", "本设备") } else { en_zh("Last active ", "最近活跃 ") + date_of(d.last_seen_ms) })
-              row(card, if d.label == "" { en_zh("Unknown device", "未知设备") } else { d.label }, desc, fn(x : view::View) {
-                if !d.current {
-                  row_button(x, fn() { msg("nav_sign_out") }, fn() { act_do(m, comma_app_state::SettingsCmd::RevokeSession(id)) }, busy=fn() { m.settings_busy("session:" + id) })
-                } else {
-                  let _ = comma_ui::badge_node(x, fn() { en_zh("Current", "当前") }, tone=comma_ui::Tone::Success)
-                }
-              }, last=i == list.length() - 1 && list.length() < 2)
-            }
-            if list.length() >= 2 {
-              row(card, en_zh("Sign out of other devices", "退出其他所有设备"), en_zh("Every session but this one ends.", "除本设备外的所有会话都会结束。"), fn(x : view::View) {
-                row_button(x, fn() { en_zh("Sign out all", "全部退出") }, fn() { act_do(m, comma_app_state::SettingsCmd::RevokeOtherSessions) }, busy=fn() { m.settings_busy("sessions:others") })
-              }, last=true)
-            }
-          }
-        }
-      })
+  // (App Reset where this host has one (the desktop's): this device's data cleared and the app started again,
+  // confirmed first (`app.reset`, shell.pion `app_reset_dialog`); elsewhere Privacy is its two rows alone)
+  if signals::untracked(fn() { m.can("reset") }) {
+    section(c, en_zh("This device", "本设备"), fn(card : view::View) {
+      row(card, en_zh("Reset Comma on this device", "在本设备上重置 Comma"), en_zh("Sign out, clear this device's data and restart the app.", "退出登录、清除本设备的数据并重启应用。"), fn(x : view::View) {
+        row_button(x, fn() { en_zh("Reset", "重置") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))) }, busy=fn() { m.more.reset.get() != comma_app_state::AppReset::Idle })
+      }, last=true)
     })
-  })
-  // (Delete account: Profile's danger zone, reached here too)
-  section(c, msg("settings_danger_zone"), fn(card : view::View) {
-    row(card, msg("settings_delete_account"), msg("settings_delete_account_description"), fn(x : view::View) {
-      row_button(x, fn() { msg("settings_delete_account") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::DeleteAccount) }, hierarchy=comma_ui::Hierarchy::Destructive)
-    }, last=true)
-  })
+  }
 }
 
 // --- Profile -------------------------------------------------------------------------------------------------------
@@ -214,10 +186,12 @@ fn keycap(parent : view::View, cap : String) -> Unit {
 
 fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let all = comma_app_state::shortcuts()
+  // (each shortcut with what it does under its name (AppSettingsRoute's keyboard.general: `<key>_description`))
   section(c, msg("settings_general_shortcuts"), fn(card : view::View) {
     for i, s in all {
       let caps = comma_app_state::keycaps(s, m.platform)
-      row(card, msg(s.title_key()), "", fn(x : view::View) {
+      let about = match comma_i18n::key_named(s.title_key() + "_description") { Some(_) => msg(s.title_key() + "_description"); None => "" }
+      row(card, msg(s.title_key()), about, fn(x : view::View) {
         let _ = x.gap(view::Live::Is(comma_tokens::space_xs))
         for cap in caps {
           keycap(x, cap)
@@ -360,6 +334,11 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
           section(s, msg("settings_routine_personalization"), fn(card : view::View) {
             row(card, msg("settings_routine_member_mode"), msg("settings_routine_member_mode_help"), fn(x : view::View) {
               model_toggle(x, fn() { now().member }, fn(on : Bool) { set("member", on) }, msg("settings_routine_member_mode"))
+            })
+            // (Proactive messages: the core reads no such setting here, so it says it could not load it, as React
+            // does when its read fails)
+            row(card, msg("settings_routine_proactive"), msg("settings_routine_proactive_load_failed"), fn(x : view::View) {
+              let _ = comma_ui::toggle_node(x, fn() { false }, fn(_on : Bool) { () }, fn() { msg("settings_routine_proactive") }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=fn() { true })
             }, last=true)
           })
           section(s, msg("settings_recommendations_schedule"), fn(card : view::View) {
@@ -407,30 +386,351 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
 
 // --- Channels ------------------------------------------------------------------------------------------------------
 
-fn channels_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  // (each IM channel's connection as Plugins knows it, and the way to its page there)
-  let channels : Array[(String, String)] = [("slack", "Slack"), ("feishu", en_zh("Feishu / Lark", "飞书")), ("telegram", msg("settings_telegram")), ("wechat", msg("settings_wechat")), ("signal", msg("settings_signal"))]
-  section(c, "", fn(card : view::View) {
-    for i, ch in channels {
-      let (id, name) = ch
-      let connected = fn() {
-        for p in m.plugins.get() {
-          if p.id == id {
-            return p.status == comma_app_state::PluginStatus::Connected
-          }
-        }
-        false
-      }
-      row_by(card, name, fn() { if connected() { msg("settings_telegram_connected") } else { msg("settings_telegram_disconnected") } }, fn(x : view::View) {
-        x.show(connected, fn(b : view::View) -> Unit { let _ = comma_ui::badge_node(b, fn() { msg("settings_telegram_connected") }, tone=comma_ui::Tone::Success) })
-        row_button(x, fn() { msg("plugins_manage") }, fn() {
-          m.act(comma_app_state::AppAction::CloseSettings)
-          m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
-          m.act(comma_app_state::AppAction::OpenPlugin(Some(id)))
+// (a channel's state as its row says it, and its badge's tone)
+// (a status's colour: the borderless Badge's text, `text-utility-<tone>-700`; a neutral one `text-tertiary`)
+fn tone_ink(t : comma_ui::Tone) -> Int64 {
+  let c = comma_ui::colors()
+  match t {
+    comma_ui::Tone::Success => c.utility_success_700
+    comma_ui::Tone::Error => c.utility_error_700
+    comma_ui::Tone::Warning => c.utility_warning_700
+    comma_ui::Tone::Brand | comma_ui::Tone::Blue => c.utility_brand_700
+    _ => c.text_tertiary
+  }
+}
+
+///|
+/// An integration row in `card` (SettingsPanel's `integration` item: `grid items-center gap-x-lg gap-y-md p-xl`):
+/// the service's mark (`size-3xl`; `logo` a provider brand logo's export name, "" none), its name `text-md
+/// font-medium text-primary` and its state beside it (a borderless sm badge `font-normal`: `text-tertiary` where
+/// neutral, else its tone with a dot), what is wrong or under way under them (`text-sm text-tertiary mt-xxs`), its
+/// control at the end; then, under the name's edge past a 0.5px border-primary rule (`mt-md pt-xl`, `gap-xl`), its
+/// details (`text-xs text-quaternary` labels over `text-sm text-primary` values, columns 200 wide at least,
+/// `gap-x-xl gap-y-lg`; a value that opens something with its ↗), `content`, and its note (`text-xs text-quaternary`).
+pub fn integration_row(
+  card : view::View,
+  logo : String,
+  title : String,
+  status : () -> (String, comma_ui::Tone),
+  subtitle : () -> String,
+  control : (view::View) -> Unit,
+  details~ : () -> Array[(String, String, Option[() -> Unit])] = fn() { [] },
+  content~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  note~ : String = "",
+) -> Unit {
+  let mark = if logo == "" { 0.0 } else { comma_tokens::space_3xl + comma_tokens::space_lg }
+  let _ = card.box(fn(r : view::View) -> Unit {
+    let _ = r.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+    let _ = r.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      if logo != "" {
+        let _ = head.box(fn(l : view::View) -> Unit {
+          let _ = l.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_ui::brand_logo_node(l, logo, comma_tokens::space_3xl)
         })
-      }, last=i == channels.length() - 1)
-    }
+      }
+      let _ = head.box(fn(copy : view::View) -> Unit {
+        let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = copy.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+          let _ = words_node(t, fn() { title }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+          let _ = t.box(fn(st : view::View) -> Unit {
+            let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            st.show(fn() { status().1 != comma_ui::Tone::Gray }, fn(d : view::View) -> Unit {
+              let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { tone_ink(status().1) }))
+            })
+            let _ = words_node(st, fn() { status().0 }, comma_tokens::type_mini, fn() { tone_ink(status().1) })
+          })
+        })
+        copy.show(fn() { subtitle() != "" }, fn(w : view::View) -> Unit {
+          let _ = w.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+          let _ = words_node(w, subtitle, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      })
+      let _ = head.box(fn(c : view::View) -> Unit {
+        let _ = c.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        control(c)
+      })
+    })
+    let _ = r.box(fn(body : view::View) -> Unit {
+      let _ = body.margin(view::Live::Is((mark, comma_tokens::space_md + comma_tokens::space_md, 0.0, 0.0))).padding(view::Live::Is((0.0, comma_tokens::space_xl + comma_tokens::border_width_0_5, 0.0, 0.0))).gap(view::Live::Is(comma_tokens::space_xl))
+      let _ = body.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      // (an empty group takes no room)
+      body.show(fn() { details().length() > 0 }, fn(dlh : view::View) -> Unit {
+      dlh.switch_by(fn() { details().length() }, fn(dl : view::View, n : Int) -> Unit {
+        let _ = dl.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_xl))
+        for i in 0..<n {
+          let at = i
+          let _ = dl.box(fn(d : view::View) -> Unit {
+            let _ = d.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(200.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(d, fn() { details()[at].0 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+            match details()[at].2 {
+              Some(open) => {
+                let _ = plain_button(d, fn() { details()[at].1 }, open, fn(b : view::View) {
+                  let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                  let _ = words_node(b, fn() { details()[at].1 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+                  let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+                })
+              }
+              None => { let _ = words_node(d, fn() { details()[at].1 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true) }
+            }
+          })
+        }
+      })
+      })
+      content(body)
+      if note != "" {
+        let _ = words_node(body, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      }
+    })
   })
+}
+
+// (a channel's state as its row says it: Connected (success), Connecting (warning), else Not connected, neutral)
+fn channel_status(st : comma_app_state::ChannelState) -> (String, comma_ui::Tone) {
+  match st {
+    comma_app_state::ChannelState::ChannelLinked => (msg("settings_telegram_connected"), comma_ui::Tone::Success)
+    comma_app_state::ChannelState::ChannelPending => (msg("settings_telegram_pending"), comma_ui::Tone::Warning)
+    _ => (msg("settings_telegram_disconnected"), comma_ui::Tone::Gray)
+  }
+}
+
+// (a channel as the core read it; not read yet, off)
+fn channel_row_of(m : comma_app_state::AppModel, id : String) -> comma_app_state::ChannelRow {
+  for r in m.more.channels.get().channels {
+    if r.id == id {
+      return r
+    }
+  }
+  comma_app_state::ChannelRow::{ id, state: comma_app_state::ChannelState::ChannelOff, who: "", code: "", url: "", detail: "" }
+}
+
+fn channels_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let open_url = fn(u : String) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(u))) }
+  let busy = fn(id : String) { m.more.busy.get().contains("channel:" + id) || m.more.channels.get().busy.contains(id) }
+  // (each channel its own card (AppSettingsRoute's channels sections): Telegram, WeChat, Signal, iMessage, LINE, then
+  // Linear; a Team Workspace keeps Linear alone, personal IM staying in the personal workspace)
+  let personal = !m.settings_feed.get().team
+  let ids = if personal { ["telegram", "wechat", "signal", "imessage", "line", "linear"] } else { ["linear"] }
+  for ch in ids {
+    let id = ch
+    let row = fn() { channel_row_of(m, id) }
+    let state = fn() { row().state }
+    let (logo, title) = match id {
+      "telegram" => ("TelegramProviderLogo", msg("settings_telegram"))
+      "wechat" => ("WeChatProviderLogo", msg("settings_wechat"))
+      "signal" => ("SignalProviderLogo", msg("settings_signal"))
+      "imessage" => ("IMessageProviderLogo", msg("settings_imessage"))
+      "line" => ("LineProviderLogo", msg("settings_line"))
+      _ => ("LinearProviderLogo", msg("settings_linear"))
+    }
+    let (connect, cancel, disconnect) = match id {
+      "telegram" => (comma_app_state::MoreCmd::ConnectTelegram, comma_app_state::MoreCmd::CancelTelegram, comma_app_state::MoreCmd::DisconnectTelegram)
+      "wechat" => (comma_app_state::MoreCmd::OpenChannel("wechat"), comma_app_state::MoreCmd::CloseChannel("wechat"), comma_app_state::MoreCmd::DisconnectWeChat)
+      "signal" => (comma_app_state::MoreCmd::OpenChannel("signal"), comma_app_state::MoreCmd::CloseChannel("signal"), comma_app_state::MoreCmd::DisconnectSignal(""))
+      "imessage" => (comma_app_state::MoreCmd::StartIMessage(""), comma_app_state::MoreCmd::CancelIMessage, comma_app_state::MoreCmd::DisconnectIMessage)
+      "line" => (comma_app_state::MoreCmd::StartLine, comma_app_state::MoreCmd::CancelLine, comma_app_state::MoreCmd::DisconnectLine)
+      _ => (comma_app_state::MoreCmd::ConnectLinear, comma_app_state::MoreCmd::CancelLinear, comma_app_state::MoreCmd::DisconnectLinear(false))
+    }
+    let unavailable = fn() {
+      match id {
+        "telegram" => msg("settings_telegram_unavailable")
+        "linear" => msg("settings_linear_unavailable")
+        "signal" => msg("settings_signal_no_number_description")
+        "imessage" => msg("settings_imessage_unavailable")
+        "line" => msg("settings_line_unavailable")
+        _ => msg("settings_wechat_failed")
+      }
+    }
+    let subtitle = fn() {
+      match state() {
+        comma_app_state::ChannelState::ChannelUnavailable => unavailable()
+        comma_app_state::ChannelState::ChannelPending =>
+          match id {
+            "telegram" => msg("settings_telegram_connecting")
+            "linear" => msg("settings_linear_connecting")
+            "signal" => msg("settings_signal_waiting")
+            "wechat" => msg("settings_wechat_waiting")
+            "imessage" => msg("settings_imessage_waiting_reply")
+            _ => row().detail
+          }
+        _ => ""
+      }
+    }
+    let details = fn() -> Array[(String, String, Option[() -> Unit])] {
+      let r = row()
+      let who = if r.who != "" { r.who } else { msg("settings_telegram_disconnected") }
+      match id {
+        "telegram" => {
+          let out : Array[(String, String, Option[() -> Unit])] = [(msg("settings_telegram_account"), who, None)]
+          // (the Comma bot: its handle from its t.me link, opened in Telegram)
+          if r.url != "" {
+            let mut cut = 0
+            for i in 0..<r.url.length() {
+              if r.url.code_unit_at(i) == 0x2F {
+                cut = i + 1
+              }
+            }
+            let handle = "@" + r.url.slice(cut, r.url.length())
+            out.push((msg("settings_telegram_bot"), handle, Some(fn() { open_url(r.url) })))
+          }
+          out
+        }
+        "wechat" => if r.state == comma_app_state::ChannelState::ChannelLinked { [(msg("settings_wechat_account"), who, None)] } else { [] }
+        "imessage" => if r.state == comma_app_state::ChannelState::ChannelLinked { [(msg("settings_imessage_account"), who, None)] } else { [] }
+        "line" => if r.state == comma_app_state::ChannelState::ChannelLinked { [(msg("settings_line_account"), who, None)] } else { [] }
+        "linear" => if r.state == comma_app_state::ChannelState::ChannelLinked { [(msg("settings_linear_account"), who, None)] } else { [] }
+        _ => []
+      }
+    }
+    let note = match id {
+      "telegram" => msg("settings_telegram_setup_note")
+      "wechat" => msg("settings_wechat_scope")
+      "signal" => msg("settings_signal_scope")
+      "imessage" => msg("settings_imessage_photon_scope")
+      "line" => msg("settings_line_scope")
+      _ => msg("settings_linear_setup_note")
+    }
+    section(c, "", fn(card : view::View) {
+      integration_row(card, logo, title, fn() { channel_status(state()) }, subtitle, fn(x : view::View) {
+        x.switch_by(state, fn(b : view::View, st : comma_app_state::ChannelState) -> Unit {
+          match st {
+            comma_app_state::ChannelState::ChannelLinked => row_button(b, fn() { msg("settings_telegram_disconnect") }, fn() { more(disconnect) }, busy=fn() { busy(id) })
+            comma_app_state::ChannelState::ChannelPending => row_button(b, fn() { msg("settings_telegram_cancel_connect") }, fn() { more(cancel) }, busy=fn() { busy(id) })
+            comma_app_state::ChannelState::ChannelUnavailable => row_button(b, fn() { msg("settings_telegram_connect") }, fn() { () }, busy=fn() { true })
+            comma_app_state::ChannelState::ChannelOff => row_button(b, fn() { msg("settings_telegram_connect") }, fn() { more(connect) }, busy=fn() { busy(id) })
+          }
+        })
+      }, details~, content=fn(body : view::View) {
+        // (Signal: the workspace's number, the platform's or its own)
+        if id == "signal" {
+          let _ = body.box(fn(n : view::View) -> Unit {
+            let _ = n.gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(n, fn() { msg("settings_signal_number_row") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+            let _ = words_node(n, fn() { let d = row().detail; if d == "" { msg("settings_signal_number_none") } else { msg("settings_signal_number_platform", args=[("number", d)]) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          })
+        }
+      }, note~)
+    })
+  }
+  // (what this computer adds (the desktop's optional helpers), as the desktop found them; elsewhere none are listed)
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.more.helpers.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::HelperRow], comma_i18n::Locale)) -> Unit {
+      let helpers = k.0
+      if helpers.length() == 0 {
+        return
+      }
+      section(s, en_zh("This computer", "本机能力"), fn(card : view::View) {
+        for i, h in helpers {
+          let (name, about) = helper_text(h.name)
+          row(card, name, if h.found { about } else { h.reason }, fn(x : view::View) {
+            let _ = comma_ui::badge_node(x, fn() { if h.found { en_zh("Available", "可用") } else { en_zh("Not installed", "未安装") } }, tone=if h.found { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+          }, last=i == helpers.length() - 1)
+        }
+      })
+    })
+  })
+}
+
+// (a helper's name and what it adds)
+fn helper_text(name : String) -> (String, String) {
+  match name {
+    "synch" => ("Synchronicity", en_zh("Share folders between your devices and Agents.", "在你的设备与 Agent 之间同步文件夹。"))
+    "nearby" => (en_zh("Nearby", "附近"), en_zh("Find Comma on computers close by.", "发现附近电脑上的 Comma。"))
+    "notch-host" => (msg("settings_notch"), msg("settings_show_in_notch_description"))
+    "mac-apps" => (en_zh("Mac apps", "Mac 应用"), en_zh("Let Agents use the apps on this Mac.", "允许 Agent 使用这台 Mac 上的应用。"))
+    "opendropkit" => (msg("settings_airdrop"), msg("settings_show_in_airdrop_description"))
+    "computer-use" => (msg("settings_permission_computer_use"), msg("settings_allow_computer_use_description"))
+    "blender" => ("Blender", msg("plugins_blender_switch_note"))
+    other => (other, "")
+  }
+}
+
+// --- Team Workspace -------------------------------------------------------------------------------------------------
+
+// (a URL slug as the server takes one: 3 to 40 of lowercase letters, digits and single hyphens, no hyphen at an end)
+fn slug_ok(s : String) -> Bool {
+  if s.length() < 3 || s.length() > 40 || s.starts_with("-") || s.ends_with("-") || s.contains("--") {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether a Team Workspace's name and URL may be sent (TeamWorkspaceCreateDialog: the name 2 to 80 characters on one
+/// line, the URL `slug_ok`).
+pub fn team_workspace_valid(name : String, slug : String) -> Bool {
+  let n = name.trim()
+  n.length() >= 2 && n.length() <= 80 && !n.contains("\n") && slug_ok(slug)
+}
+
+// (a Team Workspace refusal's words: the server's code)
+fn team_failed_words(code : String) -> String {
+  match code {
+    "slug_taken" | "taken" => msg("workspace_create_slug_taken")
+    "slug_reserved" | "reserved" => msg("workspace_create_slug_reserved")
+    "limit" | "limit_reached" => msg("workspace_create_limit")
+    "rate_limited" => msg("workspace_create_rate_limited")
+    "forbidden" => msg("workspace_create_forbidden")
+    _ => msg("workspace_create_failed")
+  }
+}
+
+///|
+/// The Create team workspace dialog (TeamWorkspaceCreateDialog) in `f`'s layer while `open`: the name and URL checked
+/// as typed, the core asked (`MoreCmd::CreateTeam`), its answer said; it closes once the workspace is made.
+pub fn create_team_dialog(f : Frame, open : signals::Signal[Bool]) -> Unit {
+  let name = ui::Field::new()
+  let slug = ui::Field::new()
+  f.layer.node().reacts(fn() { f.model.more.team.get().created }, fn(made : Option[(String, String)]) { if made != None { comma_ui::cause(fn() { open.set(false) }) } }, at_start=false)
+  let m = f.model
+  let busy = fn() { m.more_busy("team:create") }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_create_title") }, description=fn() { msg("workspace_create_description") }, body=fn(b : view::View) {
+    let _ = comma_ui::input_field_node(b, name, label=msg("workspace_create_name_label"), placeholder=msg("workspace_create_name_placeholder"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+    let _ = comma_ui::input_field_node(b, slug, label=msg("workspace_create_slug_label"), placeholder=msg("workspace_create_slug_placeholder"), hint=msg("workspace_create_slug_hint"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl, invalid=fn() { slug.text() != "" && !slug_ok(slug.text()) })
+    // (the URL checked with the server as it is typed: taken or reserved said)
+    b.reacts(fn() { slug.text() }, fn(t : String) { if slug_ok(t) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckSlug(t)))) } }, at_start=false)
+    let said = fn() {
+      let t = m.more.team.get()
+      match t.slug_check {
+        Some((s, false, why)) => if s == slug.text() { team_failed_words(if why == "" { "taken" } else { why }) } else { "" }
+        _ => if t.failed != "" && t.created == None { team_failed_words(t.failed) } else { "" }
+      }
+    }
+    b.show(fn() { said() != "" }, fn(n : view::View) -> Unit {
+      let _ = n.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=said())) }))
+      let _ = words_node(n, said, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { en_zh("Cancel", "取消") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+    let _ = comma_ui::button_node(a, fn() { msg("workspace_create_submit") }, fn() {
+      let n = name.text().trim()
+      let sl = slug.text()
+      if team_workspace_valid(n, sl) {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CreateTeam(n, sl))))
+      }
+    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, disabled=fn() { !team_workspace_valid(name.text(), slug.text()) || busy() })
+  })
+}
+
+// (a member's role as the server gives it)
+fn team_role_words(role : String) -> String {
+  match role {
+    "owner" => msg("team_settings_role_owner")
+    "admin" => msg("team_settings_role_admin")
+    "member" => msg("team_settings_role_member")
+    other => other
+  }
 }
 
 // --- Browser -------------------------------------------------------------------------------------------------------
@@ -474,75 +774,147 @@ fn hex_color(s : String) -> Int64 {
 
 fn labels_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  let _ = c.box(fn(head : view::View) -> Unit {
-    let _ = head.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-    let _ = words_node(head, fn() { msg("settings_labels_description") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-  })
   section(c, "", fn(card : view::View) {
     row_by(card, msg("settings_label_changes"), fn() { if m.settings_failed("label:policy") { msg("settings_label_changes_failed") } else { msg("settings_label_changes_description") } }, fn(x : view::View) {
       let _ = choice(x, f.layer, msg("settings_label_changes"), fn() { [("ask", msg("settings_label_changes_ask")), ("auto", msg("settings_label_changes_auto"))] }, fn() { if m.settings_feed.get().label_auto { "auto" } else { "ask" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetLabelPolicy(id == "auto")) })
     }, last=true)
   })
+  // (TaskLabelsSettings: the filter (`w-96`, sm) and New label (primary sm with its +), then the labels' table: Name,
+  // When to add, Tasks, Created, each row its colour, name, rule (or the rule's placeholder), its actions)
+  let filter = ui::Field::new()
   let _ = c.box(fn(bar : view::View) -> Unit {
-    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-    let _ = words_node(bar, fn() { msg("settings_labels_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = bar.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(comma_ui::tw(96.0)))).shrink(view::Live::Is(1.0))
+      let _ = comma_ui::input_node(w, filter, placeholder=msg("settings_labels_filter_placeholder"), label=msg("settings_labels_filter_placeholder"), size=comma_ui::ControlSize::ControlSm)
+    })
     let _ = spring_node(bar)
-    let _ = comma_ui::button_node(bar, fn() { msg("settings_labels_new") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::NewLabel) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+    let _ = comma_ui::button_node(bar, fn() { msg("settings_labels_new") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::NewLabel) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
   })
   let _ = c.box(fn(list : view::View) -> Unit {
-    list.switch_by(fn() { let x = m.settings_feed.get(); (x.labels, x.labels_failed, x.failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::LabelRow]], Bool, Option[(String, String)])) -> Unit {
-      let (rows, failed, _last_failed) = k
-      section(s, "", fn(card : view::View) {
-        match rows {
-          None => if failed { note_row(card, msg("settings_labels_error"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) }) } else { note_row(card, msg("settings_labels_loading")) }
-          Some(ls) => {
-            if ls.length() == 0 {
-              note_row(card, msg("settings_labels_none"))
+    list.switch_by(fn() { let x = m.settings_feed.get(); (x.labels, x.labels_failed, filter.text(), x.failed) }, fn(s : view::View, k : (Option[Array[comma_app_state::LabelRow]], Bool, String, Option[(String, String)])) -> Unit {
+      let (rows, failed, q, _last_failed) = k
+      let cell = fn(r : view::View, share : Double, body : (view::View) -> Unit) {
+        let _ = r.box(fn(x : view::View) -> Unit {
+          let _ = x.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(share)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          body(x)
+        })
+      }
+      let head_word = fn(x : view::View, key : String) { let _ = words_node(x, fn() { msg(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) }
+      let _ = s.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(14.0), 0.0, comma_tokens::space_5xl, 0.0)))
+        cell(h, 0.2, fn(x : view::View) { head_word(x, "settings_labels_column_name") })
+        cell(h, 0.55, fn(x : view::View) { head_word(x, "settings_labels_column_description") })
+        cell(h, 0.1, fn(x : view::View) { head_word(x, "settings_labels_column_tasks") })
+        cell(h, 0.15, fn(x : view::View) { head_word(x, "settings_labels_column_created") })
+        let _ = h.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+      })
+      match rows {
+        None => {
+          let _ = s.box(fn(e : view::View) -> Unit {
+            let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, comma_tokens::space_7xl)))
+            let _ = words_node(e, fn() { if failed { msg("settings_labels_error") } else { msg("settings_labels_loading") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            if failed {
+              row_button(e, fn() { msg("tasks_archive_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
             }
-            for i, l in ls {
-              let id = l.id
-              let _ = card.box(fn(r : view::View) -> Unit {
-                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_tokens::space_7xl))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md)))
-                swatch(r, l.color)
-                let _ = r.box(fn(t : view::View) -> Unit {
-                  let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  let _ = words_node(t, fn() { l.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-                  if l.description != "" {
-                    let _ = words_node(t, fn() { l.description }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
-                  }
-                })
-                let _ = words_node(r, fn() { date_of(l.created_ms) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-                let _ = comma_ui::icon_button_node(r, ic("EditBigIcon"), fn() { msg("settings_labels_rename") + " " + l.name }, fn() { open_dialog(m, comma_app_state::SettingsDialog::EditLabel(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
-                let _ = comma_ui::icon_button_node(r, ic("TrashCanIcon"), fn() { msg("settings_labels_delete") + " " + l.name }, fn() { act_do(m, comma_app_state::SettingsCmd::DeleteLabel(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, disabled=fn() { m.settings_busy("label:" + id) })
-                if i < ls.length() - 1 {
-                  let _ = r.box(fn(rule : view::View) -> Unit {
-                    let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-                  })
-                }
-              })
+          })
+        }
+        Some(all) => {
+          let ql = ascii_lower(q.trim(" ").to_string())
+          let ls : Array[comma_app_state::LabelRow] = []
+          for l in all {
+            if ql == "" || ascii_lower(l.name).contains(ql) {
+              ls.push(l)
             }
           }
+          if ls.length() == 0 {
+            let _ = s.box(fn(e : view::View) -> Unit {
+              let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, comma_tokens::space_7xl)))
+              let _ = words_node(e, fn() { if all.length() == 0 { msg("settings_labels_none") } else { msg("settings_labels_empty") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            })
+          }
+          for l in ls {
+            let id = l.id
+            let menu_open = signals::signal(false)
+            let _ = s.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(12.0)))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+              let _ = r.box(fn(dot : view::View) -> Unit {
+                let _ = dot.width(view::Live::Is(Some(comma_ui::tw(9.0)))).height(view::Live::Is(Some(comma_ui::tw(9.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("settings_labels_color")))))
+                let _ = dot.box(fn(d : view::View) -> Unit {
+                  let _ = d.width(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).height(view::Live::Is(Some(comma_tokens::space_lg - comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(hex_color(l.color)))
+                })
+              })
+              let _ = r.box(fn(nm : view::View) -> Unit {
+                let _ = nm.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.2)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+                let _ = words_node(nm, fn() { l.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+              })
+              cell(r, 0.55, fn(x : view::View) {
+                let _ = words_node(x, fn() { if l.description == "" { msg("settings_labels_description_placeholder") } else { l.description } }, comma_tokens::type_small, fn() { if l.description == "" { comma_ui::colors().text_placeholder } else { comma_ui::colors().text_secondary } }, max_lines=1)
+              })
+              // (the label record carries no task count: a dash, never a made-up 0)
+              cell(r, 0.1, fn(x : view::View) { let _ = words_node(x, fn() { "—" }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) })
+              cell(r, 0.15, fn(x : view::View) { let _ = words_node(x, fn() { if l.created_ms <= 0L { "—" } else { date_of(l.created_ms) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) })
+              let more = comma_ui::icon_button_node(r, ic("MoreHorizontalIcon"), fn() { msg("settings_labels_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+              // (its menu made in Settings' own layer the first time it opens: that layer is made after the page)
+              let made = [false]
+              more.reacts(fn() { menu_open.get() }, fn(on : Bool) {
+                if on && !made[0] {
+                  made[0] = true
+                  comma_ui::menu_node(f.layer, more, menu_open, fn() {
+                    [
+                      comma_ui::menu_item(msg("settings_labels_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::EditLabel(id)) }, icon=ic("EditBigIcon")),
+                      comma_ui::menu_item(msg("settings_labels_delete"), fn() { act_do(m, comma_app_state::SettingsCmd::DeleteLabel(id)) }, danger=true, icon=ic("TrashCanIcon"), disabled=m.settings_busy("label:" + id)),
+                    ]
+                  }, label=msg("settings_labels_actions"), width=comma_ui::tw(48.0))
+                }
+              })
+              let _ = r.box(fn(rule : view::View) -> Unit {
+                let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+            })
+          }
+          if m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") {
+            let _ = words_node(s, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary })
+          }
         }
-      }, note=if m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") { msg("settings_labels_save_failed") } else { "" })
+      }
     })
   })
 }
 
 // --- Voice ---------------------------------------------------------------------------------------------------------
 
-fn voice_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+// (Voice (voice/useVoiceSettingsCategory.tsx): Calls with the assistant (its voice, a preview, a custom voice, calls to
+// it), Phone numbers (the line to call and the numbers verified), Voice agent API keys, and Status. What this client
+// cannot do yet (pick or make a voice, play it, switch calls, add a number, make a key) is shown disabled)
+fn voice_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let brand = comma_app_state::ASSISTANT_BRAND_NAME
+  let off = fn() { true }
+  section(c, msg("settings_voice_calls", args=[("name", brand)]), fn(card : view::View) {
+    row(card, msg("settings_voice_voice"), msg("settings_voice_voice_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("settings_voice_voice"), fn() { [("default", msg("settings_voice_voice_default"))] }, fn() { "default" }, fn(_id : String) { () }, width=comma_ui::tw(64.0))
+    })
+    row(card, msg("settings_voice_preview"), msg("settings_voice_preview_description"), fn(x : view::View) { row_button(x, fn() { msg("settings_voice_preview_play") }, fn() { () }, busy=off) })
+    row(card, msg("settings_voice_custom"), msg("settings_voice_custom_none"), fn(x : view::View) { row_button(x, fn() { msg("settings_voice_custom_create") }, fn() { () }, busy=off) })
+    row(card, msg("settings_voice_router_calls", args=[("name", brand)]), msg("settings_voice_router_calls_description", args=[("name", brand)]), fn(x : view::View) {
+      let _ = comma_ui::toggle_node(x, fn() { false }, fn(_on : Bool) { () }, fn() { msg("settings_voice_router_calls", args=[("name", brand)]) }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=off)
+    }, last=true)
+  })
   let _ = c.box(fn(col : view::View) -> Unit {
     col.switch_by(fn() { let x = m.settings_feed.get(); (x.voice, x.voice_failed) }, fn(s : view::View, k : (Option[comma_app_state::VoiceView], Bool)) -> Unit {
       let (v, failed) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       section(s, msg("settings_voice_numbers"), fn(card : view::View) {
         match v {
-          None => if failed { note_row(card, msg("common_retry"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("voice")) }) } else { note_row(card, msg("settings_voice_loading")) }
+          None => if failed { note_row(card, msg("settings_voice_error"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("voice")) }) } else { note_row(card, msg("settings_voice_loading")) }
           Some(vv) => {
             if vv.lines.length() == 0 {
               row(card, msg("settings_voice_no_line"), msg("settings_voice_no_line_description"), fn(_x : view::View) { () }, last=vv.numbers.length() == 0)
             } else {
-              row(card, msg("settings_voice_line", args=[("line", vv.lines[0])]), msg("settings_voice_line_description"), fn(_x : view::View) { () }, last=vv.numbers.length() == 0)
+              row(card, msg("settings_voice_line", args=[("line", vv.lines[0])]), msg("settings_voice_line_description"), fn(x : view::View) { row_button(x, fn() { msg("settings_voice_add_number") }, fn() { () }, busy=off) }, last=vv.numbers.length() == 0)
             }
             for i, n in vv.numbers {
               let e164 = n.0
@@ -555,24 +927,23 @@ fn voice_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         }
       })
       section(s, msg("settings_voice_keys"), fn(card : view::View) {
-        match v {
-          None => note_row(card, "—")
-          Some(vv) => {
-            if vv.keys.length() == 0 {
-              note_row(card, msg("settings_voice_keys_none"))
-            }
-            for i, key in vv.keys {
-              let id = key.0
-              row(card, key.1, key.2 + "…", fn(x : view::View) {
-                row_button(x, fn() { msg("settings_inbound_api_delete") }, fn() { act_do(m, comma_app_state::SettingsCmd::DeleteVoiceKey(id)) }, busy=fn() { m.settings_busy("voicekey:" + id) })
-              }, last=i == vv.keys.length() - 1)
-            }
-          }
+        let keys = match v { Some(vv) => vv.keys; None => [] }
+        row(card, msg("settings_voice_keys_connect"), msg("settings_voice_keys_description"), fn(x : view::View) { row_button(x, fn() { msg("settings_voice_new_key") }, fn() { () }, busy=off) }, last=keys.length() == 0)
+        for i, key in keys {
+          let id = key.0
+          row(card, key.1, key.2 + "…", fn(x : view::View) {
+            row_button(x, fn() { msg("settings_inbound_api_delete") }, fn() { act_do(m, comma_app_state::SettingsCmd::DeleteVoiceKey(id)) }, busy=fn() { m.settings_busy("voicekey:" + id) })
+          }, last=i == keys.length() - 1)
         }
-      }, note=msg("settings_voice_keys_description"))
-      section(s, en_zh("Voice input", "语音输入"), fn(card : view::View) {
-        row(card, en_zh("Dictation", "语音听写"), en_zh("Speak into the composer with the microphone.", "用麦克风向输入框说话。"), fn(x : view::View) { pref_toggle(x, m, "voiceDictation", true, en_zh("Dictation", "语音听写")) })
-        row(card, en_zh("Read replies aloud", "朗读回复"), en_zh("Comma speaks its replies in calls.", "通话中 Comma 朗读它的回复。"), fn(x : view::View) { pref_toggle(x, m, "voiceSpeak", true, en_zh("Read replies aloud", "朗读回复")) }, last=true)
+      })
+      section(s, msg("settings_voice_readiness"), fn(card : view::View) {
+        let ready = match v { Some(vv) => vv.lines.length() > 0; None => false }
+        let known = v != None
+        row(card, msg("settings_voice_readiness_title"), if !known { msg("settings_voice_loading") } else if ready { msg("settings_voice_ready") } else { msg("settings_voice_not_ready_other") }, fn(x : view::View) {
+          if known {
+            let _ = comma_ui::badge_node(x, fn() { if ready { msg("settings_voice_status_ready") } else { msg("settings_voice_status_not_ready") } }, tone=if ready { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+          }
+        }, last=true)
       })
     })
   })
@@ -677,14 +1048,27 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::UsageBilling => usage_category(c, f)
     comma_app_state::SettingsTab::Meeting => meeting_category(c, f)
     comma_app_state::SettingsTab::Briefing => briefing_category(c, f)
-    comma_app_state::SettingsTab::Channels => channels_category(c, m)
+    comma_app_state::SettingsTab::Channels => channels_category(c, f)
     comma_app_state::SettingsTab::Browser => browser_category(c, m)
     comma_app_state::SettingsTab::Labels => labels_category(c, f)
     comma_app_state::SettingsTab::Models => models_category(c, f)
-    comma_app_state::SettingsTab::Voice => voice_category(c, m)
+    comma_app_state::SettingsTab::Voice => voice_category(c, f)
     comma_app_state::SettingsTab::Permissions => permissions_category(c, m)
     comma_app_state::SettingsTab::ArchivedTasks => archived_category(c, m)
     comma_app_state::SettingsTab::SharedTasks => shared_category(c, m)
+    comma_app_state::SettingsTab::TaskRequests => task_requests_category(c, f)
+    comma_app_state::SettingsTab::MiniApps => mini_apps_category(c, m)
+    comma_app_state::SettingsTab::InboundApi => inbound_api_category(c, f)
+    comma_app_state::SettingsTab::Devices => devices_category(c)
+    comma_app_state::SettingsTab::Tailscale => tailscale_category(c, m)
+    comma_app_state::SettingsTab::Debug => debug_category(c, m)
+    comma_app_state::SettingsTab::TeamGeneral => org_general_category(c, f)
+    comma_app_state::SettingsTab::TeamMembers => org_members_category(c, f)
+    comma_app_state::SettingsTab::TeamPermissions => org_permissions_category(c, f)
+    comma_app_state::SettingsTab::TeamSecurity => org_security_category(c)
+    comma_app_state::SettingsTab::TeamPlugins => org_plugins_category(c, m)
+    comma_app_state::SettingsTab::TeamMcp => org_mcp_category(c, m)
+    comma_app_state::SettingsTab::TeamUsage => org_usage_category(c)
   }
 }
 
@@ -790,21 +1174,36 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     new_email.set("")
     new_code.set("")
   }, busy=fn() { m.settings_busy("email:code") || m.settings_busy("email:new") || m.settings_busy("email:confirm") })
-  // (the account's deletion: a code mailed, then its six digits)
+  // (the account's deletion (AccountDeletionDialog.tsx): what it does, Continue; the account's email typed, Send code
+  // (only once it matches); then the mailed code's six digits, Confirm deletion)
   let code = ui::Field::new()
-  settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::DeleteAccount), fn() { msg("settings_delete_account") }, fn() { if m.settings_feed.get().deletion_sent { msg("settings_delete_account_code_description") } else { msg("settings_delete_account_confirm_description") } }, fn(b : view::View) {
+  let typed = ui::Field::new()
+  let typing = signals::signal(false)
+  let email = fn() { m.account.get().email }
+  let matches = fn() { ascii_lower(typed.text().trim(" ").to_string()) == ascii_lower(email().trim(" ").to_string()) }
+  settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::DeleteAccount), fn() { msg("settings_delete_account") }, fn() {
+    let e = [("email", email())]
+    if m.settings_feed.get().deletion_sent { msg("settings_delete_account_code_description", args=e) } else if typing.get() { msg("settings_delete_account_type_email_description", args=e) } else { msg("settings_delete_account_confirm_description", args=e) }
+  }, fn(b : view::View) {
+    b.show(fn() { typing.get() && !m.settings_feed.get().deletion_sent }, fn(w : view::View) -> Unit {
+      let _ = comma_ui::input_node(w, typed, placeholder=email(), label=msg("settings_delete_account_type_email_label"))
+    })
     b.show(fn() { m.settings_feed.get().deletion_sent }, fn(w : view::View) -> Unit {
       let _ = comma_ui::input_node(w, code, placeholder="000000", label=msg("settings_delete_account_code_label"))
     })
     failed_words(b, m, "deletion:delete", msg("settings_delete_account_invalid_code"))
     failed_words(b, m, "deletion:code", msg("settings_delete_account_failed"))
-  }, fn() { if m.settings_feed.get().deletion_sent { msg("settings_delete_account_confirm") } else { msg("settings_delete_account_send_code") } }, fn() {
+  }, fn() { if m.settings_feed.get().deletion_sent { msg("settings_delete_account_confirm") } else if typing.get() { msg("settings_delete_account_send_code") } else { msg("settings_delete_account_continue") } }, fn() {
     if signals::untracked(fn() { m.settings_feed.get().deletion_sent }) {
       act_do(m, comma_app_state::SettingsCmd::DeleteAccount(code.text()))
+    } else if signals::untracked(fn() { typing.get() }) {
+      if matches() {
+        act_do(m, comma_app_state::SettingsCmd::RequestDeletionCode)
+      }
     } else {
-      act_do(m, comma_app_state::SettingsCmd::RequestDeletionCode)
+      comma_ui::cause(fn() { typing.set(true) })
     }
-  }, on_open=fn() { code.set("") }, destructive=true, busy=fn() { m.settings_busy("deletion:code") || m.settings_busy("deletion:delete") })
+  }, on_open=fn() { code.set(""); typed.set(""); typing.set(false) }, destructive=true, busy=fn() { m.settings_busy("deletion:code") || m.settings_busy("deletion:delete") })
   // (the system prompt: the Router's instructions)
   let prompt = ui::Field::new()
   settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::SystemPrompt), fn() { msg("settings_system_prompt_custom") }, fn() { msg("settings_system_prompt_dialog_description") }, fn(b : view::View) {
@@ -891,4 +1290,651 @@ fn provider_sources() -> Array[(String, String)] {
 // (unused import guard: the locale type names the language dropdown's choice)
 fn locale_id(l : comma_i18n::Locale) -> String {
   if l == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" }
+}
+
+// --- Shared: Requests and Apps -------------------------------------------------------------------------------------
+
+// (a section's label with an action at its end: SettingsPanel's section `titleAction`)
+fn section_with(parent : view::View, label : String, action : (view::View) -> Unit, rows : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = s.box(fn(l : view::View) -> Unit {
+      let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0)))
+      let _ = l.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0))
+        let _ = words_node(w, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      })
+      action(l)
+    })
+    section(s, "", rows)
+  })
+}
+
+// (Requests (tasks/useTaskRequestsCategory.tsx): waiting for the person, who may send them requests (each with its
+// mode), whom they may send to, what they sent, the chat accounts linked, and accepting their own automatically; read
+// with People's area (the core's grants))
+fn task_requests_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let open_people = fn() {
+    m.act(comma_app_state::AppAction::CloseSettings)
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  }
+  section(c, msg("task_requests_incoming"), fn(card : view::View) { note_row(card, msg("task_requests_incoming_empty")) })
+  let people = fn() { match m.settings_feed.get().people { Some(p) => p; None => [] } }
+  let _ = c.box(fn(col : view::View) -> Unit {
+    let _ = col.gap(view::Live::Is(comma_tokens::space_3xl))
+    col.switch_by(fn() { (people(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::PersonRow], comma_i18n::Locale)) -> Unit {
+      let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+      let senders : Array[comma_app_state::PersonRow] = []
+      let targets : Array[comma_app_state::PersonRow] = []
+      for p in k.0 {
+        if p.receives != "" {
+          senders.push(p)
+        }
+        if p.sends is Some(_) {
+          targets.push(p)
+        }
+      }
+      section_with(s, msg("task_requests_senders"), fn(a : view::View) {
+        let _ = comma_ui::button_node(a, fn() { msg("task_requests_create_invite") }, open_people, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+      }, fn(card : view::View) {
+        if senders.length() == 0 {
+          note_row(card, msg("task_requests_senders_empty"))
+        }
+        for i, p in senders {
+          row(card, p.name, if p.blocked { msg("people_block") } else { msg("task_requests_mode_review") }, fn(x : view::View) {
+            let _ = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, open_people, size=comma_ui::Size::Xs)
+          }, last=i == senders.length() - 1)
+        }
+      })
+      section_with(s, msg("task_requests_targets"), fn(a : view::View) {
+        let _ = comma_ui::button_node(a, fn() { msg("task_requests_enter_invite") }, open_people, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+      }, fn(card : view::View) {
+        if targets.length() == 0 {
+          note_row(card, msg("task_requests_targets_empty"))
+        }
+        for i, p in targets {
+          row(card, p.name, p.email, fn(x : view::View) { row_button(x, fn() { msg("task_requests_send") }, open_people) }, last=i == targets.length() - 1)
+        }
+      })
+    })
+  })
+  section(c, msg("task_requests_sent"), fn(card : view::View) { note_row(card, msg("task_requests_sent_empty")) })
+  section(c, msg("task_requests_links"), fn(card : view::View) {
+    row(card, msg("task_requests_links_empty"), "", fn(_x : view::View) { () })
+    row(card, msg("task_requests_own_auto"), msg("task_requests_own_auto_description"), fn(x : view::View) { pref_toggle(x, m, "taskRequestsOwnAuto", false, msg("task_requests_own_auto")) }, last=true)
+  })
+}
+
+// (Apps (apps/useMiniAppsSettingsCategory.tsx): the access given to apps, and the apps added to this Comma, each with
+// Remove from my Comma (destructive sm))
+fn mini_apps_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  section(c, msg("settings_apps_access"), fn(card : view::View) { note_row(card, msg("settings_apps_access_empty")) })
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.apps.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::MiniApp], comma_i18n::Locale)) -> Unit {
+      section(s, msg("settings_apps_installed"), fn(card : view::View) {
+        let apps = k.0
+        if apps.length() == 0 {
+          note_row(card, msg("settings_apps_installed_empty"))
+        }
+        for i, a in apps {
+          let id = a.id
+          row(card, a.name, a.about, fn(x : view::View) {
+            let _ = comma_ui::button_node(x, fn() { msg("mini_app_remove") }, fn() { apps_uninstall_app(id) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, disabled=fn() { !apps_can_uninstall() })
+          }, last=i == apps.length() - 1)
+        }
+      })
+    })
+  })
+}
+
+// --- Advanced: Inbound API, Devices, Tailscale, Debug -----------------------------------------------------------------
+
+// (Inbound API keys (inbound-api: the page's full width): what a key is, New key, the keys' table (Name, Key, Status,
+// Created, Last used, Expires), each key on or off and deleted; a key made shows its secret once)
+fn inbound_api_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let creating = signals::signal(false)
+  let name = ui::Field::new()
+  let _ = c.box(fn(top : view::View) -> Unit {
+    let _ = top.gap(view::Live::Is(comma_tokens::space_xl))
+    let _ = top.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+      let _ = comma_ui::button_node(r, fn() { msg("settings_inbound_api_new") }, fn() { comma_ui::cause(fn() { creating.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { m.more.channels.get().keys == None })
+    })
+  })
+  let _ = c.box(fn(t : view::View) -> Unit {
+    t.switch_by(fn() { (m.more.channels.get(), m.more.busy.get(), locale()) }, fn(tb : view::View, k : (comma_app_state::ChannelsFeed, Array[String], comma_i18n::Locale)) -> Unit {
+      let (feed, waits, _) = k
+      let _ = tb.gap(view::Live::Is(comma_tokens::space_md))
+      match feed.created {
+        Some(x) => {
+          section(tb, msg("settings_inbound_api_created_title"), fn(card : view::View) {
+            row(card, x.name, msg("settings_inbound_api_created_description"), fn(b : view::View) {
+              row_button(b, fn() { msg("common_copy") }, fn() { ui::clipboard_set(x.secret) })
+              row_button(b, fn() { msg("settings_inbound_api_done") }, fn() { more(comma_app_state::MoreCmd::ForgetCreatedKey) }, hierarchy=comma_ui::Hierarchy::Primary)
+            }, last=true)
+          })
+        }
+        None => ()
+      }
+      // (the table's head: `text-xs text-quaternary`)
+      let cols = [("settings_inbound_api_column_name", 0.065), ("settings_inbound_api_column_prefix", 0.2), ("settings_inbound_api_column_status", 0.475), ("settings_inbound_api_column_created", 0.08), ("settings_inbound_api_column_last_used", 0.093), ("settings_inbound_api_column_expires", 0.087)]
+      let line = fn(parent : view::View, cells : Array[String], head : Bool) {
+        let _ = parent.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md)))
+          for i, cell in cells {
+            let words = cell
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(cols[i].1)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { words }, comma_tokens::type_small, fn() { if head { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } }, max_lines=1)
+            })
+          }
+        })
+      }
+      let heads : Array[String] = []
+      for col in cols {
+        heads.push(msg(col.0))
+      }
+      line(tb, heads, true)
+      match feed.keys {
+        None => {
+          // (not read: where the core could not read them, Retry)
+          let _ = tb.box(fn(e : view::View) -> Unit {
+            let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_7xl + comma_tokens::space_xl, 0.0, comma_tokens::space_7xl)))
+            let _ = words_node(e, fn() { msg("settings_inbound_api_error") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            row_button(e, fn() { msg("tasks_archive_retry") }, fn() { more(comma_app_state::MoreCmd::OpenChannel("inbound")) }, busy=fn() { waits.contains("channel:inbound") })
+          })
+        }
+        Some(ks) => {
+          if ks.length() == 0 {
+            let _ = tb.box(fn(e : view::View) -> Unit {
+              let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_7xl, 0.0, comma_tokens::space_7xl)))
+              let _ = words_node(e, fn() { msg("settings_inbound_api_none") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            })
+          }
+          for key in ks {
+            let kid = key.id
+            let held = waits.contains("key:" + kid)
+            let _ = tb.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = r.box(fn(cells : view::View) -> Unit {
+                let _ = cells.grow(view::Live::Is(1.0))
+                line(cells, [key.name, key.prefix + "…", if key.active { msg("settings_inbound_api_status_active") } else { msg("settings_inbound_api_status_disabled") }, "—", "—", "—"], false)
+              })
+              let _ = comma_ui::toggle_node(r, fn() { key.active }, fn(on : Bool) { more(comma_app_state::MoreCmd::SetKeyActive(kid, on)) }, fn() { if key.active { msg("settings_inbound_api_disable") } else { msg("settings_inbound_api_enable") } }, disabled=fn() { held })
+              let _ = comma_ui::icon_button_node(r, ic("TrashCanIcon"), fn() { msg("settings_inbound_api_delete") }, fn() { more(comma_app_state::MoreCmd::DeleteKey(kid)) }, size=comma_ui::Size::Xs, disabled=fn() { held })
+            })
+          }
+        }
+      }
+    })
+  })
+  // (New key: the service's name, Create key; made in Settings' own layer the first time it opens)
+  let made = [false]
+  c.reacts(fn() { creating.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::dialog_node(f.layer, creating, fn() { msg("settings_inbound_api_new") }, description=fn() { msg("settings_inbound_api_new_description") }, body=fn(b : view::View) {
+        let _ = comma_ui::input_field_node(b, name, label=msg("settings_inbound_api_name_label"), placeholder=msg("settings_inbound_api_name_placeholder"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+      }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { creating.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_inbound_api_create") }, fn() {
+          let n = name.text().trim(" ").to_string()
+          if n != "" {
+            more(comma_app_state::MoreCmd::CreateKey(n))
+            name.set("")
+            comma_ui::cause(fn() { creating.set(false) })
+          }
+        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { name.text().trim(" ").to_string() == "" })
+      })
+    }
+  })
+}
+
+// (Invite member (TeamMemberDialogs.tsx): who to invite and their role, sent as the core's invite; an owner may invite
+// an admin, an admin only members; made in Settings' own layer the first time it opens)
+fn invite_dialog(at : view::View, f : Frame, open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
+  let email = ui::Field::new()
+  let role = signals::signal("member")
+  let made = [false]
+  at.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      let valid = fn() { let e = email.text().trim(" ").to_string(); e.contains("@") && !e.starts_with("@") && !e.ends_with("@") }
+      comma_ui::dialog_node(f.layer, open, fn() { msg("team_settings_invite_title") }, description=fn() { msg("team_settings_invite_description", args=[("org", m.more.team.get().name)]) }, body=fn(b : view::View) {
+        let _ = b.gap(view::Live::Is(comma_tokens::space_xl))
+        let _ = comma_ui::input_field_node(b, email, label=msg("team_settings_invite_email"), placeholder=msg("team_settings_invite_email_placeholder"), width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+        let _ = b.box(fn(r : view::View) -> Unit {
+          let _ = r.gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = words_node(r, fn() { msg("team_settings_invite_role") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = choice(r, f.layer, msg("team_settings_invite_role"), fn() {
+            let owner = m.more.team.get().role == "owner"
+            if owner { [("member", msg("team_settings_role_member")), ("admin", msg("team_settings_role_admin"))] } else { [("member", msg("team_settings_role_member"))] }
+          }, fn() { role.get() }, fn(id : String) { role.set(id) }, width=comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl)
+          let _ = words_node(r, fn() { msg("team_settings_invite_role_admin_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("team_settings_invite_send") }, fn() {
+          if valid() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Invite(email.text().trim(" ").to_string(), signals::untracked(fn() { role.get() })))))
+            email.set("")
+            comma_ui::cause(fn() { open.set(false) })
+          }
+        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !valid() || m.more_busy("team:invite:" + email.text().trim(" ").to_string()) })
+      })
+    }
+  })
+}
+
+// (Devices (devices/useDeviceSettingsCategory.tsx): the computers connected to this workspace; this client has no read
+// of them, so it says it could not load them)
+fn devices_category(c : view::View) -> Unit {
+  let _ = c.box(fn(e : view::View) -> Unit {
+    let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = words_node(e, fn() { msg("settings_devices_unavailable") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+}
+
+///|
+/// What a category puts beside its page title (Devices' Add device: secondary-gray xs with its +), and under it.
+pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
+  match t {
+    comma_app_state::SettingsTab::Devices => (msg("settings_devices_add"), msg("settings_devices_description"))
+    comma_app_state::SettingsTab::InboundApi => ("", msg("settings_inbound_api_description"))
+    comma_app_state::SettingsTab::Labels => ("", msg("settings_labels_description"))
+    // (Reset all to defaults: disabled while every shortcut is its default, as here, where none is rebound)
+    comma_app_state::SettingsTab::KeyboardShortcuts => (msg("settings_reset_shortcuts"), "")
+    _ => ("", "")
+  }
+}
+
+// (Tailscale network (tailscale/useTailscaleCategory.tsx): the workspace's node as an integration row, its state as
+// the core read the tailnet, Connect, Check again or Disconnect, and what it does)
+fn tailscale_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let row_now = fn() { channel_row_of(m, "tailnet") }
+  let status = fn() -> (String, comma_ui::Tone) {
+    match row_now().state {
+      comma_app_state::ChannelState::ChannelLinked => (msg("settings_tailscale_state_running"), comma_ui::Tone::Success)
+      comma_app_state::ChannelState::ChannelPending => (msg("settings_tailscale_state_needs_login"), comma_ui::Tone::Warning)
+      comma_app_state::ChannelState::ChannelOff => (msg("settings_tailscale_state_disabled"), comma_ui::Tone::Gray)
+      comma_app_state::ChannelState::ChannelUnavailable => (msg("settings_tailscale_state_error"), comma_ui::Tone::Warning)
+    }
+  }
+  let subtitle = fn() {
+    let r = row_now()
+    match r.state {
+      comma_app_state::ChannelState::ChannelUnavailable => msg("settings_tailscale_error")
+      comma_app_state::ChannelState::ChannelPending => if r.detail != "" { r.detail } else { msg("settings_tailscale_needs_approval_description") }
+      comma_app_state::ChannelState::ChannelLinked => r.detail
+      _ => ""
+    }
+  }
+  section(c, "", fn(card : view::View) {
+    integration_row(card, "", msg("settings_tailscale"), status, subtitle, fn(x : view::View) {
+      x.switch_by(fn() { row_now().state }, fn(b : view::View, st : comma_app_state::ChannelState) -> Unit {
+        match st {
+          comma_app_state::ChannelState::ChannelOff => row_button(b, fn() { msg("settings_tailscale_connect") }, fn() { more(comma_app_state::MoreCmd::ConnectTailnet([], false, "")) })
+          comma_app_state::ChannelState::ChannelUnavailable => row_button(b, fn() { msg("settings_tailscale_refresh") }, fn() { more(comma_app_state::MoreCmd::OpenChannel("tailnet")) })
+          _ => row_button(b, fn() { msg("settings_tailscale_disconnect") }, fn() { more(comma_app_state::MoreCmd::DisconnectTailnet) })
+        }
+      })
+    }, details=fn() {
+      let out : Array[(String, String, Option[() -> Unit])] = []
+      for p in m.more.channels.get().peers {
+        out.push((msg("settings_tailscale_devices"), p, None))
+      }
+      out
+    }, note=msg("settings_tailscale_description"))
+  })
+}
+
+// (Debug (AppSettingsRoute's `debug`): this device's switches, each its own section)
+fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let switches : Array[(String, String, String, String, Bool)] = [
+    ("session_history_title", "settings_debug_session_history", "settings_debug_session_history_description", "sessionHistoryEnabled", false),
+    ("settings_debug_computer_use_screen_title", "settings_debug_computer_use_screen", "settings_debug_computer_use_screen_description", "computerUseScreenEnabled", false),
+    ("settings_condensed_workspace", "settings_debug_condensed_workspace", "settings_debug_condensed_workspace_description", "condensedWorkspaceSettingsVisible", false),
+    ("settings_debug_home_desk_title", "settings_debug_home_desk", "settings_debug_home_desk_description", "homeDeskEnabled", true),
+    ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
+    ("settings_debug_personal_meeting_bot_title", "settings_debug_personal_meeting_bot", "settings_debug_personal_meeting_bot_description", "personalMeetingBotEnabled", false),
+  ]
+  for sw in switches {
+    let (head, title, about, key, default) = sw
+    section(c, msg(head), fn(card : view::View) {
+      row(card, msg(title), msg(about), fn(x : view::View) { pref_toggle(x, m, key, default, msg(title)) }, last=true)
+    })
+  }
+}
+
+// --- The organization (a Team Workspace's) ---------------------------------------------------------------------------
+
+// (a value at a row's end: `text-sm text-tertiary`, with a chevron where it opens its editor)
+fn row_value(x : view::View, words : () -> String, chevron~ : Bool = false) -> Unit {
+  let _ = words_node(x, words, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+  if chevron {
+    let _ = comma_ui::icon_node(x, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+  }
+}
+
+fn org_general_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let t = fn() { m.more.team.get() }
+  section(c, msg("team_settings_organization"), fn(card : view::View) {
+    row(card, msg("team_settings_icon"), msg("team_settings_icon_description"), fn(x : view::View) {
+      // (the organization's own mark: its name's first letter, TeamSettingsGeneralTab's fallback icon)
+      let _ = comma_ui::avatar_node(x, fn() { let n = team_name(m); if n.length() == 0 { "" } else { n.slice(0, 1) } }, size=comma_ui::AvatarSize::AvatarMd, square=true)
+    })
+    row(card, msg("team_settings_name"), msg("team_settings_name_description"), fn(x : view::View) { row_value(x, fn() { team_name(m) }, chevron=t().can_manage) })
+    row(card, msg("team_settings_slug"), msg("team_settings_slug_description"), fn(x : view::View) { row_value(x, fn() { if t().slug == "" { "—" } else { "comma.surf/" + t().slug } }, chevron=t().can_manage) })
+    row(card, msg("team_settings_language"), msg("team_settings_language_description"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("team_settings_language"), fn() { [("en", msg("team_settings_language_en")), ("zh-CN", msg("team_settings_language_zh"))] }, fn() { "" }, fn(_id : String) { () }, placeholder=msg("team_settings_language"), width=comma_ui::tw(40.0))
+    })
+    row(card, msg("team_settings_your_role"), "", fn(x : view::View) { row_value(x, fn() { team_role_words(t().role) }) }, last=true)
+  })
+  section(c, msg("settings_danger_zone"), fn(card : view::View) {
+    let sole = fn() { t().role == "owner" && owners(t().members) <= 1 }
+    row_by(card, msg("team_settings_leave"), fn() { if sole() { msg("team_settings_sole_owner_hint") } else { msg("team_settings_leave_description", args=[("org", team_name(m))]) } }, fn(x : view::View) {
+      x.switch_by(sole, fn(b : view::View, only : Bool) -> Unit {
+        if only {
+          row_button(b, fn() { msg("team_settings_transfer_ownership") }, fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers)) })
+        } else {
+          row_button(b, fn() { msg("team_settings_leave_button") }, fn() { () }, hierarchy=comma_ui::Hierarchy::Destructive, busy=fn() { true })
+        }
+      })
+    }, last=true)
+  })
+}
+
+fn owners(members : Array[comma_app_state::TeamMemberRow]) -> Int {
+  let mut n = 0
+  for p in members {
+    if p.role == "owner" {
+      n += 1
+    }
+  }
+  n
+}
+
+// (Members (TeamSettingsMembersTab): the search, the seats used, Invite; then the directory: Name, Role, Monthly
+// usage, the active members under their count, each with their face, name and email, their role's badge (Owner brand,
+// Admin indigo, Member gray) and their menu)
+fn org_members_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let query = ui::Field::new()
+  let _ = c.box(fn(top : view::View) -> Unit {
+    let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
+    let _ = top.box(fn(s : view::View) -> Unit {
+      // (TeamSettingsMembersTab.tsx: InputField `fieldSize="sm"` `max-w-80`, 36px high)
+      let _ = s.width(view::Live::Is(Some(comma_ui::tw(80.0)))).shrink(view::Live::Is(0.0))
+      let _ = comma_ui::input_node(s, query, placeholder=msg("team_settings_member_search_name_email"), label=msg("team_settings_member_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"))
+    })
+    let _ = spring_node(top)
+    let _ = words_node(top.box(fn(w : view::View) -> Unit { let _ = w.shrink(view::Live::Is(0.0)) }), fn() { let t = m.more.team.get(); msg("team_settings_member_seats_fact", args=[("used", "\{t.member_count}"), ("total", "\{t.seat_limit}")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+    let inviting = signals::signal(false)
+    let _ = comma_ui::button_node(top, fn() { msg("team_settings_invite") }, fn() { comma_ui::cause(fn() { inviting.set(true) }) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { !m.more.team.get().can_manage })
+    invite_dialog(top, f, inviting)
+  })
+  let _ = c.box(fn(dir : view::View) -> Unit {
+    dir.switch_by(fn() { (m.more.team.get(), query.text(), locale()) }, fn(d : view::View, k : (comma_app_state::TeamFeed, String, comma_i18n::Locale)) -> Unit {
+      let (team, q, _) = k
+      let _ = d.gap(view::Live::Is(comma_tokens::space_xs))
+      let cols = fn(r : view::View, pad_y : Double, name : (view::View) -> Unit, role : (view::View) -> Unit, usage : (view::View) -> Unit, end : (view::View) -> Unit) {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xl, pad_y, comma_tokens::space_xl, pad_y)))
+        let _ = r.box(fn(a : view::View) -> Unit { let _ = a.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.48)).min_width(view::Live::Is(Some(0.0))); name(a) })
+        let _ = r.box(fn(a : view::View) -> Unit { let _ = a.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.3)).row(view::Live::Is(true)); role(a) })
+        let _ = r.box(fn(a : view::View) -> Unit { let _ = a.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(0.22)).row(view::Live::Is(true)); usage(a) })
+        let _ = r.box(fn(a : view::View) -> Unit { let _ = a.width(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)); end(a) })
+      }
+      let small = fn(v : view::View, w : String) { let _ = words_node(v, fn() { w }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) }
+      let _ = d.box(fn(h : view::View) -> Unit {
+        cols(h, comma_tokens::space_md, fn(a : view::View) { small(a, msg("team_settings_member_name_column")) }, fn(a : view::View) { small(a, msg("team_settings_invite_role")) }, fn(a : view::View) { small(a, msg("team_settings_member_usage_column")) }, fn(_a : view::View) { () })
+      })
+      let shown : Array[comma_app_state::TeamMemberRow] = []
+      let ql = q.trim(" ").to_string()
+      for p in team.members {
+        if ql == "" || p.name.contains(ql) || p.email.contains(ql) {
+          shown.push(p)
+        }
+      }
+      let _ = d.box(fn(g : view::View) -> Unit {
+        let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_xl, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        let _ = words_node(g, fn() { msg("team_settings_pool_active") }, comma_tokens::type_small, fn() { comma_ui::colors().text_success_primary })
+        let _ = words_node(g, fn() { "\{shown.length()}" }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+      })
+      for p in shown {
+        let _ = d.box(fn(r : view::View) -> Unit {
+          cols(r, comma_tokens::space_sm, fn(a : view::View) {
+            let _ = a.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+            let _ = comma_ui::avatar_node(a, fn() { p.name }, size=comma_ui::AvatarSize::AvatarMd)
+            let _ = a.box(fn(w : view::View) -> Unit {
+              let _ = w.min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0))
+              let _ = words_node(w, fn() { if p.is_self { msg("team_settings_member_self", args=[("name", p.name)]) } else { p.name } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              let _ = words_node(w, fn() { p.email }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            })
+          }, fn(a : view::View) {
+            let tone = match p.role { "owner" => comma_ui::Tone::Brand; "admin" => comma_ui::Tone::Indigo; _ => comma_ui::Tone::Gray }
+            let _ = comma_ui::badge_node(a, fn() { if p.pending { en_zh("Invited", "已邀请") } else { team_role_words(p.role) } }, tone~)
+          }, fn(a : view::View) { small(a, "—") }, fn(a : view::View) {
+            let _ = comma_ui::icon_button_node(a, ic("MoreHorizontalIcon"), fn() { msg("team_settings_member_actions") }, fn() { () }, size=comma_ui::Size::Xs, disabled=fn() { !team.can_manage })
+          })
+        })
+      }
+    })
+  })
+}
+
+// (Permissions (TeamSettingsPermissionsTab): what each role may do (Owner, Admin, Member; the person's own marked),
+// the sole owner's warning, the model policy and the default models)
+fn org_permissions_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let role = fn() { m.more.team.get().role }
+  // (the roles' capabilities: the server's role model, owner ⊇ admin; leaving is a non-owner's)
+  let caps : Array[(String, Bool, Bool, Bool)] = [
+    ("team_settings_cap_read_org", true, true, true),
+    ("team_settings_can_update_org", true, true, false),
+    ("team_settings_can_manage_members", true, true, false),
+    ("team_settings_cap_appoint_admins", true, false, false),
+    ("team_settings_can_manage_models", true, true, false),
+    ("team_settings_can_leave_org", false, true, true),
+  ]
+  // (the roles' table: `px-lg pt-lg`, a 36 row each under a 0.5px border-primary rule, the head `text-xs
+  // font-medium text-tertiary` (the person's own role `text-primary`), each role a 96 column of checks
+  // (`text-fg-success-primary`, size-5) and dashes (`text-fg-quaternary`); the sole owner's warning at its foot under
+  // a rule, `text-xs text-warning-primary` with its bell)
+  section(c, msg("team_settings_roles"), fn(card : view::View) {
+    let _ = card.box(fn(tb : view::View) -> Unit {
+      let _ = tb.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_md)))
+      let line = fn(label : () -> String, cells : Array[(String, Bool, Bool)], head : Bool, ruled : Bool) {
+        let _ = tb.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_4xl + comma_tokens::space_xs)))
+          let _ = r.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_md, 0.0, 0.0, 0.0)))
+            let _ = words_node(w, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+          })
+          for cell in cells {
+            let (words, on, own) = cell
+            let _ = r.box(fn(x : view::View) -> Unit {
+              let _ = x.width(view::Live::Is(Some(comma_ui::tw(24.0)))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              if head {
+                let _ = words_node(x, fn() { words }, comma_tokens::type_mini, fn() { if own { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if own { comma_tokens::weight_medium } else { comma_tokens::weight_regular })
+              } else if on {
+                let _ = comma_ui::icon_node(x, ic("CheckIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_success_primary }, label=msg("team_settings_allowed"))
+              } else {
+                let _ = comma_ui::icon_node(x, ic("MinusIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary }, label=msg("team_settings_not_allowed"))
+              }
+            })
+          }
+          if ruled {
+            let _ = r.box(fn(rule : view::View) -> Unit {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+            })
+          }
+        })
+      }
+      let you = fn(r : String, key : String) { if role() == r { (msg("team_settings_role_you", args=[("role", msg(key))]), true) } else { (msg(key), false) } }
+      let heads : Array[(String, Bool, Bool)] = []
+      for x in [you("owner", "team_settings_role_owner"), you("admin", "team_settings_role_admin"), you("member", "team_settings_role_member")] {
+        heads.push((x.0, true, x.1))
+      }
+      line(fn() { "" }, heads, true, false)
+      for cap in caps {
+        let (key, o, a, mem) = cap
+        line(fn() { msg(key) }, [("", o, false), ("", a, false), ("", mem, false)], false, true)
+      }
+    })
+    card.show(fn() { role() == "owner" && owners(m.more.team.get().members) <= 1 }, fn(n : view::View) -> Unit {
+      let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      let _ = n.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = comma_ui::icon_node(n, ic("BellIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_warning_primary })
+      let _ = words_node(n, fn() { msg("team_settings_sole_owner_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+    })
+  })
+  let models_scope = signals::signal(0)
+  section(c, msg("team_settings_model_policy"), fn(card : view::View) {
+    row(card, msg("team_settings_allowed_models"), "", fn(x : view::View) {
+      // (the scope's two choices: `h-7 px-md rounded-md text-xs font-medium`, the chosen one `bg-quaternary
+      // text-secondary`, the other `text-tertiary`)
+      let _ = x.box(fn(seg : view::View) -> Unit {
+        let _ = seg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("team_settings_allowed_models")))))
+        for i, key in ["team_settings_models_scope_all", "team_settings_models_scope_list"] {
+          let at = i
+          let _ = plain_button(seg, fn() { msg(key) }, fn() { comma_ui::cause(fn() { models_scope.set(at) }) }, fn(b : view::View) {
+            let _ = b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(fn() { if models_scope.get() == at { comma_ui::colors().bg_quaternary } else { 0L } }))
+            let _ = words_node(b, fn() { msg(key) }, comma_tokens::type_mini, fn() { if models_scope.get() == at { comma_ui::colors().text_secondary } else { comma_ui::colors().text_tertiary } }, weight=comma_tokens::weight_medium)
+          })
+        }
+      })
+    }, last=true)
+  }, note=msg("team_settings_models_scope_all_hint"))
+  section(c, msg("team_settings_default_models"), fn(card : view::View) {
+    row(card, msg("team_settings_default_router_model"), msg("team_settings_default_router_hint"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("team_settings_default_router_model"), fn() { [("builtin", msg("settings_providers_builtin"))] }, fn() { "builtin" }, fn(_id : String) { () }, width=comma_ui::tw(55.0))
+    })
+    row(card, msg("team_settings_default_task_model"), msg("team_settings_default_task_hint"), fn(x : view::View) {
+      let _ = choice(x, f.layer, msg("team_settings_default_task_model"), fn() { [("builtin", msg("settings_providers_builtin"))] }, fn() { "builtin" }, fn(_id : String) { () }, width=comma_ui::tw(55.0))
+    }, last=true)
+  })
+}
+
+// (Security (TeamSettingsSecurityTab): sign-in (single sign-on, as the organization's admins set it) and the runtime)
+fn org_security_category(c : view::View) -> Unit {
+  section(c, msg("team_settings_sign_in"), fn(card : view::View) {
+    row(card, msg("team_settings_sso"), msg("team_settings_sso_member_description"), fn(x : view::View) { row_value(x, fn() { msg("team_settings_sso_off") }) }, last=true)
+  })
+  section(c, msg("team_settings_isolation"), fn(card : view::View) {
+    row(card, msg("team_settings_isolation_title"), msg("team_settings_isolation_description"), fn(_x : view::View) { () }, last=true)
+  })
+}
+
+// (Plugins (TeamSettingsPluginsTab): the workspace's installed plugins with Manage, then the catalog with Install)
+fn org_plugins_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.plugins.get(), locale()) }, fn(s : view::View, k : (Array[comma_app_state::Plugin], comma_i18n::Locale)) -> Unit {
+      let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+      let installed : Array[comma_app_state::Plugin] = []
+      let available : Array[comma_app_state::Plugin] = []
+      for p in k.0 {
+        if p.status == comma_app_state::PluginStatus::Available { available.push(p) } else { installed.push(p) }
+      }
+      let open = fn(id : String) {
+        m.act(comma_app_state::AppAction::CloseSettings)
+        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+        m.act(comma_app_state::AppAction::OpenPlugin(Some(id)))
+      }
+      let list = fn(label : String, ps : Array[comma_app_state::Plugin], empty : String, install : Bool) {
+        section(s, label, fn(card : view::View) {
+          if ps.length() == 0 {
+            note_row(card, empty)
+          }
+          for i, p in ps {
+            let id = p.id
+            let _ = card.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md + (if i == ps.length() - 1 { 0.0 } else { comma_tokens::border_width_0_5 }))))
+              let _ = r.box(fn(lg : view::View) -> Unit {
+                let _ = lg.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_2xl) { Some(_) => true; None => false }
+                if !drawn {
+                  let _ = plugin_artwork(lg, p.icon, comma_tokens::space_2xl, comma_tokens::space_lg)
+                }
+              })
+              let _ = r.box(fn(w : view::View) -> Unit {
+                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+              })
+              if install {
+                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::SetPlugin(id, true)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+              } else {
+                let _ = comma_ui::button_node(r, fn() { msg("plugins_manage") }, fn() { open(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+              }
+              if i < ps.length() - 1 {
+                let _ = r.box(fn(rule : view::View) -> Unit {
+                  let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+                })
+              }
+            })
+          }
+        })
+      }
+      list(msg("team_settings_plugins_workspace"), installed, msg("team_settings_plugins_none"), false)
+      list(msg("team_settings_plugins_catalog"), available, msg("team_settings_plugins_catalog_empty"), true)
+    })
+  })
+}
+
+// (the provider brand logo a plugin wears: its id's, else its name's)
+fn brand_export_for(p : comma_app_state::Plugin) -> String {
+  match comma_icons::brand_logo_for(p.id) {
+    Some(_) => p.id
+    None => p.name
+  }
+}
+
+// (MCP (TeamSettingsMcpTab): this workspace's connections, the organization's definitions as the core read them:
+// each its box glyph, name, tools, state and its action)
+fn org_mcp_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.more.channels.get().definitions, locale()) }, fn(s : view::View, k : (Array[comma_app_state::McpDefinition], comma_i18n::Locale)) -> Unit {
+      section(s, msg("team_settings_mcp_workspace"), fn(card : view::View) {
+        let defs = k.0
+        if defs.length() == 0 {
+          note_row(card, msg("team_settings_mcp_none"))
+        }
+        for i, d in defs {
+          let id = d.id
+          row(card, d.name, d.url, fn(x : view::View) {
+            if d.bound {
+              let _ = words_node(x, fn() { msg("team_settings_mcp_connected") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_success_primary })
+            } else {
+              row_button(x, fn() { msg("team_settings_mcp_enable") }, fn() { more(comma_app_state::MoreCmd::BindMcp(id)) })
+            }
+          }, last=i == defs.length() - 1)
+        }
+      })
+    })
+  })
+}
+
+// (Usage (TeamSettingsUsageTab): the company pool and the person's own usage, as the console reads them; this client
+// has no read of them, so each says Unavailable)
+fn org_usage_category(c : view::View) -> Unit {
+  let na = fn(x : view::View) { row_value(x, fn() { msg("team_settings_unavailable") }) }
+  section(c, msg("team_settings_pool"), fn(card : view::View) {
+    row(card, msg("team_settings_pool_balance"), "", na)
+    row(card, msg("team_settings_pool_expiring"), "", na)
+    row(card, msg("team_settings_pool_prepaid"), "", na, last=true)
+  })
+  section(c, msg("team_settings_my_usage"), fn(card : view::View) {
+    row(card, msg("team_settings_period"), "", na)
+    row(card, msg("team_settings_my_used"), msg("team_settings_my_cap_default"), na, last=true)
+  })
 }

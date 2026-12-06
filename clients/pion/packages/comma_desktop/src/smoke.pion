@@ -11,8 +11,11 @@
 // its real ustar bundle is read and unpacked, the page this host serves gets the SDK first and the app's files under a
 // CSP that reaches nothing outside; the broker answers what the manifest asks and the viewer granted, keeps app and
 // device storage, refuses what it does not ask for and holds a Once grant for the viewer; the app closed ends its
-// session), signs out (the credential revoked at the server) and quits (the worker ends and its threads join). One
-// JSON object on stdout; exit 0 only if every check held.
+// session), opens Quick Chat with a double tap of ⌘ and sends from it (the server gets the words at Home's Router
+// chat), resets the app (desk.pion: a window beside the main one closed, signed out with the credential revoked at the
+// server, the cache let go) and quits (the worker ends and its threads join). Then the desktop host's own steps
+// (smoke_host.pion): a recording, the desk's files and the reset's, the helpers. One JSON object on stdout; exit 0
+// only if every check held.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -23,6 +26,7 @@ import "comma_net"
 import "comma_protocol"
 import "comma_tls"
 import "signals"
+import "ui"
 
 struct Mark {
   name : String
@@ -115,6 +119,21 @@ pub fn smoke(w : World, url : String) -> Int {
     b.act(comma_app_state::AppAction::Key(comma_app_state::key(code, mods~), (clock_monotonic_us() / 1000L).to_double(), false))
   }
   let primary = if comma_net::keychain_available() { "cmd" } else { "ctrl" }
+  // (Quick Chat and the desk over a scripted book of windows: no window in a smoke test)
+  let opened_windows : Array[String] = []
+  let closed_windows : Array[Int] = []
+  let book = comma_host::WindowBook::new(comma_host::WindowPorts::{
+    open: fn(what : String, _t : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int {
+      opened_windows.push(what)
+      opened_windows.length()
+    },
+    front: fn(wid : Int) -> Bool { !closed_windows.contains(wid) },
+    close: fn(wid : Int) { closed_windows.push(wid) },
+    title: fn(_wid : Int, _t : String) { () },
+  })
+  let quick = install_quick_chat(b, book, Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  let (desk_worker, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk = DeskHost::new(b, desk_worker, "", book, wipe=fn() { app.wipe_store() })
   let marks : Array[Mark] = []
   let failures : Array[String] = []
   let mark = fn(name : String) { marks.push(Mark::{ name, ms: ms_since(t0) }) }
@@ -284,6 +303,24 @@ pub fn smoke(w : World, url : String) -> Int {
       } else if stage == 21 {
         if said_in(signals::untracked(fn() { m.chat.get() }), "plan my week") && stub_report(w, url).contains("\"home_message\": \"plan my week\"") {
           mark("home_router_chat")
+          stage = 40
+          // (Quick Chat: a double tap of ⌘ opens its window; its words go to Home's Router chat)
+          let cmd = ui::mod_cmd
+          quick.modifiers_now(cmd, 10.0, cmd)
+          quick.modifiers_now(0, 10.1, cmd)
+          quick.modifiers_now(cmd, 10.2, cmd)
+          quick.modifiers_now(0, 10.3, cmd)
+          if quick.opened == 1 && opened_windows == ["quick-chat:main"] {
+            act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+            quick.send("from quick chat")
+          } else {
+            failures.push("a double tap of ⌘ did not open Quick Chat")
+            break
+          }
+        }
+      } else if stage == 40 {
+        if route == comma_app_state::Route::Home && closed_windows == [1] && stub_report(w, url).contains("\"home_message\": \"from quick chat\"") {
+          mark("quick_chat_double_tap_sent")
           stage = 22
           act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
           act(comma_app_state::AppAction::MarkRead("t_1"))
@@ -394,7 +431,13 @@ pub fn smoke(w : World, url : String) -> Int {
         if b.mini_app_key("a_board").is_none() && core.mini_app_session(app_key).is_none() {
           mark("mini_app_closed")
           stage = 9
-          b.sign_out()
+          // (the app reset: a window beside the main one open, the session signed out and revoked, the cache let go)
+          let _ = book.show("document:" + NOTES, "notes.md")
+          if !desk.reset() || book.open_list().length() != 0 || desk.resets != 1 {
+            failures.push("the app reset did not close the windows or finish")
+            break
+          }
+          mark("app_reset_windows_closed")
         }
       } else if stage == 9 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle && route == comma_app_state::Route::Login {
         logout = stub_report(w, url).contains("\"logout\": true")
@@ -410,6 +453,9 @@ pub fn smoke(w : World, url : String) -> Int {
     app.quit()
   })
   let quit_ms = (clock_monotonic_us() - quit_start) / 1000L
+  // The desktop host's own steps (smoke_host.pion).
+  let found : Array[(String, String)] = []
+  smoke_host(w, mark, failures, found)
   let ok_cancel = cancel_ms >= 0L && cancel_ms < 200L
   if stage != 10 && failures.length() == 0 {
     failures.push("stopped at stage " + stage.to_string())
@@ -438,6 +484,14 @@ pub fn smoke(w : World, url : String) -> Int {
   sb.write_string(",\"sse_cancel_ms\":" + cancel_ms.to_string())
   sb.write_string(",\"quit_ms\":" + quit_ms.to_string())
   sb.write_string(",\"core_steps\":" + app.steps.to_string())
+  sb.write_string(",\"host\":{")
+  for i, f in found {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(jstr(f.0) + ":" + jstr(f.1))
+  }
+  sb.write_string("}")
   sb.write_string(",\"failures\":[")
   for i, f in failures {
     if i > 0 {

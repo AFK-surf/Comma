@@ -40,11 +40,9 @@ export function pageTimeSpent(
  * Real time, only to report where it went: it is written to the
  * DETERMINISM_TIMING output alone, never to the execution record or its
  * digest, and neither the test page nor the test's steps can read it.
+ * Capture the native clock before the test hooks install fake timers.
  */
-export function realNow() {
-  // ast-grep-ignore: ts-test-clock
-  return performance.now();
-}
+export const realNow = performance.now.bind(performance);
 
 /** Runs `run`, counting its real time to `phase`. */
 export async function timed<T>(phase: Phase, run: () => Promise<T>): Promise<T> {

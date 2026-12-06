@@ -1,0 +1,110 @@
+// Files let go on the window from outside (the Finder, Explorer, a Linux file manager), through Invar's drop routing
+// only (`ui::files_onto`: the host's `mbui.drop` message names the pick their reading is; `hostapi::dropped_pick`
+// reads them whole, a folder by its way down). What is let go goes onto the open composer's message as attachments,
+// within the core's bounds (attachments.pion: 10 MB a file, 8 files a message), the rest said in a notice; a folder's
+// own entries carry no bytes and are left out. Let go where nothing composes (signed out), it is let go unread.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The window's drops for `bridge`: whether files are held over it now (the composer may show it), and how many drops
+/// were taken or refused (what the tests and the smoke test read).
+pub struct DropHost {
+  bridge : comma_bridge::Bridge
+  pub held : signals::Signal[Bool]
+  reading : Array[ui::Pick]
+  pub mut attached : Int
+  pub mut refused : Int
+}
+
+///|
+/// The host of drops for `bridge`: `root` (the window's) takes files let go anywhere on it.
+pub fn install_drops(root : view::View, bridge : comma_bridge::Bridge) -> DropHost {
+  let h = DropHost::{ bridge, held: signals::signal(false), reading: [], attached: 0, refused: 0 }
+  let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) { h.held.set(at is Some(_)) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+    // (signed out there is no message to put them on: left to the host, which lets them go unread)
+    if !h.composing() {
+      return None
+    }
+    Some(fn(p : ui::Pick) {
+      h.reading.push(p)
+      ui::wake_after(30.0)
+    })
+  })
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  h
+}
+
+///|
+/// Whether a message is being written in this window now (signed in).
+pub fn DropHost::composing(self : DropHost) -> Bool {
+  signals::untracked(fn() { self.bridge.model.route.get() }) != comma_app_state::Route::Login
+}
+
+// (the reads under way, followed each frame until each answers)
+fn DropHost::pump(self : DropHost) -> Unit {
+  if self.reading.length() == 0 {
+    return
+  }
+  let keep : Array[ui::Pick] = []
+  for p in self.reading {
+    match signals::untracked(fn() { p.files() }) {
+      None => keep.push(p)
+      Some(files) => {
+        let got : Array[(String, Bytes)] = []
+        for f in files {
+          got.push((f.name, f.bytes))
+        }
+        self.take(got)
+      }
+    }
+  }
+  self.reading.clear()
+  for p in keep {
+    self.reading.push(p)
+  }
+  if keep.length() > 0 {
+    ui::wake_after(30.0)
+  }
+}
+
+///|
+/// Files let go (their names and bytes: a folder's own entry named with a "/" at its end and no bytes) put on the
+/// message within its bounds.
+pub fn DropHost::take(self : DropHost, files : Array[(String, Bytes)]) -> Unit {
+  let m = self.bridge.model
+  let a = admit_files(m.attachments_for(m.thread_now()).length(), files)
+  if a.taken.length() > 0 {
+    self.attached = self.attached + 1
+    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+  }
+  // (a folder's own entries are no refusal of a file: only what was a file is said)
+  let said : Array[Refusal] = []
+  for r in a.refused {
+    if !(r is Refusal::Folder(_)) {
+      said.push(r)
+    }
+  }
+  if said.length() > 0 {
+    self.refused = self.refused + 1
+    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+}
+
+///|
+/// A drop the app did not take (`pick`, the host's id for it) let go unread.
+pub fn forget_drop(pick : Int) -> Unit {
+  hostapi::forget_dropped(pick)
+}
+
+///|
+/// The words of a drop's hint ("" none while nothing is held over the window).
+pub fn drop_hint(holding : Bool) -> String {
+  if holding { comma_app::en_zh("Drop to attach", "松开以添加附件") } else { "" }
+}

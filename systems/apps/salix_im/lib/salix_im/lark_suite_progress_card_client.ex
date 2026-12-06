@@ -21,6 +21,8 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
   @callback post(map(), map(), map(), String.t()) :: {:ok, String.t()} | {:error, term()}
   @callback patch(map(), String.t(), map()) :: :ok | {:error, term()}
   @callback delete(map(), String.t()) :: :ok | {:error, term()}
+  @callback react(map(), String.t()) :: {:ok, String.t()} | {:error, term()}
+  @callback unreact(map(), String.t(), String.t()) :: :ok | {:error, term()}
 
   @card_gone_codes ~w(230011 230031 230110)
   @rate_limit_codes ~w(230020 99991400)
@@ -78,6 +80,37 @@ defmodule SalixIM.LarkSuiteProgressCardClient do
   catch
     _, _ -> {:error, :failed}
   end
+
+  @doc "Adds `OnIt` to a request (`SalixIM.LarkMessageAck.add/3`)."
+  def react(target, message_id) do
+    with {:ok, connect, _module} <- connect(target) do
+      case SalixIM.LarkMessageAck.add(provider(target), connect, message_id) do
+        {:ok, reaction_id} -> {:ok, reaction_id}
+        {:error, _reason} -> {:error, :failed}
+      end
+    end
+  rescue
+    _ -> {:error, :failed}
+  catch
+    _, _ -> {:error, :failed}
+  end
+
+  @doc "Removes the `OnIt` that `react/2` added (`SalixIM.LarkMessageAck.remove/4`)."
+  def unreact(target, message_id, reaction_id) do
+    with {:ok, connect, _module} <- connect(target) do
+      case SalixIM.LarkMessageAck.remove(provider(target), connect, message_id, reaction_id) do
+        :ok -> :ok
+        {:error, _reason} -> {:error, :failed}
+      end
+    end
+  rescue
+    _ -> {:error, :failed}
+  catch
+    _, _ -> {:error, :failed}
+  end
+
+  defp provider(%{"provider" => "lark"}), do: :lark
+  defp provider(_feishu), do: :feishu
 
   defp connect(target) do
     agent_id = str(target["agent_id"])

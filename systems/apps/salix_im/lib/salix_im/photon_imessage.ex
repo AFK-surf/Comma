@@ -46,7 +46,8 @@ defmodule SalixIM.PhotonIMessage do
     ".flac" => "audio/flac",
     ".m4a" => "audio/mp4",
     ".m4v" => "video/x-m4v",
-    ".mkv" => "video/x-matroska"
+    ".mkv" => "video/x-matroska",
+    ".vcf" => "text/vcard"
   }
   @webhook_tolerance_seconds 300
   @assignment_pages 5

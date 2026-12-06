@@ -5,11 +5,12 @@
 // a page (received, denied, or invalid for any other state) and brings the app to the front. Cancelled with the call,
 // the listener closes. A TokenDance key stays in the core: no call answers it and no topic shows it.
 //
-// Bounds: one sign-in of each kind at a time per device; a subscription waits 15 minutes for the browser, TokenDance
-// 10; one request per step (begin, finish; TokenDance: the key's exchange, the model list, the profile).
+// Bounds: one sign-in of each kind at a time per device (a newer one replaces an earlier one); a subscription waits 15
+// minutes for the browser, TokenDance 10; one request per step (begin, finish; TokenDance: the key's exchange, the
+// model list, the profile).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, fromUtf8, utf8 } from "@comma/core-kernel";
-import { Effect, Option, Semaphore, Stream, type Scope } from "effect";
+import { Deferred, Effect, Option, Semaphore, Stream, type Scope } from "effect";
 import { z } from "zod";
 import type { Account } from "./account.ts";
 import { route } from "./api.ts";
@@ -85,10 +86,17 @@ const optional = (raw: unknown, name: string) => {
 export class LoopbackSignIns {
   readonly #ctx: Ctx;
   readonly #models: Models;
-  /** One sign-in of each kind at a time: a second while one holds the permit fails at once. */
+  /** One sign-in of each kind at a time: a newer one supersedes an earlier one before acquiring the permit. */
   readonly #permits = {
     subscription: Semaphore.makeUnsafe(1),
     tokenDance: Semaphore.makeUnsafe(1),
+  };
+  readonly #active: Record<
+    "subscription" | "tokenDance",
+    { replace: () => Effect.Effect<boolean> } | null
+  > = {
+    subscription: null,
+    tokenDance: null,
   };
 
   constructor(ctx: Ctx, models: Models) {
@@ -126,38 +134,59 @@ export class LoopbackSignIns {
       account: Account
     ) => Effect.Effect<A, CoreError, never>
   ): Effect.Effect<A, CoreError> {
-    return Effect.suspend(() => {
+    return Effect.gen({ self: this }, function* () {
       const desktop = this.#ctx.host.desktop;
       if (!desktop)
-        return Effect.fail(
+        return yield* Effect.fail(
           new CoreError("unsupported", "Only the desktop app signs in this way.")
         );
-      return this.#ctx.session.account().pipe(
-        Effect.flatMap((account) =>
-          work(desktop, account).pipe(
-            // The session ending ends the sign-in: what came back is no longer this account's.
-            Effect.raceFirst(
-              this.#sessionEnded(account).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new CoreError("authorization_expired", "The session ended.")
+      const account = yield* this.#ctx.session.account();
+      const superseded = yield* Deferred.make<void>();
+      let replaced = false;
+      const current = {
+        replace: () => {
+          replaced = true;
+          return Deferred.succeed(superseded, undefined);
+        },
+      };
+      const previous = this.#active[kind];
+      this.#active[kind] = current;
+      if (previous) yield* previous.replace();
+      return yield* this.#permits[kind]
+        .withPermits(1)(
+          Effect.gen({ self: this }, function* () {
+            if (replaced)
+              return yield* Effect.fail(
+                new CoreError("cancelled", "A newer sign-in started.")
+              );
+            return yield* work(desktop, account).pipe(
+              // The session ending ends the sign-in: what came back is no longer this account's.
+              Effect.raceFirst(
+                this.#sessionEnded(account).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new CoreError("authorization_expired", "The session ended.")
+                    )
+                  )
+                )
+              ),
+              Effect.raceFirst(
+                Deferred.await(superseded).pipe(
+                  Effect.andThen(
+                    Effect.fail(new CoreError("cancelled", "A newer sign-in started."))
                   )
                 )
               )
-            )
-          )
-        ),
-        this.#permits[kind].withPermitsIfAvailable(1),
-        Effect.flatMap(
-          Option.match({
-            onNone: () =>
-              Effect.fail(
-                new CoreError("authorization_in_progress", "A sign-in is under way.")
-              ),
-            onSome: Effect.succeed,
+            );
           })
         )
-      );
+        .pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (this.#active[kind] === current) this.#active[kind] = null;
+            })
+          )
+        );
     });
   }
 

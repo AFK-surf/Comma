@@ -363,6 +363,7 @@ export function useModelsCategory(enabled: boolean): {
 
   // A subscription is named for its account; the reader may rename it later.
   const signIn = useSubscriptionSignIn(workspace, (account) => {
+    setActionError(undefined);
     const connect = view?.kind === "connect" ? view : undefined;
     if (!connect?.reconnect) {
       if (firstProfile.current) confirmFirstProfile();
@@ -376,6 +377,7 @@ export function useModelsCategory(enabled: boolean): {
 
   // The core saved the key as a profile and read the profiles again.
   const tokenDance = useTokenDanceConnect(workspace, tokenDanceName, (profile) => {
+    setActionError(undefined);
     if (firstProfile.current) confirmFirstProfile();
     askAfterAdding(profile);
     setView(undefined);
@@ -386,6 +388,7 @@ export function useModelsCategory(enabled: boolean): {
     entry: ProviderPreset,
     reconnect?: { account_id: string; version: string }
   ) => {
+    setActionError(undefined);
     firstProfile.current = profiles.length === 0;
     signIn.begin(entry.subscriptionSource!, {
       device: !!entry.deviceSignIn,
@@ -1798,6 +1801,7 @@ export function useModelsCategory(enabled: boolean): {
         }).then(
           (created) => {
             if (requested !== generation.current) return;
+            setActionError(undefined);
             if (first) confirmFirstProfile();
             askAfterAdding(created);
             settleForm(current, undefined);
@@ -2288,7 +2292,10 @@ export function useModelsCategory(enabled: boolean): {
         api_key: key,
       }).then(
         () => {
-          if (requested === generation.current) settleForm(current, undefined);
+          if (requested === generation.current) {
+            setActionError(undefined);
+            settleForm(current, undefined);
+          }
         },
         (reason: unknown) => {
           if (requested !== generation.current) return;

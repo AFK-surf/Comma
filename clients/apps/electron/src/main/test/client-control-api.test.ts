@@ -14,6 +14,10 @@ import {
   createCommaClientControlRegistry,
 } from "../modules/client-control";
 import { AirDropService } from "../modules/airdrop";
+import {
+  BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+  BrowserAgentError,
+} from "../modules/browser-sidebar/agent";
 
 const roots: string[] = [];
 
@@ -544,6 +548,49 @@ describe("Comma Main client-control API", () => {
       method: "Runtime.evaluate",
       params: { expression: "document.title", returnByValue: true },
       tabId: "tab-1",
+    });
+
+    // Takeover errors on close-tab, send-cdp-command, and capture-screenshot must
+    // return structured user_took_control JSON instead of HTTP 500 or generic failure.
+    const takeoverError = new BrowserAgentError("user_took_control", {
+      message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+    });
+    harness.browser.closeClientTab.mockRejectedValueOnce(takeoverError);
+    await expect(
+      harness.registry.invoke({
+        api: "close-tab",
+        input: { tabId: "tab-1" },
+        module: "in-app-browser",
+      })
+    ).resolves.toEqual({
+      error: "user_took_control",
+      message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+    });
+    harness.browser.sendClientCdpCommand.mockRejectedValueOnce(takeoverError);
+    await expect(
+      harness.registry.invoke({
+        api: "send-cdp-command",
+        input: {
+          method: "Runtime.evaluate",
+          params: { expression: "document.title" },
+          tabId: "tab-1",
+        },
+        module: "in-app-browser",
+      })
+    ).resolves.toEqual({
+      error: "user_took_control",
+      message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+    });
+    harness.browser.captureClientScreenshot.mockRejectedValueOnce(takeoverError);
+    await expect(
+      harness.registry.invoke({
+        api: "capture-screenshot",
+        input: { tabId: "tab-1" },
+        module: "in-app-browser",
+      })
+    ).resolves.toEqual({
+      error: "user_took_control",
+      message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
     });
 
     // Invalid input too: the comma CLI shows no HTTP 400 body.

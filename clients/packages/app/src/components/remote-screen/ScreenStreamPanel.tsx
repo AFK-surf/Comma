@@ -1,6 +1,7 @@
 import type { ListedScreen } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
+import { RightSidebarAgentControlToolbar } from "@comma/ui/components/right-sidebar";
 import {
   PanelRightIcon,
   SquareCursorIcon,
@@ -39,7 +40,12 @@ import type { ScreenStreamState } from "./meshScreenStream";
 import { ScreenAppLogs } from "./ScreenAppLogs";
 import { ScreenDebugBar } from "./ScreenDebugBar";
 import { ScreenStatsPanel } from "./ScreenStatsPanel";
-import { keepScreenControl, screenInControl } from "./screenWindows";
+import {
+  keepScreenControl,
+  keepScreenHumanTakeover,
+  screenInControl,
+  screenInHumanTakeover,
+} from "./screenWindows";
 import { ScreenFrameMark, type ScreenSelection } from "./ScreenFrameMark";
 import { ScreenShotThumb, ScreenShutter, type ScreenShot } from "./ScreenShot";
 import { useScreenWatchHint } from "./useScreenWatchHint";
@@ -64,6 +70,7 @@ export function ScreenStreamPanel({
   onOpenWindow,
   onMoveBack,
   onAskComma,
+  onAgentControlReturned,
 }: {
   appName: string | undefined;
   source: ScreenStreamSource;
@@ -80,6 +87,8 @@ export function ScreenStreamPanel({
   onOpenWindow?: ((from: Element) => void) | undefined;
   /** Moves the screen from its own window back to the side panel. */
   onMoveBack?: (() => void) | undefined;
+  /** Called only when the user explicitly hands Control back to an active/paused agent. */
+  onAgentControlReturned?: (() => void) | undefined;
   /**
    * Puts a selection of the screen (its picture, a PNG still being encoded, and what the person wrote about it) and
    * the screen's name into the chat's composer; fails with `NoScreenFrame` when the frame has no picture, and with
@@ -119,18 +128,31 @@ export function ScreenStreamPanel({
     [controlKey, wantsControl]
   );
   // Whether an agent's lease on the device lasts, as its station last said (none yet: undefined). A person who drives
-  // it holds the agent's input off, so a lease that starts puts the page on Watch, with Control there to take it back;
-  // a simulator with none, or whose lease ends, is the person's. A page that came in Control from its last place while
-  // a lease lasted was taken over there, and stays so.
+  // it holds the agent's input off, so on simulators a lease that starts puts the page on Watch, with Control there to
+  // take it back; a simulator with none, or whose lease ends, is the person's. On desktops/phones, explicit human
+  // Control is never stolen away when an agent starts (it latches `humanTakeover` so the Return to agent bar stays up).
   const [agent, setAgent] = useState<boolean>();
+  const [humanTakeover, setHumanTakeover] = useState(() =>
+    controlKey ? screenInHumanTakeover(controlKey) : false
+  );
+  useEffect(
+    () => (controlKey ? keepScreenHumanTakeover(controlKey, humanTakeover) : undefined),
+    [controlKey, humanTakeover]
+  );
+  const returningControl = useRef(false);
+  const pendingReturnNotify = useRef(false);
+  const onAgentControlReturnedRef = useRef(onAgentControlReturned);
+  onAgentControlReturnedRef.current = onAgentControlReturned;
   const agentWas = useRef<boolean | undefined>(undefined);
   useEffect(() => {
     const was = agentWas.current;
     agentWas.current = agent;
     if (agent === undefined || agent === was) return;
     if (agent) {
-      if (!(was === undefined && keptControl.current)) setControl(false);
-    } else if (simulated) setControl(true);
+      if (simulated && !(was === undefined && keptControl.current)) setControl(false);
+    } else if (simulated) {
+      setControl(true);
+    }
   }, [agent, simulated]);
   // Another screen in this page's place starts as its own does.
   const shownKey = useRef(source.key);
@@ -139,7 +161,10 @@ export function ScreenStreamPanel({
     shownKey.current = source.key;
     keptControl.current = false;
     agentWas.current = undefined;
+    returningControl.current = false;
+    pendingReturnNotify.current = false;
     setAgent(undefined);
+    setHumanTakeover(false);
     setHeld(undefined);
     setShot(undefined);
     if (simulated) setControl(false);
@@ -173,13 +198,59 @@ export function ScreenStreamPanel({
     target,
     appName,
     deviceName: computer?.screen ? screenName(computer.screen) : undefined,
-    dropControl: () => setControl(false),
+    dropControl: () => {
+      setHumanTakeover(false);
+      setControl(false);
+    },
+    keepControl: humanTakeover,
   });
   const control = !looks && wantsControl && canControl;
-  // Watch and Control to choose from. A computer's screen or a phone has them in the toolbar, always. A simulator has
-  // them on the stage, beside the device, while an agent uses it or while it is not driven (so Control can be asked).
-  // A station from before says nothing of leases: the page cannot tell when to let go, so both stay there once the
-  // picture comes (a station that says it does so before the first picture).
+  // Latch takeover on desktop/phone once the user is in Control while an agent is active so the 40px Return to agent
+  // strip never vanishes or jumps mid-takeover if the agent's session lease expires or the user switches app <-> display.
+  useEffect(() => {
+    if (!simulated && !looks && active && agent === true && control) {
+      setHumanTakeover(true);
+    }
+  }, [active, agent, control, looks, simulated]);
+  // When the page is hidden (`active` false), `<ScreenStreamStage>` unmounts and releases the station hold.
+  // Clear stale agent presence and any latched humanTakeover so returning later never shows a ghost
+  // "Return to agent" strip or silently re-grabs Control.
+  useEffect(() => {
+    if (active) return;
+    setAgent(undefined);
+    if (!simulated && humanTakeover) {
+      setHumanTakeover(false);
+      setControl(false);
+    }
+  }, [active, humanTakeover, simulated]);
+  const showAgentControlBar = !simulated && !looks && (agent === true || humanTakeover);
+  const returnToAgent = () => {
+    if (returningControl.current || pendingReturnNotify.current) return;
+    returningControl.current = true;
+    const wasControlling = control;
+    setHumanTakeover(false);
+    setControl(false);
+    if (wasControlling && active) {
+      // Flush `{ control: false }` from child `<ScreenStreamStage>` onto the mesh stream before
+      // sending the chat wakeup message so the agent never races ahead of our control release.
+      pendingReturnNotify.current = true;
+    } else {
+      onAgentControlReturnedRef.current?.();
+    }
+    queueMicrotask(() => {
+      returningControl.current = false;
+    });
+  };
+  useEffect(() => {
+    if (!pendingReturnNotify.current || control) return;
+    pendingReturnNotify.current = false;
+    onAgentControlReturnedRef.current?.();
+  }, [control]);
+  // Watch and Control to choose from. A computer's screen or a phone has them in the toolbar, always (unless replaced by
+  // the dedicated agent takeover bar while an agent is active). A simulator has them on the stage, beside the device,
+  // while an agent uses it or while it is not driven (so Control can be asked). A station from before says nothing of
+  // leases: the page cannot tell when to let go, so both stay there once the picture comes (a station that says it does
+  // so before the first picture).
   const choosesOnStage =
     simulated &&
     (agent === true ||
@@ -192,14 +263,21 @@ export function ScreenStreamPanel({
     showing: `${source.key}\n${target}`,
   });
   const choose = (next: boolean) => {
-    if (next) watchHint.asked();
+    if (!next && control && agent === true && simulated) {
+      returnToAgent();
+      return;
+    }
+    if (next) {
+      watchHint.asked();
+      if (!simulated && !looks && agent === true) setHumanTakeover(true);
+    }
     setControl(next);
   };
   const showsDevice = isDeviceTarget(target);
   const version = computer?.screen ? screenNote(computer.screen) : undefined;
   const toggleTarget = () => {
     setHeld(undefined);
-    forget();
+    forget({ keepControl: humanTakeover });
     wasLive.current = false;
     pickTarget();
   };
@@ -275,9 +353,11 @@ export function ScreenStreamPanel({
           ? messages.remote_screen_via_salix()
           : undefined;
   // Under the name while it plays: what the device runs, and no more (how it is reached is the line's tip).
+  // When the dedicated 40px agent control toolbar is shown directly underneath, omit the duplicate "An agent is using it"
+  // subtitle so the top bar stays single-height with zero vertical jump on Take control / Return to agent.
   const line =
     state === "live"
-      ? agent === true && !control
+      ? agent === true && !control && !showAgentControlBar
         ? // (in words too: the edge round the picture is not all that says an agent is at work)
           [version, messages.remote_screen_agent_using()].filter(Boolean).join(" · ")
         : (version ?? "")
@@ -347,7 +427,7 @@ export function ScreenStreamPanel({
                   title={title}
                 />
               )}
-              {simulated || looks ? null : (
+              {simulated || looks || showAgentControlBar ? null : (
                 <fieldset
                   aria-label={messages.remote_screen_control()}
                   className="comma-remote-screen-segments"
@@ -431,12 +511,22 @@ export function ScreenStreamPanel({
               </span>
             </div>
           </div>
+          {showAgentControlBar ? (
+            <RightSidebarAgentControlToolbar
+              agentControl={control || humanTakeover ? "human" : "agent"}
+              data-testid="remote-screen-agent-control-toolbar"
+              disabled={!(control || humanTakeover) && !canControl}
+              onReturnControl={returnToAgent}
+              onTakeControl={() => choose(true)}
+            />
+          ) : null}
         </header>
         {active ? (
           <ScreenStreamStage
             control={control}
             heldFrame={held}
             onControlRefused={(why) => {
+              setHumanTakeover(false);
               setControl(false);
               watchHint.refused(why);
             }}

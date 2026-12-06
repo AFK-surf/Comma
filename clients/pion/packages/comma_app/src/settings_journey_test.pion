@@ -37,17 +37,10 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
   debug_assert(shows(t, msg("update_restart_now")), "ReadyOnRestart shows restart button")
   m.act(comma_app_state::AppAction::RestartToUpdate)
   debug_assert(fx.contains(comma_app_state::Effect::ApplyUpdate), "RestartToUpdate emits ApplyUpdate")
-  // Privacy: sessions load failure retry + Delete Account 2-step dialog
+  // Privacy: AppSettingsRoute's two rows (location, analytics); no sessions list
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
   t.run_shown(200.0)
-  debug_assert(shows(t, "MacBook Pro") && shows(t, "Linux Workstation"), "signed-in sessions rendered")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
-    ..feed,
-    sessions: None,
-    sessions_failed: true,
-  })))
-  t.run_shown(200.0)
-  debug_assert(shows(t, msg("common_retry")), "sessions failure shows retry")
+  debug_assert(shows(t, msg("settings_share_location")) && !shows(t, "MacBook Pro"), "Privacy's two rows")
   // Profile: EditName & ChangeEmail 3-step progression + SignOut
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))

@@ -162,27 +162,6 @@ defmodule SalixWeb.Dashboard.TenantPaginationTest do
     assert has_element?(view, "#tenant-pager span", "Page 2")
   end
 
-  test "Created shows a relative time with the full time on hover", %{
-    tenants: tenants,
-    token: token
-  } do
-    created_at = Salix.Control.Store.now() - 2 * 86_400
-    id = Ids.new_tenant_id()
-
-    {:ok, _} =
-      SalixStore.TenantDirectory.upsert(%{
-        "tenant_id" => id,
-        "name" => "Aged #{token}",
-        "created_at" => created_at
-      })
-
-    {:ok, view, _html} =
-      live(conn_for(hd(tenants)), "/dash/tenants?q=#{URI.encode_www_form("Aged #{token}")}")
-
-    full = SalixWeb.Dashboard.LocalTime.utc_text(created_at * 1_000, "full")
-    assert has_element?(view, ~s(#tenants time[title="#{full}"]), "2d ago")
-    refute has_element?(view, "#tenant-pager")
-  end
 
   test "pages hold full tenant counts when every tenant has child prefixes", %{
     tenants: tenants

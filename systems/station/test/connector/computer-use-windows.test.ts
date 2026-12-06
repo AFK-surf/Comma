@@ -193,3 +193,217 @@ test("TestWindowsKeysNameMacModifiersAsWindowsOnes", () => {
   assert.deepEqual(windowsKeys("return"), ["enter"]);
   assert.deepEqual(windowsKeys("option+f4"), ["alt", "f4"]);
 });
+
+test("TestWindowsBatchActionsSettleOnceAndSkipScreenshotsOnRichTree", async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  let typed = "";
+  const richElements = Array.from({ length: 20 }, (_, i) => ({
+    element_index: i,
+    element_token: `s1:${i}`,
+    actions: i === 0 ? ["set_value"] : ["invoke"],
+    screenshot_frame: { x: 10, y: i * 20, w: 100, h: 18 },
+  }));
+  const makeRichState = (withShot: boolean) => ({
+    structured: {
+      app_name: "notepad.exe",
+      window_title: "Rich - Notepad",
+      capture_id: "cap_1",
+      screenshot_width: 800,
+      screenshot_height: 600,
+      tree_markdown: [
+        `- Window "Rich - Notepad"`,
+        ...richElements.map((e) => `  - [${e.element_index}] Control "Item ${e.element_index}"${e.element_index === 0 ? ` [value="${typed}"]` : ""}`),
+      ].join("\n"),
+      elements: richElements,
+    },
+    ...(withShot ? { image: { data: Buffer.from("png").toString("base64"), mimeType: "image/png" } } : {}),
+    text: "",
+    isError: false,
+  });
+  const connection: DriverConnection = {
+    async callTool(name, args) {
+      calls.push([name, args]);
+      if (name === "list_apps") return { structured: { apps: [{ name: "Notepad", pid: 1140, running: true }] }, text: "", isError: false };
+      if (name === "list_windows") return { structured: { windows: [{ pid: 1140, title: "Rich - Notepad", window_id: 42, is_on_screen: true, z_index: 1 }] }, text: "", isError: false };
+      if (name === "get_window_state") return makeRichState(args.include_screenshot === true);
+      if (name === "type_text") {
+        typed += String(args.text);
+        return { structured: {}, text: "", isError: false };
+      }
+      return { structured: {}, text: "", isError: false };
+    },
+    close: async () => {},
+  };
+  const cu = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: "home",
+      cursorThemes: "themes",
+      env: {},
+      storeImage: () => Effect.succeed({ ok: true, image_path: "capture-rich.png" }),
+    },
+    async () => connection,
+  );
+
+  const initial = await run(cu.call("get_app_state", { app: "notepad" }));
+  assert.equal(initial.ok, true);
+  assert.equal(initial.image_path, "capture-rich.png");
+
+  const batched = await run(
+    cu.call("actions", {
+      snapshot_id: "w1",
+      steps: [
+        { op: "click", element_index: 1 },
+        { op: "type_text", element_index: 0, text: "batch-ok" },
+        { op: "press_key", key: "return" },
+      ],
+    }),
+  );
+  assert.equal(batched.ok, true);
+  assert.equal(batched.image_path, undefined, "element batch on a rich tree skips screenshot by default");
+  assert.match(String(batched.text), /Completed 3\/3 steps\./);
+  assert.match(String(batched.text), /<app_state_diff base="w1">/);
+  assert.match(String(batched.text), /batch-ok/);
+  // Only 2 get_window_state calls total: 1 for get_app_state + 1 at end of 3-step batch.
+  const stateCalls = calls.filter(([name]) => name === "get_window_state");
+  assert.equal(stateCalls.length, 2);
+  assert.equal(stateCalls[0]![1].include_screenshot, true);
+  assert.equal(stateCalls[1]![1].include_screenshot, false);
+});
+
+test("TestWindowsDesktopHoldBlocksActionsForegroundEscalationWaitsAndClearsSnapshots", async () => {
+  let held = false;
+  const listeners = new Set<(next: boolean) => void>();
+  const setHeld = (next: boolean) => {
+    held = next;
+    for (const listener of [...listeners]) listener(next);
+  };
+  let holdOnBackgroundType = false;
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const stored: unknown[] = [];
+  const base = fakeDriver();
+  const connection: DriverConnection = {
+    async callTool(name, args) {
+      calls.push([name, args]);
+      const res = await base.connection.callTool(name, args);
+      if (name === "type_text" && args.delivery_mode === "background" && holdOnBackgroundType) {
+        holdOnBackgroundType = false;
+        setHeld(true);
+      }
+      return res;
+    },
+    close: async () => {},
+  };
+  const timers: Array<{ ms: number; fire: () => void; cancelled: boolean }> = [];
+  const cu = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: "home",
+      cursorThemes: "themes",
+      env: {},
+      storeImage: (response) => Effect.sync(() => (stored.push(response), { ok: true, image_path: "capture-win.png" })),
+      isHeld: () => held,
+      watchHold: (listener) => {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+      after: (ms, f) => {
+        const entry = { ms, fire: f, cancelled: false };
+        timers.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    },
+    async () => connection,
+  );
+
+  // Initial snapshot succeeds while unheld.
+  assert.equal((await run(cu.call("get_app_state", { app: "notepad" }, "s1"))).ok, true);
+  assert.equal(stored.length, 1);
+
+  // Hold firing right after background type_text MUST block foreground escalation and clear snapshots.
+  holdOnBackgroundType = true;
+  const escalated = await run(cu.call("type_text", { snapshot_id: "w1", element_index: 0, text: "hi" }, "s1"));
+  assert.equal(escalated.ok, false);
+  assert.equal(escalated.error_code, "user_took_control");
+  const typeCalls = calls.filter(([name]) => name === "type_text");
+  assert.equal(typeCalls.length, 1, "must never escalate to foreground once user took control");
+  assert.equal(typeCalls[0]![1].delivery_mode, "background");
+
+  // Releasing hold still rejects stale pre-takeover snapshot `w1` (cleared on takeover).
+  setHeld(false);
+  const stale = await run(cu.call("click", { snapshot_id: "w1", element_index: 3 }, "s1"));
+  assert.equal(stale.ok, false);
+  assert.match(String(stale.error), /no longer known/);
+
+  // Re-capture fresh snapshot `w2`, start a batch with `wait`, then trigger hold mid-wait: cancels immediately.
+  assert.equal((await run(cu.call("get_app_state", { app: "notepad" }, "s1"))).ok, true);
+  const batchPromise = run(
+    cu.call(
+      "actions",
+      { snapshot_id: "w2", steps: [{ op: "wait", milliseconds: 5000 }, { op: "click", element_index: 3 }] },
+      "s1",
+    ),
+  );
+  await Promise.resolve();
+  assert.equal(timers.length, 1);
+  setHeld(true);
+  const abortedBatch = await batchPromise;
+  assert.equal(abortedBatch.ok, false);
+  assert.equal(abortedBatch.error_code, "user_took_control");
+  assert.equal(timers[0]!.cancelled, true);
+  assert.equal(calls.filter(([name]) => name === "click").length, 0);
+  await run(cu.shutdown);
+});
+
+test("TestWindowsSingleOwnerSessionIsolationAndIdleExpiry", async () => {
+  let now = 1_000_000;
+  let closed = 0;
+  const base = fakeDriver();
+  const connection: DriverConnection = {
+    callTool: (name, args) => base.connection.callTool(name, args),
+    close: async () => {
+      closed++;
+    },
+  };
+  const cu = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: "home",
+      cursorThemes: "themes",
+      env: {},
+      storeImage: () => Effect.succeed({ ok: true, image_path: "capture-1.png" }),
+      nowMs: () => now,
+      idleTimeoutMs: 10_000,
+    },
+    async () => connection,
+  );
+
+  // Session A owns Windows Computer Use.
+  assert.equal((await run(cu.call("start", {}, "sess-A"))).ok, true);
+  assert.equal((await run(cu.call("get_app_state", { app: "notepad" }, "sess-A"))).ok, true);
+
+  // Session B cannot start, act, or end Session A's driver.
+  const foreignStart = await run(cu.call("start", {}, "sess-B"));
+  assert.equal(foreignStart.ok, false);
+  assert.match(String(foreignStart.error), /another session/);
+
+  const foreignAction = await run(cu.call("get_app_state", { app: "notepad" }, "sess-B"));
+  assert.equal(foreignAction.ok, false);
+  assert.match(String(foreignAction.error), /another session/);
+
+  const foreignEnd = await run(cu.call("end", {}, "sess-B"));
+  assert.equal(foreignEnd.ok, false);
+  assert.match(String(foreignEnd.error), /another session/);
+  assert.equal(base.calls.filter(([name]) => name === "end_session").length, 0, "foreign end must never end the active owner's session");
+  assert.equal(closed, 0, "foreign end must never kill the active owner's driver");
+
+  // After idle timeout elapses, Session B can fail-open acquire ownership and cleanly end its own session.
+  now += 10_001;
+  assert.equal((await run(cu.call("start", {}, "sess-B"))).ok, true);
+  assert.equal((await run(cu.call("end", {}, "sess-B"))).ok, true);
+  assert.equal(base.calls.filter(([name]) => name === "end_session").length, 1);
+  await run(cu.shutdown);
+  assert.equal(closed, 1);
+});

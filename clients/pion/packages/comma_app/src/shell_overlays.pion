@@ -1,0 +1,261 @@
+// What floats over the frame from the app's lifecycles (`AppModel::more`, comma_app_state more_state.pion): the Lost
+// Workspace notice and the App Reset confirmation (comma_ui's dialog), the call's and the meeting recorder's bars in
+// the window's bottom-right corner, and the in-window notice where something runs in a window of its own.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The Lost Workspace notice (LostWorkspaceDialog.tsx) in the frame's layer while the team workspace worked in is
+/// gone from the account: not dismissable; its one action switches to the workspace offered (the person's own, else
+/// the first left, comma_app_state `lost_workspace_action`) and stays until the model works in it, or closes it where
+/// none is left. Never a quiet switch back to the personal workspace.
+pub fn lost_workspace_dialog(f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  f.layer.node().reacts(fn() { match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => true; _ => false } }, fn(on : Bool) {
+    if on != signals::untracked(fn() { open.get() }) {
+      comma_ui::cause(fn() { open.set(on) })
+    }
+  })
+  let busy = fn() { match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, true) => true; _ => false } }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_lost_title") }, description=fn() {
+    match m.more.lost.get() {
+      comma_app_state::LostWorkspace::Lost(w, _, _) => msg("workspace_lost_body", args=[("orgName", if w.org_name != "" { w.org_name } else { w.name })])
+      _ => ""
+    }
+  }, actions=fn(a : view::View) {
+    a.switch_by(fn() { (comma_app_state::lost_workspace_action(m.more.lost.get()), locale()) }, fn(row : view::View, k : (Option[(String, String)], comma_i18n::Locale)) -> Unit {
+      let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+      match k.0 {
+        Some((key, name)) => {
+          let close = key == "workspace_lost_close"
+          let label = if name == "" { msg(key) } else { msg(key, args=[("name", name)]) }
+          // (LostWorkspaceDialog: the switch's action disabled while it is under way)
+          // (a dialog's action (DialogActions.tsx): `h-8 px-3`, wearing its keycap, ↵ on the primary, ESC on Close)
+          let b = comma_ui::button_node(row, fn() { label }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LostAct))) }, hierarchy=if close { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Md, disabled=busy, adornment=fn(v : view::View) {
+            let _ = comma_ui::dialog_shortcut_node(v, if close { comma_ui::DialogShortcut::Esc } else { comma_ui::DialogShortcut::Enter }, !close)
+          })
+          let _ = b.padding(view::Live::Is((comma_ui::tw(3.0), 0.0, comma_ui::tw(3.0), 0.0))).height(view::Live::Is(Some(comma_ui::tw(8.0))))
+        }
+        None => ()
+      }
+    })
+  }, dismissable=false)
+}
+
+///|
+/// The app's reset asked for (Settings › Privacy): confirmed in a dialog, then the host stops, clears and restarts it;
+/// a failure says why and may be tried again; a host that cannot reset says so. Only its own actions close it, and
+/// Cancel only while nothing is under way.
+pub fn app_reset_dialog(f : Frame) -> Unit {
+  let m = f.model
+  let step = fn(e : comma_app_state::ResetEvent) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Reset(e))) }
+  let open = signals::signal(false)
+  f.layer.node().reacts(fn() { m.more.reset.get() != comma_app_state::AppReset::Idle }, fn(on : Bool) {
+    if on != signals::untracked(fn() { open.get() }) {
+      comma_ui::cause(fn() { open.set(on) })
+    }
+  })
+  let busy = fn() {
+    match m.more.reset.get() {
+      comma_app_state::AppReset::Stopping | comma_app_state::AppReset::Clearing | comma_app_state::AppReset::Restarting => true
+      _ => false
+    }
+  }
+  let unavailable = fn() { m.more.reset.get() == comma_app_state::AppReset::ResetFailed("unavailable") }
+  comma_ui::dialog_node(f.layer, open, fn() { en_zh("Reset Comma?", "重置 Comma？") }, description=fn() {
+    match m.more.reset.get() {
+      comma_app_state::AppReset::ResetFailed(why) =>
+        if why == "unavailable" { en_zh("This version of Comma can't reset itself.", "此版本的 Comma 无法自行重置。") } else { en_zh("Comma couldn't reset: ", "Comma 无法重置：") + why }
+      _ => en_zh("Comma signs out, clears its data on this device and restarts. Your workspaces, Tasks and Drive stay on the server.", "Comma 会退出登录、清除本设备上的数据并重新启动。工作区、任务和云盘仍保留在服务器上。")
+    }
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::button_node(a, fn() { en_zh("Cancel", "取消") }, fn() { step(comma_app_state::ResetEvent::Cancel) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Md, disabled=busy)
+    a.show(fn() { !unavailable() }, fn(x : view::View) -> Unit {
+      let _ = comma_ui::button_node(x, fn() { if busy() { en_zh("Resetting…", "正在重置…") } else { en_zh("Reset", "重置") } }, fn() {
+        match signals::untracked(fn() { m.more.reset.get() }) {
+          comma_app_state::AppReset::ResetFailed(_) => { step(comma_app_state::ResetEvent::Ask); step(comma_app_state::ResetEvent::Confirm) }
+          comma_app_state::AppReset::Confirming => step(comma_app_state::ResetEvent::Confirm)
+          _ => ()
+        }
+      }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Md, disabled=busy)
+    })
+  }, dismissable=false)
+}
+
+// (a call's or a recording's length as the bar says it: `m:ss`, from an hour on `h:mm:ss`)
+pub fn clock_words(ms : Int64) -> String {
+  let s = (if ms < 0L { 0L } else { ms }) / 1000L
+  let hh = s / 3600L
+  let mm = s / 60L % 60L
+  let ss = s % 60L
+  let two = fn(n : Int64) { (if n < 10L { "0" } else { "" }) + n.to_string() }
+  if hh > 0L { hh.to_string() + ":" + two(mm) + ":" + two(ss) } else { mm.to_string() + ":" + two(ss) }
+}
+
+///|
+/// The length a bar shows: from `at` to the model's clock.
+pub fn elapsed_words(m : comma_app_state::AppModel, at : Int64) -> String {
+  clock_words(m.clock.get() - at)
+}
+
+// (a floating status pill: `rounded-full border-[0.5px] border-primary bg-popup-primary py-xs pl-lg pr-xs shadow-lg
+// gap-md`, the floating recorder's and the call's as the desktop draws them)
+fn status_pill(parent : view::View, label : String, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+    .min_height(view::Live::Is(Some(comma_tokens::space_6xl)))
+    .points(view::Live::Is(true))
+    .on_press(fn() { () })
+    .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=label))))
+    comma_ui::face(p, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    body(p)
+  })
+}
+
+// (a pill's words: a text-sm title and its text-xs line beside it, first-line aligned)
+fn pill_words(p : view::View, title : () -> String, detail : () -> String, ink~ : () -> Int64 = fn() { comma_ui::colors().text_primary }) -> Unit {
+  let _ = p.box(fn(w : view::View) -> Unit {
+    let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(w, title, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    w.show(fn() { detail() != "" }, fn(d : view::View) -> Unit {
+      let _ = d.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(d, detail, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    })
+  })
+}
+
+// (the recording dot: `size-2 rounded-full bg-error-solid`, dimmed while paused)
+fn rec_dot(p : view::View, paused : () -> Bool) -> Unit {
+  let _ = p.box(fn(d : view::View) -> Unit {
+    let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    .ground(view::Live::By(fn() { if paused() { comma_ui::colors().fg_quaternary } else { comma_ui::colors().bg_error_solid } }))
+  })
+}
+
+///|
+/// The call with the Router as a floating bar (DesktopCall), while the model has one: calling, then its length, Mute
+/// or Unmute and Hang up; a dropped or failed call says so until dismissed.
+pub fn call_bar(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let call = fn(e : comma_app_state::CallEvent) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Call(e))) }
+  let shown = fn() {
+    match m.more.call.get() {
+      comma_app_state::VoiceCall::NoCall => false
+      comma_app_state::VoiceCall::CallEnded(why) => why != "hung_up"
+      _ => true
+    }
+  }
+  parent.show(shown, fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { (m.more.call.get(), locale()) }, fn(v : view::View, k : (comma_app_state::VoiceCall, comma_i18n::Locale)) -> Unit {
+      status_pill(v, msg("voice_call_show"), fn(p : view::View) {
+        let _ = comma_ui::icon_node(p, ic("CallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_brand_primary })
+        match k.0 {
+          comma_app_state::VoiceCall::Connecting(_) => {
+            pill_words(p, fn() { msg("voice_call_calling") }, fn() { "" })
+            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::VoiceCall::InCall(at, muted) => {
+            pill_words(p, fn() { elapsed_words(m, at) }, fn() { "" })
+            let _ = comma_ui::icon_button_node(p, ic(if muted { "MicrophoneOffIcon" } else { "MicrophoneIcon" }), fn() { msg(if muted { "voice_call_unmute" } else { "voice_call_mute" }) }, fn() { call(comma_app_state::CallEvent::Mute(!muted)) }, size=comma_ui::Size::Xs)
+            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::VoiceCall::Ending => pill_words(p, fn() { msg("voice_call_end") }, fn() { "" })
+          comma_app_state::VoiceCall::CallEnded(why) => {
+            pill_words(p, fn() { msg(if why == "dropped" { "voice_call_connection_lost" } else { "voice_call_failed" }) }, fn() { "" }, ink=fn() { comma_ui::colors().text_error_primary })
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { call(comma_app_state::CallEvent::DismissEnd) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::VoiceCall::NoCall => ()
+        }
+      })
+    })
+  })
+}
+
+///|
+/// The meeting recorder as a floating bar (the recorder notch's state in the window): a meeting detected offers to
+/// record; recording shows its length, Pause or Resume and Stop (a microphone that dropped warned of); saving; saved on
+/// this device (Show in folder); failed, said why, let go (Dismiss): the capture kept nothing to send again.
+pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let meet = fn(e : comma_app_state::MeetingEvent) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e))) }
+  let shown = fn() { m.more.meeting.get() != comma_app_state::MeetingRecorder::NotRecording }
+  parent.show(shown, fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { (m.more.meeting.get(), m.more.meeting_paused.get(), locale()) }, fn(v : view::View, k : (comma_app_state::MeetingRecorder, Bool, comma_i18n::Locale)) -> Unit {
+      let paused = k.1
+      status_pill(v, msg("ui_meeting_recorder_label"), fn(p : view::View) {
+        match k.0 {
+          comma_app_state::MeetingRecorder::Detected(app) => {
+            let _ = comma_ui::icon_node(p, ic("VideoIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_secondary })
+            pill_words(p, fn() { msg("ui_meeting_recorder_detected_title") }, fn() { if app == "" { msg("ui_meeting_recorder_detected_generic") } else { msg("ui_meeting_recorder_detected_app", args=[("app", app)]) } })
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_not_now") }, fn() { meet(comma_app_state::MeetingEvent::MeetingGone) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::Record(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::MeetingRecorder::Recording(at, mic_dropped) => {
+            rec_dot(p, fn() { paused })
+            pill_words(p, fn() { if paused { msg("ui_meeting_recorder_paused") } else { msg("ui_meeting_recorder_recording") } }, fn() { elapsed_words(m, at) })
+            if mic_dropped {
+              let _ = p.box(fn(w : view::View) -> Unit {
+                let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("ui_meeting_recorder_mic_unavailable")))))
+                let _ = words_node(w, fn() { msg("ui_meeting_recorder_mic_unavailable") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, max_lines=1)
+              })
+            }
+            let _ = comma_ui::icon_button_node(p, ic(if paused { "PlayIcon" } else { "PauseIcon" }), fn() { msg(if paused { "ui_meeting_recorder_resume" } else { "ui_meeting_recorder_pause" }) }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::MeetingPause(!paused))) }, size=comma_ui::Size::Xs)
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_stop") }, fn() { meet(comma_app_state::MeetingEvent::StopRecording(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("StopIcon"))
+          }
+          comma_app_state::MeetingRecorder::Uploading(_) => {
+            let _ = comma_ui::icon_node(p, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_tertiary })
+            pill_words(p, fn() { msg("ui_meeting_recorder_saving") }, fn() { "" })
+          }
+          comma_app_state::MeetingRecorder::Saved(path) => {
+            let _ = comma_ui::icon_node(p, ic("CircleCheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_success_primary })
+            pill_words(p, fn() { msg("ui_meeting_recorder_saved") }, fn() { "" })
+            // (the recording is kept on this device: shown in its folder, never opened as a Task)
+            if path != "" {
+              let _ = comma_ui::button_node(p, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(path)))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+            }
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { meet(comma_app_state::MeetingEvent::Acknowledge) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::MeetingRecorder::UploadFailed(_, len) => {
+            let _ = comma_ui::icon_node(p, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_error_primary })
+            pill_words(p, fn() { msg("ui_meeting_recorder_failed") }, fn() { clock_words(len) }, ink=fn() { comma_ui::colors().text_error_primary })
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { meet(comma_app_state::MeetingEvent::Discard) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+          }
+          comma_app_state::MeetingRecorder::NotRecording => ()
+        }
+      })
+    })
+  })
+}
+
+///|
+/// The status bars in the window's bottom-right corner (the call, then the recorder), in the frame's layer, clear of
+/// the window bar, Settings' card and the composer's column; taking presses only where a bar is.
+pub fn status_bars(f : Frame) -> Unit {
+  let _ = f.layer.node().box(fn(h : view::View) -> Unit {
+    let _ = h
+    .over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl)))
+    .points(view::Live::Is(false))
+    .lines_up(view::Live::Is(Some(view::Along::End)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    call_bar(h, f)
+    meeting_bar(h, f)
+  })
+}
+
+///|
+/// What a panel shows in place of what it moved to a window of its own: comma_ui's in-window notice, `show` bringing
+/// that window to the front and `back` moving it back here.
+pub fn in_window_slot(parent : view::View, title : () -> String, description : () -> String, show : () -> Unit, back : () -> Unit) -> view::View {
+  comma_ui::in_window_notice_node(parent, title, description, show, back, show_label=fn() { en_zh("Show window", "显示窗口") }, back_label=fn() { en_zh("Move back", "移回此处") })
+}

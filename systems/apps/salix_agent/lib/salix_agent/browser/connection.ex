@@ -75,6 +75,8 @@ defmodule SalixAgent.Browser.Connection do
            ),
          origin_serial: length(Keyword.get(opts, :origins, [])),
          origin_access: Keyword.get(opts, :origin_access, %{}),
+         origin_access_max:
+           Keyword.get(opts, :origin_access, %{}) |> Map.values() |> Enum.max(fn -> 0 end),
          storage_session: nil
        }}
     else
@@ -237,9 +239,16 @@ defmodule SalixAgent.Browser.Connection do
             SystemsClock.replied({__MODULE__, id})
 
             result =
-              if Map.has_key?(packet, "result"),
-                do: {:ok, packet["result"]},
-                else: {:error, "browser_operation_failed"}
+              cond do
+                Map.has_key?(packet, "result") ->
+                  {:ok, packet["result"]}
+
+                command[:method] == "Runtime.evaluate" and stale_context_error?(packet["error"]) ->
+                  {:error, :stale_context}
+
+                true ->
+                  {:error, "browser_operation_failed"}
+              end
 
             state = track_session(state, command, result)
             SystemsRuntime.Server.reply(from, result)
@@ -412,22 +421,25 @@ defmodule SalixAgent.Browser.Connection do
         state
 
       Map.has_key?(state.origins, origin) ->
+        accessed = max(SystemsClock.system_time(:microsecond), state.origin_access_max + 1)
+
         %{
           state
-          | origin_access:
-              Map.put(state.origin_access, origin, SystemsClock.system_time(:microsecond))
+          | origin_access: Map.put(state.origin_access, origin, accessed),
+            origin_access_max: accessed
         }
 
       true ->
         serial = state.origin_serial + 1
+        accessed = max(SystemsClock.system_time(:microsecond), state.origin_access_max + 1)
 
         %{
           state
           | origins: Map.put(state.origins, origin, serial),
             origin_queue: :gb_sets.add({serial, origin}, state.origin_queue),
             origin_serial: serial,
-            origin_access:
-              Map.put(state.origin_access, origin, SystemsClock.system_time(:microsecond))
+            origin_access: Map.put(state.origin_access, origin, accessed),
+            origin_access_max: accessed
         }
     end
   end
@@ -440,6 +452,13 @@ defmodule SalixAgent.Browser.Connection do
   end
 
   defp track_session(state, _, _), do: state
+
+  defp stale_context_error?(%{"message" => message}) when is_binary(message) do
+    String.contains?(message, "Cannot find context with specified id") or
+      String.contains?(message, "Unique context id not found")
+  end
+
+  defp stale_context_error?(_), do: false
 
   defp send_json(state, message), do: send_frame(state, {:text, Jason.encode!(message)})
 

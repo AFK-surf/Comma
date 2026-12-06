@@ -293,7 +293,6 @@ const gateOutputs = {
   "synch-binary-smoke": "synch",
   "raycast-extension": "raycast",
   storybook: "storybook",
-  "storybook-e2e": "storybook",
   "website-smoke": "website",
   "build-website": "website",
   "build-electron": "electron",

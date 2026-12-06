@@ -741,13 +741,38 @@ defmodule CommaWeb.StationMcp do
     }
   end
 
+  defp description(%{"name" => "fs.read_file"}) do
+    SalixAgent.Tools.read_file_description(:mcp)
+  end
+
   defp description(entry),
     do: entry["description"] || entry["manual"] || entry["summary"] || ""
 
-  defp schema(entry) do
+  defp schema(%{"name" => "fs.read_file"} = entry) do
+    entry
+    |> raw_schema()
+    |> strip_schema_property("vision_query")
+  end
+
+  defp schema(entry), do: raw_schema(entry)
+
+  defp raw_schema(entry) do
     case entry["input_schema"] || entry["inputSchema"] do
       %{} = schema -> schema
       _ -> %{"type" => "object", "properties" => %{}}
+    end
+  end
+
+  defp strip_schema_property(%{} = schema, prop) do
+    schema =
+      case schema["properties"] do
+        %{} = props -> Map.put(schema, "properties", Map.delete(props, prop))
+        _ -> schema
+      end
+
+    case schema["required"] do
+      req when is_list(req) -> Map.put(schema, "required", Enum.reject(req, &(&1 == prop)))
+      _ -> schema
     end
   end
 
@@ -825,7 +850,7 @@ defmodule CommaWeb.StationMcp do
           %{
             "name" => "cft_vfs_read",
             "description" =>
-              "Read a file of your CFT workspace or an inbound attachment (its attachments[].vfs_path). Text comes back as text, anything else as base64, with mime and size.",
+              "Read raw file bytes of your CFT workspace or an inbound attachment (its attachments[].vfs_path). Text comes back as text, binary files as base64 with mime and size. To visually inspect an image, call fs__read_file instead (it returns native image content).",
             "inputSchema" => %{
               "type" => "object",
               "properties" => %{
@@ -1135,7 +1160,8 @@ defmodule CommaWeb.StationMcp do
             source_message_ids: ids,
             requester_source_message_ids: bound,
             origins: Map.get(ctx, :token_origins, %{}),
-            platform: ctx[:platform]
+            platform: ctx[:platform],
+            materialize_mcp_images: true
           ] ++
             if(is_map(ctx[:runtime_config]) and bound != [] and ids in [[], bound],
               do: [config: ctx.runtime_config],
@@ -1167,12 +1193,19 @@ defmodule CommaWeb.StationMcp do
         result_value(result, :status) == "guidance"
 
     content = result_value(result, :content) || result_value(result, :output) || ""
+    mcp_content = result_value(result, :mcp_content)
 
-    %{
+    base = %{
       "is_error" => failed?,
       "content" => encode_text(content),
       "status" => if(failed?, do: "error", else: "completed")
     }
+
+    if not failed? and is_list(mcp_content) and mcp_content != [] do
+      Map.put(base, "mcp_content", mcp_content)
+    else
+      base
+    end
   end
 
   defp result_value(map, key) do
@@ -1224,6 +1257,13 @@ defmodule CommaWeb.StationMcp do
 
   defp format_tool_result({:ok, %{"is_error" => true} = payload}) do
     %{"content" => [%{"type" => "text", "text" => encode_text(payload)}], "isError" => true}
+  end
+
+  defp format_tool_result(
+         {:ok, %{"is_error" => false, "mcp_content" => items, "status" => status}}
+       )
+       when is_list(items) and status in ["completed", "running", "async_running"] do
+    %{"content" => items, "isError" => false}
   end
 
   defp format_tool_result({:ok, %{"is_error" => false, "content" => content, "status" => status}})

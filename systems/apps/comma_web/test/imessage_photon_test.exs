@@ -354,6 +354,29 @@ defmodule CommaWeb.IMessagePhotonTest do
              Text Comma here like a teammate. Send text or images, and Comma can reply with images, videos and files.\
              """
 
+    # A contact card names the line Comma, with a photo, so the person can save it.
+    settle_receive({:photon, "POST", "/attachments", card, _})
+    assert card =~ ~s("filename":"Comma.vcf")
+
+    assert card =~
+             "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;Comma;;;\r\nFN:Comma\r\nTEL;TYPE=CELL:#{@line}\r\n"
+
+    assert card =~ ~s("contentType":"text/vcard")
+    assert card =~ "PHOTO;ENCODING=b;TYPE=PNG:"
+    settle_receive({:photon, "POST", "/messages", card_message, _})
+
+    assert %{
+             "spaceId" => @space,
+             "senderId" => @agent_user,
+             "content" => %{"attachmentId" => "att-out"}
+           } =
+             Jason.decode!(card_message)
+
+    settle_receive({:photon, "POST", "/messages", card_caption, _})
+
+    assert Jason.decode!(card_caption)["content"]["text"] ==
+             "Here's my contact card — save it and I'll show up as Comma instead of a number."
+
     state = api(session, :get, path) |> json(200)
     assert state["connection_active"]
     assert state["link"]["transport"] == "photon"
@@ -638,7 +661,7 @@ defmodule CommaWeb.IMessagePhotonTest do
                      %{"spaceId" => @space, "perspectiveUserId" => @agent_user} = query}
 
     refute Map.has_key?(query, "createdSince")
-    assert [welcome] = drain_sends()
+    assert [welcome, _contact_card, _caption] = drain_sends()
     assert Jason.decode!(welcome)["content"]["text"] =~ "iMessage is connected"
 
     settle_receive({:router_input, router, payload, opts})
@@ -662,7 +685,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     SystemsRuntime.put_env(:comma_web, :photon_test_received, [code | Enum.reverse(unbound)])
     {:ok, code_event} = PhotonIMessage.to_event(code)
     assert :ok = IMessageIntegration.handle_event(code_event)
-    assert [_welcome] = drain_sends()
+    assert [_welcome, _contact_card, _caption] = drain_sends()
     refute_received {:photon_list, %{"spaceId" => _}}
     settle_refute_receive({:router_input, _, _, _})
   end
@@ -879,7 +902,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     SystemsRuntime.put_env(:comma_web, :photon_test_list_status, 502)
     assert :ok = IMessagePhotonRuntime.run_once(pushed: [pushed])
     assert %{sender_handle: @alice} = IMessageLinks.get_link(workspace["id"])
-    assert [_connected] = drain_sends()
+    assert [_connected, _contact_card, _caption] = drain_sends()
 
     # The same Message listed later is not handled again.
     SystemsRuntime.put_env(:comma_web, :photon_test_list_status, 200)
@@ -956,7 +979,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert :ok = IMessagePhotonRuntime.run_once()
     settle_receive({:photon_list, _})
     settle_refute_receive({:router_input, _, _, _})
-    assert [_confirmation] = drain_sends()
+    assert [_confirmation, _contact_card, _caption] = drain_sends()
   end
 
   test "image in and out; refused and unacknowledged sends", %{workspace: workspace, user: user} do
@@ -964,6 +987,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       IMessageIntegration.start_connect(user, %{}, workspace["id"], %{"handle" => @alice})
 
     assert :ok = IMessageIntegration.handle_event(event("m1", @alice, attempt["code"]))
+    flush_requests()
     link = IMessageLinks.get_link(workspace["id"])
 
     {:ok, image} =
@@ -989,7 +1013,7 @@ defmodule CommaWeb.IMessagePhotonTest do
     settle_receive({:photon, "POST", "/attachments", upload, _})
     assert upload =~ "result image bytes" and upload =~ ~s("filename":"result.png")
 
-    assert [_welcome, %{"content" => %{"type" => "attachment", "attachmentId" => "att-out"}}] =
+    assert [%{"content" => %{"type" => "attachment", "attachmentId" => "att-out"}}] =
              Enum.map(drain_sends(), &Jason.decode!/1)
 
     for {response, code, requests} <- [
@@ -1656,7 +1680,7 @@ defmodule CommaWeb.IMessagePhotonTest do
       IMessageIntegration.start_connect(user, %{}, workspace["id"], %{"handle" => @alice})
 
     assert :ok = IMessageIntegration.handle_event(event("m-code", @alice, attempt["code"]))
-    drain_sends()
+    flush_requests()
     workspace["router_agent_id"]
   end
 

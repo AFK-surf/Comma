@@ -54,7 +54,17 @@ test "every glyph Comma draws parses and draws through Invar's SVG renderer" {
   let all : Array[(String, comma_icons::Icon)] = comma_icons::registry()
   all.push(("product mark", comma_icons::comma_product_mark))
   all.push(("brand mark", comma_icons::brand_comma_mark))
+  // (each glyph once: the registry names many twice, aliases of one SVG)
+  let seen : Map[String, Bool] = Map::new()
+  let unique : Array[(String, comma_icons::Icon)] = []
   for e in all {
+    let (_, icon) = e
+    if seen.get(icon.svg) is None {
+      seen.set(icon.svg, true)
+      unique.push(e)
+    }
+  }
+  for e in unique {
     let (name, icon) = e
     for side in [16.0, 24.0] {
       let (w, h, px) = raster(icon_svg(icon, side), (side * 2.0).to_int())

@@ -142,6 +142,8 @@ pub enum Effect {
   RevisitRecommendations
   // The channels' bindings read again (a channel's connect flow came back).
   RefreshChannels
+  // What a page asks of the core's remaining capabilities or the host (more_state.pion).
+  More(MoreCmd)
 }
 
 ///|
@@ -287,6 +289,8 @@ pub enum AppAction {
   NewTaskDevicesLoaded(Array[NewTaskDevice])
   // An OAuth resume handle the app was opened with (resumed once signed in; anything not a UUID dropped).
   OauthHandleCaptured(String)
+  // The core's remaining capabilities and the app's lifecycles (more_state.pion).
+  More(MoreAct)
 }
 
 ///|
@@ -409,6 +413,8 @@ pub struct AppModel {
   // The station chosen per device (device, station), the least recently chosen first.
   station_choices : Array[(String, String)]
   mut oauth_held : Option[String]
+  // The core's remaining capabilities and the app's lifecycles (more_state.pion).
+  more : MoreState
 }
 
 ///|
@@ -512,6 +518,7 @@ pub fn AppModel::new(
     new_task_devices: signals::signal([]),
     station_choices: [],
     oauth_held: None,
+    more: MoreState::new(),
   }
   m.refold()
   m
@@ -525,7 +532,7 @@ pub fn AppModel::route_width(self : AppModel) -> Double {
   let r = self.route.get()
   let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
   let side = if self.right_sidebar_open.get() { self.sidebar_width.get() } else { 0.0 }
-  route_width_for(w, rail, comma_tokens::space_md) - side
+  route_width_for(w, rail, comma_tokens::space_xs) - side
 }
 
 ///|
@@ -591,19 +598,39 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
     Shortcut::HistoryForward => self.dispatch(AppAction::Forward)
     Shortcut::ToggleRightSidebar => self.dispatch(AppAction::ToggleRightSidebar)
     Shortcut::Escape =>
-      // (Escape closes what is open: the palette, the New task dialog, Settings, then a task open beside the board)
+      // (Escape closes what is open: the palette, the New task dialog, Settings, a reply thread, then a task open beside
+      // the board)
       if signals::untracked(fn() { self.palette.get() }) != None {
         self.dispatch(AppAction::ClosePalette)
       } else if signals::untracked(fn() { self.new_task.get() }) != None {
         self.dispatch(AppAction::CloseNewTask)
       } else if signals::untracked(fn() { self.settings.get() }) != None {
         self.dispatch(AppAction::CloseSettings)
+      } else if self.reply_open_here() {
+        // (an open reply thread on the conversation shown: ConversationView.tsx closes it on Escape)
+        self.dispatch(AppAction::ClearReplyTarget)
       } else {
         match signals::untracked(fn() { self.route.get() }) {
           Route::Tasks(v, f, Some(_)) => self.dispatch(AppAction::Navigate(Route::Tasks(v, f, None)))
           _ => []
         }
       }
+  }
+}
+
+///|
+/// Whether a reply thread is open on the conversation the route shows (Home's Router chat, the Task open, the Inbox's
+/// conversation open): only there does Escape close it.
+pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
+  match signals::untracked(fn() { self.reply_target.get() }) {
+    Some(t) =>
+      match signals::untracked(fn() { self.route.get() }) {
+        Route::Home => t.thread == "home"
+        Route::Tasks(_, _, Some(id)) => t.thread == id
+        Route::InboxOpen(id) => t.thread == id
+        _ => false
+      }
+    None => false
   }
 }
 
@@ -618,11 +645,18 @@ pub fn AppModel::dispatch(self : AppModel, a : AppAction) -> Array[Effect] {
 fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
   let none : Array[Effect] = []
   match a {
-    AppAction::Navigate(r) => {
+    AppAction::Navigate(asked) => {
+      // (People is a Team Workspace's, or this device's Debug choice: elsewhere `/people` lands on Home
+      // (activeWorkspace.ts `usePeopleEnabledState`))
+      let r = if asked == Route::Place(Nav::People) && !signals::untracked(fn() { self.people_enabled() }) { Route::Home } else { asked }
       if signals::untracked(fn() { self.route.get() }) != r {
         self.landing = false
       }
+      let thread = self.thread_now()
       self.go(r)
+      if self.thread_now() != thread {
+        self.more_thread_left()
+      }
       none
     }
     AppAction::Back =>
@@ -670,6 +704,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       let in_inbox = match signals::untracked(fn() { self.route.get() }) { Route::Place(Nav::Inbox) | Route::InboxOpen(_) => true; _ => false }
       if in_inbox && plain && !typing && !modal && signals::untracked(fn() { self.keys.get() }) == keys_idle && (press.code == "KeyM" || press.code == "KeyK") {
         return self.dispatch(AppAction::InboxStep(if press.code == "KeyM" { 1 } else { -1 }))
+      }
+      // (a Task open: K and M its neighbours on the board (TaskSequenceNavigator), Cmd/Ctrl+F its find bar)
+      match self.task_key(press, typing, modal) {
+        Some(fx) => return fx
+        None => ()
       }
       let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing=typing || modal)
       self.keys.set(next)
@@ -832,9 +871,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       for e in self.take_oauth() {
         fx.push(e)
       }
+      // (an app link or a Task together's app the page was opened at opens now)
+      for e in self.follow_route() {
+        fx.push(e)
+      }
       fx
     }
     AppAction::SignedOut => {
+      self.more.forget(true)
       self.tasks_known = false
       self.router_known = false
       self.landing = false
@@ -895,6 +939,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::WorkspaceSwitched => {
+      self.more.forget(false)
       self.tasks_known = false
       self.router_known = false
       self.tasks.set([])
@@ -1444,6 +1489,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::SetTaskFacets(_) | AppAction::TaskFacetHits(_) | AppAction::TaskFacetOptionsLoaded(_) | AppAction::McpServersLoaded(_) | AppAction::TasksPaging(_) | AppAction::LoadMoreTasks |
     AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
+    AppAction::More(x) => self.apply_more(x)
   }
 }
 

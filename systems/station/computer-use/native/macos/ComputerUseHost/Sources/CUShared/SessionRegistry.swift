@@ -1,6 +1,63 @@
 import Darwin
 import Foundation
 
+/// Lock-protected user interruption flags readable synchronously from socket
+/// queues and mid-batch polling loops without waiting on `@MainActor` drain.
+private final class UserInterruptState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _stoppedByUser = false
+    private var _pausedByUser = false
+    private var _heldByRemoteUser = false
+
+    var stoppedByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _stoppedByUser
+    }
+
+    var pausedByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pausedByUser
+    }
+
+    var heldByRemoteUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _heldByRemoteUser
+    }
+
+    var isPausedByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pausedByUser || _heldByRemoteUser
+    }
+
+    var isInterruptedByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _stoppedByUser || _pausedByUser || _heldByRemoteUser
+    }
+
+    func setStopped(_ value: Bool) {
+        lock.lock()
+        _stoppedByUser = value
+        lock.unlock()
+    }
+
+    func setPaused(_ value: Bool) {
+        lock.lock()
+        _pausedByUser = value
+        lock.unlock()
+    }
+
+    func setRemoteHeld(_ value: Bool) {
+        lock.lock()
+        _heldByRemoteUser = value
+        lock.unlock()
+    }
+}
+
 /// Single-instance registry holding the active background session runtime with
 /// explicit `sessionId` ownership isolation so concurrent tasks cannot stomp
 /// on or stop each other's session.
@@ -12,6 +69,7 @@ public final class SessionRegistry {
 
     private var backgroundFactory: Factory?
     private var backgroundHelp: String?
+    private let interruptState = UserInterruptState()
 
     public private(set) var active: ModeRuntime?
     public private(set) var activeMode: ModeKind?
@@ -19,7 +77,31 @@ public final class SessionRegistry {
     public private(set) var activeTitle: String?
     /// True after the user ended the session from the island, until the next
     /// `start` or `stop`: the owning agent's next action is told why it failed.
-    public private(set) var stoppedByUser = false
+    public var stoppedByUser: Bool {
+        get { interruptState.stoppedByUser }
+        set { interruptState.setStopped(newValue) }
+    }
+    /// True after the user paused/took control locally from the macOS Notch or
+    /// Virtual Desktop Viewer. Non-destructive: the session stays alive until
+    /// the user resumes or stops it.
+    public var pausedByUser: Bool {
+        get { interruptState.pausedByUser }
+        set { interruptState.setPaused(newValue) }
+    }
+    /// True while a remote user holds desktop Control in Comma's screen panel.
+    /// Readable and writable from any thread so socket `user-hold` control
+    /// frames can abort in-flight `@MainActor` action batches immediately.
+    public nonisolated var heldByRemoteUser: Bool {
+        interruptState.heldByRemoteUser
+    }
+    /// True whenever either local Notch pause or remote Comma Control is active.
+    public nonisolated var isPausedByUser: Bool {
+        interruptState.isPausedByUser
+    }
+    /// True whenever the user stopped, paused locally, or took remote Control.
+    public nonisolated var isInterruptedByUser: Bool {
+        interruptState.isInterruptedByUser
+    }
     private var stoppedByUserSessionID: String?
 
     /// Synchronous activation reservation so concurrent `start` requests cannot
@@ -37,8 +119,21 @@ public final class SessionRegistry {
 
     public static let defaultIdleTimeout: TimeInterval = 15 * 60
     public static let maxTitleLength = 80
-    static let stoppedByUserMessage =
+    public nonisolated static let stoppedByUserMessage =
         "the user stopped this Computer Use session from the notch; ask the user before starting it again"
+    public nonisolated static let pausedByUserMessage =
+        "user_took_control: the user paused this Computer Use session to take control; pause and wait for the user to return control, then call get_app_state to refresh before continuing"
+    public nonisolated static let remoteHeldMessage =
+        "user_took_control: the user took control of the screen in Comma; pause and wait for the user to return control, then call get_app_state to refresh before continuing"
+
+    /// Thread-safe setter invoked directly from the socket queue on `user-hold`.
+    public nonisolated func setRemoteUserHold(_ held: Bool) {
+        interruptState.setRemoteHeld(held)
+    }
+
+    public nonisolated var currentPauseMessage: String {
+        heldByRemoteUser ? Self.remoteHeldMessage : Self.pausedByUserMessage
+    }
 
     init(
         now: @escaping () -> Date = Date.init,
@@ -97,6 +192,9 @@ public final class SessionRegistry {
             guard callerID == activeSessionID else {
                 return .failure(foreignSessionError(verb: "perform actions on"))
             }
+            if isPausedByUser {
+                return .failure(currentPauseMessage)
+            }
             lastActivityAt = now()
             return await active.dispatch(args: args)
         }
@@ -123,7 +221,7 @@ public final class SessionRegistry {
 
     public func recordThinking(_ text: String?, sessionId: String? = nil) {
         expireActiveIfIdle()
-        guard let active else { return }
+        guard let active, !isPausedByUser else { return }
         guard Self.normalized(sessionId) == activeSessionID else { return }
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         lastActivityAt = now()
@@ -143,7 +241,9 @@ public final class SessionRegistry {
             pid: Int(getpid()),
             busy: isBusy,
             title: visibleTitle,
-            ownedByCaller: ownedByCaller
+            ownedByCaller: ownedByCaller,
+            pausedByUser: isBusy ? pausedByUser : nil,
+            heldByRemoteUser: heldByRemoteUser ? true : nil
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -196,6 +296,7 @@ public final class SessionRegistry {
         let runtime = factory()
         stoppedByUser = false
         stoppedByUserSessionID = nil
+        pausedByUser = false
         activatingRuntime = runtime
         activatingSessionID = callerID
         activatingTitle = title
@@ -249,6 +350,7 @@ public final class SessionRegistry {
             lastActivityAt = nil
             stoppedByUser = false
             stoppedByUserSessionID = nil
+            pausedByUser = false
             return .success("session stopped")
         }
         if activatingRuntime != nil {
@@ -266,6 +368,43 @@ public final class SessionRegistry {
         return .success("no active session")
     }
 
+    /// Non-destructive local pause from the Notch or Virtual Desktop Viewer:
+    /// keeps the session alive while blocking agent actions until `resumeByUser`.
+    @discardableResult
+    public func pauseByUser(_ runtime: ModeRuntime) -> Bool {
+        if let active, active === runtime {
+            pausedByUser = true
+            return true
+        }
+        if let activating = activatingRuntime, activating === runtime {
+            pausedByUser = true
+            return true
+        }
+        return false
+    }
+
+    /// Releases a local Notch/Viewer pause and refreshes the idle lease clock.
+    @discardableResult
+    public func resumeByUser(_ runtime: ModeRuntime) -> Bool {
+        if let active, active === runtime {
+            pausedByUser = false
+            lastActivityAt = now()
+            return true
+        }
+        if let activating = activatingRuntime, activating === runtime {
+            pausedByUser = false
+            return true
+        }
+        return false
+    }
+
+    /// Refreshes the idle lease clock after a remote hold ends.
+    public func touchActiveSessionActivity() {
+        if active != nil {
+            lastActivityAt = now()
+        }
+    }
+
     /// The user pressed "Stop" in `runtime`'s island. Ends the session only if
     /// `runtime` is the active (or activating) one, the same way a client `stop`
     /// does, and remembers why. Returns false when `runtime` is not current.
@@ -279,6 +418,7 @@ public final class SessionRegistry {
             activeSessionID = nil
             activeTitle = nil
             lastActivityAt = nil
+            pausedByUser = false
             stoppedByUser = true
             stoppedByUserSessionID = ownerID
             return true
@@ -290,6 +430,7 @@ public final class SessionRegistry {
             activatingSessionID = nil
             activatingTitle = nil
             activating.deactivate()
+            pausedByUser = false
             stoppedByUser = true
             stoppedByUserSessionID = ownerID
             return true
@@ -312,6 +453,7 @@ public final class SessionRegistry {
         activeSessionID = nil
         activeTitle = nil
         lastActivityAt = nil
+        pausedByUser = false
         stoppedByUser = false
         stoppedByUserSessionID = nil
     }
@@ -327,6 +469,7 @@ public final class SessionRegistry {
         activeSessionID = nil
         activeTitle = nil
         self.lastActivityAt = nil
+        pausedByUser = false
         stoppedByUser = false
         stoppedByUserSessionID = nil
     }
@@ -363,6 +506,8 @@ private struct SessionStatusPayload: Encodable {
     let busy: Bool
     let title: String?
     let ownedByCaller: Bool?
+    let pausedByUser: Bool?
+    let heldByRemoteUser: Bool?
 
     enum CodingKeys: String, CodingKey {
         case daemon
@@ -371,6 +516,8 @@ private struct SessionStatusPayload: Encodable {
         case busy
         case title
         case ownedByCaller = "owned_by_caller"
+        case pausedByUser = "paused_by_user"
+        case heldByRemoteUser = "held_by_remote_user"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -381,5 +528,7 @@ private struct SessionStatusPayload: Encodable {
         try container.encode(busy, forKey: .busy)
         try container.encodeIfPresent(title, forKey: .title)
         try container.encodeIfPresent(ownedByCaller, forKey: .ownedByCaller)
+        try container.encodeIfPresent(pausedByUser, forKey: .pausedByUser)
+        try container.encodeIfPresent(heldByRemoteUser, forKey: .heldByRemoteUser)
     }
 }

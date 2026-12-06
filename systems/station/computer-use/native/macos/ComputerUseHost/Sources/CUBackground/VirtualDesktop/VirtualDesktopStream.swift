@@ -65,6 +65,24 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
         private var targets: [ObjectIdentifier: WeakLayerBox] = [:]
         private var latestSurface: IOSurfaceRef?
         private var previewImage: CGImage?
+        private var surfaceConsumer: (@Sendable (IOSurfaceRef) -> Void)?
+        private var previewImageConsumer: (@Sendable (CGImage) -> Void)?
+
+        func setConsumers(
+            surface: (@Sendable (IOSurfaceRef) -> Void)?,
+            previewImage imageConsumer: (@Sendable (CGImage) -> Void)?
+        ) {
+            let initial: (IOSurfaceRef?, CGImage?) = lock.withLock {
+                surfaceConsumer = surface
+                previewImageConsumer = imageConsumer
+                return (latestSurface, previewImage)
+            }
+            if let s = initial.0 {
+                surface?(s)
+            } else if let img = initial.1 {
+                imageConsumer?(img)
+            }
+        }
 
         func register(_ layer: CALayer) {
             let contents: Any? = lock.withLock {
@@ -85,10 +103,13 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
         }
 
         func setPreviewImage(_ image: CGImage?) {
-            let liveLayers: [CALayer] = lock.withLock {
+            let (liveLayers, consumer): ([CALayer], (@Sendable (CGImage) -> Void)?) = lock.withLock {
                 previewImage = image
-                guard latestSurface == nil else { return [] }
-                return collectLiveLayersLocked()
+                guard latestSurface == nil else { return ([], nil) }
+                return (collectLiveLayersLocked(), previewImageConsumer)
+            }
+            if let image {
+                consumer?(image)
             }
             guard !liveLayers.isEmpty else { return }
             CATransaction.begin()
@@ -116,11 +137,12 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
 
         @discardableResult
         func deliver(surface: IOSurfaceRef, generation expectedGeneration: UInt64) -> Int {
-            let liveLayers: [CALayer] = lock.withLock {
-                guard generation == expectedGeneration else { return [] }
+            let (liveLayers, consumer): ([CALayer], (@Sendable (IOSurfaceRef) -> Void)?) = lock.withLock {
+                guard generation == expectedGeneration else { return ([], nil) }
                 latestSurface = surface
-                return collectLiveLayersLocked()
+                return (collectLiveLayersLocked(), surfaceConsumer)
             }
+            consumer?(surface)
             guard !liveLayers.isEmpty else { return 0 }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -168,6 +190,14 @@ public final class VirtualDesktopStream: NSObject, ObservableObject {
     /// deterministic offscreen previews and visual regression tests without live capture).
     public func setPreviewImage(_ image: CGImage?) {
         frameSink.setPreviewImage(image)
+    }
+
+    /// Registers a non-blocking consumer for cross-process NotchHost preview bridging.
+    public func setBridgeConsumers(
+        surface: (@Sendable (IOSurfaceRef) -> Void)?,
+        previewImage: (@Sendable (CGImage) -> Void)? = nil
+    ) {
+        frameSink.setConsumers(surface: surface, previewImage: previewImage)
     }
 
     /// Testable nonisolated entry point that mirrors `SCStreamOutput` background-queue

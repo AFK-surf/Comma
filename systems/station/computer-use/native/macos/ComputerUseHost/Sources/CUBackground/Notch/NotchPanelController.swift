@@ -3,6 +3,18 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// User pause / takeover state reflected on the macOS Notch Dynamic Island.
+public enum NotchPauseState: Equatable, Sendable {
+    /// Agent is actively running.
+    case running
+    /// User paused locally (Notch "Pause" or Viewer "Bring Windows Here"); windows are on the main screen.
+    case localPaused
+    /// Remote user holds desktop Control in Comma's screen panel; windows remain on the virtual desktop.
+    case remoteHeld
+    /// User clicked local Resume (or remote Control released); windows are re-isolated while waiting for the next action.
+    case resumedWaiting
+}
+
 /// Observable state backing the macOS Notch Dynamic Island UI and its entrance animation.
 ///
 /// Every visible string comes from the live session: the task name passed at
@@ -18,6 +30,10 @@ public final class NotchViewModel: ObservableObject {
     /// What the agent is doing right now (latest action or thinking); nil
     /// until the first one arrives.
     @Published public var status: String?
+    @Published public private(set) var pauseState: NotchPauseState = .running
+    /// True once local Resume completed and no new CU command arrived within `resumeIdleDelay`,
+    /// so the island stops spinning and honestly prompts the user to reply in Comma if needed.
+    @Published public private(set) var awaitingUserChat: Bool = false
     @Published public var presentationState: NotchPresentationState = .hidden
     @Published public var liveSample: NotchEntranceSample
     @Published public var isEntranceRunning: Bool = false
@@ -33,6 +49,10 @@ public final class NotchViewModel: ObservableObject {
 
     public static let defaultTitle = "Comma Computer Use"
     public static let idleStatus = "Working on virtual desktop"
+    public static let localPausedStatus = "Paused · You have control"
+    public static let remoteHeldStatus = "Paused · Controlling in Comma"
+    public static let readyReplyStatus = "Ready · Reply in Comma to continue"
+    public static let resumeIdleDelay: TimeInterval = 2.0
 
     @Published public var anchor: NotchAnchorMetrics
     public let stream: VirtualDesktopStream
@@ -41,8 +61,14 @@ public final class NotchViewModel: ObservableObject {
     public var onToggleState: ((NotchPresentationState) -> Void)?
     /// True only when the most recent state transition was triggered by an explicit user click.
     public private(set) var lastTransitionWasUserInitiated: Bool = false
+    /// Called when the user presses "Pause" to take local control and bring windows back.
+    public var onPause: (() -> Void)?
+    /// Called when the user presses "Resume" to return local control to the agent.
+    public var onResume: (() -> Void)?
     /// Called once the island has collapsed after the user pressed "Stop".
     public var onStop: (() -> Void)?
+    /// Called when the post-resume idle delay flips `awaitingUserChat` to true.
+    public var onAwaitingUserChatChanged: (() -> Void)?
 
     /// Schedules a delayed callback on the main actor and returns a cancellation handle.
     public typealias DelayScheduler = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> () -> Void
@@ -63,6 +89,7 @@ public final class NotchViewModel: ObservableObject {
     private var entranceFinish: DispatchWorkItem?
     private var stopCancel: (() -> Void)?
     private var autoCollapseCancel: (() -> Void)?
+    private var resumeIdleCancel: (() -> Void)?
 
     /// Spring used for compact → expanded morphs on legacy notches & non-notched displays (matches Comma NotchKit).
     static let morphAnimation: Animation = .smooth(duration: 0.40, extraBounce: 0)
@@ -109,9 +136,57 @@ public final class NotchViewModel: ObservableObject {
         taskTitle ?? activeAppName ?? Self.defaultTitle
     }
 
-    /// Second line: the live action or thinking, else the honest idle line.
+    /// True while the island should animate an active spinner + shimmer.
+    public var isShowingActiveSpinner: Bool {
+        switch pauseState {
+        case .running:
+            return true
+        case .resumedWaiting:
+            return !awaitingUserChat
+        case .localPaused, .remoteHeld:
+            return false
+        }
+    }
+
+    public var isPaused: Bool {
+        pauseState == .localPaused || pauseState == .remoteHeld
+    }
+
+    /// Second line: the live action or thinking, or honest paused/ready state.
     public var statusLine: String {
-        status ?? Self.idleStatus
+        switch pauseState {
+        case .localPaused:
+            return Self.localPausedStatus
+        case .remoteHeld:
+            return Self.remoteHeldStatus
+        case .resumedWaiting where awaitingUserChat:
+            return Self.readyReplyStatus
+        case .running, .resumedWaiting:
+            return status ?? Self.idleStatus
+        }
+    }
+
+    public func setPauseState(_ next: NotchPauseState) {
+        resumeIdleCancel?()
+        resumeIdleCancel = nil
+        pauseState = next
+        awaitingUserChat = false
+        if next == .resumedWaiting {
+            resumeIdleCancel = scheduleAfter(Self.resumeIdleDelay) { [weak self] in
+                guard let self, !self.isStopping, self.pauseState == .resumedWaiting else { return }
+                self.resumeIdleCancel = nil
+                self.awaitingUserChat = true
+                self.onAwaitingUserChatChanged?()
+            }
+        }
+    }
+
+    public func markAgentActive() {
+        guard pauseState == .resumedWaiting || awaitingUserChat else { return }
+        resumeIdleCancel?()
+        resumeIdleCancel = nil
+        pauseState = .running
+        awaitingUserChat = false
     }
 
     /// Leading label of the compact pill.
@@ -263,6 +338,7 @@ public final class NotchViewModel: ObservableObject {
     /// Shows what the agent is doing now (an action summary or its `thinking`)
     /// on the single status line, replacing the previous one.
     public func recordStatus(_ text: String, appName: String? = nil) {
+        markAgentActive()
         if let appName = Self.nonEmpty(appName) {
             activeAppName = appName
         }
@@ -333,11 +409,19 @@ public final class NotchViewModel: ObservableObject {
         }
     }
 
-    public func invalidate() {
+    /// Cancels standalone panel entrance/collapse/exit timers without disturbing
+    /// session-level state timers (like `resumeIdleCancel`) when `NotchHost` takes over.
+    public func cancelPanelAnimations() {
         cancelEntrance()
         cancelAutoCollapse()
         stopCancel?()
         stopCancel = nil
+    }
+
+    public func invalidate() {
+        cancelPanelAnimations()
+        resumeIdleCancel?()
+        resumeIdleCancel = nil
     }
 
     private static func nonEmpty(_ text: String?) -> String? {
@@ -470,6 +554,8 @@ enum NotchStyle {
 public struct NotchContentView: View {
     @ObservedObject public var viewModel: NotchViewModel
     @State private var isHoveringCheck = false
+    @State private var isHoveringPause = false
+    @State private var isPressingPause = false
     @State private var isHoveringStop = false
     @State private var isPressingStop = false
 
@@ -1000,25 +1086,34 @@ public struct NotchContentView: View {
         }
     }
 
-    /// One live line: what the agent is doing right now. A new line fades in
-    /// and settles 4pt upward while the old one fades out in place.
+    /// One live line: what the agent is doing right now, or a static paused/ready
+    /// indicator when the user has taken control or the agent is awaiting a chat reply.
     private var statusRow: some View {
         HStack(alignment: .center, spacing: 8) {
-            NotchActivityRing()
-                .frame(width: 13, height: 13)
+            statusGlyph(size: 13, lineWidth: 1.5)
 
             ZStack(alignment: .leading) {
-                NotchShimmerText(
-                    text: viewModel.statusLine,
-                    font: NotchStyle.statusFont,
-                    base: Color.white.opacity(0.6),
-                    highlight: Color.white.opacity(0.98)
-                )
-                .id(viewModel.statusLine)
-                .transition(.asymmetric(
-                    insertion: .opacity.combined(with: .offset(y: 4)),
-                    removal: .opacity
-                ))
+                if viewModel.isShowingActiveSpinner {
+                    NotchShimmerText(
+                        text: viewModel.statusLine,
+                        font: NotchStyle.statusFont,
+                        base: Color.white.opacity(0.6),
+                        highlight: Color.white.opacity(0.98)
+                    )
+                    .id(viewModel.statusLine)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 4)),
+                        removal: .opacity
+                    ))
+                } else {
+                    Text(viewModel.statusLine)
+                        .font(NotchStyle.statusFont)
+                        .foregroundStyle(Color.white.opacity(viewModel.isPaused ? 0.86 : 0.72))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .id(viewModel.statusLine)
+                        .transition(.opacity)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .clipped()
@@ -1027,13 +1122,92 @@ public struct NotchContentView: View {
         .animation(.spring(duration: 0.38, bounce: 0), value: viewModel.statusLine)
     }
 
+    @ViewBuilder
+    private func statusGlyph(size: CGFloat, lineWidth: CGFloat) -> some View {
+        if viewModel.isShowingActiveSpinner {
+            NotchActivityRing(lineWidth: lineWidth)
+                .frame(width: size, height: size)
+        } else if viewModel.isPaused {
+            Image(systemName: "pause.fill")
+                .font(.system(size: max(9, size * 0.72), weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.88))
+                .frame(width: size, height: size)
+        } else {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: max(10, size * 0.85), weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.75))
+                .frame(width: size, height: size)
+        }
+    }
+
     private var actionRow: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 8) {
             checkComputerButton
-            Spacer(minLength: 0)
-            stopButton
+            Spacer(minLength: 4)
+            HStack(alignment: .center, spacing: 6) {
+                if viewModel.pauseState == .localPaused {
+                    resumeButton
+                } else if viewModel.pauseState != .remoteHeld {
+                    pauseButton
+                }
+                stopButton
+            }
         }
         .frame(height: NotchExpandedLayout.actionRowHeight)
+    }
+
+    private var pauseButton: some View {
+        Button(action: { viewModel.onPause?() }) {
+            Text("Pause")
+                .font(NotchStyle.stopFont)
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 11)
+                .frame(height: NotchExpandedLayout.actionRowHeight)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(isPressingPause ? 0.28 : (isHoveringPause ? 0.22 : 0.16)))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(NotchPressStyle(isPressed: $isPressingPause))
+        .disabled(viewModel.isStopping)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHoveringPause = hovering
+            }
+        }
+        .help("Pause the agent and bring its windows to this screen")
+    }
+
+    private var resumeButton: some View {
+        Button(action: { viewModel.onResume?() }) {
+            Text("Resume")
+                .font(NotchStyle.stopFont)
+                .foregroundStyle(Color.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 11)
+                .frame(height: NotchExpandedLayout.actionRowHeight)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isHoveringPause ? NotchStyle.accentHover : NotchStyle.accent)
+                )
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(NotchPressStyle(isPressed: $isPressingPause))
+        .disabled(viewModel.isStopping)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHoveringPause = hovering
+            }
+        }
+        .help("Return control and move windows back to the virtual desktop")
     }
 
     private var checkComputerButton: some View {
@@ -1128,11 +1302,10 @@ public struct NotchContentView: View {
 
                         HStack(spacing: 0) {
                             Spacer(minLength: 0)
-                            NotchActivityRing(lineWidth: capsuleLayout.activityRingLineWidth)
-                                .frame(
-                                    width: capsuleLayout.activityRingSize,
-                                    height: capsuleLayout.activityRingSize
-                                )
+                            statusGlyph(
+                                size: capsuleLayout.activityRingSize,
+                                lineWidth: capsuleLayout.activityRingLineWidth
+                            )
                         }
                         .padding(.trailing, capsuleLayout.activityTrailingInset(forHeight: pillHeight))
                         .frame(width: capsuleLayout.wingWidth, alignment: .trailing)
@@ -1151,8 +1324,7 @@ public struct NotchContentView: View {
                         Spacer().frame(width: viewModel.anchor.notchWidth)
 
                         HStack {
-                            NotchActivityRing()
-                                .frame(width: 13, height: 13)
+                            statusGlyph(size: 13, lineWidth: 1.5)
                         }
                         .frame(width: layout.notchedWingWidth, alignment: .center)
                     }
@@ -1167,21 +1339,30 @@ public struct NotchContentView: View {
                         Spacer().frame(width: layout.previewToStatusGap)
 
                         HStack(alignment: .center, spacing: 6) {
-                            NotchActivityRing()
-                                .frame(width: 12, height: 12)
+                            statusGlyph(size: 12, lineWidth: 1.5)
 
                             ZStack(alignment: .leading) {
-                                NotchShimmerText(
-                                    text: viewModel.statusLine,
-                                    font: .system(size: 12, weight: .regular),
-                                    base: Color.white.opacity(0.58),
-                                    highlight: Color.white.opacity(0.98)
-                                )
-                                .id(viewModel.statusLine)
-                                .transition(.asymmetric(
-                                    insertion: .opacity.combined(with: .offset(y: 3)),
-                                    removal: .opacity
-                                ))
+                                if viewModel.isShowingActiveSpinner {
+                                    NotchShimmerText(
+                                        text: viewModel.statusLine,
+                                        font: .system(size: 12, weight: .regular),
+                                        base: Color.white.opacity(0.58),
+                                        highlight: Color.white.opacity(0.98)
+                                    )
+                                    .id(viewModel.statusLine)
+                                    .transition(.asymmetric(
+                                        insertion: .opacity.combined(with: .offset(y: 3)),
+                                        removal: .opacity
+                                    ))
+                                } else {
+                                    Text(viewModel.statusLine)
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundStyle(Color.white.opacity(0.82))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .id(viewModel.statusLine)
+                                        .transition(.opacity)
+                                }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .clipped()
@@ -1316,12 +1497,38 @@ public final class NotchOverlayController {
     private var appearanceObserver: NSObjectProtocol?
     private var virtualDisplayID: CGDirectDisplayID?
     private var virtualDisplayBounds: CGRect = .zero
+    private var activeStream: VirtualDesktopStream?
+    private var bridgeClient: NotchBridgeClient?
+    private var bridgeSessionId: String?
+    private var isSessionActive = false
+    private var stopDispatched = false
+    private let bridgePairingURL: URL
+    private let enableBridge: Bool
 
     public var onRestoreWindowsRequested: (() -> Void)?
+    /// The user pressed "Pause" in the island to take control locally.
+    public var onPauseRequested: (() -> Void)?
+    /// The user pressed "Resume" in the island (or "Return to agent" in the viewer).
+    public var onResumeRequested: (() -> Void)?
     /// The user pressed "Stop" and the island has collapsed: end the session.
     public var onStopRequested: (() -> Void)?
+    internal var onBridgeStateChangedForTesting: ((Bool) -> Void)?
 
-    public init() {}
+    public init(
+        bridgePairingURL: URL = NotchBridgePairingConfig.defaultURL,
+        enableBridge: Bool = true
+    ) {
+        self.bridgePairingURL = bridgePairingURL
+        self.enableBridge = enableBridge
+    }
+
+    public var isBridgedToNotchHost: Bool {
+        bridgeClient?.isConnected == true
+    }
+
+    public var isStandalonePanelVisible: Bool {
+        panel?.isVisible == true
+    }
 
     public var isViewerOpen: Bool {
         viewerController != nil
@@ -1355,12 +1562,24 @@ public final class NotchOverlayController {
         playEntrance: Bool = true
     ) {
         viewModel?.invalidate()
+        activeStream?.setBridgeConsumers(surface: nil, previewImage: nil)
+        bridgeClient?.stop(sendInactive: false)
+        bridgeClient = nil
         self.virtualDisplayID = virtualDisplayID
         self.virtualDisplayBounds = virtualDisplayBounds
+        self.activeStream = stream
+        self.isSessionActive = true
+        self.stopDispatched = false
+        self.bridgeSessionId = UUID().uuidString
 
-        guard let hostScreen = Self.selectHostScreen(excluding: virtualDisplayID) else { return }
-        let anchor = NotchAnchorMetrics.from(screen: hostScreen)
-        let frame = NotchDimensions.panelFrame(for: anchor, state: .expanded)
+        let hostScreen = Self.selectHostScreen(excluding: virtualDisplayID)
+        let anchor = hostScreen.map(NotchAnchorMetrics.from(screen:)) ?? NotchAnchorMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            hasHardwareNotch: false,
+            notchWidth: 200,
+            notchHeight: 24,
+            displayStyle: NotchDisplayStyle.none
+        )
 
         let vm = NotchViewModel(
             anchor: anchor,
@@ -1376,11 +1595,56 @@ public final class NotchOverlayController {
             let focusKey = (state == .expanded) && (vm?.lastTransitionWasUserInitiated == true)
             self?.syncPanelGeometryAndHitTest(for: state, focusKey: focusKey)
         }
+        vm.onPause = { [weak self] in
+            self?.onPauseRequested?()
+        }
+        vm.onResume = { [weak self] in
+            self?.onResumeRequested?()
+        }
         vm.onStop = { [weak self] in
-            self?.closeViewer()
-            self?.onStopRequested?()
+            self?.dispatchStopOnce()
+        }
+        vm.onAwaitingUserChatChanged = { [weak self] in
+            guard let self, let viewModel = self.viewModel else { return }
+            self.viewerController?.updateSubtitle(viewModel.statusLine)
+            self.pushBridgeState()
         }
         viewModel = vm
+
+        if enableBridge {
+            let client = NotchBridgeClient(pairingURL: bridgePairingURL)
+            client.onConnected = { [weak self] in
+                self?.handleBridgeConnected()
+            }
+            client.onDisconnected = { [weak self] in
+                self?.handleBridgeDisconnected()
+            }
+            client.onAction = { [weak self] action in
+                self?.handleBridgeAction(action)
+            }
+            bridgeClient = client
+
+            let initialState = makeBridgeState(playEntrance: playEntrance)
+            if client.start(initialState: initialState) {
+                attachStreamToBridge(stream: stream, client: client)
+                suspendStandalonePanel()
+                return
+            }
+        }
+
+        presentStandalonePanel(initialState: .expanded, playEntrance: playEntrance)
+    }
+
+    private func presentStandalonePanel(
+        initialState: NotchPresentationState,
+        playEntrance: Bool
+    ) {
+        guard let vm = viewModel,
+              let hostScreen = Self.selectHostScreen(excluding: virtualDisplayID)
+        else { return }
+        let anchor = NotchAnchorMetrics.from(screen: hostScreen)
+        vm.anchor = anchor
+        let frame = NotchDimensions.panelFrame(for: anchor, state: .expanded)
 
         let panel = self.panel ?? NotchPanel(contentRect: frame)
         panel.setFrame(frame, display: false)
@@ -1417,9 +1681,120 @@ public final class NotchOverlayController {
         if playEntrance {
             vm.playEntranceAnimation()
         } else {
-            vm.setPresentationState(.expanded, animated: false)
+            vm.setPresentationState(initialState, animated: false)
         }
         updatePointerInteraction(at: NSEvent.mouseLocation)
+    }
+
+    /// Removes only the standalone `NotchPanel` and its pointer monitors when
+    /// Comma's unified `NotchHost` takes over, keeping `viewModel`, the live
+    /// `VirtualDesktopStream`, session callbacks, and any open `viewerController` intact.
+    /// If the user already pressed "Stop" on the standalone panel and its exit
+    /// animation was in flight, completes the stop immediately instead of dropping it.
+    public func suspendStandalonePanel() {
+        let hadPendingStop = viewModel?.isStopping == true
+        stopGlassStabilization()
+        if let obs = appearanceObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            appearanceObserver = nil
+        }
+        removePointerMonitors()
+        viewModel?.cancelPanelAnimations()
+        panel?.orderOut(nil)
+        panel?.close()
+        panel = nil
+        hostingView = nil
+        if hadPendingStop {
+            dispatchStopOnce()
+        }
+    }
+
+    private func dispatchStopOnce() {
+        guard !stopDispatched else { return }
+        stopDispatched = true
+        closeViewer()
+        onStopRequested?()
+    }
+
+    private func handleBridgeConnected() {
+        guard isSessionActive, let client = bridgeClient else { return }
+        if let activeStream {
+            attachStreamToBridge(stream: activeStream, client: client)
+        }
+        suspendStandalonePanel()
+        pushBridgeState(playEntrance: false)
+        onBridgeStateChangedForTesting?(true)
+    }
+
+    private func handleBridgeDisconnected() {
+        activeStream?.setBridgeConsumers(surface: nil, previewImage: nil)
+        guard isSessionActive else { return }
+        presentStandalonePanel(initialState: .compact, playEntrance: false)
+        onBridgeStateChangedForTesting?(false)
+    }
+
+    private func handleBridgeAction(_ action: NotchBridgeActionKind) {
+        guard isSessionActive else { return }
+        switch action {
+        case .checkComputer:
+            guard let activeStream else { return }
+            openViewer(stream: activeStream, virtualDisplayBounds: virtualDisplayBounds)
+        case .stop:
+            dispatchStopOnce()
+        case .pause:
+            onPauseRequested?()
+        case .resume:
+            onResumeRequested?()
+        }
+    }
+
+    private func attachStreamToBridge(stream: VirtualDesktopStream, client: NotchBridgeClient) {
+        stream.setBridgeConsumers(
+            surface: { [weak client] surface in
+                client?.submitSurface(surface)
+            },
+            previewImage: { [weak client] image in
+                client?.submitCGImage(image)
+            }
+        )
+    }
+
+    private static func bridgePauseStateString(_ state: NotchPauseState) -> String {
+        switch state {
+        case .running:
+            return "running"
+        case .localPaused:
+            return "localPaused"
+        case .remoteHeld:
+            return "remoteHeld"
+        case .resumedWaiting:
+            return "resumedWaiting"
+        }
+    }
+
+    private func makeBridgeState(playEntrance: Bool) -> NotchBridgeComputerUseState {
+        let pauseState = viewModel?.pauseState ?? .running
+        return NotchBridgeComputerUseState(
+            sessionId: bridgeSessionId ?? UUID().uuidString,
+            active: isSessionActive,
+            taskTitle: viewModel?.taskTitle,
+            activeAppName: viewModel?.activeAppName,
+            statusLine: viewModel?.statusLine,
+            pauseState: Self.bridgePauseStateString(pauseState),
+            isShowingActiveSpinner: viewModel?.isShowingActiveSpinner ?? true,
+            isStopping: (viewModel?.isStopping ?? false) || stopDispatched,
+            canCheckComputer: activeStream != nil,
+            canPause: pauseState != .localPaused && pauseState != .remoteHeld,
+            canResume: pauseState == .localPaused,
+            canStop: true,
+            playEntrance: playEntrance,
+            virtualDisplayId: virtualDisplayID
+        )
+    }
+
+    private func pushBridgeState(playEntrance: Bool = false) {
+        guard let bridgeClient, bridgeClient.isConnected else { return }
+        bridgeClient.updateState(makeBridgeState(playEntrance: playEntrance))
     }
 
     public func handleScreenParametersChanged(
@@ -1428,6 +1803,7 @@ public final class NotchOverlayController {
     ) {
         self.virtualDisplayID = virtualDisplayID
         self.virtualDisplayBounds = virtualDisplayBounds
+        pushBridgeState()
         guard let vm = viewModel, let hostScreen = Self.selectHostScreen(excluding: virtualDisplayID) else {
             return
         }
@@ -1587,6 +1963,24 @@ public final class NotchOverlayController {
         viewModel.recordStatus(text, appName: appName)
         viewerController?.updateTitle(viewModel.headline)
         viewerController?.updateSubtitle(viewModel.statusLine)
+        viewerController?.updatePauseState(isPaused: viewModel.isPaused, canResume: viewModel.pauseState == .localPaused)
+        pushBridgeState()
+    }
+
+    public func setPauseState(_ state: NotchPauseState) {
+        guard let viewModel else { return }
+        viewModel.setPauseState(state)
+        viewerController?.updateSubtitle(viewModel.statusLine)
+        viewerController?.updatePauseState(isPaused: viewModel.isPaused, canResume: state == .localPaused)
+        pushBridgeState()
+    }
+
+    public func markAgentActive() {
+        guard let viewModel else { return }
+        viewModel.markAgentActive()
+        viewerController?.updateSubtitle(viewModel.statusLine)
+        viewerController?.updatePauseState(isPaused: viewModel.isPaused, canResume: viewModel.pauseState == .localPaused)
+        pushBridgeState()
     }
 
     /// Names the app the agent is operating, from a snapshot it just took.
@@ -1596,6 +1990,7 @@ public final class NotchOverlayController {
         guard !trimmed.isEmpty, viewModel.activeAppName != trimmed else { return }
         viewModel.activeAppName = trimmed
         viewerController?.updateTitle(viewModel.headline)
+        pushBridgeState()
     }
 
     /// Opens the full-size viewer. While it is open the stream captures at the
@@ -1612,10 +2007,15 @@ public final class NotchOverlayController {
             virtualDisplayID: virtualDisplayID,
             virtualDisplayBounds: virtualDisplayBounds,
             title: viewModel?.headline ?? NotchViewModel.defaultTitle,
-            subtitle: viewModel?.statusLine ?? NotchViewModel.idleStatus
+            subtitle: viewModel?.statusLine ?? NotchViewModel.idleStatus,
+            isPaused: viewModel?.isPaused ?? false,
+            canResume: viewModel?.pauseState == .localPaused
         )
         viewer.onBringWindowsBack = { [weak self] in
             self?.onRestoreWindowsRequested?()
+        }
+        viewer.onResumeAgent = { [weak self] in
+            self?.onResumeRequested?()
         }
         viewer.onClose = { [weak self, weak stream] in
             stream?.setQuality(.preview)
@@ -1632,18 +2032,16 @@ public final class NotchOverlayController {
     }
 
     public func tearDown() {
-        stopGlassStabilization()
-        if let obs = appearanceObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
-            appearanceObserver = nil
-        }
-        removePointerMonitors()
-        closeViewer()
+        isSessionActive = false
+        stopDispatched = true
+        activeStream?.setBridgeConsumers(surface: nil, previewImage: nil)
+        activeStream = nil
+        bridgeClient?.stop(sendInactive: true)
+        bridgeClient = nil
+        bridgeSessionId = nil
+        suspendStandalonePanel()
         viewModel?.invalidate()
+        closeViewer()
         viewModel = nil
-        panel?.orderOut(nil)
-        panel?.close()
-        panel = nil
-        hostingView = nil
     }
 }

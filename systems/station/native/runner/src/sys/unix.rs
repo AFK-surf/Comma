@@ -219,12 +219,50 @@ pub struct Agent {
     pid: i32,
 }
 
+#[cfg(target_os = "linux")]
+const AGENT_OOM_SCORE_ADJ: &[u8] = b"300";
+
+/// Best-effort OOM firewall: raises the child's Linux `oom_score_adj` before exec so memory-heavy
+/// worker processes are reclaimed before the protected station service. Unprivileged processes may
+/// always raise `oom_score_adj`; write failures (e.g., already higher or restricted procfs) are
+/// ignored so agent startup is never blocked.
+#[cfg(target_os = "linux")]
+fn raise_oom_score_adj(path: &std::ffi::CStr, score: &[u8]) {
+    // SAFETY: only async-signal-safe syscalls (open, write, close, __errno_location) on valid pointers.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let mut rest = score;
+        while !rest.is_empty() {
+            let n = libc::write(fd, rest.as_ptr().cast(), rest.len());
+            if n > 0 {
+                rest = &rest[n as usize..];
+            } else if n < 0 && *libc::__errno_location() == libc::EINTR {
+                continue;
+            } else {
+                break;
+            }
+        }
+        libc::close(fd);
+    }
+}
+
 /// Starts the agent in a process group of its own.
 pub fn spawn(program: &str, args: &[String], cwd: Option<&Path>) -> io::Result<(Child, Agent)> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: raise_oom_score_adj uses only async-signal-safe syscalls and never fails spawn.
+    unsafe {
+        command.pre_exec(|| {
+            raise_oom_score_adj(c"/proc/self/oom_score_adj", AGENT_OOM_SCORE_ADJ);
+            Ok(())
+        });
     }
     let child = command.spawn()?;
     let pid = child.id() as i32;
@@ -336,5 +374,40 @@ mod tests {
         // Its group still: what it started may run on.
         assert_eq!(target(42, true, true), Ok(-42));
         assert_eq!(target(42, false, true), Err("signal: the agent has exited".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_raises_child_oom_score_adj_on_linux() {
+        let parent_adj: i32 = fs::read_to_string("/proc/self/oom_score_adj")
+            .expect("read parent oom_score_adj")
+            .trim()
+            .parse()
+            .expect("parse parent oom_score_adj");
+        let (mut child, _agent) = spawn("/bin/cat", &["/proc/self/oom_score_adj".into()], None).expect("spawn cat");
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).expect("read child stdout");
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "child exited with {status}");
+        let child_adj: i32 = out.trim().parse().expect("parse child oom_score_adj");
+        if parent_adj <= 300 {
+            assert_eq!(child_adj, 300);
+        } else {
+            assert_eq!(child_adj, parent_adj);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_oom_score_adj_writes_or_degrades_safely() {
+        raise_oom_score_adj(c"/nonexistent/comma-runner-oom-score-adj", AGENT_OOM_SCORE_ADJ);
+
+        let path = format!("/tmp/comma-runner-oom-test-{}", std::process::id());
+        let cpath = std::ffi::CString::new(path.clone()).unwrap();
+        let _ = fs::write(&path, b"0");
+        raise_oom_score_adj(&cpath, AGENT_OOM_SCORE_ADJ);
+        let got = fs::read_to_string(&path).expect("read temp oom file");
+        let _ = fs::remove_file(&path);
+        assert_eq!(got, "300");
     }
 }

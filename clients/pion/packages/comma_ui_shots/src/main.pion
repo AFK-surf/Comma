@@ -93,6 +93,32 @@ fn main() -> Int {
       failed += 1
     }
   }
+  // (the second gallery page: the parts past the baseline's, each open part a picture of its own)
+  let parts : Array[(String, comma_ui::PartsOpen)] = [
+    ("parts", comma_ui::PartsOpen::Nothing),
+    ("parts-context-menu", comma_ui::PartsOpen::ContextMenu),
+    ("parts-hover-card", comma_ui::PartsOpen::HoverCard),
+    ("parts-model-picker", comma_ui::PartsOpen::ModelPicker),
+    ("parts-lightbox", comma_ui::PartsOpen::Lightbox),
+    ("parts-pip", comma_ui::PartsOpen::Pip),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for s in parts {
+      let (name, open) = s
+      if !wanted("\{name}-\{mode}") {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      comma_ui::set_theme(Some(comma_tokens::default_theme))
+      let path = "\{dir}/\{name}-\{mode}.png"
+      let ok = film::picture(fn(root : view::View) { comma_ui::parts_page(root, open=open) }, path=path, w=1440.0, h=1240.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
   // (the app's pages: each a model on the fixture data at its route, as the baselines' scripted stand-in shows it; the
   // pages past 06 have no React baseline and are named for what they show)
   let pages : Array[(String, Double, Double, Int)] = [

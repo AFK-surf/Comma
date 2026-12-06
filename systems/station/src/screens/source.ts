@@ -216,7 +216,9 @@ export interface ScreenSource {
   /// it acts (`AgentSaid`); until the returned function. None: no agent leases it.
   watchAgent?(heard: (said: AgentSaid) => void): () => void;
   /// A person's view that drives it opened: given the function that says it closed (agents wait meanwhile).
-  hold?(): () => void;
+  /// `immediate` (default true) releases synchronously on explicit Control->Watch switches; false allows a brief
+  /// stream-swap grace window when tearing down a view (e.g. desktop app <-> display target switch).
+  hold?(): (immediate?: boolean) => void;
   /// The clipboard types its views carry both ways while a person drives (`setClipboard`, `watchClipboard`); none: no
   /// clipboard (still.fail's `clipboard()`).
   clipboard?(): ClipType[];

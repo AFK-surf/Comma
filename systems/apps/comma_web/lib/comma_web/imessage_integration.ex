@@ -272,12 +272,13 @@ defmodule CommaWeb.IMessageIntegration do
           }
         )
 
-        {:ok, link}
+        {:ok, link, claim.line_handle}
       end
 
     case result do
-      {:ok, _link} ->
+      {:ok, _link, line_handle} ->
         reply(message, welcome(message["transport"]))
+        send_contact_card(message, line_handle)
         deliver_unbound(message, unbound_since)
 
       {:error, stage, reason} ->
@@ -380,6 +381,70 @@ defmodule CommaWeb.IMessageIntegration do
         else: "Send text or images, and Comma can reply with images."
 
     "iMessage is connected to Comma.\nText Comma here like a teammate. " <> can_do
+  end
+
+  # iMessage shows a line by the name and photo in the person's own contacts.
+  # The card lets them save the line as Comma with one tap.
+  defp send_contact_card(%{"transport" => "photon"} = message, line_handle)
+       when is_binary(line_handle) and line_handle != "" do
+    card = contact_card(PhotonIMessage.identity(), line_handle)
+    file = %{stream: [card], size: byte_size(card), filename: "Comma.vcf"}
+    sender = message["agent_user_id"]
+    space = message["chat_guid"]
+
+    with {:ok, _sent} <- PhotonIMessage.send_file(sender, space, file) do
+      _ =
+        PhotonIMessage.send_text(
+          sender,
+          space,
+          "Here's my contact card — save it and I'll show up as Comma instead of a number."
+        )
+    end
+
+    :ok
+  end
+
+  defp send_contact_card(_message, _line_handle), do: :ok
+
+  @contact_photo_path Path.expand("../../../comma_core/priv/email/prod.png", __DIR__)
+  @external_resource @contact_photo_path
+  @contact_photo File.read!(@contact_photo_path)
+
+  defp contact_card(name, line_handle) do
+    handle =
+      if String.contains?(line_handle, "@"),
+        do: "EMAIL;TYPE=INTERNET:" <> line_handle,
+        else: "TEL;TYPE=CELL:" <> line_handle
+
+    [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "N:;" <> vcard_text(name) <> ";;;",
+      "FN:" <> vcard_text(name),
+      handle,
+      fold("PHOTO;ENCODING=b;TYPE=PNG:" <> Base.encode64(@contact_photo)),
+      "END:VCARD",
+      ""
+    ]
+    |> Enum.join("\r\n")
+  end
+
+  defp vcard_text(text),
+    do: String.replace(text, ["\\", ",", ";", "\n"], &("\\" <> if(&1 == "\n", do: "n", else: &1)))
+
+  # vCard lines are at most 75 octets; a continuation line starts with a space.
+  defp fold(line) when byte_size(line) <= 75, do: line
+
+  defp fold(line) do
+    <<head::binary-size(75), rest::binary>> = line
+    head <> "\r\n " <> fold_rest(rest)
+  end
+
+  defp fold_rest(rest) when byte_size(rest) <= 74, do: rest
+
+  defp fold_rest(rest) do
+    <<head::binary-size(74), tail::binary>> = rest
+    head <> "\r\n " <> fold_rest(tail)
   end
 
   defp link_identity(user, workspace, message, proof) do

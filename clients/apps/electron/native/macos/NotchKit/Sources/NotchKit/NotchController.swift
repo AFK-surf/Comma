@@ -8,10 +8,43 @@ public final class NotchController {
         runtimeModel.scene.hasActivity
     }
 
+    public var isExpanded: Bool {
+        runtimeModel.presentationState == .expanded
+    }
+
+    public var currentNotchHeight: CGFloat {
+        runtimeModel.currentNotchHeight
+    }
+
+    public var hasRealNotch: Bool {
+        runtimeModel.hasRealNotch
+    }
+
+    public var isPointerInExpandedFrame: Bool {
+        runtimeModel.isPointerInExpandedFrame
+    }
+
+    /// Invoked whenever expanded presentation changes: `(isExpanded, userInitiated)`.
+    public var onPresentationStateChanged: ((Bool, Bool) -> Void)? {
+        get { runtimeModel.onPresentationStateChanged }
+        set { runtimeModel.onPresentationStateChanged = newValue }
+    }
+
+    /// Invoked when the pointer hovers inside the expanded notch card.
+    public var onPointerEnteredExpanded: (() -> Void)? {
+        get { runtimeModel.onPointerEnteredExpanded }
+        set { runtimeModel.onPointerEnteredExpanded = newValue }
+    }
+
+    /// Invoked when the selected display's physical notch presence or height changes
+    /// (e.g. external monitor plug/unplug or clamshell transition).
+    public var onScreenMetricsChanged: (() -> Void)?
+
     private var configuration: NotchConfiguration
     private let runtimeModel: NotchRuntimeModel
     private let windowManager = NotchWindowManager()
     private let interactionMonitor = NotchInteractionMonitor()
+    private var excludedDisplayID: UInt32?
 
     private var screenObserver: NSObjectProtocol?
     private var activeSpaceObserver: NSObjectProtocol?
@@ -43,10 +76,14 @@ public final class NotchController {
         hasStarted = true
 
         interactionMonitor.onMouseDown = { [weak self] point in
-            self?.runtimeModel.handleMouseDown(at: point)
+            guard let self else { return }
+            self.runtimeModel.handleMouseDown(at: point)
+            self.windowManager.updateMousePassthrough(at: point, with: self.runtimeModel)
         }
         interactionMonitor.onMouseMoved = { [weak self] point in
-            self?.runtimeModel.handleMouseMoved(at: point)
+            guard let self else { return }
+            self.runtimeModel.handleMouseMoved(at: point)
+            self.windowManager.updateMousePassthrough(at: point, with: self.runtimeModel)
         }
         interactionMonitor.start()
 
@@ -102,13 +139,21 @@ public final class NotchController {
         refreshScreenAndSyncWindow()
     }
 
-    public func open() {
-        runtimeModel.open()
+    public func setExcludedDisplayID(_ displayID: UInt32?) {
+        guard excludedDisplayID != displayID else { return }
+        excludedDisplayID = displayID
+        if hasStarted {
+            refreshScreenAndSyncWindow()
+        }
+    }
+
+    public func open(userInitiated: Bool = true) {
+        runtimeModel.open(userInitiated: userInitiated)
         windowManager.syncWindow(with: runtimeModel)
     }
 
-    public func close() {
-        runtimeModel.close()
+    public func close(userInitiated: Bool = false) {
+        runtimeModel.close(userInitiated: userInitiated)
         windowManager.syncWindow(with: runtimeModel)
     }
 
@@ -205,24 +250,45 @@ public final class NotchController {
 
     private func refreshScreen() {
         guard let screen = preferredScreen() else { return }
+        let previousHasRealNotch = runtimeModel.hasRealNotch
+        let previousNotchHeight = runtimeModel.currentNotchHeight
         runtimeModel.updateScreen(
             screen,
             fallbackSize: configuration.fallbackNotchSize,
             isFullScreen: screen.notchKitHasFullScreenWindow
         )
+        if runtimeModel.hasRealNotch != previousHasRealNotch
+            || abs(runtimeModel.currentNotchHeight - previousNotchHeight) > 0.5
+        {
+            onScreenMetricsChanged?()
+        }
     }
 
     private func preferredScreen() -> NSScreen? {
+        let physical = NSScreen.screens.filter { screen in
+            guard let excludedDisplayID else { return true }
+            return screen.notchDisplayID != excludedDisplayID
+        }
+        let candidates = physical.isEmpty ? NSScreen.screens : physical
+        let main = NSScreen.main.flatMap { currentMain in
+            candidates.contains(where: { $0 === currentMain }) ? currentMain : nil
+        }
+
         switch configuration.screenSelectionPolicy {
         case .builtInFirst:
-            if let builtIn = NSScreen.builtInNotchDisplay, builtIn.notchKitSize != .zero {
+            if let builtIn = candidates.first(where: { $0.isBuiltInNotchDisplay && $0.notchKitSize != .zero }) {
                 return builtIn
             }
-            return NSScreen.main ?? NSScreen.screens.first
+            return main ?? candidates.first
         case .screenUnderPointer:
-            return NSScreen.screenUnderPointer ?? NSScreen.main ?? NSScreen.screens.first
+            if let underPointer = NSScreen.screenUnderPointer,
+               candidates.contains(where: { $0 === underPointer })
+            {
+                return underPointer
+            }
+            return main ?? candidates.first
         case .mainScreen:
-            return NSScreen.main ?? NSScreen.screens.first
+            return main ?? candidates.first
         }
     }
 }

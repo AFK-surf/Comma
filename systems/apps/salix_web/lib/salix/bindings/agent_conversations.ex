@@ -871,6 +871,25 @@ defmodule Salix.Bindings.AgentConversations do
   # refuses (no credits) makes no Task, and so does one it could not decide
   # (`SalixWeb.CodingSandboxes.authorize/5`), told apart for the Router.
   defp sandbox_billing(scope) do
+    if own_reserved_sandbox?(scope), do: :ok, else: charge_sandbox(scope)
+  end
+
+  # A create made again under its reservation holds its sandbox already:
+  # it was paid for when it started, and a refusal now would hide the Task.
+  defp own_reserved_sandbox?(%{reserved_conversation_id: conversation} = scope)
+       when is_binary(conversation) do
+    case SalixStore.CodingSandboxes.get_by_conversation(scope.tenant_id, conversation) do
+      {:ok, %{spec: %{"group_id" => group, "state" => state}}} ->
+        group == scope.group_id and state in ["starting", "ready"]
+
+      _none ->
+        false
+    end
+  end
+
+  defp own_reserved_sandbox?(_scope), do: false
+
+  defp charge_sandbox(scope) do
     case SalixWeb.CodingSandboxes.authorize(
            scope.tenant_id,
            scope.group_id,

@@ -12,10 +12,13 @@ comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }
 mbt_compat = { workspace = true }
+player = { workspace = true }
 signals = { workspace = true }
 view = { workspace = true }
 headless = { workspace = true }
 ui = { workspace = true }
+# (the colored file type artwork, comma_icons file_type_icon_svg, drawn in its own colors)
+ui_svg = { workspace = true }
 paint = { workspace = true }
 pixels = { workspace = true }
 text = { workspace = true }

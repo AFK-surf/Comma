@@ -1,0 +1,128 @@
+// A file's type as FileTypeIcon draws it (clients/packages/ui/src/components/file-type-icon): the colored document
+// artwork of `file_type_icons_made.pion`, picked from the file's extension, then its MIME type (fileType.ts
+// fileTypeCandidates, FileTypeIcon.tsx artworkType); a type without artwork is the blank document `none`.
+
+///|
+/// `s` in lower case (ASCII: the types and MIME types are).
+fn lower(s : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      b.write_string("abcdefghijklmnopqrstuvwxyz".slice(c - 0x41, c - 0x40).to_string())
+    } else {
+      b.write_string(s.slice(i, i + 1).to_string())
+    }
+  }
+  b.to_string()
+}
+
+///|
+/// Where `c` first is in `s`, -1 where it is not.
+fn index_of(s : String, c : Int) -> Int {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == c {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// `s` with every `old` (not empty) put as `new`.
+fn replaced(s : String, old : String, new : String) -> String {
+  let b = StringBuilder::new()
+  let mut i = 0
+  let n = old.length()
+  while i < s.length() {
+    if i + n <= s.length() && s.slice(i, i + n).to_string() == old {
+      b.write_string(new)
+      i += n
+    } else {
+      b.write_string(s.slice(i, i + 1).to_string())
+      i += 1
+    }
+  }
+  b.to_string()
+}
+
+///|
+/// The file's extension, lower case ("" for none): fileType.ts fileNameExtension (the name cut at `?` or `#`).
+fn name_extension(name : String) -> String {
+  let mut end = name.length()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let mut dot = -1
+  for i in 0..<end {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot < 0 {
+    return ""
+  }
+  lower(name.slice(dot + 1, end).trim(" ").to_string())
+}
+
+///|
+/// A MIME type's label, lower case ("" for none): fileType.ts mimeTypeLabel (a known label, else the subtype's last
+/// part, its `x-` dropped).
+fn mime_type_kind(mime : String) -> String {
+  let mut m = mime
+  let semi = index_of(m, 0x3B)
+  if semi >= 0 {
+    m = m.slice(0, semi).to_string()
+  }
+  m = lower(m.trim(" ").to_string())
+  if m == "" {
+    return ""
+  }
+  let known = file_type_mime_label(m)
+  if known != "" {
+    return lower(known)
+  }
+  let slash = index_of(m, 0x2F)
+  if slash < 0 {
+    return ""
+  }
+  let mut sub = m.slice(slash + 1, m.length()).to_string()
+  if sub.starts_with("x-") {
+    sub = sub.slice(2, sub.length()).to_string()
+  }
+  let mut last = 0
+  for j in 0..<sub.length() {
+    let c = sub.code_unit_at(j)
+    if c == 0x2E || c == 0x2B || c == 0x2D {
+      last = j + 1
+    }
+  }
+  sub.slice(last, sub.length()).to_string()
+}
+
+///|
+/// The type whose artwork draws a file named `name` (of `mime`): the first of its candidates with artwork, else
+/// `none`.
+pub fn file_type_of(name : String, mime~ : String = "") -> String {
+  for c in [name_extension(name), mime_type_kind(mime)] {
+    if c != "" {
+      let k = file_type_alias(c)
+      if file_type_artwork_of(k) != "" {
+        return k
+      }
+    }
+  }
+  "none"
+}
+
+///|
+/// The artwork of a file named `name` (of `mime`) as an SVG document, its page and edge in `page` and `edge` (light
+/// mode: the artwork's own, `file_type_page_light` and `file_type_edge_light`; dark mode the theme's
+/// `bg-popup-secondary` and `fg-quinary`: file-type-icon.css).
+pub fn file_type_icon_svg(name : String, mime~ : String = "", page~ : String = file_type_page_light, edge~ : String = file_type_edge_light) -> String {
+  replaced(replaced(file_type_artwork_of(file_type_of(name, mime~)), "@page", page), "@edge", edge)
+}

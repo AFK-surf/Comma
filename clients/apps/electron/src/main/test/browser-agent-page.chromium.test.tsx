@@ -1,8 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import pageScript from "../modules/browser-sidebar/agent/page.js?raw";
 
 // The page helpers read rendered text, so they run in a real browser engine.
 interface PageHelpers {
+  resolveClick(
+    target: Record<string, unknown>,
+    opts: { next: number; reset: boolean },
+    arm: boolean
+  ): Promise<{ error?: string; next: number; ref?: string; x?: number; y?: number }>;
   snapshot(options: { scope: string }): { text: string };
 }
 
@@ -44,5 +49,35 @@ describe("in-app browser page helpers", () => {
     document.body.innerHTML = `<button>Sa<b>ve</b></button>`;
 
     expect(helpers().snapshot({ scope: "full" }).text).toContain('button "Save"');
+  });
+
+  it("clicks a visible target without scrolling and still scrolls off-screen targets into view", async () => {
+    document.body.innerHTML = `<button id="top-btn" style="position:fixed;left:20px;top:20px;width:80px;height:32px">Top</button>
+      <div style="height:2400px"></div>
+      <button id="far-btn" style="width:80px;height:32px">Far</button>`;
+    const topBtn = document.getElementById("top-btn")!;
+    const scrollSpy = vi.spyOn(topBtn, "scrollIntoView");
+    const h = helpers();
+
+    const visiblePoint = await h.resolveClick(
+      { selector: "#top-btn" },
+      { next: 1, reset: true },
+      true
+    );
+    expect(visiblePoint).toMatchObject({
+      x: expect.any(Number),
+      y: expect.any(Number),
+    });
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    const farPoint = await h.resolveClick(
+      { selector: "#far-btn" },
+      { next: visiblePoint.next, reset: false },
+      true
+    );
+    expect(farPoint).toMatchObject({ x: expect.any(Number), y: expect.any(Number) });
+    expect(farPoint.y!).toBeGreaterThanOrEqual(0);
+    expect(farPoint.y!).toBeLessThanOrEqual(window.innerHeight);
+    window.scrollTo(0, 0);
   });
 });

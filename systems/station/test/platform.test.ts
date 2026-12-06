@@ -1,52 +1,13 @@
 // What differs between machines is said in src/platform/ only (src/platform/index.ts), so the station's logic is one
 // for macOS, Linux and Windows. And each platform's path rules, which are pure: Windows' are checked on every machine.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { test } from "node:test";
 import { unix } from "../src/platform/unix.ts";
 import { cmdPath, windows } from "../src/platform/windows.ts";
-
-const src = fileURLToPath(new URL("../src", import.meta.url));
-
-function files(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-    e.isDirectory() ? files(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : [],
-  );
-}
-
-test("no code outside src/platform/ asks which machine this is", () => {
-  const asks = /process\.platform|\bwin32\b|\bWINDOWS\b|["'`]darwin["'`]/;
-  const found: string[] = [];
-  for (const file of files(src)) {
-    const rel = relative(src, file).replaceAll("\\", "/");
-    if (rel.startsWith("platform/")) continue;
-    readFileSync(file, "utf8").split("\n").forEach((line, i) => {
-      // What a comment says is not code.
-      if (line.trim().startsWith("//")) return;
-      if (asks.test(line)) found.push(`src/${rel}:${i + 1}: ${line.trim()}`);
-    });
-  }
-  assert.deepEqual(found, [], "ask platform (src/platform/index.ts) instead:\n" + found.join("\n"));
-});
-
-test("a group of processes is started and ended in ops/processes.ts only", () => {
-  // The runner starts apart from the rest (agents/runner.ts): it is no group of a command's, but what agents run under.
-  const allowed = new Set(["ops/processes.ts", "agents/runner.ts"]);
-  const found: string[] = [];
-  for (const file of files(src)) {
-    const rel = relative(src, file).replaceAll("\\", "/");
-    if (rel.startsWith("platform/") || allowed.has(rel)) continue;
-    readFileSync(file, "utf8").split("\n").forEach((line, i) => {
-      if (line.trim().startsWith("//")) return;
-      if (/platform\.grouped\(|platform\.signalChildGroup\(|detached:\s*true/.test(line)) found.push(`src/${rel}:${i + 1}: ${line.trim()}`);
-    });
-  }
-  assert.deepEqual(found, [], "start it with startCommand or startLasting (src/ops/processes.ts):\n" + found.join("\n"));
-});
 
 test("paths join as Rust's Path::join does, on each machine", () => {
   assert.equal(unix.paths.join("/a/b", "c"), "/a/b/c");

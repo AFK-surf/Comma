@@ -18,6 +18,7 @@ import {
   COMPUTER_USE_IMAGE_TTL_MS,
   COMPUTER_USE_SOCKET_DIRECTORY_NAME,
   COMPUTER_USE_SOCKET_PATH_MAX_BYTES,
+  COMPUTER_USE_USER_TOOK_CONTROL_CODE,
   computerUseHelperOpenArgs,
   computerUseSocketIdentity,
   computerUseSocketPathForRuntime,
@@ -25,6 +26,7 @@ import {
   makeComputerUse,
   makeComputerUseDaemons,
 } from "../../src/connector/computer-use.ts";
+import { ScreenHelpers } from "../../src/screens/helper.ts";
 import { tempDir } from "./support/temp.ts";
 
 const darwin = process.platform === "darwin";
@@ -37,6 +39,7 @@ function fakeDaemon(response: string) {
   let resolveRequest: (request: Record<string, any>) => void = () => {};
   const request = new Promise<Record<string, any>>((resolve) => (resolveRequest = resolve));
   const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
     let buffer = "";
     conn.on("data", (chunk) => {
       buffer += chunk;
@@ -370,6 +373,7 @@ test("TestComputerUseConcurrentEnsureLaunchesHelperOnce", macOnly, async () => {
   );
   const token = cu.authToken();
   const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
     let buffer = "";
     conn.on("data", (chunk) => {
       buffer += chunk;
@@ -417,6 +421,7 @@ test("TestComputerUseWorkspaceConnectorsShareOneDaemonTokenAndLifetime", macOnly
   const seenControls: string[] = [];
   let acceptedToken = "";
   const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
     let buffer = "";
     conn.on("data", (chunk) => {
       buffer += chunk;
@@ -467,6 +472,7 @@ test("TestComputerUseForwardsSessionIdAndIsolatesWorkspaceConnectors", macOnly, 
   const socketPath = testSocketPath("session-isolation");
   const seen: Array<Record<string, any>> = [];
   const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
     let buffer = "";
     conn.on("data", (chunk) => {
       buffer += chunk;
@@ -513,6 +519,368 @@ test("TestComputerUseForwardsSessionIdAndIsolatesWorkspaceConnectors", macOnly, 
     assert.ok("end" in seen[5].action);
     assert.equal(seen[5].session_id, seen[1].session_id);
     assert.equal(seen[6].control, "shutdown");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseBatchActionsAndOutputFlagsForwardToDaemon", macOnly, async () => {
+  const daemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"Completed 3/3 steps."}}');
+  const c = computerUseConnector(daemon.path);
+  const result = await run(
+    c.computerUse({
+      action: "actions",
+      args: {
+        snapshot_id: "s1",
+        screenshot: true,
+        full: false,
+        steps: [
+          { op: "click", element_index: 4 },
+          { op: "type_text", text: "hello", element_index: 5 },
+          { op: "press_key", key: "return" },
+        ],
+      },
+    }),
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual((await daemon.request).action.actions, {
+    snapshot_id: "s1",
+    screenshot: true,
+    full: false,
+    steps: [
+      { op: "click", element_index: 4 },
+      { op: "type_text", text: "hello", element_index: 5 },
+      { op: "press_key", key: "return" },
+    ],
+  });
+});
+
+test("TestComputerUseBatchActionsValidateSteps", async () => {
+  const c = makeConnector({});
+  assert.match(String((await run(c.computerUse({ action: "actions", args: { steps: [{ op: "press_key", key: "tab" }] } }))).error), /snapshot_id/);
+  assert.match(String((await run(c.computerUse({ action: "actions", args: { snapshot_id: "s1", steps: [] } }))).error), /non-empty array/);
+  const tooMany = Array.from({ length: 21 }, () => ({ op: "press_key", key: "tab" }));
+  assert.match(String((await run(c.computerUse({ action: "actions", args: { snapshot_id: "s1", steps: tooMany } }))).error), /at most 20 steps/);
+  assert.match(String((await run(c.computerUse({ action: "actions", args: { snapshot_id: "s1", steps: [{ op: "bogus" }] } }))).error), /unsupported op/);
+});
+
+test("TestComputerUseScriptExecutesMultiStepFlowOverDaemon", macOnly, async () => {
+  const socketPath = testSocketPath("script");
+  const seen: Array<Record<string, any>> = [];
+  let seq = 0;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      seq++;
+      conn.end(
+        `${JSON.stringify({
+          kind: "final",
+          response: { ok: true, text: `Computer Use state (ComputerUseNext Snapshot: s${seq})\n<app_state>\n0 window\n1 button Save\n</app_state>` },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  try {
+    const c = computerUseConnector(socketPath);
+    const result = await run(
+      c.computerUse({
+        action: "script",
+        args: {
+          code: `
+            const st = await cua.getAppState("Notes");
+            if (st.text.includes("Save")) await cua.click(1);
+            return { finalSnap: cua.lastSnapshotId };
+          `,
+        },
+      }),
+    );
+    assert.equal(result.ok, true);
+    const parsed = JSON.parse(String(result.text));
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.result, { finalSnap: "s2" });
+    assert.equal(parsed.last_snapshot_id, "s2");
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[0].action.get_app_state, { app: "Notes" });
+    assert.deepEqual(seen[1].action.click, { snapshot_id: "s1", element_index: 1 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseScriptRejectsEmptyCode", async () => {
+  const result = await run(makeConnector({}).computerUse({ action: "script", args: { code: "   " } }));
+  assert.equal(result.ok, false);
+  assert.match(String(result.error), /'code' is required/);
+});
+
+test("TestComputerUseDesktopHoldGateBlocksActionsCrossPlatformAndLeaseExpiresFailOpen", async () => {
+  const scheduled: Array<{ ms: number; fire: () => void; cancelled: boolean }> = [];
+  const helpers = new ScreenHelpers({
+    releaseGraceMs: 400,
+    after: (ms, f) => {
+      const item = { ms, fire: f, cancelled: false };
+      scheduled.push(item);
+      return () => {
+        item.cancelled = true;
+      };
+    },
+  });
+  const cu = makeComputerUse(
+    {
+      computerUseHelperApp: join(tempDir(), "missing.app"),
+      computerUseSocketPath: join(tempDir(), "cu.sock"),
+      computerUseRuntimePath: tempDir(),
+      env: {},
+    },
+    () => {},
+    undefined,
+    helpers,
+  );
+
+  // Explicit hold blocks non-allowlisted actions immediately even without a running daemon.
+  const release = helpers.hold();
+  const blocked = await run(cu.call({ action: "get_app_state", args: { app: "Notes" } }));
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+  assert.match(String(blocked.error), /^user_took_control:/);
+
+  const blockedScript = await run(cu.call({ action: "script", args: { code: "return 1;" } }));
+  assert.equal(blockedScript.ok, false);
+  assert.equal(blockedScript.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+
+  // Non-immediate view teardown keeps hold alive across the 400ms app <-> display swap grace window.
+  release(false);
+  assert.equal(helpers.held(), true);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0]!.ms, 400);
+  // A replacement view taking hold cancels the grace timer without any unheld dip.
+  const swapped = helpers.hold();
+  assert.equal(scheduled[0]!.cancelled, true);
+  assert.equal(helpers.held(), true);
+  // Explicit Control -> Watch release (`immediate = true`) clears hold with zero delay.
+  swapped(true);
+  assert.equal(helpers.held(), false);
+
+  // Lease-backed desktop agent presence expires fail-open on TTL.
+  helpers.touchAgent("sess-ttl", 5000);
+  assert.equal(helpers.agent, "agent");
+  const ttlTimer = scheduled.find((item) => item.ms === 5000 && !item.cancelled)!;
+  ttlTimer.fire();
+  assert.equal(helpers.agent, null);
+  helpers.dispose();
+});
+
+test("TestComputerUseDesktopHoldAllowsStartSyncsDaemonAndClearsAgentOnSessionGone", macOnly, async () => {
+  const socketPath = testSocketPath("desktop-hold");
+  const seen: Array<Record<string, any>> = [];
+  let nextError: string | null = null;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      if (parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "ok" } })}\n`);
+        return;
+      }
+      if (nextError) {
+        const err = nextError;
+        nextError = null;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: err } })}\n`);
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, text: "ok" } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const helpers = new ScreenHelpers();
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    (eff) => void Effect.runFork(eff),
+    undefined,
+    helpers,
+  );
+  try {
+    // User already holds Control before `start`: `start` still succeeds so `agent: true` mounts the Return bar,
+    // syncs `user-hold: true` to daemon first, and warns the agent (`held_by_person: true`).
+    const release = helpers.hold();
+    const started = await run(cu.call({ action: "start", args: { apps: ["Notes"] }, session_id: "sess-a" }));
+    assert.equal(started.ok, true);
+    assert.equal(started.held_by_person, true);
+    assert.equal(helpers.agent, "agent");
+    assert.ok(seen.some((req) => req.control === "user-hold" && req.held === true));
+    assert.ok(seen.some((req) => req.action?.start));
+
+    // Allowlisted read-only/diagnostic calls still pass while held; mutating/state calls fail `user_took_control`.
+    assert.equal((await run(cu.call({ action: "status", session_id: "sess-a" }))).ok, true);
+    assert.equal((await run(cu.call({ action: "list_apps", session_id: "sess-a" }))).ok, true);
+    const blocked = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-a" }));
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+
+    // Releasing hold unlocks actions and syncs `user-hold: false` before the next daemon action.
+    release(true);
+    const afterRelease = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-a" }));
+    assert.equal(afterRelease.ok, true);
+    assert.ok(seen.some((req) => req.control === "user-hold" && req.held === false));
+
+    // Local Notch Stop / session-gone error clears desktop `agent` presence immediately.
+    nextError = "the user stopped this Computer Use session from the notch; ask the user before starting it again";
+    const stopped = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-a" }));
+    assert.equal(stopped.ok, false);
+    assert.equal(helpers.agent, null);
+  } finally {
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseInFlightActionCompletingDuringTakeoverDiscardsScreenshotAndAbortsScript", macOnly, async () => {
+  const socketPath = testSocketPath("inflight-hold");
+  const helpers = new ScreenHelpers();
+  const holdState: { release: ((immediate?: boolean) => void) | null } = { release: null };
+  let triggerHoldOnNextAction = false;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (triggerHoldOnNextAction) {
+        triggerHoldOnNextAction = false;
+        holdState.release = helpers.hold();
+      }
+      conn.end(
+        `${JSON.stringify({
+          kind: "final",
+          response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>secret</app_state>", imageData: "AQID", imageContentType: "image/png", imageWidth: 10, imageHeight: 20 },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  const runtimePath = tempDir();
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: runtimePath, env: { HOME: tempDir() } },
+    (eff) => void Effect.runFork(eff),
+    undefined,
+    helpers,
+  );
+  try {
+    // 1) In-flight get_app_state finishes right after takeover: screenshot MUST NOT be stored or returned.
+    triggerHoldOnNextAction = true;
+    const inflight = await run(cu.call({ action: "get_app_state", args: { app: "Notes" } }));
+    assert.equal(inflight.ok, false);
+    assert.equal(inflight.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.equal(inflight.image_path, undefined);
+    const shotDir = join(runtimePath, "screenshots");
+    assert.equal(existsSync(shotDir), false, "post-takeover screenshot must not be persisted to disk");
+
+    holdState.release?.(true);
+    holdState.release = null;
+
+    // 2) Mid-script takeover immediately aborts the isolated Code-Act child process via AbortSignal.
+    triggerHoldOnNextAction = true;
+    const scriptResult = await run(
+      cu.call({
+        action: "script",
+        args: {
+          code: `
+            await cua.getAppState("Notes");
+            while (true) {}
+          `,
+        },
+      }),
+    );
+    assert.equal(scriptResult.ok, false);
+    assert.equal(scriptResult.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+  } finally {
+    holdState.release?.(true);
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUsePreservesUserTookControlCodeOnLocalMacNotchPause", macOnly, async () => {
+  const socketPath = testSocketPath("local-notch-pause");
+  const pauseMessage =
+    "user_took_control: the user paused this Computer Use session to take control; pause and wait for the user to return control, then call get_app_state to refresh before continuing";
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: pauseMessage } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  try {
+    const c = computerUseConnector(socketPath);
+    const direct = await run(c.computerUse({ action: "click", args: { snapshot_id: "s1", element_index: 1 } }));
+    assert.equal(direct.ok, false);
+    assert.equal(direct.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.equal(direct.error, pauseMessage);
+
+    const scripted = await run(
+      c.computerUse({
+        action: "script",
+        args: {
+          code: `
+            try {
+              await cua.getAppState("Notes");
+              return "swallowed";
+            } catch (err) {
+              return "caught:" + err.message;
+            }
+          `,
+        },
+      }),
+    );
+    assert.equal(scripted.ok, false);
+    assert.equal(scripted.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.match(String(scripted.error), /^user_took_control:/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });

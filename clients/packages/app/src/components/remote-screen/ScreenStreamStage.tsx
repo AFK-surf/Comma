@@ -413,8 +413,15 @@ export function ScreenStreamStage({
   // A device's picture is asked at its side from the start: a view opened before that is measured would be one more
   // the station counts against the person, ended a moment later for the one at its size.
   const sized = longest === undefined || side !== undefined;
+  // Deferred stream release so swapping `target`/`side`/`quality` opens the replacement view (`control: true`)
+  // BEFORE releasing the old view (`control: false`), preventing any hold dip on the station.
+  const pendingRelease = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!sized) return undefined;
+    if (!sized) {
+      pendingRelease.current?.();
+      pendingRelease.current = null;
+      return undefined;
+    }
     const picture = video.current;
     const kept = still.current;
     let refused: string | undefined;
@@ -469,6 +476,10 @@ export function ScreenStreamStage({
       }
     );
     peer.current = held;
+    const stopWhenOpened = held.whenOpened(() => {
+      pendingRelease.current?.();
+      pendingRelease.current = null;
+    });
     cursor.current = undefined;
     const stopPointing = held.watchCursor((at) => {
       cursor.current = at;
@@ -480,6 +491,9 @@ export function ScreenStreamStage({
     );
     calls.current.onStats?.(held.stats);
     return () => {
+      stopWhenOpened();
+      pendingRelease.current?.();
+      pendingRelease.current = null;
       stopPointing();
       stopAgentPointing();
       setAgent(false);
@@ -492,9 +506,17 @@ export function ScreenStreamStage({
       cancelTouch(held.send);
       peer.current = null;
       keepLastFrame(picture, kept);
-      held.release();
+      pendingRelease.current = () => held.release();
     };
   }, [cancelTouch, drawPointer, frame, source.key, target, side, sized, quality]);
+
+  useEffect(
+    () => () => {
+      pendingRelease.current?.();
+      pendingRelease.current = null;
+    },
+    []
+  );
 
   // Watch or Control on the stream as it runs: what is held down is let go of first, and a move or wheel still
   // waiting for its frame is not sent.

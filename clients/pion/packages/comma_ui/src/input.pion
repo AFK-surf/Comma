@@ -7,6 +7,7 @@ import "comma_icons"
 import "comma_tokens"
 import "halt"
 import "mbt_compat"
+import "signals"
 import "ui"
 import "view"
 
@@ -14,7 +15,9 @@ import "view"
 /// Comma's input in `parent` editing `field`, of `size` (sm `min-h-9 px-3 py-2`, md `min-h-10 px-3.5 py-2`, its words
 /// text-sm `text-primary`, `placeholder:text-placeholder`); `leading` / `trailing` icons (`text-quaternary`, sm 16 at
 /// `left-3`, md 20 at `left-3.5`, the words moved to `pl-9` / `pl-10`); `lines` > 1 a text area of that many lines;
-/// Enter gives its words to `submitted` (single line). The field's node.
+/// Enter gives its words to `submitted` (single line); with none, in a `dialog_node`'s body, Enter runs the dialog's
+/// return-keycap action as it would outside the field. That tie is made as the input is made in the dialog's own build:
+/// an input made later in a `show` of the body's has none, and gives `submitted` itself. The field's node.
 pub fn input_node(
   parent : view::View,
   field : ui::Field,
@@ -27,8 +30,9 @@ pub fn input_node(
   invalid~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
   edited~ : (String) -> Unit = fn(_s : String) { () },
-  submitted~ : (String) -> Unit = fn(_s : String) { () },
+  submitted? : (String) -> Unit,
 ) -> view::View {
+  let in_dialog = dialog_body_making.v
   let sm = size == ControlSize::ControlSm
   let height = if sm { tw(9.0) } else { tw(10.0) }
   let px = if sm { tw(3.0) } else { tw(3.5) }
@@ -100,7 +104,23 @@ pub fn input_node(
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
         edited=fn(s : String) { if !disabled() { edited(s) } },
-        submitted=fn(s : String) { if !disabled() { submitted(s) } },
+        submitted=fn(s : String) {
+          if disabled() {
+            return
+          }
+          match submitted {
+            Some(f) => f(s)
+            None =>
+              match in_dialog {
+                Some(r) =>
+                  match r.v {
+                    Some((press, off)) => if !signals::untracked(off) { press() }
+                    None => ()
+                  }
+                None => ()
+              }
+          }
+        },
         size_by=fn() { comma_tokens::type_small.size },
         line=comma_tokens::type_small.line,
         colors_by=fn() {

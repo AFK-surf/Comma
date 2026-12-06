@@ -1,0 +1,501 @@
+// The optional programs beside the app (the Electron app's `apps/electron/src/main`): found where they are, used where
+// they are, and said unavailable with how to get them where they are not. Nothing is bundled for them (no Node), and a
+// helper that is not there is never pretended to answer.
+//
+// - Synchronicity (`synch`, `synchronicity-paths.ts`): the node's daemon at `<data dir>/synchronicity`, asked through
+//   its own CLI (`synch --data-dir … daemon status`, `id`, `source ls`), each a run that ends.
+// - Nearby (`modules/airdrop/lan-nearby.ts`): Comma receivers on the local network, `_comma-nearby._tcp` browsed with
+//   the system's mDNS tools (`dns-sd` on the Mac, `avahi-browse` on Linux; Windows has no such command: unavailable),
+//   read from their records (name, the receiver's `id` and `airDrop` TXT keys, addresses, port).
+// - NotchHost, MacAppsHost, OpenDropKit (AirDrop), Computer Use (`cua-driver` on Windows) and Blender: found by name in
+//   the package's `native/<os>/<arch>/` (as the Electron package lays them), on PATH, or where their installers put
+//   them. MacAppsHost answers MCP's JSON-RPC 2.0 a line at a time on its stdio (`mac-apps/engine.ts`: `serve`,
+//   `initialize`, `notifications/initialized`, then the call): `helper_rpc` runs one such session and reads the call's
+//   answer.
+//
+// Probing runs on the desk worker (desk.pion): it reads the file system and runs programs, never on the render thread.
+
+import "comma_app"
+import "comma_protocol"
+import "json"
+
+///|
+/// A helper the app can use where it is installed.
+#derive(Eq)
+pub enum Helper {
+  Synch
+  Nearby
+  NotchHost
+  MacAppsHost
+  OpenDropKit
+  ComputerUse
+  Blender
+}
+
+///|
+pub fn all_helpers() -> Array[Helper] {
+  [Helper::Synch, Helper::Nearby, Helper::NotchHost, Helper::MacAppsHost, Helper::OpenDropKit, Helper::ComputerUse, Helper::Blender]
+}
+
+///|
+/// Its name as the app and its logs say it.
+pub fn Helper::name(self : Helper) -> String {
+  match self {
+    Helper::Synch => "synch"
+    Helper::Nearby => "nearby"
+    Helper::NotchHost => "notch-host"
+    Helper::MacAppsHost => "mac-apps"
+    Helper::OpenDropKit => "opendropkit"
+    Helper::ComputerUse => "computer-use"
+    Helper::Blender => "blender"
+  }
+}
+
+///|
+/// The systems it exists for.
+pub fn Helper::on(self : Helper, os : DesktopOs) -> Bool {
+  match self {
+    Helper::Synch | Helper::Blender => true
+    Helper::Nearby => os != DesktopOs::Windows
+    Helper::NotchHost | Helper::MacAppsHost | Helper::OpenDropKit => os == DesktopOs::MacOS
+    Helper::ComputerUse => os == DesktopOs::Windows
+  }
+}
+
+///|
+/// The program's file names to look for on `os`.
+pub fn Helper::programs(self : Helper, os : DesktopOs) -> Array[String] {
+  let exe = fn(n : String) { if os == DesktopOs::Windows { n + ".exe" } else { n } }
+  match self {
+    Helper::Synch => [exe("synch")]
+    Helper::Nearby => if os == DesktopOs::MacOS { ["dns-sd"] } else { ["avahi-browse"] }
+    Helper::NotchHost => ["NotchHost"]
+    Helper::MacAppsHost => ["MacAppsHost"]
+    Helper::OpenDropKit => ["opendropkit"]
+    Helper::ComputerUse => ["cua-driver.exe"]
+    Helper::Blender => [exe("blender"), "Blender"]
+  }
+}
+
+///|
+/// Where an installer puts it on `os`, beyond the package and PATH.
+pub fn Helper::known_places(self : Helper, os : DesktopOs) -> Array[String] {
+  match (self, os) {
+    (Helper::Blender, DesktopOs::MacOS) => ["/Applications/Blender.app/Contents/MacOS/Blender"]
+    (Helper::Blender, DesktopOs::Linux) => ["/usr/bin/blender", "/snap/bin/blender", "/usr/local/bin/blender"]
+    (Helper::Blender, DesktopOs::Windows) => ["C:\\Program Files\\Blender Foundation\\Blender\\blender.exe"]
+    (Helper::Nearby, DesktopOs::MacOS) => ["/usr/bin/dns-sd"]
+    (Helper::Nearby, DesktopOs::Linux) => ["/usr/bin/avahi-browse"]
+    _ => []
+  }
+}
+
+///|
+/// What a person does to have it, in the app's language.
+pub fn Helper::guide(self : Helper) -> String {
+  match self {
+    Helper::Synch => comma_app::en_zh("Install Synchronicity's `synch` (AFK-surf/synchronicity releases) and put it on PATH, or set COMMA_HELPER_SYNCH to its path.", "安装 Synchronicity 的 `synch`（AFK-surf/synchronicity 发行版）并放入 PATH，或用 COMMA_HELPER_SYNCH 指向它。")
+    Helper::Nearby => comma_app::en_zh("Install Avahi (avahi-utils) to find Comma nearby.", "安装 Avahi（avahi-utils）以发现附近的 Comma。")
+    Helper::NotchHost | Helper::MacAppsHost | Helper::OpenDropKit => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复。")
+    Helper::ComputerUse => comma_app::en_zh("Comes with Comma's Windows package (Cua Driver); reinstall Comma to restore it.", "随 Comma 的 Windows 安装包（Cua Driver）提供，重新安装 Comma 即可恢复。")
+    Helper::Blender => comma_app::en_zh("Install Blender from blender.org, or set COMMA_HELPER_BLENDER to its program.", "从 blender.org 安装 Blender，或用 COMMA_HELPER_BLENDER 指向其程序。")
+  }
+}
+
+///|
+/// What a probe found.
+#derive(Eq)
+pub enum HelperState {
+  // (its program's path)
+  Found(String)
+  // (why not, and how to have it)
+  Missing(String, String)
+}
+
+///|
+/// The environment variable that names a helper's program.
+pub fn Helper::env_name(self : Helper) -> String {
+  match self {
+    Helper::Synch => "COMMA_HELPER_SYNCH"
+    Helper::Nearby => "COMMA_HELPER_NEARBY"
+    Helper::NotchHost => "COMMA_HELPER_NOTCH"
+    Helper::MacAppsHost => "COMMA_HELPER_MAC_APPS"
+    Helper::OpenDropKit => "COMMA_HELPER_OPENDROPKIT"
+    Helper::ComputerUse => "COMMA_HELPER_COMPUTER_USE"
+    Helper::Blender => "COMMA_HELPER_BLENDER"
+  }
+}
+
+///|
+/// Where to look for `h` on `os`, in order: what `env` names, the package's native directory (`resources`), PATH's
+/// directories, its installers' places.
+pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : String, arch : String, path : String) -> Array[String] {
+  let out : Array[String] = []
+  if env != "" {
+    out.push(env)
+  }
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  let os_dir = match os {
+    DesktopOs::MacOS => "darwin"
+    DesktopOs::Windows => "win32"
+    DesktopOs::Linux => "linux"
+  }
+  // (the package's architecture where it is known, else either)
+  let arches = if arch != "" { [arch] } else { ["arm64", "x64"] }
+  for p in h.programs(os) {
+    if resources != "" {
+      for a in arches {
+        out.push(resources + sep + "native" + sep + os_dir + sep + a + sep + p)
+      }
+      out.push(resources + sep + "native" + sep + p)
+    }
+  }
+  let list_sep = if os == DesktopOs::Windows { ";" } else { ":" }
+  for d in path.split(list_sep) {
+    if d == "" {
+      continue
+    }
+    for p in h.programs(os) {
+      out.push(d + sep + p)
+    }
+  }
+  for k in h.known_places(os) {
+    out.push(k)
+  }
+  out
+}
+
+///|
+/// The helper probed among `candidates` (`exists` the file system's answer): found at the first that is there, else
+/// missing with its guide.
+pub fn probe_helper(h : Helper, os : DesktopOs, candidates : Array[String], exists : (String) -> Bool) -> HelperState {
+  if !h.on(os) {
+    return HelperState::Missing(comma_app::en_zh("Not made for this system", "不适用于此系统"), "")
+  }
+  for c in candidates {
+    if exists(c) {
+      return HelperState::Found(c)
+    }
+  }
+  HelperState::Missing(comma_app::en_zh("Not installed", "未安装"), h.guide())
+}
+
+///|
+/// A helper's state as JSON: `{"helper", "status": "available"|"unavailable", "path"?, "reason"?, "guide"?}`.
+pub fn helper_json(h : Helper, s : HelperState) -> json::Json {
+  match s {
+    HelperState::Found(p) => comma_protocol::jobj([("helper", comma_protocol::jstr(h.name())), ("status", comma_protocol::jstr("available")), ("path", comma_protocol::jstr(p))])
+    HelperState::Missing(why, guide) => comma_protocol::jobj([("helper", comma_protocol::jstr(h.name())), ("status", comma_protocol::jstr("unavailable")), ("reason", comma_protocol::jstr(why)), ("guide", comma_protocol::jstr(guide))])
+  }
+}
+
+///|
+/// A JSON-RPC 2.0 request line (MCP over stdio: one message a line).
+pub fn rpc_line(id : Int, method : String, params : json::Json) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("jsonrpc", comma_protocol::jstr("2.0")), ("id", json::Json::Int(id.to_int64())), ("method", comma_protocol::jstr(method)), ("params", params)])) + "\n"
+}
+
+///|
+/// A JSON-RPC 2.0 notification line.
+pub fn rpc_note(method : String) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("jsonrpc", comma_protocol::jstr("2.0")), ("method", comma_protocol::jstr(method))])) + "\n"
+}
+
+///|
+/// The answer to request `id` among a server's output lines: its result, or its error's message; a line that is not
+/// JSON, or another id's, passed over. None where it never answered.
+pub fn rpc_answer(output : String, id : Int) -> Option[Result[json::Json, String]] {
+  for raw in output.split("\n") {
+    let line = raw.trim()
+    if line == "" {
+      continue
+    }
+    match json::parse(line) {
+      Ok(v) =>
+      if v.get_i64("id") == Some(id.to_int64()) {
+        match v.get("error") {
+          Some(e) => return Some(Err(e.get_str("message").unwrap_or("the helper refused the call")))
+          None => return Some(Ok(v.get("result").unwrap_or(json::Json::Null)))
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  None
+}
+
+///|
+/// The MCP session that asks `method` of a stdio server: initialize (protocol 2025-06-18, the Electron app's), the
+/// initialized notification, the call (id 2).
+pub fn mcp_session(method : String, params : json::Json) -> String {
+  rpc_line(1, "initialize", comma_protocol::jobj([("protocolVersion", comma_protocol::jstr("2025-06-18")), ("capabilities", comma_protocol::jobj([])), ("clientInfo", comma_protocol::jobj([("name", comma_protocol::jstr("comma-pion")), ("version", comma_protocol::jstr("1"))]))])) +
+  rpc_note("notifications/initialized") +
+  rpc_line(2, method, params)
+}
+
+///|
+/// `s` quoted for a POSIX shell.
+pub fn sh_quote(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("'")
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 0x27 {
+      sb.write_string("'\\''")
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.write_string("'")
+  sb.to_string()
+}
+
+///|
+/// One MCP call of the stdio server `program` (run with `args`), its input closed after the call so it ends: the
+/// call's answer, or why there is none. POSIX systems only (the session is piped through `/bin/sh`).
+pub fn helper_rpc(w : World, program : String, args : Array[String], method : String, params : json::Json) -> Result[json::Json, String] {
+  let cmd = StringBuilder::new()
+  cmd.write_string("printf '%s' " + sh_quote(mcp_session(method, params)) + " | " + sh_quote(program))
+  for a in args {
+    cmd.write_string(" " + sh_quote(a))
+  }
+  match proc_exec_capture(w, ["/bin/sh", "-c", cmd.to_string()]) {
+    Ok(out) =>
+    match rpc_answer(out, 2) {
+      Some(r) => r
+      None => Err("the helper did not answer " + method)
+    }
+    Err(e) =>
+    match rpc_answer(e, 2) {
+      Some(r) => r
+      None => Err("the helper failed: " + e.slice(0, if e.length() < 200 { e.length() } else { 200 }))
+    }
+  }
+}
+
+///|
+/// A Comma receiver found on the local network.
+#derive(Eq)
+pub struct NearbyService {
+  pub name : String
+  pub id : String
+  pub air_drop : String
+  pub addresses : Array[String]
+  pub port : Int
+}
+
+///|
+/// The service type Comma's receivers advertise.
+pub let NEARBY_SERVICE : String = "_comma-nearby._tcp"
+
+// (a TXT record's `key=value` strings, as avahi prints them: each in quotes)
+fn txt_value(txt : String, key : String) -> String {
+  let want = key + "="
+  for part in txt.split("\"") {
+    if part.starts_with(want) {
+      return part.slice(want.length(), part.length())
+    }
+  }
+  ""
+}
+
+///|
+/// The receivers in `avahi-browse -rtp _comma-nearby._tcp`'s output (its resolved `=` lines: interface, protocol,
+/// name, type, domain, host, address, port, TXT), one per receiver id (IPv4 addresses first), `self_id`'s left out.
+pub fn parse_avahi(output : String, self_id : String) -> Array[NearbyService] {
+  let out : Array[NearbyService] = []
+  for raw in output.split("\n") {
+    if !raw.starts_with("=;") {
+      continue
+    }
+    let f : Array[String] = []
+    for p in raw.split(";") {
+      f.push(p)
+    }
+    if f.length() < 10 || f[4] != NEARBY_SERVICE {
+      continue
+    }
+    let txt_parts : Array[String] = []
+    for i in 9..<f.length() {
+      txt_parts.push(f[i])
+    }
+    let txt = txt_parts.join(";")
+    let id = txt_value(txt, "id")
+    if id == "" || id == self_id {
+      continue
+    }
+    let name = avahi_unescape(f[3])
+    let addr = f[7]
+    let port = f[8].to_int().unwrap_or(0)
+    let mut merged = false
+    for s in out {
+      if s.id == id {
+        if !s.addresses.contains(addr) {
+          if f[2] == "IPv4" {
+            // (IPv4 first)
+            let rest = s.addresses.copy()
+            s.addresses.clear()
+            s.addresses.push(addr)
+            s.addresses.extend(rest)
+          } else {
+            s.addresses.push(addr)
+          }
+        }
+        merged = true
+      }
+    }
+    if !merged {
+      out.push(NearbyService::{ name, id, air_drop: txt_value(txt, "airDrop"), addresses: [addr], port })
+    }
+  }
+  out
+}
+
+// (avahi's `\032` escapes of a name: decimal byte codes)
+fn avahi_unescape(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x5C && is_digit3(s, i + 1) {
+      let n = s.slice(i + 1, i + 4).to_int().unwrap_or(32)
+      sb.write_byte(n.to_byte())
+      i = i + 4
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn is_digit3(s : String, at : Int) -> Bool {
+  if at + 3 > s.length() {
+    return false
+  }
+  for k in 0..<3 {
+    let c = s.code_unit_at(at + k)
+    if c < 0x30 || c > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The instance names in `dns-sd -B _comma-nearby._tcp`'s output (its `Add` rows; the name the rest of the row after
+/// the service type and its dot).
+pub fn parse_dns_sd_browse(output : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw in output.split("\n") {
+    let at = raw.index_of(NEARBY_SERVICE + ".")
+    if at < 0 || !raw.contains(" Add ") {
+      continue
+    }
+    let name = raw.slice(at + NEARBY_SERVICE.length() + 1, raw.length()).trim()
+    if name != "" && !out.contains(name) {
+      out.push(name)
+    }
+  }
+  out
+}
+
+///|
+/// A receiver read from `dns-sd -L <name> _comma-nearby._tcp`'s output ("… can be reached at <host>:<port> …" then its
+/// TXT `key=value`s on the next line): None where it says neither, or it is `self_id`'s.
+pub fn parse_dns_sd_lookup(name : String, output : String, self_id : String) -> Option[NearbyService] {
+  let at = output.index_of("can be reached at ")
+  if at < 0 {
+    return None
+  }
+  let rest = output.slice(at + 18, output.length())
+  let mut end = 0
+  while end < rest.length() && rest.code_unit_at(end) != 0x20 && rest.code_unit_at(end) != 0x0A {
+    end = end + 1
+  }
+  let hostport = rest.slice(0, end)
+  let colon = hostport.index_of(":")
+  if colon < 0 {
+    return None
+  }
+  let host = hostport.slice(0, colon)
+  let port = hostport.slice(colon + 1, hostport.length()).to_int().unwrap_or(0)
+  let mut id = ""
+  let mut air = ""
+  for word in rest.split(" ") {
+    let t = word.trim()
+    if t.starts_with("id=") {
+      id = t.slice(3, t.length())
+    } else if t.starts_with("airDrop=") {
+      air = t.slice(8, t.length())
+    }
+  }
+  if id == "" || id == self_id {
+    return None
+  }
+  Some(NearbyService::{ name, id, air_drop: air, addresses: [host], port })
+}
+
+///|
+/// Comma receivers browsed for about `seconds` (`self_id` this computer's, left out): what the system's mDNS tool
+/// found, or why it could not look.
+pub fn browse_nearby(w : World, os : DesktopOs, tool : String, seconds : Int, self_id : String) -> Result[Array[NearbyService], String] {
+  if os == DesktopOs::Linux {
+    // (-t ends once the cache is read, -r resolves, -p parseable, -k no type names translated)
+    return match proc_exec_capture(w, ["/bin/sh", "-c", "timeout " + seconds.to_string() + " " + sh_quote(tool) + " -rtpk " + NEARBY_SERVICE + " 2>/dev/null; true"]) {
+      Ok(out) => Ok(parse_avahi(out, self_id))
+      Err(e) => Err(e)
+    }
+  }
+  if os == DesktopOs::MacOS {
+    // (dns-sd browses until stopped: it is stopped after the wait)
+    let browse = proc_exec_capture(w, ["/bin/sh", "-c", sh_quote(tool) + " -B " + NEARBY_SERVICE + " & p=$!; sleep " + seconds.to_string() + "; kill $p 2>/dev/null; wait $p 2>/dev/null; true"])
+    let names = match browse {
+      Ok(out) => parse_dns_sd_browse(out)
+      Err(e) => return Err(e)
+    }
+    let out : Array[NearbyService] = []
+    for n in names {
+      match proc_exec_capture(w, ["/bin/sh", "-c", sh_quote(tool) + " -L " + sh_quote(n) + " " + NEARBY_SERVICE + " & p=$!; sleep 1; kill $p 2>/dev/null; wait $p 2>/dev/null; true"]) {
+        Ok(text) =>
+        match parse_dns_sd_lookup(n, text, self_id) {
+          Some(s) => out.push(s)
+          None => ()
+        }
+        Err(_) => ()
+      }
+    }
+    return Ok(out)
+  }
+  Err("this system has no mDNS browser the app can use")
+}
+
+///|
+/// What Synchronicity's daemon says of itself (`synch --data-dir <dir> daemon status`): running (its words), not
+/// running, or why it could not be asked.
+#derive(Eq)
+pub enum SynchStatus {
+  SynchRunning(String)
+  SynchStopped(String)
+  SynchUnavailable(String)
+}
+
+///|
+/// The daemon's status from what `daemon status` printed and whether it ended well.
+pub fn synch_status_of(ok : Bool, said : String) -> SynchStatus {
+  let t = said.trim()
+  if ok && !t.contains("no daemon") && !t.contains("not running") {
+    SynchStatus::SynchRunning(t)
+  } else if t.contains("no daemon") || t.contains("not running") || t.contains("exit 1") {
+    SynchStatus::SynchStopped(t)
+  } else {
+    SynchStatus::SynchUnavailable(t)
+  }
+}
+
+///|
+/// The local Synchronicity node asked (`program` the found `synch`, `dir` its data directory).
+pub fn synch_status(w : World, program : String, dir : String) -> SynchStatus {
+  match proc_exec_capture(w, [program, "--data-dir", dir, "daemon", "status"]) {
+    Ok(out) => synch_status_of(true, out)
+    Err(e) => synch_status_of(false, e)
+  }
+}

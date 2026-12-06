@@ -1,0 +1,162 @@
+// The menu bar's (tray's) In progress Tasks, the Electron app's `status-tray.ts`: the five most recently updated Tasks
+// of the Tasks page's In progress column, newest first, each a row that opens it; a title cut where the menu keeps it
+// (`fitted_task_title`: about 170 points of the menu's 13 pt face, a CJK glyph or an emoji an em, another about half);
+// a title of only spaces named "Untitled Task". The model's tasks are the only source: no timer or request of its own.
+
+import "comma_app"
+import "comma_app_state"
+
+///|
+/// The most Tasks the menu lists.
+pub let TRAY_TASK_LIMIT : Int = 5
+
+// (the column a Task's title has, and the glyphs' approximate widths: status-tray.ts)
+let TASK_TITLE_WIDTH : Double = 170.0
+
+let WIDE_GLYPH_WIDTH : Double = 13.0
+
+let GLYPH_WIDTH : Double = 6.6
+
+///|
+/// A row of the menu's Tasks: the Task's id and the words the row shows.
+#derive(Eq)
+pub struct TrayTask {
+  pub id : String
+  pub label : String
+}
+
+///|
+/// The In progress Tasks of `tasks` the menu lists: the newest `TRAY_TASK_LIMIT` by their update, each titled.
+pub fn tray_tasks(tasks : Array[comma_app_state::TaskItem]) -> Array[TrayTask] {
+  let live : Array[comma_app_state::TaskItem] = []
+  for t in tasks {
+    if t.state == comma_app_state::TaskState::InProgress {
+      live.push(t)
+    }
+  }
+  // (newest first; the same moment keeps the list's order)
+  let order : Array[Int] = []
+  for i in 0..<live.length() {
+    order.push(i)
+  }
+  let mut i = 1
+  while i < order.length() {
+    let mut j = i
+    while j > 0 && live[order[j - 1]].updated_ms < live[order[j]].updated_ms {
+      order.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  let out : Array[TrayTask] = []
+  for k in order {
+    if out.length() >= TRAY_TASK_LIMIT {
+      break
+    }
+    out.push(TrayTask::{ id: live[k].id, label: task_label(live[k].title) })
+  }
+  out
+}
+
+///|
+/// How a Task's title reads in the menu: its spaces collapsed, cut to the column, "Untitled Task" when none is left.
+pub fn task_label(title : String) -> String {
+  let words : Array[String] = []
+  for w in title.split(" ") {
+    let t = w.trim()
+    if t != "" {
+      words.push(t)
+    }
+  }
+  let collapsed = words.join(" ")
+  if collapsed == "" {
+    return comma_app::msg("electron_tray_untitled_task")
+  }
+  fitted_task_title(collapsed)
+}
+
+// (a glyph: one UTF-8 sequence, with its code point)
+fn glyphs(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < s.length() {
+    let n = utf8_len(s.code_unit_at(i))
+    let end = if i + n > s.length() { s.length() } else { i + n }
+    out.push(s.slice(i, end))
+    i = end
+  }
+  out
+}
+
+fn utf8_len(lead : Int) -> Int {
+  if lead < 0x80 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+fn code_point(g : String) -> Int {
+  let n = g.length()
+  let b = fn(i : Int) -> Int { if i < n { g.code_unit_at(i) % 64 } else { 0 } }
+  let lead = g.code_unit_at(0)
+  if n == 1 {
+    lead
+  } else if n == 2 {
+    (lead % 32) * 64 + b(1)
+  } else if n == 3 {
+    (lead % 16) * 4096 + b(1) * 64 + b(2)
+  } else {
+    (lead % 8) * 262144 + b(1) * 4096 + b(2) * 64 + b(3)
+  }
+}
+
+// (a CJK glyph, a full-width form or an emoji: an em of the menu's face)
+fn wide(g : String) -> Bool {
+  let c = code_point(g)
+  (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0x303F) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3100 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF01 && c <= 0xFF60) || (c >= 0x2600 && c <= 0x27BF) || c >= 0x1F000
+}
+
+fn text_width(gs : Array[String], count : Int) -> Double {
+  let mut w = 0.0
+  for i in 0..<count {
+    w = w + (if wide(gs[i]) { WIDE_GLYPH_WIDTH } else { GLYPH_WIDTH })
+  }
+  w
+}
+
+fn cut(gs : Array[String], count : Int) -> String {
+  let parts : Array[String] = []
+  for i in 0..<count {
+    parts.push(gs[i])
+  }
+  parts.join("").trim() + "…"
+}
+
+///|
+/// The whole title, or its longest beginning whose "…" form fits the menu's column.
+pub fn fitted_task_title(title : String) -> String {
+  let gs = glyphs(title)
+  if text_width(gs, gs.length()) <= TASK_TITLE_WIDTH {
+    return title
+  }
+  let fits_at = fn(n : Int) -> Bool { text_width(glyphs(cut(gs, n)), glyphs(cut(gs, n)).length()) <= TASK_TITLE_WIDTH }
+  let mut fits = 0
+  let mut too_long = gs.length()
+  while too_long - fits > 1 {
+    let middle = (fits + too_long) / 2
+    if fits_at(middle) {
+      fits = middle
+    } else {
+      too_long = middle
+    }
+  }
+  cut(gs, fits)
+}
+
+///|
+/// A menu item's action for opening Task `id`, and the Task an action opens ("" none).
+pub fn tray_task_action(id : String) -> String {
+  "task:" + id
+}
+
+///|
+pub fn task_of_action(action : String) -> String {
+  if action.starts_with("task:") { action.slice(5, action.length()) } else { "" }
+}

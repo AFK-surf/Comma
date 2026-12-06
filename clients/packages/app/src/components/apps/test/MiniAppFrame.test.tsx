@@ -9,6 +9,8 @@ import {
 } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { stubProperty } from "@comma/test-utils/stub-property";
+import { installUiClock } from "@comma/ui/clock";
+import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MiniAppFrame, MiniAppFrameKeeper } from "../MiniAppFrame";
@@ -519,6 +521,90 @@ describe("an app's host", () => {
     await waitFor(() => expect(chrome.textContent).toContain("Habit tracker"));
     act(() => within(chrome).getByRole("button", { name: "App actions" }).click());
     expect(await screen.findByText("Ada")).toBeTruthy();
+  });
+});
+
+/** A virtual clock whose time can also jump with no timer running, as a throttled host's does. */
+function lateClock() {
+  const clock = createVirtualUiClock({ start: 0 });
+  let skipped = 0;
+  const restore = installUiClock({
+    ...clock,
+    monotonic: () => clock.monotonic() + skipped,
+  });
+  return {
+    tick: () => act(() => clock.advance(1000)),
+    skip: (ms: number) => (skipped += ms),
+    restore,
+  };
+}
+
+describe("an app's watchdog", () => {
+  async function running() {
+    render(<MiniAppFrame appId="a1" via={{ workspace: "wsp" }} />);
+    const frame = (await screen.findByTestId("mini-app-frame")) as HTMLIFrameElement;
+    const clock = lateClock();
+    const app = ready(frame, frame.contentWindow).port()!;
+    return { app, clock };
+  }
+
+  it("keeps an app that answers every ping when the host's ticks run a minute late", async () => {
+    const { app, clock } = await running();
+    try {
+      app.addEventListener("message", (event) => {
+        const data = (event as MessageEvent<{ type: string; n?: number }>).data;
+        if (data.type === "ping") app.postMessage({ type: "pong", n: data.n });
+      });
+      for (let i = 0; i < 10; i++) {
+        clock.skip(60_000);
+        clock.tick();
+      }
+      expect(screen.getByTestId("mini-app-frame")).toBeTruthy();
+      expect(screen.queryByTestId("mini-app-notice-stalled")).toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  // A real MessagePort answers on a later task, so a pong can land after the next ticks have sent more pings.
+  it("keeps an app whose pongs arrive a few ticks late", async () => {
+    const { app, clock } = await running();
+    try {
+      const pings: number[] = [];
+      app.addEventListener("message", (event) => {
+        const data = (event as MessageEvent<{ type: string; n: number }>).data;
+        if (data.type === "ping") pings.push(data.n);
+      });
+      for (let i = 0; i < 20; i++) {
+        clock.tick();
+        // Each ping is answered three ticks after it was sent.
+        if (pings.length > 3)
+          act(() => app.postMessage({ type: "pong", n: pings.shift() }));
+      }
+      expect(screen.getByTestId("mini-app-frame")).toBeTruthy();
+      expect(screen.queryByTestId("mini-app-notice-stalled")).toBeNull();
+
+      // Once the pongs stop, five more pings with no answer make it stalled.
+      for (let i = 0; i < 5; i++) clock.tick();
+      expect(screen.queryByTestId("mini-app-notice-stalled")).toBeNull();
+      clock.tick();
+      expect(screen.getByTestId("mini-app-notice-stalled")).toBeTruthy();
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("shows the app stalled once it leaves five pings in a row unanswered", async () => {
+    const { clock } = await running();
+    try {
+      for (let i = 0; i < 5; i++) clock.tick();
+      expect(screen.queryByTestId("mini-app-notice-stalled")).toBeNull();
+      clock.tick();
+      expect(screen.getByTestId("mini-app-notice-stalled")).toBeTruthy();
+      expect(screen.queryByTestId("mini-app-frame")).toBeNull();
+    } finally {
+      clock.restore();
+    }
   });
 });
 

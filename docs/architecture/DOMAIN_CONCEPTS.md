@@ -755,12 +755,17 @@ The [runtime failure-reply projection](../../systems/apps/salix_agent/lib/salix_
 The current Router owner scopes this transient presentation to accepted source messages and the active IM Connect peer.
 Provider tickets and refresh timers remain in memory. They add no Message, Task lifecycle, or durable identity.
 
-[LarkSuiteProgressCard](../../systems/apps/salix_im/lib/salix_im/lark_suite_progress_card.ex) projects the same Session Activity to one Feishu or Lark interactive card per Router turn, for each message that ingress marks with `OnIt` ([LarkMessageAck](../../systems/apps/salix_im/lib/salix_im/lark_message_ack.ex)): a person's message delivered to the Router.
-The card appears as soon as the Router, in the cloud or on a CMFT machine, takes the message. It shows the elapsed time, the running step and the finished steps.
+[LarkSuiteProgressCard](../../systems/apps/salix_im/lib/salix_im/lark_suite_progress_card.ex) projects the same Session Activity to one Feishu or Lark interactive card per Router turn, for each request for the bot ([LarkMessageAck](../../systems/apps/salix_im/lib/salix_im/lark_message_ack.ex)): a person's message of a private chat, one that mentions the bot, one that answers an open question card, or a reply in a group thread where one person alone talks with the bot. Other group talk reaches the Router without a card or a reaction.
+The request gets `OnIt` and the card as soon as the Router, in the cloud or on a CMFT machine, takes the message. The actor removes `OnIt` when that message's turn ends. A request in a Task thread gets `OnIt` alone, removed when the Worker's turn ends. It shows the elapsed time, the running step and the finished steps.
 When the activation no longer holds the message, it collapses to the total time if the Router sent a message in the chat, and is taken back if it did not.
 The turn has no fixed length: each read that shows the Router working renews it, and a turn not renewed for 30 minutes ends. A CMFT machine keeps a silent turn live with a `working` report every 2 minutes.
 A CMFT machine's steps come from its tool calls through Comma's MCP gateway and from the tools it reports in its `cmft.draft` reports (`SalixAgent.ActivityEvent.external/3`).
 It names a step only while every source of the activation belongs to the chat. The Router owner keeps the card address and timers in memory. They add no Message, Task lifecycle, or durable identity.
+
+[SlackRouterStatusActor](../../systems/apps/salix_im/lib/salix_im/slack_router_status_actor.ex) is the only writer of a Slack thread's assistant status and of the `:eyes:` mark on a request for the bot: a DM, a mention, an answer to an open question card by its decider, or a reply in a thread where one person alone talks with the bot. A request in a DM or a one-to-one thread shows the status; any other request gets `:eyes:`, removed when that request ends (a reply, its turn, an error, or 30 minutes). Other thread talk reaches the Router without a status or a mark.
+The Router owner keeps the window as a disposable record per connect. It adds no Message, Task lifecycle, or durable identity.
+
+[ThreadPeople](../../systems/apps/salix_im/lib/salix_im/thread_people.ex) is the disposable record of who wrote in one Slack, Feishu or Lark thread, at most two people, which tells a one-to-one thread for the three surfaces above. Ingress owns it: it writes the author of every message it delivers or drops as addressed to someone else, and starts a record only at the thread's root or from a complete loaded history. A record not written for 7 days reads as absent, and an absent record is never one-to-one. The status window cannot hold it (20 threads per connect, rewritten on each status), and the thread participation markers record the bot, not the people. It adds no Message, Task lifecycle, or durable identity.
 
 ## 3. Conversations and messages
 

@@ -1361,6 +1361,17 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   gap: var(--spacing-lg);
 }
 
+/* Each before and after pair of a reply, one under the other. A definite width,
+   as .comma-chat-file-card-column has: a reply's body shrinks to fit, and 100%
+   alone would make a card as narrow as its name. */
+.comma-chat-image-comparisons {
+  display: flex;
+  width: var(--container-sm);
+  max-width: 100%;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+}
+
 /* Definite width matching .comma-chat-block-extras (480px): user rows and
    assistant bodies shrink-to-fit, so 100% alone collapses short file names to
    their intrinsic width while max-width: 100% still narrows on tight layouts. */
@@ -1619,39 +1630,63 @@ button.comma-chat-attachment-pill:hover {
 
 /* An open reply thread, iMessage style: the transcript dims and blurs behind
    it, and the thread's messages gather above the composer. The rows fly in
-   and out with the Web Animations API; only the backdrop rides CSS. */
+   and out with the Web Animations API; only the dedicated backdrop child
+   transitions opacity and blur via CSS so flying bubbles stay fully opaque
+   throughout their flight and hand off without a blink, while mid-flight
+   interrupts smoothly reverse from the current interpolated state. */
 .comma-chat-reply-thread {
   position: absolute;
   inset: 0;
   z-index: 2;
   display: flex;
   flex-direction: column;
-  background: color-mix(in oklch, var(--color-main-panel-bg) 72%, transparent);
-  -webkit-backdrop-filter: blur(var(--blur-md));
-  backdrop-filter: blur(var(--blur-md));
-  animation: comma-chat-reply-thread-in var(--motion-duration-reply-thread-enter)
-    var(--motion-easing-drawer) both;
 }
 
-.comma-chat-reply-thread[data-state="closing"] {
+.comma-chat-reply-thread[data-state="closing"],
+.comma-chat-reply-thread[data-state="leaving"] {
   pointer-events: none;
-  animation: comma-chat-reply-thread-out var(--motion-duration-reply-thread-exit)
-    var(--motion-easing-drawer) both;
+}
+
+.comma-chat-reply-thread-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: color-mix(in oklch, var(--color-main-panel-bg) 72%, transparent);
+  opacity: 1;
+  -webkit-backdrop-filter: blur(var(--blur-md));
+  backdrop-filter: blur(var(--blur-md));
+  transition:
+    opacity var(--motion-duration-reply-thread-enter)
+      var(--motion-easing-surface-smooth-out),
+    -webkit-backdrop-filter var(--motion-duration-reply-thread-enter)
+      var(--motion-easing-surface-smooth-out),
+    backdrop-filter var(--motion-duration-reply-thread-enter)
+      var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+    -webkit-backdrop-filter: blur(0);
+    backdrop-filter: blur(0);
+  }
+}
+
+.comma-chat-reply-thread[data-state="closing"] > .comma-chat-reply-thread-backdrop {
+  opacity: 0;
+  -webkit-backdrop-filter: blur(0);
+  backdrop-filter: blur(0);
+  transition-duration: var(--motion-duration-reply-thread-exit);
+  transition-timing-function: var(--motion-easing-surface-smooth-out);
 }
 
 /* Handing over to the next pending card: the backdrop is already up, so the
    incoming layer does not fade it in again and the outgoing one draws no
    backdrop of its own while its messages slide away above it. */
-.comma-chat-reply-thread[data-enter="advance"] {
-  animation: none;
+.comma-chat-reply-thread[data-enter="advance"] > .comma-chat-reply-thread-backdrop {
+  transition: none;
 }
 
-.comma-chat-reply-thread[data-state="leaving"] {
-  pointer-events: none;
-  background: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  animation: none;
+.comma-chat-reply-thread[data-state="leaving"] > .comma-chat-reply-thread-backdrop {
+  display: none;
 }
 
 .comma-chat-reply-thread-progress {
@@ -1663,6 +1698,13 @@ button.comma-chat-attachment-pill:hover {
   font-weight: var(--font-weight-medium);
   line-height: var(--text-xs--line-height);
   text-align: center;
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-chat-reply-thread[data-state="closing"] .comma-chat-reply-thread-progress,
+.comma-chat-reply-thread[data-state="leaving"] .comma-chat-reply-thread-progress {
+  opacity: 0;
 }
 
 .comma-chat-reply-thread-content {
@@ -1681,26 +1723,17 @@ button.comma-chat-attachment-pill:hover {
   container-type: inline-size;
 }
 
-@keyframes comma-chat-reply-thread-in {
-  from {
-    opacity: 0;
-    -webkit-backdrop-filter: blur(0);
-    backdrop-filter: blur(0);
-  }
-}
-
-@keyframes comma-chat-reply-thread-out {
-  to {
-    opacity: 0;
-    -webkit-backdrop-filter: blur(0);
-    backdrop-filter: blur(0);
-  }
+:root[data-comma-reduced-motion="true"] .comma-chat-reply-thread-backdrop,
+:root[data-comma-reduced-motion="true"]
+  .comma-chat-reply-thread[data-state="closing"]
+  > .comma-chat-reply-thread-backdrop {
+  transition-duration: var(--motion-duration-state-change);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-chat-reply-thread,
-  .comma-chat-reply-thread[data-state="closing"] {
-    animation-duration: var(--motion-duration-state-change);
+  .comma-chat-reply-thread-backdrop,
+  .comma-chat-reply-thread[data-state="closing"] > .comma-chat-reply-thread-backdrop {
+    transition-duration: var(--motion-duration-state-change);
   }
 }
 

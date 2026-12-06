@@ -950,8 +950,13 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicBack) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::StopRecording(end)) => MeetingRecorder::Uploading(if end > at { end - at } else { 0L })
     (MeetingRecorder::Recording(at, _), MeetingEvent::MeetingGone) => MeetingRecorder::Recording(at, false)
+    // (the recording ended on its own (the capture stopped under it): what it kept is saved, never lost in Recording)
+    (MeetingRecorder::Recording(_, _), MeetingEvent::Uploaded(path)) => MeetingRecorder::Saved(path)
+    (MeetingRecorder::Recording(at, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
     (MeetingRecorder::Uploading(_), MeetingEvent::Uploaded(task)) => MeetingRecorder::Saved(task)
     (MeetingRecorder::Uploading(len), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, len)
+    // (the microphone never started, or stopped with nothing kept: nothing to upload, said)
+    (MeetingRecorder::Recording(_, _), MeetingEvent::UploadError(why)) => MeetingRecorder::UploadFailed(why, 0L)
     (MeetingRecorder::UploadFailed(_, len), MeetingEvent::Retry) => MeetingRecorder::Uploading(len)
     (MeetingRecorder::UploadFailed(_, _), MeetingEvent::Discard) | (MeetingRecorder::Saved(_), MeetingEvent::Acknowledge) => MeetingRecorder::NotRecording
     _ => s

@@ -1,0 +1,89 @@
+#!/bin/sh
+# Ensures the coding sandbox's virtual X11 display (:99, comma-display.service)
+# is running and answering X11 requests. Safe to call concurrently and
+# idempotent: fast-checks an active display without touching existing windows,
+# and only starts Xvfb once under flock when :99 is down.
+set -eu
+
+display=${DISPLAY:-:99}
+case "$display" in
+  :99|:99.*) ;;
+  *)
+    exec xdotool getdisplaygeometry >/dev/null 2>&1
+    ;;
+esac
+
+x11_unix_dir=${COMMA_X11_UNIX_DIR:-/tmp/.X11-unix}
+x11_socket="$x11_unix_dir/X99"
+x99_lock=${COMMA_X99_LOCK:-/tmp/.X99-lock}
+lock_dir=${COMMA_DISPLAY_LOCK_DIR:-/tmp/.comma-display}
+lock_file="$lock_dir/ensure.lock"
+systemd_dir=${COMMA_SYSTEMD_DIR:-/run/systemd/system}
+log_file=${COMMA_DISPLAY_LOG:-/tmp/comma-display.log}
+timeout_steps=${COMMA_DISPLAY_WAIT_STEPS:-100}
+
+display_ready() {
+  [ -S "$x11_socket" ] && DISPLAY="$display" xdotool getdisplaygeometry >/dev/null 2>&1
+}
+
+if display_ready; then
+  exit 0
+fi
+
+# Non-sticky 0777 directory avoids fs.protected_regular blocking cross-uid flock.
+if [ ! -d "$lock_dir" ]; then
+  old_umask=$(umask)
+  umask 000
+  mkdir -p "$lock_dir" 2>/dev/null || true
+  umask "$old_umask"
+fi
+
+old_umask=$(umask)
+umask 000
+exec 9>>"$lock_file"
+umask "$old_umask"
+
+flock -w 10 9
+
+if display_ready; then
+  exit 0
+fi
+
+if [ -d "$systemd_dir" ] && command -v systemctl >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ]; then
+    systemctl start comma-display.service
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    sudo -n systemctl start comma-display.service
+  else
+    systemctl start comma-display.service
+  fi
+else
+  # Non-systemd fallback (container CI / local tests): clean stale lock if the
+  # recorded PID is dead, and close fd 9 so background Xvfb never holds the lock.
+  xvfb_running=
+  if [ -r "$x99_lock" ]; then
+    lock_pid=$(tr -dc '0-9' <"$x99_lock" 2>/dev/null || true)
+    if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null; then
+      xvfb_running=1
+    fi
+  fi
+  if [ -z "$xvfb_running" ]; then
+    if [ ! -d "$x11_unix_dir" ]; then
+      install -d -m 1777 "$x11_unix_dir"
+    fi
+    rm -f "$x99_lock" "$x11_socket"
+    nohup Xvfb :99 -screen 0 1280x720x24 -nolisten tcp >"$log_file" 2>&1 </dev/null 9>&- &
+  fi
+fi
+
+step=0
+while [ "$step" -lt "$timeout_steps" ]; do
+  if display_ready; then
+    exit 0
+  fi
+  sleep 0.05
+  step=$((step + 1))
+done
+
+echo "comma-ensure-display: timed out waiting for X11 display $display" >&2
+exit 1

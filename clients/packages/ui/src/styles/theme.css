@@ -779,7 +779,7 @@
   --motion-duration-spatial-move: 200ms;
   --motion-duration-reply-draw: 600ms;
   --motion-duration-reply-thread-enter: 380ms;
-  --motion-duration-reply-thread-exit: 280ms;
+  --motion-duration-reply-thread-exit: 220ms;
   --motion-duration-menu-enter: 120ms;
   --motion-duration-menu-exit: 80ms;
   --motion-duration-pointer-intent: 100ms;
@@ -852,6 +852,7 @@
   --motion-scale-menu-enter: 0.98;
   --motion-scale-menu-exit: 0.99;
   --motion-scale-command-palette-exit: 0.96;
+  --motion-scale-reply-thread-exit: 0.96;
   --motion-scale-reveal-item: 0.97;
   --motion-scale-login-stage: 0.9;
   --motion-scale-login-code-active: 1.106;

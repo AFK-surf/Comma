@@ -879,7 +879,13 @@ defmodule SalixAgent.Tools.Peers do
   defp computer_use_result(_action, payload, target, ctx) do
     cond do
       payload["ok"] == false and present?(payload["error"]) ->
-        raise String.trim(payload["error"])
+        error = String.trim(payload["error"])
+
+        if present?(payload["text"]) do
+          raise "#{error}\n#{String.trim(payload["text"])}"
+        else
+          raise error
+        end
 
       # The action already ran on the device: a model without image input still
       # gets a background state's accessibility tree, so it never retries it.
@@ -1275,8 +1281,11 @@ defmodule SalixAgent.Tools.Peers do
     On macOS, target app windows run on an isolated virtual desktop so the
     user keeps their primary screen, pointer, and keyboard free.
     - get_app_state names one app and returns a snapshot_id, the window's
-      accessibility tree, and its screenshot. Actions address elements by
-      snapshot_id + element_index, and each returns the window's new state.
+      accessibility tree, and its initial screenshot. Actions address elements
+      by snapshot_id + element_index (or batch up to 20 steps via action="actions"),
+      and each returns a fresh snapshot_id plus compact <app_state_diff>
+      (screenshots on element actions are opt-in via args.screenshot=true,
+      auto-captured for coordinate actions or sparse/canvas trees).
 
     Workflow
     1. Use device.list to discover devices, then device.get to select an environment

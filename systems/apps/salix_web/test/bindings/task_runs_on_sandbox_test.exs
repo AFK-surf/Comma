@@ -197,6 +197,21 @@ defmodule Salix.Bindings.TaskRunsOnSandboxTest do
     assert sandbox(scope, %{"owner" => "acme", "name" => "api"}) == {:error, {:sandbox_limit, 2}}
   end
 
+  test "a create made again under its reservation keeps its own sandbox, at the limit and unbilled",
+       %{scope: scope} do
+    live(scope, ["cnv_1", "cnv_2"])
+    repo = %{"owner" => "acme", "name" => "api"}
+    assert sandbox(scope, repo) == {:error, {:sandbox_limit, 2}}
+
+    own = Map.put(scope, :reserved_conversation_id, "cnv_1")
+    assert {:ok, %{"kind" => "sandbox"}} = sandbox(own, repo)
+
+    SystemsRuntime.put_env(:salix_web, :vm_authorization_mod, Billing)
+
+    assert {:ok, %{"kind" => "sandbox"}} = sandbox(own, repo)
+    refute_received {:authorized, _}
+  end
+
   test "a sandbox without a repository needs no GitHub account, only room", %{scope: scope} do
     SystemsRuntime.put_env(:salix_web, :sandbox_test_unconnected, scope.group_id)
 

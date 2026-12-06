@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BROWSER_AGENT_COMMAND_TIMEOUT_MS,
+  BROWSER_AGENT_PRESENCE_IDLE_MS,
   BrowserAgentSession,
   parseChord,
   type BrowserAgentPoint,
@@ -114,9 +115,7 @@ describe("in-app browser agent session", () => {
   it("stops a batch at the first step that cannot run and still returns the page", async () => {
     const page = new FakePage({
       helpers: {
-        resolve: { ref: "e1", next: 2 },
-        numberFill: null,
-        prepareFill: null,
+        resolveFill: { ref: "e1", next: 2 },
       },
       answers: {
         "Runtime.evaluate": (params) => {
@@ -124,7 +123,7 @@ describe("in-app browser agent session", () => {
           if (call.includes('"text":"Checkout"')) {
             return { result: { value: { error: "target_not_found", next: 2 } } };
           }
-          if (call.includes("__commaAgent.resolve(")) {
+          if (call.includes("__commaAgent.resolveFill(")) {
             return { result: { value: { ref: "e1", next: 2 } } };
           }
           if (call.includes("__commaAgent.snapshot(")) {
@@ -168,7 +167,7 @@ describe("in-app browser agent session", () => {
 
   it("holds a dialog that a click opened until the agent answers it", async () => {
     const page = new FakePage({
-      helpers: { resolve: { ref: "e1", next: 2 }, clickPoint: { x: 40, y: 20 } },
+      helpers: { resolveClick: { ref: "e1", next: 2, x: 40, y: 20 } },
       answers: {
         "Input.dispatchMouseEvent": (params, fake) => {
           if (params.type !== "mousePressed") return {};
@@ -222,7 +221,7 @@ describe("in-app browser agent session", () => {
       answers: {
         "Runtime.evaluate": (params) => {
           const call = String(params.expression).split("\n").at(-1)!;
-          if (call.includes("__commaAgent.resolve(")) {
+          if (call.includes("__commaAgent.resolveFill(")) {
             return { result: { value: { ref: "e1", next: 2 } } };
           }
           if (call.includes("__commaAgent.snapshot(")) {
@@ -261,7 +260,7 @@ describe("in-app browser agent session", () => {
 
   it("says so when a dialog it reported closed before the agent answered", async () => {
     const page = new FakePage({
-      helpers: { resolve: { ref: "e1", next: 2 }, clickPoint: { x: 40, y: 20 } },
+      helpers: { resolveClick: { ref: "e1", next: 2, x: 40, y: 20 } },
       answers: {
         "Input.dispatchMouseEvent": (params, fake) => {
           if (params.type !== "mousePressed") return {};
@@ -291,7 +290,7 @@ describe("in-app browser agent session", () => {
   it("points the cursor at the target before clicking, gliding only where the person can see", async () => {
     for (const visible of [true, false]) {
       const page = new FakePage({
-        helpers: { resolve: { ref: "e1", next: 2 }, clickPoint: { x: 40, y: 20 } },
+        helpers: { resolveClick: { ref: "e1", next: 2, x: 40, y: 20 } },
       });
       const { tab } = session(page, { document: "doc-1", next: 2 });
       const agent = new BrowserAgentSession({ ...tab, visible: () => visible });
@@ -322,22 +321,55 @@ describe("in-app browser agent session", () => {
   });
 
   it("points the cursor at the element it scrolled to", async () => {
-    const page = new FakePage({ helpers: { resolve: { ref: "e1", next: 2 } } });
+    const page = new FakePage({
+      helpers: { resolveScrollTo: { ref: "e1", next: 2, point: { x: 40, y: 20 } } },
+    });
     const { session: agent } = session(page, { document: "doc-1", next: 2 });
 
     await agent.command("scroll", { tabId: "tab-a", ref: "e1" });
 
     const calls = page.helperCalls();
     const scrolled = calls.findIndex((call) =>
-      call?.includes("__commaAgent.scrollTo(el)")
+      call?.includes("__commaAgent.resolveScrollTo(")
     );
     const pointed = calls.findIndex((call) =>
       call?.includes(
-        '__commaAgentCursor.moveToElement(el, {"animate":true,"press":false}, null)'
+        '__commaAgentCursor.moveTo(40, 20, {"animate":true,"press":false}, null)'
       )
     );
     expect(scrolled).toBeGreaterThanOrEqual(0);
     expect(pointed).toBe(scrolled + 1);
+  });
+
+  it("reuses the isolated world and injects page scripts once per document, recovering on navigation", async () => {
+    const page = new FakePage({
+      helpers: {
+        resolveFill: { ref: "e1", next: 2, point: { x: 10, y: 20 } },
+        resolveClick: { ref: "e2", next: 3, x: 40, y: 20 },
+      },
+    });
+    const { session: agent } = session(page, { document: "doc-1", next: 2 });
+
+    await agent.command("actions", {
+      tabId: "tab-a",
+      steps: [
+        { op: "fill", ref: "e1", text: "milk" },
+        { op: "click", ref: "e2" },
+      ],
+    });
+
+    expect(page.calls("Page.createIsolatedWorld")).toHaveLength(1);
+    const evalsWithPageScript = page
+      .calls("Runtime.evaluate")
+      .filter((entry) => String(entry.params.expression).includes("__commaAgent ||"));
+    expect(evalsWithPageScript).toHaveLength(1);
+
+    // Main-frame navigation invalidates the cached world so the next call recreates it.
+    page.emit("Page.frameNavigated", {
+      frame: { id: "main", loaderId: "doc-2", url: "https://shop.test/next" },
+    });
+    await agent.command("snapshot", { tabId: "tab-a" });
+    expect(page.calls("Page.createIsolatedWorld")).toHaveLength(2);
   });
 
   it("starts the cursor of the tab's next document where the last one left it", async () => {
@@ -346,7 +378,9 @@ describe("in-app browser agent session", () => {
         "Runtime.evaluate": (params) => {
           const call = String(params.expression).split("\n").at(-1)!;
           // The cursor stays where Main says it was, or enters a new tab.
-          const activate = /^__commaAgentCursor\.activate\([^,]+, (.+)\)$/.exec(call);
+          const activate = /^__commaAgentCursor\.activate\([^,]+, (.+), \{.+\}\)$/.exec(
+            call
+          );
           if (activate) {
             return {
               result: { value: JSON.parse(activate[1]!) ?? { x: 300, y: 200 } },
@@ -364,10 +398,10 @@ describe("in-app browser agent session", () => {
     await agent.command("click", { tabId: "tab-a", x: 40, y: 20 });
     expect(tab.cursor).toEqual({ x: 40, y: 20 });
 
-    // Main makes a session per call; the click may have loaded a new page.
+    // A fresh session on the same tab still starts the cursor where the tab last left it.
     await new BrowserAgentSession(tab).command("snapshot", { tabId: "tab-a" });
     expect(page.helperCalls()).toContain(
-      `__commaAgentCursor.activate(${BROWSER_AGENT_COMMAND_TIMEOUT_MS}, {"x":40,"y":20})`
+      `__commaAgentCursor.activate(${BROWSER_AGENT_PRESENCE_IDLE_MS}, {"x":40,"y":20}, {"mode":"enter"})`
     );
   });
 
@@ -480,8 +514,8 @@ describe("in-app browser agent session", () => {
     });
     // Only the page's "agent at work" edge was drawn: no element was looked up.
     expect(page.helperCalls()).toEqual([
-      `__commaAgentCursor.activate(${BROWSER_AGENT_COMMAND_TIMEOUT_MS}, null)`,
-      "__commaAgentCursor.activate(undefined, null)",
+      `__commaAgentCursor.activate(${BROWSER_AGENT_PRESENCE_IDLE_MS}, null, {"mode":"enter"})`,
+      `__commaAgentCursor.activate(${BROWSER_AGENT_PRESENCE_IDLE_MS}, null, {"mode":"steady"})`,
     ]);
 
     // A snapshot of the new document issues refs after the old ones.
@@ -500,6 +534,298 @@ describe("in-app browser agent session", () => {
     expect(parseChord("ControlOrMeta+a", "win32")).toMatchObject({
       mask: 2,
       modifiers: [{ key: "Control" }],
+    });
+  });
+
+  it("retries pre-execution stale context errors but never replays mid-execution destruction", async () => {
+    let staleSnapshotCalls = 0;
+    const stalePage = new FakePage({
+      answers: {
+        "Runtime.evaluate": (params) => {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("__commaAgent.snapshot(")) {
+            staleSnapshotCalls += 1;
+            if (staleSnapshotCalls === 1) {
+              throw new Error("Cannot find context with specified id");
+            }
+            return {
+              result: {
+                value: {
+                  next: 2,
+                  text: 'button "OK" [e1]',
+                  title: "Recovered",
+                  truncated: false,
+                  url: "https://example.test/",
+                },
+              },
+            };
+          }
+          return { result: { value: true } };
+        },
+      },
+    });
+    const { session: recovered } = session(stalePage);
+    await expect(
+      recovered.command("snapshot", { tabId: "tab-a" })
+    ).resolves.toMatchObject({
+      snapshot: 'button "OK" [e1]',
+      title: "Recovered",
+    });
+    expect(staleSnapshotCalls).toBe(2);
+
+    let destroyedSelectCalls = 0;
+    const destroyedPage = new FakePage({
+      answers: {
+        "Runtime.evaluate": (params) => {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("__commaAgent.resolveSelect(")) {
+            destroyedSelectCalls += 1;
+            throw new Error("Execution context was destroyed.");
+          }
+          return { result: { value: true } };
+        },
+      },
+    });
+    const { session: nonReplayed } = session(destroyedPage);
+    await expect(
+      nonReplayed.command("select", { tabId: "tab-a", target: "#plan", value: "pro" })
+    ).resolves.toMatchObject({
+      error: "browser_operation_failed",
+    });
+    expect(destroyedSelectCalls).toBe(1);
+  });
+
+  it("arms top-frame new-document cursor presence once, updates steady script on cursor move, and removes scripts on deactivate", async () => {
+    const clock = new ManualMainClock();
+    let nextScriptId = 1;
+    const page = new FakePage({
+      answers: {
+        "Page.addScriptToEvaluateOnNewDocument": () => ({
+          identifier: `script-${nextScriptId++}`,
+        }),
+        "Runtime.evaluate": (params) => {
+          const call = String(params.expression).split("\n").at(-1)!;
+          const activate = /^__commaAgentCursor\.activate\([^,]+, (.+), \{.+\}\)$/.exec(
+            call
+          );
+          if (activate) {
+            return {
+              result: { value: JSON.parse(activate[1]!) ?? { x: 300, y: 200 } },
+            };
+          }
+          if (call.startsWith("__commaAgentCursor.moveTo(")) {
+            return { result: { value: { x: 40, y: 20 } } };
+          }
+          if (call.includes("__commaAgent.snapshot(")) {
+            return {
+              result: {
+                value: {
+                  next: 2,
+                  text: '- button "Save" [e1]',
+                  title: "Shop",
+                  url: "https://shop.test/",
+                },
+              },
+            };
+          }
+          return { result: { value: true } };
+        },
+      },
+    });
+    const { tab } = session(page);
+    const agent = new BrowserAgentSession({ ...tab, clock });
+
+    await agent.command("click", { tabId: "tab-a", x: 40, y: 20 });
+
+    const added = page.calls("Page.addScriptToEvaluateOnNewDocument");
+    expect(added.length).toBeGreaterThanOrEqual(2);
+    // Boot script installs cursor.js in the top frame of the isolated world once.
+    const bootScripts = added.filter((entry) =>
+      String(entry.params.source).includes("comma-agent-cursor")
+    );
+    expect(bootScripts).toHaveLength(1);
+    expect(bootScripts[0]!.params.worldName).toBe("comma-agent");
+    expect(String(bootScripts[0]!.params.source)).toContain("window === window.top");
+
+    // Latest activation script carries steady mode and the moved cursor point.
+    const latestScript = added.at(-1)!;
+    expect(latestScript.params.worldName).toBe("comma-agent");
+    expect(String(latestScript.params.source)).toContain('"mode":"steady"');
+    expect(String(latestScript.params.source)).toContain('{"x":40,"y":20}');
+
+    // Persistent session must survive past one command timeout and reuse boot/presence scripts.
+    await clock.advanceTo(clock.now() + BROWSER_AGENT_COMMAND_TIMEOUT_MS + 5_000);
+    const addedBeforeSecond = added.length;
+    await expect(agent.command("snapshot", { tabId: "tab-a" })).resolves.toMatchObject({
+      snapshot: '- button "Save" [e1]',
+    });
+    expect(page.calls("Page.addScriptToEvaluateOnNewDocument")).toHaveLength(
+      addedBeforeSecond
+    );
+
+    await agent.deactivatePresence();
+
+    const removedIds = page
+      .calls("Page.removeScriptToEvaluateOnNewDocument")
+      .map((entry) => entry.params.identifier);
+    expect(removedIds).toContain("script-1");
+    expect(removedIds).toContain(`script-${nextScriptId - 1}`);
+    expect(
+      page.helperCalls().some((call) => call?.includes("__commaAgentCursor.deactivate"))
+    ).toBe(true);
+  });
+
+  it("retries cursor evaluation when navigation destroys the context or swaps the main frame", async () => {
+    let evalAttempt = 0;
+    let worldAttempt = 0;
+    let frameTreeCount = 0;
+    const page = new FakePage({
+      answers: {
+        "Page.getFrameTree": () => {
+          frameTreeCount += 1;
+          return {
+            frameTree: {
+              frame: {
+                id: frameTreeCount === 1 ? "main-1" : "main-2",
+                loaderId: frameTreeCount === 1 ? "doc-1" : "doc-2",
+              },
+            },
+          };
+        },
+        "Page.createIsolatedWorld": (params) => {
+          worldAttempt += 1;
+          if (worldAttempt === 2 && params.frameId === "main-1") {
+            throw new Error("No frame for given id found");
+          }
+          return { executionContextId: 10 + worldAttempt };
+        },
+        "Runtime.evaluate": (params) => {
+          const call = String(params.expression).split("\n").at(-1)!;
+          if (call.startsWith("__commaAgentCursor.activate(")) {
+            evalAttempt += 1;
+            if (evalAttempt === 1) {
+              throw new Error("Execution context was destroyed.");
+            }
+            return { result: { value: { x: 222, y: 111 } } };
+          }
+          if (call.includes("__commaAgent.snapshot(")) {
+            return {
+              result: {
+                value: {
+                  next: 2,
+                  text: '- heading "Ready"',
+                  title: "Shop",
+                  url: "https://shop.test/",
+                },
+              },
+            };
+          }
+          return { result: { value: undefined } };
+        },
+      },
+    });
+    const { session: agent, tab } = session(page);
+
+    await expect(agent.command("snapshot", { tabId: "tab-a" })).resolves.toMatchObject({
+      snapshot: '- heading "Ready"',
+    });
+    expect(frameTreeCount).toBe(2);
+    expect(tab.cursor).toEqual({ x: 222, y: 111 });
+  });
+
+  it("brackets synthetic CDP Input.* dispatches with onInputDispatch(true/false)", async () => {
+    const events: string[] = [];
+    const page = new FakePage({
+      answers: {
+        "Input.dispatchMouseEvent": (params) => {
+          events.push(`cdp:mouse:${String(params.type)}`);
+          return {};
+        },
+        "Input.dispatchKeyEvent": (params) => {
+          events.push(`cdp:key:${String(params.type)}`);
+          return {};
+        },
+      },
+    });
+    const { tab } = session(page);
+    const agent = new BrowserAgentSession({
+      ...tab,
+      onInputDispatch: (active) => {
+        events.push(`dispatch:${active}`);
+      },
+    });
+
+    await agent.command("click", { tabId: "tab-a", x: 40, y: 20 });
+    await agent.command("press", { tabId: "tab-a", key: "Enter" });
+
+    expect(events).toEqual([
+      "dispatch:true",
+      "cdp:mouse:mouseMoved",
+      "dispatch:false",
+      "dispatch:true",
+      "cdp:mouse:mousePressed",
+      "dispatch:false",
+      "dispatch:true",
+      "cdp:mouse:mouseReleased",
+      "dispatch:false",
+      "dispatch:true",
+      "cdp:key:keyDown",
+      "dispatch:false",
+      "dispatch:true",
+      "cdp:key:keyUp",
+      "dispatch:false",
+    ]);
+  });
+
+  it("propagates user_took_control as top-level error when takeover interrupts #settle or #observe in #receipt", async () => {
+    const clock = new ManualMainClock();
+    const page = new FakePage({
+      answers: {
+        "Input.dispatchMouseEvent": (params) => {
+          if (params.type === "mouseReleased") {
+            // Click starts a navigation so #receipt enters #settle waiting on navigating phase.
+            page.emit("Page.frameStartedLoading", { frameId: "main" });
+          }
+          return {};
+        },
+      },
+    });
+    const { tab } = session(page);
+    const agent = new BrowserAgentSession({ ...tab, clock });
+    const pendingClick = agent.command("click", { tabId: "tab-a", x: 40, y: 20 });
+    await clock.advanceTo(clock.now() + 20);
+    await agent.abortForUserTakeover();
+    await expect(pendingClick).resolves.toMatchObject({
+      error: "user_took_control",
+      tabId: "tab-a",
+    });
+
+    // Also verify takeover during #observe inside #receipt returns top-level error, not snapshotError.
+    let releaseObserve!: (value: unknown) => void;
+    const observePage = new FakePage({
+      answers: {
+        "Runtime.evaluate": (params) => {
+          const expr = String(params.expression ?? "");
+          if (expr.includes("__commaAgent.snapshot(")) {
+            return new Promise((resolve) => {
+              releaseObserve = resolve;
+            });
+          }
+          return { result: { value: true } };
+        },
+      },
+    });
+    const { tab: tab2 } = session(observePage);
+    const agent2 = new BrowserAgentSession({ ...tab2, clock });
+    const pendingClick2 = agent2.command("click", { tabId: "tab-a", x: 40, y: 20 });
+    await clock.advanceTo(clock.now() + 20);
+    await agent2.abortForUserTakeover();
+    releaseObserve({
+      result: { value: { next: 2, text: "stale", url: "https://a.test" } },
+    });
+    await expect(pendingClick2).resolves.toMatchObject({
+      error: "user_took_control",
+      tabId: "tab-a",
     });
   });
 });

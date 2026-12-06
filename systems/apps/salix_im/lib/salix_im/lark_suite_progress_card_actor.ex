@@ -34,8 +34,22 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   time as the turn grows; at most one activity read per second. There is one actor per
   chat with a pending source, at most 1024 per node.
 
-  Nothing is durable. A crash or owner change loses the card updates; the
-  next accepted message starts a new surface.
+  The actor also owns the `OnIt` reaction of each source it accepts, and of
+  each request in a Task thread of the chat that the Router handed to a
+  Worker (no card there: the Worker's step shows in the Task's own surfaces)
+  (`SalixIM.LarkMessageAck`). It adds the reaction as the source arrives and
+  removes it when that source's turn ends: the Router's activation held the
+  source and then let it go (answered or not), or failed while it held it,
+  or the Task thread's Worker stopped showing a status after it showed one;
+  the Router went idle after the source arrived, or was idle 10 seconds
+  after it, with no read that showed it (a Task thread whose Worker has not
+  started keeps waiting); or no read showed the source held for 30 minutes. A source the Router has
+  not reached yet keeps its reaction while an earlier turn ends. At most 32
+  reactions wait per actor; the oldest is removed beyond that.
+
+  Nothing is durable. An owner change removes the waiting reactions and
+  hands the card over; a crash loses the card updates and leaves the
+  reactions. The next accepted message starts a new surface.
   """
 
   use SystemsRuntime.Server
@@ -80,6 +94,10 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   def activate(pid, source, session_id),
     do: SystemsRuntime.Server.cast(pid, {:activate, source, session_id})
 
+  @doc "A request of a Task thread, for its `OnIt` alone. Call it on the actor's node."
+  def activate_conversation(pid, source),
+    do: SystemsRuntime.Server.cast(pid, {:activate_conversation, source})
+
   @impl true
   def init(opts) do
     target = Keyword.fetch!(opts, :target)
@@ -92,6 +110,8 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
        sources: [],
        turn: nil,
        subscribed?: false,
+       reactions: %{},
+       conversation_sessions: MapSet.new(),
        timer: nil,
        last_read_at: 0,
        backoff_until: 0,
@@ -117,7 +137,45 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
         [entry | Enum.reject(state.sources, &(&1["source_id"] == source_id))]
         |> Enum.take(@max_sources)
 
-      {:noreply, state |> Map.put(:sources, sources) |> subscribe() |> schedule(now())}
+      {:noreply,
+       state
+       |> Map.put(:sources, sources)
+       |> add_reaction(source)
+       |> subscribe()
+       |> schedule(now())}
+    else
+      {:noreply, state}
+    end
+  end
+
+  # A request in a Task thread the Router handed to a Worker: `OnIt` only, no
+  # card. It is sent from this node (`activate_conversation_local/3`), never
+  # across versions.
+  def handle_cast({:activate_conversation, source}, state) do
+    conversation_id = source["conversation_id"]
+
+    if is_binary(conversation_id) and conversation_id != "" do
+      state =
+        state
+        |> add_reaction(source)
+        |> then(fn state ->
+          case state.reactions[source["source_id"]] do
+            %{} = reaction ->
+              reactions =
+                Map.put(
+                  state.reactions,
+                  source["source_id"],
+                  Map.put(reaction, :conversation_id, conversation_id)
+                )
+
+              %{state | reactions: reactions}
+
+            nil ->
+              state
+          end
+        end)
+
+      {:noreply, schedule(state, now())}
     else
       {:noreply, state}
     end
@@ -149,9 +207,12 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   end
 
   @impl true
-  def handle_info({:session_activity_updated, agent_id, session_id}, state)
-      when agent_id == state.agent_id and session_id == state.session_id,
-      do: {:noreply, schedule(state, max(now(), state.last_read_at + @read_interval_ms))}
+  def handle_info({:session_activity_updated, agent_id, session_id}, state) do
+    if (agent_id == state.agent_id and session_id == state.session_id) or
+         MapSet.member?(state.conversation_sessions, {agent_id, session_id}),
+       do: {:noreply, schedule(state, max(now(), state.last_read_at + @read_interval_ms))},
+       else: {:noreply, state}
+  end
 
   def handle_info({:tick, token}, %{timer: {_, token, _}} = state) do
     state = %{state | timer: nil}
@@ -159,6 +220,9 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     if LarkSuiteProgressCardPlacement.local_owner?(state.agent_id) do
       tick(state)
     else
+      # The new owner knows only the sources and the card: the reactions
+      # this actor added end here.
+      state = release_reactions(state)
       hand_off(state)
       {:stop, :normal, state}
     end
@@ -169,6 +233,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   @impl true
   def terminate(_reason, state) do
     if state.subscribed?, do: SessionActivity.unsubscribe(state.agent_id, state.session_id)
+    release_conversation_sessions(state)
     :ok
   catch
     _, _ -> :ok
@@ -179,15 +244,16 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     state = %{state | last_read_at: now}
     state = drop_stale_sources(state, now)
 
-    state =
-      if SalixIM.LarkSuiteProgressCard.enabled?() do
-        read = read(state)
-        state |> take_sources(now) |> renew(read, now) |> advance(read, now)
-      else
-        %{state | sources: [], turn: nil}
-      end
+    {read, snapshot} = read(state)
 
-    if is_nil(state.turn) and state.sources == [] do
+    state =
+      state
+      |> take_sources(now)
+      |> renew(read, now)
+      |> advance(read, now)
+      |> settle_reactions(snapshot, now)
+
+    if is_nil(state.turn) and state.sources == [] and state.reactions == %{} do
       {:stop, :normal, state}
     else
       if System.get_env("PCDBG"),
@@ -204,17 +270,17 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     _, _ -> {:stop, :normal, state}
   end
 
-  defp read(%{session_id: nil}), do: :unknown
+  defp read(%{session_id: nil}), do: {:unknown, nil}
 
   defp read(state) do
     case SessionActivity.get(state.agent_id, state.session_id) do
-      {:ok, snapshot} -> classify(snapshot, source_ids(state))
-      _ -> :unknown
+      {:ok, snapshot} -> {classify(snapshot, source_ids(state)), snapshot}
+      _ -> {:unknown, nil}
     end
   rescue
-    _ -> :unknown
+    _ -> {:unknown, nil}
   catch
-    _, _ -> :unknown
+    _, _ -> {:unknown, nil}
   end
 
   @doc false
@@ -284,6 +350,8 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   defp renew(state, _read, _now), do: state
 
+  # An actor with only Task thread reactions has no Router read and no turn.
+  defp advance(%{turn: nil} = state, :unknown, _now), do: state
   defp advance(state, :unknown, now), do: state |> maybe_expire(now) |> write(now)
 
   defp advance(%{turn: nil} = state, :idle, _now), do: state
@@ -350,7 +418,8 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       started_at: now,
       live_at: now,
       card_id: nil,
-      abandoned?: false,
+      # With the card turned off, a turn still runs for its reactions.
+      abandoned?: not SalixIM.LarkSuiteProgressCard.enabled?(),
       seen?: false,
       answered?: false,
       ended_at: nil,
@@ -621,14 +690,16 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   # ---- scheduling ----
 
-  defp next_at(%{turn: nil} = state, now) do
+  defp next_at(state, now), do: min(card_next_at(state, now), reactions_next_at(state, now))
+
+  defp card_next_at(%{turn: nil} = state, now) do
     case state.sources do
       [] -> now + @live_window_ms
       sources -> Enum.min(Enum.map(sources, & &1["live_at"])) + @live_window_ms
     end
   end
 
-  defp next_at(%{turn: turn} = state, now) do
+  defp card_next_at(%{turn: turn} = state, now) do
     at =
       cond do
         take_back?(turn) -> max(turn.ended_at + @answer_grace_ms, now)
@@ -662,6 +733,197 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     %{state | timer: {ref, token, wanted}}
   end
 
+  # ---- reactions ----
+
+  defp add_reaction(state, source) do
+    source_id = source["source_id"]
+    message_id = source["message_id"]
+
+    if Map.has_key?(state.reactions, source_id) or not is_binary(message_id) or message_id == "" do
+      state
+    else
+      case react(state, :add, message_id, nil) do
+        {:ok, reaction_id} ->
+          now = now()
+
+          reaction = %{
+            message_id: message_id,
+            reaction_id: reaction_id,
+            seen?: false,
+            added_at: now,
+            live_at: now
+          }
+
+          state = %{state | reactions: Map.put(state.reactions, source_id, reaction)}
+          bound_reactions(state)
+
+        _failed ->
+          state
+      end
+    end
+  end
+
+  defp bound_reactions(state) do
+    if map_size(state.reactions) > @max_sources do
+      {oldest, reaction} = Enum.min_by(state.reactions, fn {_id, r} -> r.added_at end)
+      remove_reaction(state, reaction)
+      bound_reactions(%{state | reactions: Map.delete(state.reactions, oldest)})
+    else
+      state
+    end
+  end
+
+  # Each reaction ends with its own source's turn, not with the card's: a
+  # source the Router has not reached yet keeps it while another turn ends.
+  defp settle_reactions(%{reactions: reactions} = state, _snapshot, _now)
+       when map_size(reactions) == 0,
+       do: release_conversation_sessions(state)
+
+  defp settle_reactions(state, snapshot, now) do
+    router_view =
+      case snapshot do
+        %{"state" => "stopped"} ->
+          :idle
+
+        %{"state" => phase, "_active_source_message_ids" => active}
+        when phase in ["active", "error"] and is_list(active) ->
+          {phase, MapSet.new(active)}
+
+        _unknown ->
+          :unknown
+      end
+
+    {reactions, state} =
+      Enum.reduce(state.reactions, {%{}, state}, fn {source_id, reaction}, {kept, state} ->
+        {view, state} =
+          case reaction do
+            %{conversation_id: conversation_id} -> conversation_view(state, conversation_id)
+            _router -> {router_view, state}
+          end
+
+        held? =
+          case view do
+            {_phase, %MapSet{} = active} -> MapSet.member?(active, source_id)
+            :working -> true
+            _other -> false
+          end
+
+        seen? = reaction.seen? or held?
+        # Only a read that shows the source held renews it, never a failed one.
+        live_at = if held? and not match?({"error", _}, view), do: now, else: reaction.live_at
+        reaction = %{reaction | seen?: seen?, live_at: live_at}
+
+        settled? =
+          case view do
+            {"error", _active} -> seen?
+            {"active", _active} -> seen? and not held?
+            # A turn too short to read: the idle Router took the source.
+            :idle -> seen? or now - reaction.added_at >= @unseen_ms
+            # A Task thread's Worker may take longer to start.
+            :quiet -> seen?
+            _unknown -> false
+          end
+
+        if settled? or now - reaction.live_at >= @live_window_ms do
+          remove_reaction(state, reaction)
+          {kept, state}
+        else
+          {Map.put(kept, source_id, reaction), state}
+        end
+      end)
+
+    state = %{state | reactions: reactions}
+
+    if Enum.any?(Map.values(reactions), &Map.has_key?(&1, :conversation_id)),
+      do: state,
+      else: release_conversation_sessions(state)
+  end
+
+  # A Task thread's request is held while its Worker shows a status
+  # (`SalixIM.SlackConversationStatus`, the same projection a Slack Task
+  # thread shows).
+  defp conversation_view(state, conversation_id) do
+    case SalixIM.SlackConversationStatus.project(
+           state.target["group_id"],
+           conversation_id,
+           state.agent_id,
+           state.conversation_sessions
+         ) do
+      {:ok, "", _refs, subscribed} ->
+        {:quiet, %{state | conversation_sessions: subscribed}}
+
+      {:ok, _status, _refs, subscribed} ->
+        {:working, %{state | conversation_sessions: subscribed}}
+
+      {:unknown, _refs, subscribed} ->
+        {:unknown, %{state | conversation_sessions: subscribed}}
+    end
+  rescue
+    _ -> {:unknown, state}
+  catch
+    _, _ -> {:unknown, state}
+  end
+
+  defp release_conversation_sessions(%{conversation_sessions: sessions} = state) do
+    Enum.each(sessions, fn {agent_id, session_id} ->
+      SessionActivity.unsubscribe(agent_id, session_id)
+    end)
+
+    %{state | conversation_sessions: MapSet.new()}
+  rescue
+    _ -> %{state | conversation_sessions: MapSet.new()}
+  catch
+    _, _ -> %{state | conversation_sessions: MapSet.new()}
+  end
+
+  defp reactions_next_at(%{reactions: reactions}, now) when map_size(reactions) == 0,
+    do: now + @live_window_ms
+
+  defp reactions_next_at(state, now) do
+    state.reactions
+    |> Map.values()
+    |> Enum.map(fn reaction ->
+      unseen_at = reaction.added_at + @unseen_ms
+
+      if not reaction.seen? and unseen_at > now and not Map.has_key?(reaction, :conversation_id),
+        do: unseen_at,
+        else: reaction.live_at + @live_window_ms
+    end)
+    |> Enum.min()
+  end
+
+  defp release_reactions(state) do
+    Enum.each(state.reactions, fn {_source_id, reaction} -> remove_reaction(state, reaction) end)
+    %{state | reactions: %{}}
+  end
+
+  defp remove_reaction(state, reaction) do
+    _ = react(state, :remove, reaction.message_id, reaction.reaction_id)
+    :ok
+  end
+
+  defp react(state, action, message_id, reaction_id) do
+    result =
+      case action do
+        :add -> state.client.react(write_target(state), message_id)
+        :remove -> state.client.unreact(write_target(state), message_id, reaction_id)
+      end
+
+    observe(
+      case {action, result} do
+        {_action, {:error, _reason}} -> :reaction_failed
+        {:add, _ok} -> :reaction_added
+        {:remove, _ok} -> :reaction_removed
+      end
+    )
+
+    result
+  rescue
+    _ -> {:error, :failed}
+  catch
+    _, _ -> {:error, :failed}
+  end
+
   # ---- sources and session ----
 
   defp source_ids(state) do
@@ -677,6 +939,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   defp switch_session(state, session_id) do
     if state.subscribed?, do: SessionActivity.unsubscribe(state.agent_id, state.session_id)
+    state = release_reactions(state)
     %{state | session_id: session_id, sources: [], turn: nil, subscribed?: false}
   end
 

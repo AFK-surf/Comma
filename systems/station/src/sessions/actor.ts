@@ -15,6 +15,7 @@ import { latest as latestNote, untold } from "../agents/migrations.ts";
 import { isBrowserClose, isBrowserTool } from "../agents/browser-mcp.ts";
 import { unreadableDir, unreadableDirMessage } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
+import { formatMemSummary, getOomReader, isOomExitMessage, isProcessOomAttributedMessage, oomKillDelta } from "../ops/oom.ts";
 import { tr, stationLang } from "../ops/i18n.ts";
 import type { PostFrom } from "./chat.ts";
 
@@ -122,7 +123,7 @@ export type SessionDeps = {
   clock: Clock.Clock;
 };
 
-type Turn = { id: string; declared: DeclaredState | null; authRetried: boolean; by: TurnFor };
+type Turn = { id: string; declared: DeclaredState | null; authRetried: boolean; by: TurnFor; oomKillsAtStart?: number | null };
 
 /// Where a session stands: no runtime session; one starting up; a turn running; the agent waiting on work it started;
 /// or the actor closed (its station stopping or handing over).
@@ -223,6 +224,7 @@ export class SessionActor {
   private startFailures = 0;
   private agains = 0;
   private tryingAgain = false;
+  private pendingRecovery = false;
   private notifiedStartFailure: { message: string; pendingKey: string } | null = null;
   private queued = 0;
   /// For `status()`: a turn being started (its runtime opening, before the turn begins); when the running turn (or its
@@ -314,7 +316,7 @@ export class SessionActor {
     const since = (at: number | null) => (at === null ? null : Math.max(0, this.now() - at));
     if (this.starting || this.turn || this.agent?.session.busy()) return { state: "running", pending, for_ms: since(this.runningSince), last_failure: null };
     if (this.waiting !== null) return { state: "waiting", pending, for_ms: since(this.waitingSince), last_failure: null };
-    if (pending > 0 && this.startFailures > 0) return { state: "cannot_start", pending, for_ms: since(this.failingSince), last_failure: this.lastStartFailure };
+    if ((pending > 0 || this.pendingRecovery) && this.startFailures > 0) return { state: "cannot_start", pending, for_ms: since(this.failingSince), last_failure: this.lastStartFailure };
     return { state: "idle", pending, for_ms: since(this.idleSince), last_failure: null };
   }
 
@@ -328,14 +330,15 @@ export class SessionActor {
   retryCannotStart(): Promise<void> {
     return this.enqueue(async () => {
       if (this.startFailures === 0 || this.turn || this.starting || this.agent?.session.busy()) return;
-      if (this.deps.store.pendingMessages(this.key).length === 0) {
+      if (!this.pendingRecovery && this.deps.store.pendingMessages(this.key).length === 0) {
         this.startFailures = 0;
         this.notifiedStartFailure = null;
         return;
       }
       this.tryingAgain = true;
       try {
-        await this.pump();
+        if (this.pendingRecovery) await this.tryRecover();
+        else await this.pump();
       } finally {
         this.tryingAgain = false;
       }
@@ -384,7 +387,13 @@ export class SessionActor {
         await this.agent.session.abort();
         return;
       }
-      if (!this.turn) await this.stopWaiting(quiet);
+      if (!this.turn) {
+        if (this.pendingRecovery) {
+          this.pendingRecovery = false;
+          this.deps.store.setRunning(this.key, false);
+        }
+        await this.stopWaiting(quiet);
+      }
     });
   }
 
@@ -398,22 +407,43 @@ export class SessionActor {
   }
 
   /// After a station stopped with this session's turn running and no runner kept it: the turn was cut off; resume it.
+  /// Keeps `running = true` in the store until `startTurn` actually starts a turn, so `cannot_start` retries (for
+  /// example while credentials are syncing) preserve the `RESUME_AFTER_RESTART` banner and recover on retry.
   recover(): Promise<void> {
     return this.enqueue(async () => {
-      const store = this.deps.store;
-      store.setRunning(this.key, false);
-      const pending = store.pendingMessages(this.key);
-      const [said, widgets] = await this.format(pending);
-      await this.startTurn("resume", said === "" ? RESUME_AFTER_RESTART : `${RESUME_AFTER_RESTART}\n\n${said}`);
-      this.delivered(pending, widgets);
+      this.pendingRecovery = true;
+      await this.tryRecover();
     });
+  }
+
+  private async tryRecover(): Promise<void> {
+    if (this.deps.held(this.key)) return;
+    const store = this.deps.store;
+    const pending = store.pendingMessages(this.key);
+    const [said, widgets] = await this.format(pending);
+    const queuedNotices = this.notices;
+    this.notices = [];
+    const noticesText = this.formatNotices(queuedNotices);
+    if (pending.length > 0) this.workFor(pending);
+    const first = pending.find((m: any) => m.message.authorKind === "person");
+    const by: TurnFor = first ? { person: personRef(first), thread: first.message.thread, profile: null } : nobody;
+    const pendingKey = pending.map((m: any) => `${m.message.thread}:${m.message.n}`).join(",");
+    const parts = [RESUME_AFTER_RESTART, said, noticesText].filter((p) => p !== "");
+    try {
+      await this.startTurn("resume", parts.join("\n\n"), by, pendingKey);
+    } catch (error) {
+      if (queuedNotices.length > 0) this.notices.unshift(...queuedNotices);
+      throw error;
+    }
+    this.delivered(pending, widgets);
   }
 
   /// Turns were held and are no longer: what waited meanwhile goes on.
   release(): Promise<void> {
     return this.enqueue(async () => {
       if (this.waiting !== null && this.waitingUntil <= this.now()) this.waitMs(this.waitingSeconds, 0);
-      await this.pump();
+      if (this.pendingRecovery) await this.tryRecover();
+      else await this.pump();
       if (this.notices.length > 0) await this.giveNotices();
     });
   }
@@ -546,30 +576,39 @@ export class SessionActor {
 
   // ── inside the queue ─────────────────────────────────────────────────────────────────────────────────────────
 
-  /// The notices waiting, as the agent reads them: each a message from the station (via="ember", as before the rename).
-  private takeNotices(): string | null {
-    const notices = this.notices;
-    this.notices = [];
-    if (notices.length === 0) return null;
+  /// Formats raw station notices (via="ember", as before the rename) as the agent reads them.
+  private formatNotices(notices: string[]): string {
+    if (notices.length === 0) return "";
     const at = this.deps.nextTs();
     return notices.map((n) => `<message via="ember" from="ember" ts="${at}">\n${n}\n</message>`).join("\n");
   }
 
   private async giveNotices() {
     if (this.deps.held(this.key)) return;
+    const queued = this.notices;
+    if (queued.length === 0) return;
+    const text = this.formatNotices(queued);
+    this.notices = [];
     if (this.agent?.session.busy()) {
-      const text = this.takeNotices();
-      if (text === null) return;
       // Not now: after the running turn.
-      if (!(await this.agent.session.steer(text))) this.notices.unshift(text);
+      if (!(await this.agent.session.steer(text))) this.notices.unshift(...queued);
       return;
     }
-    const text = this.takeNotices();
-    if (text !== null) await this.startTurn("job", text);
+    try {
+      if (this.pendingRecovery) {
+        await this.startTurn("resume", `${RESUME_AFTER_RESTART}\n\n${text}`);
+      } else {
+        await this.startTurn("job", text);
+      }
+    } catch (error) {
+      this.notices.unshift(...queued);
+      throw error;
+    }
   }
 
   private async pump() {
     if (this.deps.held(this.key)) return; // they stay pending
+    if (this.pendingRecovery) return this.tryRecover();
     const store = this.deps.store;
     const pending = store.pendingMessages(this.key);
     if (pending.length === 0) return;
@@ -867,6 +906,7 @@ export class SessionActor {
       // The runtime may have started a turn on its own (late input became a turn); join it.
       if (agent.busy() && (await agent.steer(prompt))) {
         if (kind === "input") this.setBrowsing(false);
+        if (kind === "resume") this.pendingRecovery = false;
         this.startFailures = 0;
         this.notifiedStartFailure = null;
         return;
@@ -883,6 +923,7 @@ export class SessionActor {
         agent = await this.ensureAgent();
         await agent.prompt(prompt);
       }
+      if (kind === "resume") this.pendingRecovery = false;
       this.startFailures = 0;
       this.notifiedStartFailure = null;
     } catch (error) {
@@ -893,7 +934,7 @@ export class SessionActor {
       this.runningSince = null;
       this.idleSince = this.now();
       if (turn) store.endTurn(turn.id, "failed", `other: ${message}`, null, null);
-      store.setRunning(this.key, false);
+      if (!this.pendingRecovery) store.setRunning(this.key, false);
       this.doneWorking();
       if (this.startFailures === 0) this.failingSince = this.now();
       this.startFailures++;
@@ -928,14 +969,15 @@ export class SessionActor {
           Effect.promise(() =>
             this.enqueue(async () => {
               if (this.agains !== again || this.startFailures === 0) return;
-              if (this.deps.store.pendingMessages(this.key).length === 0) {
+              if (!this.pendingRecovery && this.deps.store.pendingMessages(this.key).length === 0) {
                 this.startFailures = 0;
                 this.notifiedStartFailure = null;
                 return;
               }
               this.tryingAgain = true;
               try {
-                await this.pump();
+                if (this.pendingRecovery) await this.tryRecover();
+                else await this.pump();
               } finally {
                 this.tryingAgain = false;
               }
@@ -948,7 +990,7 @@ export class SessionActor {
 
   private beginTurn(kind: string, by: TurnFor) {
     const id = crypto.randomUUID();
-    this.turn = { id, declared: null, authRetried: kind === "auth_retry", by };
+    this.turn = { id, declared: null, authRetried: kind === "auth_retry", by, oomKillsAtStart: getOomReader().readOomKillCount() };
     this.phase = "running";
     this.runningSince ??= this.now();
     this.waiting = null;
@@ -1063,9 +1105,13 @@ export class SessionActor {
     const quiet = this.quietStop;
     this.stopRequested = false;
     this.quietStop = false;
-    store.setRunning(this.key, false);
+    if (!this.pendingRecovery) store.setRunning(this.key, false);
+    const oomInfo = detectTurnOom(outcome, turn);
     if (turn) {
-      const detail = outcome.kind === "failed" ? `${outcome.reason}: ${outcome.message}` : null;
+      const detail =
+        outcome.kind === "failed"
+          ? `${outcome.reason}: ${oomInfo ? enrichOomMessage(outcome.message, oomInfo.memory) : outcome.message}`
+          : null;
       const wait = turn.declared?.kind === "waiting" ? turn.declared.seconds : null;
       store.endTurn(turn.id, outcome.kind, detail, turn.declared?.kind ?? null, wait);
     }
@@ -1102,7 +1148,7 @@ export class SessionActor {
     } else if (outcome.kind === "failed") {
       this.nudges = 0;
       // A sign-in that failed is its profile's: the notice points there.
-      await this.notice(failureNotice(outcome), outcome.reason === "auth" ? this.profile : null);
+      await this.notice(failureNotice(outcome, oomInfo), outcome.reason === "auth" ? this.profile : null);
     } else if (outcome.kind === "aborted") {
       this.nudges = 0;
       if (stopRequested && !quiet) await this.notice(t("station.notice.stopped"));
@@ -1233,8 +1279,31 @@ export function openOptions(row: any, profile: Profile & { spelling?(model: stri
 
 const withWorkspace = (instructions: string, more: string | null) => (more === null ? instructions : `${instructions}\n\n${more}`);
 
-function failureNotice(outcome: TurnOutcome): string {
+function detectTurnOom(outcome: TurnOutcome, turn: Turn | null): { memory: string } | null {
+  if (outcome.kind !== "failed" || outcome.reason !== "exited") return null;
+  if (!isOomExitMessage(outcome.message)) return null;
+  const reader = getOomReader();
+  const delta = oomKillDelta(turn?.oomKillsAtStart ?? null, reader.readOomKillCount());
+  const byCounter = delta > 0;
+  const byProcess = isProcessOomAttributedMessage(outcome.message);
+  if (!byCounter && !byProcess) return null;
+  return { memory: formatMemSummary(reader.readMemInfo()) };
+}
+
+function enrichOomMessage(message: string, memory: string): string {
+  if (isProcessOomAttributedMessage(message)) return message;
+  return memory === ""
+    ? `${message} (likely killed by the sandbox Linux OOM killer)`
+    : `${message} (likely killed by the sandbox Linux OOM killer; ${memory})`;
+}
+
+function failureNotice(outcome: TurnOutcome, oom: { memory: string } | null = null): string {
   if (outcome.kind !== "failed") return "";
+  if (outcome.reason === "exited" && oom !== null) {
+    return oom.memory === ""
+      ? `⚠️ ${t("station.notice.exitedOom", { error: outcome.message })}`
+      : `⚠️ ${t("station.notice.exitedOomWithMemory", { memory: oom.memory, error: outcome.message })}`;
+  }
   const key = outcome.reason === "auth" ? "auth" : outcome.reason === "rate_limit" ? "rateLimit" : outcome.reason === "exited" ? "exited" : "failed";
   return `⚠️ ${t(`station.notice.${key}`, { error: outcome.message })}`;
 }

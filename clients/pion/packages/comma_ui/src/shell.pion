@@ -4,6 +4,7 @@
 // `.comma-chat-user-bubble`), MarkdownBlock (markdown-stream: MarkdownStream.tsx, styles.css `.markdown-stream*`) and
 // TaskListItem (TaskListItem/styles.ts).
 
+import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "headless"
@@ -536,7 +537,30 @@ fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], r
   })
 }
 
-fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double) -> Unit {
+///|
+/// Whether a fence's info string names Mermaid, as MarkdownStream's language check reads it: its first word, spaces or
+/// tabs ending it, in any case (`mermaid`, `Mermaid`, `MERMAID title=…`).
+pub fn is_mermaid_info(info : String) -> Bool {
+  let word = "mermaid"
+  let mut i = 0
+  while i < info.length() && (info.code_unit_at(i) == 0x20 || info.code_unit_at(i) == 0x09) {
+    i += 1
+  }
+  if info.length() - i < word.length() {
+    return false
+  }
+  for k in 0..<word.length() {
+    let c = info.code_unit_at(i + k)
+    let lower = if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c }
+    if lower != word.code_unit_at(k) {
+      return false
+    }
+  }
+  let end = i + word.length()
+  end == info.length() || info.code_unit_at(end) == 0x20 || info.code_unit_at(end) == 0x09
+}
+
+fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double, loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> Unit {
   let mut prev = -1
   for b in blocks {
     let k = block_kind(b)
@@ -549,6 +573,10 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
           // (h1 text-xl, h2 text-lg, h3 text-md, else text-sm; font-semibold)
           let role = if level == 1 { comma_tokens::type_scale_text_xl } else if level == 2 { comma_tokens::type_scale_text_lg } else if level == 3 { comma_tokens::type_scale_text_md } else { comma_tokens::type_scale_text_sm }
           runs_node(slot, inl, role, comma_tokens::weight_semibold)
+        }
+        markdown::Block::CodeBlock(_, info, code) if is_mermaid_info(info) => {
+          // (MarkdownStream's `mermaid` fence: the diagram's block, CommaMermaidNode)
+          let _ = mermaid_node(slot, code, loc=loc)
         }
         markdown::Block::CodeBlock(_, _, code) => {
           // (`markdown-stream-surface rounded-xl border-[0.5px] border-markdown-border-table bg-markdown-bg-tool`, its
@@ -586,7 +614,7 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
               })
               let _ = li.box(fn(body : view::View) -> Unit {
                 let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
-                blocks_node(body, it.blocks, comma_tokens::space_md)
+                blocks_node(body, it.blocks, comma_tokens::space_md, loc~)
               })
             })
             first = false
@@ -598,7 +626,7 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
             let _ = q.box(fn(bar : view::View) -> Unit {
               let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_md), None, Some(comma_tokens::space_md))).width(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_xxs)).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().markdown_border_table }))
             })
-            blocks_node(q, inner, 0.0)
+            blocks_node(q, inner, 0.0, loc~)
           })
         }
         markdown::Block::ThematicBreak => {
@@ -619,14 +647,21 @@ fn line_role() -> comma_tokens::TypeRole {
 }
 
 ///|
+/// How Comma reads Markdown (MarkdownStream's markstream parser): CommonMark with GFM, and emphasis by CJK-friendly
+/// flanking, so `**做什么：**它是模型。` is bold as the React client draws it.
+pub fn markdown_options() -> markdown::Options {
+  markdown::Options::{ ..markdown::Options::gfm(), cjk_friendly: true }
+}
+
+///|
 /// Comma's Markdown block in `parent`: `source` (CommonMark + GFM, the pion-packages markdown parser) laid out as
 /// MarkdownStream draws a finished document: paragraphs, headings, lists, quotes, rules and code blocks with Comma's
-/// spacing between them. The node.
-pub fn markdown_block_node(parent : view::View, source : String) -> view::View {
-  let doc = markdown::parse_document(source, markdown::Options::gfm())
+/// spacing between them; a `mermaid` fence as its diagram (`mermaid_node`, its words in `loc`). The node.
+pub fn markdown_block_node(parent : view::View, source : String, loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> view::View {
+  let doc = markdown::parse_document(source, markdown_options())
   parent.box(fn(m : view::View) -> Unit {
     let _ = m.min_width(view::Live::Is(Some(0.0)))
-    blocks_node(m, doc.blocks, 0.0)
+    blocks_node(m, doc.blocks, 0.0, loc~)
   })
 }
 

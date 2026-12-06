@@ -5,9 +5,11 @@ import {
   type ChatMessage,
   type LocalFilePreview,
 } from "@comma/core/chat";
-import { useContext } from "react";
+import type { MarkdownTree } from "@comma/core/markdown";
+import { useContext, useMemo } from "react";
 import { ChatTaskCardsContext } from "../../tasks/chatTaskCards";
 import { MessageAttachments } from "../attachments/MessageAttachments";
+import { beforeAfterImagePairs } from "./assistant/messageMarkdownImages";
 import { ConversationRefCard } from "./ConversationRefCard";
 
 export function MessageBlockExtras({
@@ -47,6 +49,17 @@ export function MessageBlockExtras({
       ? message.refs.filter((ref) => ref.kind !== "agent_task")
       : message.refs;
   const showRefs = section !== "images" && visibleRefs.length > 0;
+  // An agent's reply names the two pictures of a change in its text.
+  const imagePairs = useMemo(
+    () =>
+      section === "all"
+        ? beforeAfterImagePairs(
+            message.markdown as MarkdownTree | undefined,
+            message.attachments
+          )
+        : [],
+    [message.attachments, message.markdown, section]
+  );
   const showAttachments =
     section === "images"
       ? message.attachments.some((attachment) => attachment.blockType === "image")
@@ -77,6 +90,7 @@ export function MessageBlockExtras({
       {showAttachments ? (
         <MessageAttachments
           attachments={message.attachments}
+          imagePairs={imagePairs}
           messageId={message.messageId}
           onPreviewLocalFile={onPreviewLocalFile}
           section={section}

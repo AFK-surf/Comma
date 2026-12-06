@@ -31,6 +31,7 @@ public final class DaemonCursor {
     private var poseCanvasTheta: CGFloat = ActionOverlayApproachConstants.cursorDockHeading
     private var hasAnimatedApproachOnce = false
     private var stopRequested: Bool = false
+    private var backgroundGlideTimer: DispatchSourceTimer?
 
     private let planner = ActionOverlayBezierPlanner.default
 
@@ -139,11 +140,34 @@ public final class DaemonCursor {
         fallbackScreenPoint: CGPoint,
         fallbackWindowFrame: CGRect,
         tracking: ActionOverlayTracking,
+        nonBlocking: Bool = false,
         perform body: () throws -> Void
     ) throws {
         stopRequested = false
+        cancelBackgroundGlide()
         _ = ActionOverlayRuntime.prepareAppKit()
-        ensureMaterialized(target: target, fallbackWindowFrame: fallbackWindowFrame)
+        ensureMaterialized(
+            target: target,
+            fallbackWindowFrame: fallbackWindowFrame,
+            skipBootstrapHold: nonBlocking
+        )
+
+        if nonBlocking {
+            let targetScreen = tracking.resolvePlacement()?.screenPoint ?? fallbackScreenPoint
+            if kind.usesApproachAnimation {
+                startBackgroundGlide(to: targetScreen, target: target)
+            } else {
+                applyPose(screenPoint: targetScreen, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+            }
+            if emitClickRipples, kind.emitsClickRipple {
+                emitRipple(at: targetScreen)
+            }
+            try body()
+            if let currentAnchor {
+                applyAnchor(currentAnchor, force: false)
+            }
+            return
+        }
 
         if kind.usesApproachAnimation {
             try animateApproach(
@@ -158,20 +182,7 @@ public final class DaemonCursor {
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.postApproachDwell)
 
         if emitClickRipples, kind.emitsClickRipple {
-            let rippleWin = VirtualDesktopClickRipple.shared.emit(at: poseScreen)
-            if rippleWin > 0, let panel, confinementAppKitBounds == nil,
-               case let .window(_, layer) = currentAnchor
-            {
-                panel.level = NSWindow.Level(rawValue: layer)
-                panel.order(.above, relativeTo: rippleWin)
-                appliedOrdering = nil
-                VirtualDesktopClickRipple.shared.syncWindowAnchor(
-                    currentAnchor,
-                    cursorWindowNumber: panel.windowNumber,
-                    force: true
-                )
-                CATransaction.flush()
-            }
+            emitRipple(at: poseScreen)
         }
         try body()
 
@@ -188,19 +199,31 @@ public final class DaemonCursor {
         endScreenPoint: CGPoint,
         fallbackWindowFrame: CGRect,
         approachTracking: ActionOverlayTracking,
+        nonBlockingApproach: Bool = false,
         onDragDown: () throws -> Void,
         onDragMove: (CGPoint, CGFloat) throws -> Void,
         onDragUp: (CGPoint) throws -> Void
     ) throws {
         stopRequested = false
+        cancelBackgroundGlide()
         _ = ActionOverlayRuntime.prepareAppKit()
-        ensureMaterialized(target: target, fallbackWindowFrame: fallbackWindowFrame)
-        try animateApproach(
-            tracking: approachTracking,
-            fallbackTargetScreen: startScreenPoint
+        ensureMaterialized(
+            target: target,
+            fallbackWindowFrame: fallbackWindowFrame,
+            skipBootstrapHold: nonBlockingApproach
         )
-
-        ActionOverlayRuntime.pump(for: ActionOverlayTiming.postApproachDwell)
+        if nonBlockingApproach {
+            applyPose(
+                screenPoint: startScreenPoint,
+                canvasTheta: ActionOverlayApproachConstants.cursorDockHeading
+            )
+        } else {
+            try animateApproach(
+                tracking: approachTracking,
+                fallbackTargetScreen: startScreenPoint
+            )
+            ActionOverlayRuntime.pump(for: ActionOverlayTiming.postApproachDwell)
+        }
 
         try onDragDown()
 
@@ -249,7 +272,9 @@ public final class DaemonCursor {
         if let currentAnchor {
             applyAnchor(currentAnchor, force: true)
         }
-        ActionOverlayRuntime.pump(for: ActionOverlayTiming.finalHold)
+        if !nonBlockingApproach {
+            ActionOverlayRuntime.pump(for: ActionOverlayTiming.finalHold)
+        }
     }
 
     /// Materializes and visibly parks the AI cursor at the center of the
@@ -269,6 +294,7 @@ public final class DaemonCursor {
     }
 
     public func tearDown() {
+        cancelBackgroundGlide()
         emitClickRipples = false
         confinementAppKitBounds = nil
         VirtualDesktopClickRipple.shared.tearDown()
@@ -352,6 +378,7 @@ public final class DaemonCursor {
     /// marker overlay takes over; leaving our sprite visible alongside
     /// would double-draw.
     public func hidePanel() {
+        cancelBackgroundGlide()
         hiddenByCaller = true
         appliedOrdering = nil
         panel?.orderOut(nil)
@@ -372,9 +399,87 @@ public final class DaemonCursor {
 
     // MARK: - Private
 
+    private func cancelBackgroundGlide() {
+        backgroundGlideTimer?.cancel()
+        backgroundGlideTimer = nil
+    }
+
+    private func emitRipple(at screenPoint: CGPoint) {
+        let rippleWin = VirtualDesktopClickRipple.shared.emit(at: screenPoint)
+        if rippleWin > 0, let panel, confinementAppKitBounds == nil,
+           case let .window(_, layer) = currentAnchor
+        {
+            panel.level = NSWindow.Level(rawValue: layer)
+            panel.order(.above, relativeTo: rippleWin)
+            appliedOrdering = nil
+            VirtualDesktopClickRipple.shared.syncWindowAnchor(
+                currentAnchor,
+                cursorWindowNumber: panel.windowNumber,
+                force: true
+            )
+            CATransaction.flush()
+        }
+    }
+
+    private func startBackgroundGlide(to targetScreen: CGPoint, target: CursorAnchor) {
+        cancelBackgroundGlide()
+        let startCanvas = canvasPoint(fromAppKitScreen: poseScreen)
+        let endCanvas = canvasPoint(fromAppKitScreen: targetScreen)
+        let startHeading: CGFloat
+        if hasAnimatedApproachOnce {
+            startHeading = poseCanvasTheta
+        } else {
+            let dx = endCanvas.x - startCanvas.x
+            let dy = endCanvas.y - startCanvas.y
+            let distance = hypot(dx, dy)
+            startHeading = distance > 120 ? atan2(dy, dx) : poseCanvasTheta
+        }
+        let plan = planner.buildPlan(
+            startPoint: startCanvas,
+            startHeading: startHeading,
+            endPoint: endCanvas,
+            endHeading: ActionOverlayApproachConstants.cursorDockHeading
+        )
+        let duration = planner.planDuration(plan)
+        hasAnimatedApproachOnce = true
+
+        guard duration > 0.016 else {
+            applyAnchor(target)
+            applyPose(screenPoint: targetScreen, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+            return
+        }
+
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.materialized, !self.stopRequested else {
+                    self?.cancelBackgroundGlide()
+                    return
+                }
+                let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+                let progress = min(1, CGFloat(elapsed / duration))
+                let eased = easeInOut(progress)
+                let sample = self.planner.samplePlan(plan, atArcLength: eased * plan.totalLength)
+                self.applyAnchor(target)
+                self.applyPose(
+                    screenPoint: self.screenPoint(fromCanvas: sample.point),
+                    canvasTheta: sample.theta
+                )
+                if progress >= 1 {
+                    self.cancelBackgroundGlide()
+                }
+            }
+        }
+        backgroundGlideTimer = timer
+        timer.resume()
+    }
+
     private func ensureMaterialized(
         target: CursorAnchor,
-        fallbackWindowFrame: CGRect
+        fallbackWindowFrame: CGRect,
+        skipBootstrapHold: Bool = false
     ) {
         if materialized {
             applyAnchor(target, force: true)
@@ -442,7 +547,9 @@ public final class DaemonCursor {
 
         newPanel.displayIfNeeded()
         CATransaction.flush()
-        ActionOverlayRuntime.pump(for: ActionOverlayTiming.bootstrapHold)
+        if !skipBootstrapHold {
+            ActionOverlayRuntime.pump(for: ActionOverlayTiming.bootstrapHold)
+        }
 
         materialized = true
     }

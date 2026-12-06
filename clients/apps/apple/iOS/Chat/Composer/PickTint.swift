@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 extension View {
-    /// Shows the picks in the composer's field (`ConversationPane.pickRanges`) in the brand colour. Apply it to a
+    /// Shows the picks in the composer's field (`ConversationPane.pickRanges`) in the brand colour, and keeps the
+    /// field's prompt and its one line while it holds no text to see. Apply it to a
     /// view around the field, not to the field: a view laid behind the field itself would take the field's
     /// accessibility identifier from it. `ranges` holds the picks of `text`, read in the
     /// view's body so a change to what counts as a pick (the skills catalog loading) draws them again; `rangesIn`
@@ -22,6 +23,11 @@ extension View {
 /// inside it, and becomes its text storage's delegate, which colours every edit before it is laid out and drawn:
 /// typing, a pick, and SwiftUI writing the text or its colour again (as it does when the appearance changes). The
 /// caret, the selection and a word still being composed stay the field's own.
+///
+/// The view also keeps the empty field as the member expects it: its prompt, one line high. The text view hides the
+/// prompt while it holds any text, also characters that draw nothing, such as a zero-width space, and lays their line
+/// out in their font, which can be taller. SwiftUI keeps the height it measured the field at in a taller font after
+/// the line is back to the field's font.
 private struct PickTint: UIViewRepresentable {
     let picks: Picks
 
@@ -49,6 +55,10 @@ private struct Picks {
 private final class PickTintView: UIView, NSTextStorageDelegate {
     var picks: Picks?
     private weak var field: UITextView?
+    /// The empty line is checked once the edit or the update in progress is done.
+    private var lineCheckQueued = false
+    /// The empty field's height when SwiftUI was last made to measure it again, so that happens once for each height.
+    private var remeasured: CGFloat?
     /// Made once, so a run already coloured compares equal and is left alone.
     private static let text = UIColor(CommaTheme.textPrimary)
     private static let brand = UIColor(CommaTheme.brandSolid)
@@ -78,9 +88,11 @@ private final class PickTintView: UIView, NSTextStorageDelegate {
     }
 
     /// Colours the field's text now, for a change that edits no text: the picks or the fill wave's hiding. It opens an
-    /// edit only when a colour is wrong.
+    /// edit only when a colour is wrong. The empty line is checked after the change.
     func tint() {
-        guard let storage = locate()?.textStorage, !wrongRuns(of: storage).isEmpty else { return }
+        guard let storage = locate()?.textStorage else { return }
+        queueLineCheck()
+        guard !wrongRuns(of: storage).isEmpty else { return }
         storage.beginEditing()
         colour(storage)
         storage.endEditing()
@@ -90,7 +102,47 @@ private final class PickTintView: UIView, NSTextStorageDelegate {
                                  range editedRange: NSRange, changeInLength delta: Int) {
         // Text storage is edited on the main thread, where its text view lives.
         nonisolated(unsafe) let storage = textStorage
-        MainActor.assumeIsolated { colour(storage) }
+        MainActor.assumeIsolated {
+            colour(storage)
+            // Every edit, also one SwiftUI never hears of, whose text SwiftUI keeps until the keyboard goes.
+            queueLineCheck()
+        }
+    }
+
+    /// Checks the empty line on the main queue's next turn: text cannot change while an edit is processed, and
+    /// SwiftUI measures the field within its update.
+    private func queueLineCheck() {
+        guard !lineCheckQueued else { return }
+        lineCheckQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            lineCheckQueued = false
+            if let field = locate() { checkLine(of: field) }
+        }
+    }
+
+    /// Text that draws nothing, while the draft holds nothing to see either, is deleted as the member deletes text, so
+    /// SwiftUI hears it and the draft follows. SwiftUI then measures an empty field again where it is taller than its
+    /// line. A word still being composed is the keyboard's.
+    private func checkLine(of field: UITextView) {
+        guard let picks, field.markedTextRange == nil else { return }
+        let storage = field.textStorage
+        if storage.length > 0, Self.drawsNothing(storage.string), Self.drawsNothing(picks.text),
+           let all = field.textRange(from: field.beginningOfDocument, to: field.endOfDocument) {
+            field.replace(all, withText: "")
+        }
+        guard storage.length == 0 else { remeasured = nil; return }
+        field.layoutIfNeeded()
+        let height = field.bounds.height
+        guard height > field.contentSize.height + 0.5 else { remeasured = nil; return }
+        guard remeasured != height else { return }
+        remeasured = height
+        field.invalidateIntrinsicContentSize()
+    }
+
+    /// Whether `text` has no character that draws: none at all, or only those such as zero-width spaces and joiners.
+    private static func drawsNothing(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy(\.properties.isDefaultIgnorableCodePoint)
     }
 
     /// The picks in the brand colour and the rest in the text colour, both clear while the field hides its text.

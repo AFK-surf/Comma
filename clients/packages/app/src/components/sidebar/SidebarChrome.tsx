@@ -20,21 +20,7 @@ import {
   menuCompactClasses,
 } from "@comma/ui/components/menu";
 import { toast } from "@comma/ui/components/toast";
-import {
-  blue,
-  blueLight,
-  cyan,
-  fuchsia,
-  green,
-  indigo,
-  motionDuration,
-  orangeDark,
-  pink,
-  purple,
-  rose,
-  teal,
-  violet,
-} from "@comma/ui/tokens";
+import { motionDuration } from "@comma/ui/tokens";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import { appKeybindingKeycaps } from "@comma/ui/components/settings-shortcut";
 import { cx } from "@comma/ui/components/utils";
@@ -74,7 +60,12 @@ import {
 import { useCommaAuth } from "../auth-context";
 import { useCommaClientSettings } from "../commaClientSettings";
 import { UserAvatar } from "../UserAvatar";
-import { useAvatarUrl, useProfileAvatarUrl } from "../useProfileAvatarUrl";
+import { useProfileAvatarUrl } from "../useProfileAvatarUrl";
+import {
+  TeamWorkspaceAvatar,
+  menuFaceClasses,
+  workspaceTint,
+} from "../TeamWorkspaceAvatar";
 import { useCommaSettingsOverlay } from "../settingsOverlay";
 import { useAppShortcutBinding } from "../shortcuts/commaAppShortcuts";
 import type { AppShortcutId } from "../shortcuts/appShortcutRegistry";
@@ -219,32 +210,8 @@ export function SidebarChrome() {
   );
 }
 
-// The colours a team workspace without an icon takes by its name, as Linear's do: saturated, under white initials.
-const workspaceTints = [
-  blue[500],
-  indigo[500],
-  violet[500],
-  purple[500],
-  fuchsia[500],
-  pink[500],
-  rose[500],
-  orangeDark[500],
-  green[600],
-  teal[600],
-  cyan[600],
-  blueLight[600],
-] as const;
-
 // A face in a menu row is 20 px, its row's icon slot sized to it, so the label sits the row's own gap away.
-const menuFaceClasses = "[&>img]:size-5 [&>span]:size-5";
 const menuFaceRowClasses = "[&_[data-slot=menu-item-icon]]:size-5";
-
-/** The same colour for the same name on every device. */
-function workspaceTint(name: string): string {
-  let hash = 0;
-  for (const char of name) hash = (Math.imul(hash, 31) + char.codePointAt(0)!) >>> 0;
-  return workspaceTints[hash % workspaceTints.length]!;
-}
 
 /**
  * A workspace's face: the person's own avatar for their personal workspace; a team's on a rounded square, its icon
@@ -260,25 +227,8 @@ function WorkspaceAvatar({
 }) {
   const auth = useCommaAuth();
   const avatarUrl = useProfileAvatarUrl(auth.avatarRevision);
-  const team = workspace?.kind === "team" ? workspace : null;
-  const iconUrl = useAvatarUrl(
-    team?.orgIconHash
-      ? { source: "org-icon", workspace: team.id, revision: team.orgIconHash }
-      : undefined
-  );
   if (workspace && workspace.kind !== "standard") {
-    const name = workspace.orgName || workspace.name;
-    return (
-      <Avatar
-        alt={name}
-        name={name}
-        shape="square"
-        size={size === "compact" ? "xs" : "sm"}
-        {...(size === "compact" ? { className: menuFaceClasses } : {})}
-        {...(iconUrl ? { src: iconUrl } : {})}
-        {...(team ? { tint: workspaceTint(name) } : {})}
-      />
-    );
+    return <TeamWorkspaceAvatar size={size} workspace={workspace} />;
   }
   return (
     <UserAvatar

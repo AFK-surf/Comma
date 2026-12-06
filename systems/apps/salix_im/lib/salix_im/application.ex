@@ -56,11 +56,6 @@ defmodule SalixIM.Application do
        name: SalixIM.ConversationNotificationTasks, max_children: 64},
       {SystemsRuntime.TaskSupervisor,
        name: SalixIM.ConversationProjectionTasks, max_children: 64},
-      # One bounded Slack call per delivered @-mention; over the cap the
-      # :eyes: is skipped, never the delivery.
-      {SystemsRuntime.TaskSupervisor, name: SalixIM.SlackMentionAckTasks, max_children: 64},
-      # The same for a Feishu or Lark message for the bot (`OnIt`).
-      {SystemsRuntime.TaskSupervisor, name: SalixIM.LarkMessageAckTasks, max_children: 64},
       # Question cards (`SalixIM.OpenQuestionCards`): the bell mark and the
       # close of a card a thread reply answers. Over the cap the card only
       # stays open.

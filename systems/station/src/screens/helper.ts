@@ -20,8 +20,30 @@ import { connect } from "node:net";
 import { wall } from "../ops/fibers.ts";
 import { ScreenRefused } from "./hub.ts";
 import { AS_IS, HelperView } from "./screen-pipe.ts";
-import type { Codec, ScreenSource, ViewOptions } from "./source.ts";
-import { codecFor } from "./source.ts";
+import { AgentPresence, type AgentSaid, type Codec, type ScreenSource, type ViewOptions, codecFor } from "./source.ts";
+
+/// Desktop Computer Use takeover & agent-presence coordination shared between the station's screen sources (macOS
+/// helper, Windows desktop) and `makeComputerUse`.
+export type DesktopScreenControl = {
+  hold(): (immediate?: boolean) => void;
+  held(): boolean;
+  watchHold(listener: (held: boolean) => void): () => void;
+  readonly agent: string | null;
+  watchAgent(heard: (said: AgentSaid) => void): () => void;
+  touchAgent(sessionKey: string, ttlMs?: number): void;
+  endAgent(sessionKey: string): void;
+};
+
+/// Default fail-open lease TTL matching macOS `SessionRegistry.defaultIdleTimeout` (15 min) so an abandoned session,
+/// local Notch Stop, or helper crash can never pin `agent: true` forever.
+export const DESKTOP_AGENT_LEASE_TTL_MS = 15 * 60_000;
+/// Brief grace window when a desktop view closes in Control so switching `app <-> display` keeps the hold unbroken.
+const DESKTOP_HOLD_SWAP_GRACE_MS = 400;
+
+export type ScreenHelpersOptions = {
+  releaseGraceMs?: number;
+  after?: (ms: number, f: () => void) => () => void;
+};
 
 /// What a view of the helper's screens asks besides a source's own: whether its input is taken, which apps it shows,
 /// what shows where the picture has no window.
@@ -39,8 +61,20 @@ export type ScreenHelper = {
 };
 
 /// The helpers this station's connectors keep, the latest attached first: the mesh's views use it.
-export class ScreenHelpers {
+export class ScreenHelpers implements DesktopScreenControl {
   readonly #helpers: ScreenHelper[] = [];
+  readonly #releaseGraceMs: number;
+  readonly #after: (ms: number, f: () => void) => () => void;
+  #held = 0;
+  #graceTimer: (() => void) | null = null;
+  readonly #holdListeners = new Set<(held: boolean) => void>();
+  readonly #agent = new AgentPresence();
+  readonly #agentSessions = new Map<string, { cancel: () => void }>();
+
+  constructor(options: ScreenHelpersOptions = {}) {
+    this.#releaseGraceMs = options.releaseGraceMs ?? 0;
+    this.#after = options.after ?? wall.after;
+  }
 
   /// Gives the function that takes it away again.
   attach(helper: ScreenHelper): () => void {
@@ -53,6 +87,95 @@ export class ScreenHelpers {
 
   current(): ScreenHelper | null {
     return this.#helpers[0] ?? null;
+  }
+
+  /// A person's desktop screen view entered Control: computer_use pauses until every controlling view leaves Control.
+  hold(): (immediate?: boolean) => void {
+    const wasHeld = this.held();
+    if (this.#graceTimer !== null) {
+      this.#graceTimer();
+      this.#graceTimer = null;
+    }
+    this.#held++;
+    if (!wasHeld) this.#notifyHold(true);
+    let active = true;
+    return (immediate = true) => {
+      if (!active) return;
+      active = false;
+      this.#held = Math.max(0, this.#held - 1);
+      if (this.#held > 0) return;
+      if (immediate || this.#releaseGraceMs <= 0) {
+        if (this.#graceTimer !== null) {
+          this.#graceTimer();
+          this.#graceTimer = null;
+        }
+        this.#notifyHold(false);
+        return;
+      }
+      if (this.#graceTimer !== null) this.#graceTimer();
+      this.#graceTimer = this.#after(this.#releaseGraceMs, () => {
+        this.#graceTimer = null;
+        if (this.#held === 0) this.#notifyHold(false);
+      });
+    };
+  }
+
+  /// Whether a person drives this computer's screen in Comma now (including a brief app<->display swap grace window).
+  held(): boolean {
+    return this.#held > 0 || this.#graceTimer !== null;
+  }
+
+  /// Hears transitions between unheld and held (`false <-> true`); returns the unsubscribe function.
+  watchHold(listener: (held: boolean) => void): () => void {
+    this.#holdListeners.add(listener);
+    return () => void this.#holdListeners.delete(listener);
+  }
+
+  #notifyHold(held: boolean) {
+    for (const listener of [...this.#holdListeners]) listener(held);
+  }
+
+  /// Active Computer Use lease presence on desktop screens.
+  get agent(): string | null {
+    return this.#agent.lease;
+  }
+
+  watchAgent(heard: (said: AgentSaid) => void): () => void {
+    return this.#agent.watch(heard);
+  }
+
+  /// Records or refreshes an active Computer Use session lease with fail-open TTL expiry so an abandoned session,
+  /// local Notch Stop, or helper crash can never leave `agent: true` stuck forever.
+  touchAgent(sessionKey: string, ttlMs = DESKTOP_AGENT_LEASE_TTL_MS): void {
+    const key = sessionKey.trim();
+    if (!key) return;
+    const prev = this.#agentSessions.get(key);
+    prev?.cancel();
+    const cancel = ttlMs > 0 ? this.#after(ttlMs, () => this.endAgent(key)) : () => {};
+    this.#agentSessions.set(key, { cancel });
+    this.#agent.lease = "agent";
+  }
+
+  /// Ends one Computer Use session lease; clears `agent` once no active desktop sessions remain.
+  endAgent(sessionKey: string): void {
+    const key = sessionKey.trim();
+    if (!key) return;
+    const existing = this.#agentSessions.get(key);
+    if (!existing) return;
+    this.#agentSessions.delete(key);
+    existing.cancel();
+    if (this.#agentSessions.size === 0) this.#agent.lease = null;
+  }
+
+  /// Cancels pending grace and lease timers (used on shutdown or test cleanup).
+  dispose(): void {
+    if (this.#graceTimer !== null) {
+      this.#graceTimer();
+      this.#graceTimer = null;
+    }
+    for (const entry of this.#agentSessions.values()) entry.cancel();
+    this.#agentSessions.clear();
+    this.#agent.lease = null;
   }
 
   #catalog: (() => Promise<ScreenCatalog>) | null = null;
@@ -73,7 +196,7 @@ export class ScreenHelpers {
 }
 
 export class ScreenHelpersService extends Context.Service<ScreenHelpersService, ScreenHelpers>()("comma/ScreenHelpers") {
-  static readonly layer = Layer.sync(ScreenHelpersService, () => new ScreenHelpers());
+  static readonly layer = Layer.sync(ScreenHelpersService, () => new ScreenHelpers({ releaseGraceMs: DESKTOP_HOLD_SWAP_GRACE_MS }));
 }
 
 type HelperError = Error & { code?: string };
@@ -108,13 +231,22 @@ export async function openView<View extends HelperView>(helper: ScreenHelper, vi
 }
 
 /// The screens a helper shows: an app's windows, the main display. Their sizes are the helper's to say as they open.
-export function helperSources(helper: () => ScreenHelper | null): ScreenSource[] {
+export function helperSources(helper: () => ScreenHelper | null, control?: DesktopScreenControl): ScreenSource[] {
   // H.265 where the client takes it and this Mac's hardware encodes it (the helper's info says which it made).
   const codecs: readonly Codec[] = ["h265", "h264"];
   const source = (id: "app" | "display"): ScreenSource => ({
     id,
     kind: "desktop",
     codecs,
+    get agent() {
+      return control?.agent ?? null;
+    },
+    ...(control
+      ? {
+          hold: () => control.hold(),
+          watchAgent: (heard: (said: AgentSaid) => void) => control.watchAgent(heard),
+        }
+      : {}),
     // Text and pictures (still.fail desktop.ts `clipboard`): a helper from before lets their messages be.
     clipboard: () => ["text", "png"],
     open: async (options: HelperViewOptions) => {

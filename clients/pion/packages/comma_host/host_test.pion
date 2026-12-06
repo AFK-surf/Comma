@@ -1,0 +1,383 @@
+// The native hosts' shared parts, each against the Electron app's contract it takes (named in each test).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn test_info() -> comma_core::HostInfo {
+  comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 7L,
+    google: true,
+    timezone: None,
+  }
+}
+
+// (the demo, signed in at Home: a message is being written there)
+fn signed_in() -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b
+}
+
+fn bytes_of(n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = (i % 251).to_byte()
+  }
+  b
+}
+
+fn png() -> Bytes {
+  let b = Bytes::new(16)
+  let sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+  for i, v in sig {
+    b[i] = v.to_byte()
+  }
+  b
+}
+
+fn attached(b : comma_bridge::Bridge) -> Array[String] {
+  let m = b.model
+  let out : Array[String] = []
+  for a in signals::untracked(fn() { m.attachments_for(m.thread_now()) }) {
+    out.push(a.name)
+  }
+  out
+}
+
+test "attachments: a message takes at most 8 files of at most 10 MB, a folder's entry and an empty file left out" {
+  let files : Array[(String, Bytes)] = [("a.txt", bytes_of(3)), ("big.bin", Bytes::new(ATTACH_FILE_MAX + 1)), ("dir/", Bytes::new(0)), ("empty.txt", Bytes::new(0))]
+  for i in 0..<8 {
+    files.push(("f" + i.to_string() + ".txt", bytes_of(2)))
+  }
+  let a = admit_files(1, files)
+  let names : Array[String] = []
+  for t in a.taken {
+    names.push(t.0)
+  }
+  debug_assert(names == ["a.txt", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"], "8 in all with the one already on the message, in order: " + names.join(","))
+  debug_assert(a.refused.contains(Refusal::TooLarge("big.bin", ATTACH_FILE_MAX + 1)) && a.refused.contains(Refusal::Folder("dir/")) && a.refused.contains(Refusal::Empty("empty.txt")), "each refusal says why")
+  debug_assert(a.refused.contains(Refusal::TooMany("f6.txt")) && a.refused.contains(Refusal::TooMany("f7.txt")), "past 8 refused")
+  debug_assert(admit_files(0, [("exact.bin", Bytes::new(ATTACH_FILE_MAX))]).taken.length() == 1, "exactly 10 MB is taken")
+  debug_assert(refusal_words(a.refused).contains("over 10 MB") && refusal_words([]) == "", "the notice says the bounds")
+}
+
+test "clipboard: a pasted picture or files attach; words alone do not; no picture is not claimed copied (clipboard-image)" {
+  let b = signed_in()
+  let held : Array[ClipSaid] = [
+    ClipSaid::{ text: "", png: png(), files: [], picture_problem: "" },
+    ClipSaid::{ text: "just words", png: Bytes::new(0), files: [], picture_problem: "" },
+    ClipSaid::{ text: "", png: png(), files: [("notes.md", bytes_of(5)), ("plan.pdf", bytes_of(9))], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [], picture_problem: "too_large" },
+  ]
+  let put : Array[Bytes] = []
+  let clip = install_clipboard(b, port=fake_clip_port(held, put))
+  for _i in 0..<4 {
+    debug_assert(clip.paste(), "a read starts")
+    clip.pump()
+  }
+  debug_assert(!clip.paste(), "the clipboard read whole: nothing more to read")
+  let names = attached(b)
+  debug_assert(names == ["Pasted image.png", "notes.md", "plan.pdf"], "the picture, then the files (not their icon): " + names.join(","))
+  debug_assert(clip.attached == 2 && clip.refused == 1, "the too-large picture refused, the words left to the field")
+  debug_assert(clip.copy_picture(png()) == Ok(()) && put.length() == 1, "a PNG goes onto the clipboard")
+  debug_assert(clip.copy_picture("not a picture".to_bytes()) is Err(_) && put.length() == 1, "bytes that are no picture are refused, never claimed copied")
+  debug_assert(picture_kind(png()) == "png" && picture_kind("GIF89a".to_bytes()) == "gif" && picture_kind(Bytes::new(0)) == "", "the kinds by their first bytes")
+}
+
+test "drops: files let go on the window attach within bounds; signed out they are let go unread" {
+  let b = signed_in()
+  let hosts : Array[DropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    hosts.push(install_drops(root, b))
+  })
+  t.frame(ms=16.0)
+  t.hold_files(Some((40.0, 40.0)))
+  t.frame(ms=16.0)
+  let held = signals::untracked(fn() { hosts[0].held.get() })
+  t.drop_files(40.0, 40.0, [("photo.jpg", bytes_of(10)), ("album/", Bytes::new(0)), ("huge.mov", Bytes::new(ATTACH_FILE_MAX + 1))])
+  for _i in 0..<4 {
+    t.frame(ms=40.0)
+  }
+  let names = attached(b)
+  let refused = hosts[0].refused
+  b.sign_out()
+  for _i in 0..<4 {
+    t.frame(ms=40.0)
+  }
+  let composing = hosts[0].composing()
+  t.dispose()
+  debug_assert(held, "files held over the window are said")
+  debug_assert(names == ["photo.jpg"], "the file attached, the folder's own entry left out: " + names.join(","))
+  debug_assert(refused == 1, "the file past 10 MB said in a notice")
+  debug_assert(!composing, "signed out, nothing takes a drop")
+}
+
+fn fake_ports(opened : Array[(String, String)], fronted : Array[Int], closed : Array[Int], titles : Array[(Int, String)], live : Array[Int]) -> WindowPorts {
+  WindowPorts::{
+    open: fn(what : String, title : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int {
+      opened.push((what, title))
+      let id = opened.length()
+      live.push(id)
+      id
+    },
+    front: fn(wid : Int) -> Bool {
+      fronted.push(wid)
+      live.contains(wid)
+    },
+    close: fn(wid : Int) { closed.push(wid) },
+    title: fn(wid : Int, t : String) { titles.push((wid, t)) },
+  }
+}
+
+test "windows: one per thing shown, brought to the front when asked again, let go as it closes (document-open-in-window, screen-windows)" {
+  let opened : Array[(String, String)] = []
+  let fronted : Array[Int] = []
+  let closed : Array[Int] = []
+  let titles : Array[(Int, String)] = []
+  let live : Array[Int] = []
+  let book = WindowBook::new(fake_ports(opened, fronted, closed, titles, live))
+  let told : Array[String] = []
+  book.on_closed("document", fn(_wid : Int, what : String) { told.push(what) })
+  let a = book.show("document:f-plan", "plan.pdf")
+  let again = book.show("document:f-plan", "plan.pdf")
+  let q = book.show("quick-chat:main", "Quick Chat")
+  debug_assert(a == 1 && again == 1 && q == 2 && opened.length() == 2 && fronted == [1], "asked again, the open window comes to the front")
+  book.retitle("document:f-plan", "plan v2.pdf")
+  debug_assert(titles.contains((1, "plan v2.pdf")), "its title follows")
+  // (the person closes it: the system says so)
+  live.clear()
+  live.push(2)
+  book.closed(1)
+  debug_assert(told == ["document:f-plan"] && book.find("document:f-plan") is None, "a closed window is let go of and its kind told once")
+  book.closed(1)
+  debug_assert(told.length() == 1, "a second close says nothing")
+  let b2 = book.show("document:f-plan", "plan.pdf")
+  debug_assert(b2 == 3, "shown again after it closed: a new window")
+  book.close("quick-chat:main")
+  debug_assert(closed == [2] && book.open_list() == [(3, "document:f-plan")], "the app closes one: the system told, the book let go")
+  debug_assert(kind_of("mini-app:a_board") == "mini-app" && kind_of("plain") == "plain", "the kind is what comes before the first colon")
+}
+
+fn shown_of(p : SitePermissions) -> (String, Array[String]) {
+  match p.shown() {
+    Some(a) => (a.origin, a.media)
+    None => ("", [])
+  }
+}
+
+fn shown_ticket(p : SitePermissions) -> Int {
+  match p.shown() {
+    Some(a) => a.ticket
+    None => -1
+  }
+}
+
+// (a tab registered at `url`; its request for kinds)
+fn ask(p : SitePermissions, tab : Int, url : String, kinds : Array[String], main_frame~ : Bool = true, from~ : String = "") -> SiteDecision {
+  p.register(tab, url)
+  p.request(tab, main_frame, if from == "" { url } else { from }, kinds)
+}
+
+test "site permissions: asks before allowing and keeps independent choices for the exact origin (browser-site-permissions)" {
+  let p = SitePermissions::new()
+  let url = "https://meet.google.com/abc-defg-hij"
+  debug_assert(!p.check("https://meet.google.com", "audio"), "nothing allowed before an ask")
+  let d = ask(p, 1, url, ["audio"])
+  let ticket = match d {
+    SiteDecision::Asking(t) => t
+    _ => -1
+  }
+  debug_assert(ticket > 0 && shown_of(p) == ("https://meet.google.com", ["microphone"]), "the ask names the origin and the microphone")
+  debug_assert(p.answer(ticket, SiteChoice::Allow) == [(ticket, true)], "allowed")
+  debug_assert(p.check("https://meet.google.com", "audio") && !p.check("https://meet.google.com", "video"), "the microphone, not the camera")
+  debug_assert(ask(p, 1, url, ["audio"]) == SiteDecision::Granted && p.waiting() == 0, "asked again: granted without an ask")
+  let kept = p.to_json()
+  let reopened = SitePermissions::new()
+  reopened.load(kept)
+  debug_assert(reopened.check("https://meet.google.com", "audio") && !reopened.check("https://accounts.google.com", "audio"), "kept by its exact origin: " + kept)
+}
+
+test "site permissions: Block is kept, a dismissal stays Ask, the system's denial is never bypassed" {
+  let denied : Array[Array[String]] = []
+  let p = SitePermissions::new(system_access=fn(k : Array[String]) {
+    denied.push(k)
+    false
+  })
+  let url = "https://meet.google.com/x"
+  let t1 = match ask(p, 1, url, ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(p.answer(t1, SiteChoice::Ask) == [(t1, false)] && p.choices_for("https://meet.google.com").microphone == SiteChoice::Ask, "dismissed: refused, still Ask")
+  let t2 = match ask(p, 1, url, ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(p.answer(t2, SiteChoice::Block) == [(t2, false)], "blocked")
+  debug_assert(ask(p, 1, url, ["audio"]) == SiteDecision::Denied("blocked") && p.waiting() == 0, "Block is kept and never asked again")
+  let t3 = match ask(p, 2, "https://other.example/", ["audio", "video"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(p.answer(t3, SiteChoice::Allow) == [(t3, false)] && denied == [["microphone", "camera"]], "allowed by the person, denied by the system")
+}
+
+test "site permissions: HTTP, a frame, another origin, an unknown kind and an unmanaged tab are refused without an ask" {
+  let p = SitePermissions::new()
+  debug_assert(ask(p, 1, "http://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "not HTTPS")
+  debug_assert(ask(p, 2, "https://meet.google.com/", ["audio"], main_frame=false) is SiteDecision::Denied(_), "a frame inside the page")
+  debug_assert(ask(p, 3, "https://meet.google.com/", ["audio"], from="https://other.example/") is SiteDecision::Denied(_), "another origin")
+  debug_assert(ask(p, 4, "https://meet.google.com/", []) is SiteDecision::Denied(_) && ask(p, 5, "https://meet.google.com/", ["midi"]) is SiteDecision::Denied(_), "no kind, or an unmanaged one")
+  debug_assert(p.request(999, true, "https://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "a tab the browser does not manage")
+  debug_assert(p.waiting() == 0, "nothing was asked")
+}
+
+test "site permissions: a reload, navigation or close refuses its ask and the late Allow is not kept" {
+  for action in ["reload", "navigate", "close"] {
+    let p = SitePermissions::new()
+    let url = "https://meet.google.com/abc"
+    let t = match ask(p, 1, url, ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+    let gone = if action == "close" { p.closed(1) } else { p.navigated(1, if action == "reload" { url } else { "https://other.example/" }) }
+    debug_assert(gone == [t], action + ": the ask refused")
+    debug_assert(p.answer(t, SiteChoice::Allow) == [], action + ": the late answer decides nothing")
+    debug_assert(p.choices_for("https://meet.google.com").microphone == SiteChoice::Ask, action + ": no stale Allow kept")
+  }
+}
+
+test "site permissions: asks take turns, one per tab, at most 32, and a reset outranks an answer made before it" {
+  let p = SitePermissions::new()
+  let first = match ask(p, 1, "https://meet.google.com/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  let second = match ask(p, 2, "https://second.example/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  debug_assert(shown_ticket(p) == first, "one shown at a time, the oldest")
+  debug_assert(p.request(1, true, "https://meet.google.com/", ["audio"]) is SiteDecision::Denied(_), "one waiting per tab")
+  debug_assert(p.answer(first, SiteChoice::Allow) == [(first, true)] && shown_ticket(p) == second, "the next is shown after")
+  let q = SitePermissions::new()
+  for i in 0..<32 {
+    let _ = ask(q, 100 + i, "https://site-" + i.to_string() + ".example/", ["audio"])
+  }
+  debug_assert(q.waiting() == 32 && ask(q, 200, "https://site-32.example/", ["audio"]) is SiteDecision::Denied(_), "the 33rd refused without another ask")
+  // (a reset while an ask waits: its Allow is not kept)
+  let r = SitePermissions::new()
+  r.change("https://meet.google.com", "camera", SiteChoice::Block)
+  debug_assert(ask(r, 1, "https://meet.google.com/", ["video"]) is SiteDecision::Denied(_), "Settings' Block holds")
+  let t = match ask(r, 1, "https://meet.google.com/", ["audio"]) { SiteDecision::Asking(t) => t; _ => -1 }
+  r.reset("https://meet.google.com")
+  debug_assert(r.answer(t, SiteChoice::Allow) == [(t, false)], "the answer from before the reset refuses")
+  debug_assert(r.choices_for("https://meet.google.com") == SiteChoices::{ microphone: SiteChoice::Ask, camera: SiteChoice::Ask }, "both Ask after the reset")
+  debug_assert(r.frame_allow("https://meet.google.com/x") == "", "nothing allowed in the frame")
+}
+
+test "browser: only http and https addresses open; a user name in one or another scheme is refused" {
+  debug_assert(browser_url("example.com/a") == Ok("https://example.com/a") && browser_url("localhost:3000") == Ok("https://localhost:3000"), "a bare host is taken as https")
+  debug_assert(browser_url("HTTP://Example.com") == Ok("HTTP://Example.com"), "http stays")
+  for bad in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,hi", "https://user:pass@bank.example/", "https://", "   "] {
+    debug_assert(browser_url(bad) is Err(_), "refused: " + bad)
+  }
+  debug_assert(web_origin("https://Meet.Google.com:443/x?y") == "https://meet.google.com" && web_origin("ftp://x") == "", "origins")
+  debug_assert(navigation_allowed("https://app.example/x", ["https://app.example"]) && !navigation_allowed("https://evil.example/", ["https://app.example"]), "the app's own pages leave only for their origins")
+}
+
+test "browser: cookies exported from another browser are read, matched to a page and set by script, HttpOnly said left out" {
+  let txt = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t4102444800\tsid\tabc\n#HttpOnly_app.example.com\tFALSE\t/\tTRUE\t0\tsecret\tzzz\nold.example.com\tFALSE\t/\tFALSE\t1\tgone\tx\nbroken line\n"
+  let cs = parse_cookies(txt)
+  debug_assert(cs.length() == 3 && cs[0].subdomains && cs[0].domain == "example.com" && cs[1].http_only, "the lines read, comments and broken lines left out")
+  let now = 1800000000L
+  let page = cookies_for("https://app.example.com/inbox", cs, now)
+  debug_assert(page.length() == 2, "the domain's shared cookie and the host's own; the expired one left out")
+  debug_assert(cookies_for("http://app.example.com/", cs, now).length() == 0, "Secure ones not over HTTP")
+  let (script, skipped) = cookie_script(page)
+  debug_assert(script.contains("sid=abc") && !script.contains("zzz") && skipped == ["secret"], "HttpOnly is never claimed imported")
+  let js = parse_cookies("[{\"domain\":\".example.com\",\"name\":\"a\",\"value\":\"1\",\"path\":\"/\",\"secure\":true,\"httpOnly\":false,\"expirationDate\":4102444800.5}]")
+  debug_assert(js.length() == 1 && js[0].expires == 4102444800L && js[0].secure, "the JSON export read")
+  // (a part that would end its attribute: never set, said left out)
+  let evil = [
+    Cookie::{ ..cs[0], name: "inj", value: "x; domain=evil.example" },
+    Cookie::{ ..cs[0], name: "pathy", path: "/; secure=0" },
+    Cookie::{ ..cs[0], name: "ctl", value: "a\nb" },
+    Cookie::{ ..cs[0], name: "bad=name", value: "1" },
+  ]
+  let (evil_script, evil_skipped) = cookie_script(evil)
+  debug_assert(evil_skipped == ["inj", "pathy", "ctl", "bad=name"] && !evil_script.contains("evil.example") && !evil_script.contains("document.cookie"), "no attribute is injected: " + evil_script)
+  debug_assert(script.contains("max-age=") && script.contains("Date.now()"), "an end time as the seconds left when it runs")
+  debug_assert(js_string("a\"</script>\n") == "\"a\\\"\\u003c/script>\\n\"", "a script string cannot end its element")
+}
+
+test "passkeys: a page asks only for its own site over HTTPS; the answer is a PublicKeyCredential's JSON" {
+  debug_assert(passkey_ask("http://example.com/", "", "AAA", [], "") is Err(_), "not over HTTP")
+  debug_assert(passkey_ask("https://login.example.com/", "other.com", "AAA", [], "") is Err(_), "not another site")
+  debug_assert(passkey_ask("https://login.example.com/", "com", "AAA", [], "") is Err(_), "not a bare top-level domain")
+  debug_assert(passkey_ask("https://login.example.com/", "", "not b64!", [], "") is Err(_), "the challenge base64url")
+  let ask = match passkey_ask("https://login.example.com/x", "example.com", "Y2hhbGxlbmdl", ["Y3JlZA"], "bogus") {
+    Ok(a) => a
+    Err(e) => abort(e)
+  }
+  debug_assert(ask.rp_id == "example.com" && ask.user_verification == "preferred", "a domain above the host; an unknown verification is preferred")
+  debug_assert(ask.client_data == "{\"type\":\"webauthn.get\",\"challenge\":\"Y2hhbGxlbmdl\",\"origin\":\"https://login.example.com\",\"crossOrigin\":false}", "the client data as a browser makes it: " + ask.client_data)
+  debug_assert(b64url("hello") == "aGVsbG8" && b64url("") == "", "base64url without padding")
+  let done = PasskeySigned::{ code: 0, credential: "Y3JlZA", authenticator_data: "QUQ", signature: "U0lH", user_handle: "", client_data: "", err: "" }
+  match passkey_answer(ask, done) {
+    Ok(j) =>
+    match json::parse(j) {
+      Ok(v) => {
+        debug_assert(v.get_str("type") == Some("public-key") && v.get_str("id") == Some("Y3JlZA"), "the credential")
+        let r = v.get("response").unwrap_or(json::Json::Null)
+        debug_assert(r.get_str("clientDataJSON") == Some(b64url(ask.client_data)) && (match r.get("userHandle") { Some(x) => x.is_null(); None => false }), "the signed client data")
+      }
+      Err(_) => abort("not JSON")
+    }
+    Err(e) => abort(e)
+  }
+  debug_assert(passkey_answer(ask, PasskeySigned::{ ..done, code: 1 }) == Err("NotAllowedError") && passkey_answer(ask, PasskeySigned::{ ..done, code: -1 }) == Err("NotSupportedError"), "refusals as a page's DOMException names")
+}
+
+test "pdf: drawn natively page by page, each page decoded by the host as it is shown" {
+  let shown : Array[Int] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    shown.push(pdf_view(root, "%PDF-1.7 three pages".to_bytes()).pages)
+  })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let mut pages_asked = 0
+  for l in t.image_loads() {
+    if l.0.starts_with("pdf:") {
+      pages_asked = pages_asked + 1
+    }
+  }
+  t.dispose()
+  // (the test host's every PDF has 3 pages of 612 x 792 points)
+  debug_assert(shown == [3], "its pages counted")
+  debug_assert(pages_asked >= 1, "its pages asked of the host's renderer as they are drawn, not a web view")
+}
+
+test "windows: a kind's windows are made in every run, not the first only, and closed through Invar's own close" {
+  for round in 0..<2 {
+    let made : Array[String] = []
+    let books : Array[WindowBook] = []
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      window_kind("doc", fn(_r : view::View, _w : Int, what : String) { made.push(what) })
+      books.push(native_window_book())
+    })
+    t.set_windows_in_process(true)
+    t.frame(ms=16.0)
+    let wid = books[0].show("doc:a", "A")
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let made_now = made.copy()
+    books[0].close("doc:a")
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let left = books[0].open_list().length()
+    t.dispose()
+    debug_assert(wid > 0, "round " + round.to_string() + ": a window opened")
+    debug_assert(made_now == ["doc:a"], "round " + round.to_string() + ": its kind made its tree: " + made_now.join(","))
+    debug_assert(left == 0, "round " + round.to_string() + ": closed and let go of")
+  }
+}

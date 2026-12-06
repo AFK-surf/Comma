@@ -1,0 +1,505 @@
+@layer components {
+  /* The card is a preview card (.chat-panel-preview-card). Its picture is
+     before on the left half and after on the right half, on a ground that
+     shows where a picture narrower than the card ends. */
+  .chat-panel-image-compare > .chat-panel-preview-card-picture {
+    aspect-ratio: auto;
+    background: var(--color-bg-secondary);
+  }
+
+  /* As wide as the card and as tall as the compared area at that width, within
+     the ratios a card keeps a readable shape at. */
+  .chat-panel-image-compare-preview {
+    --chat-panel-image-compare-inset: var(--spacing-none);
+
+    display: grid;
+    aspect-ratio: clamp(
+      1,
+      var(--chat-panel-image-compare-natural-width, 16) /
+        var(--chat-panel-image-compare-natural-height, 10),
+      3
+    );
+    container-type: size;
+    place-items: center;
+  }
+
+  /* Both images start at the frame's top left corner, as the difference
+     compares them, whatever their sizes. */
+  .chat-panel-image-compare-frame {
+    position: relative;
+    flex: none;
+  }
+
+  /* As large as its container allows with the pictures' ratio kept, and at most twice their size. */
+  .chat-panel-image-compare-frame[data-zoom="fit"] {
+    width: min(
+      100cqi - 2 * var(--chat-panel-image-compare-inset),
+      (100cqb - 2 * var(--chat-panel-image-compare-inset)) *
+        var(--chat-panel-image-compare-natural-width, 16) /
+        var(--chat-panel-image-compare-natural-height, 10),
+      var(--chat-panel-image-compare-natural-width, 16) * 2px
+    );
+    aspect-ratio: var(--chat-panel-image-compare-natural-width, 16) /
+      var(--chat-panel-image-compare-natural-height, 10);
+  }
+
+  .chat-panel-image-compare-layer {
+    position: absolute;
+    inset: 0;
+  }
+
+  .chat-panel-image-compare-layer img {
+    display: block;
+    max-width: none;
+  }
+
+  .chat-panel-image-compare-frame[data-swipe="true"] {
+    user-select: none;
+  }
+
+  .chat-panel-image-compare-frame[data-grab="true"] {
+    cursor: ew-resize;
+    touch-action: none;
+  }
+
+  .chat-panel-image-compare-frame[data-swipe="true"]
+    > .chat-panel-image-compare-layer[data-role="before"] {
+    clip-path: inset(0 calc(100% - var(--chat-panel-image-compare-swipe)) 0 0);
+  }
+
+  .chat-panel-image-compare-frame[data-swipe="true"]
+    > .chat-panel-image-compare-layer[data-role="after"] {
+    clip-path: inset(0 0 0 var(--chat-panel-image-compare-swipe));
+  }
+
+  /* Which picture each side of the divider is. A label gives way when the divider comes to its corner. */
+  .chat-panel-image-compare-chip {
+    position: absolute;
+    top: var(--spacing-md);
+    padding: var(--spacing-xxs) var(--spacing-md);
+    border-radius: var(--radius-full);
+    background: var(--color-markdown-sound-video-bg-player-bar);
+    backdrop-filter: blur(var(--blur-lg));
+    color: var(--color-base-white);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-medium);
+    line-height: var(--text-xs--line-height);
+    opacity: 1;
+    pointer-events: none;
+    transition: opacity var(--motion-duration-state-change)
+      var(--motion-easing-smooth-out);
+  }
+
+  .chat-panel-image-compare-chip[data-role="before"] {
+    left: var(--spacing-md);
+  }
+
+  .chat-panel-image-compare-chip[data-role="after"] {
+    right: var(--spacing-md);
+  }
+
+  .chat-panel-image-compare-chip[data-covered="true"] {
+    opacity: 0;
+  }
+
+  /* Where the card's picture changes from before to after. The accent colour
+     is no part of either picture, so the line shows on a light one and on a
+     dark one. */
+  .chat-panel-image-compare-split,
+  .chat-panel-image-compare-divider::before {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: var(--spacing-xxs);
+    background: var(--color-border-brand);
+    translate: -50% 0;
+  }
+
+  .chat-panel-image-compare-split {
+    left: var(--chat-panel-image-compare-swipe);
+  }
+
+  /* The divider takes the pointer over its whole height, and wider than the line it shows. */
+  .chat-panel-image-compare-divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--chat-panel-image-compare-swipe);
+    display: flex;
+    width: var(--spacing-3xl);
+    align-items: center;
+    justify-content: center;
+    padding: var(--spacing-none);
+    border: 0;
+    background: none;
+    cursor: ew-resize;
+    outline: none;
+    translate: -50% 0;
+  }
+
+  .chat-panel-image-compare-divider::before {
+    content: "";
+  }
+
+  .chat-panel-image-compare-knob {
+    position: relative;
+    display: inline-flex;
+    width: var(--spacing-4xl);
+    height: var(--spacing-4xl);
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-full);
+    background: var(--color-base-white);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--color-alpha-black-10),
+      var(--shadow-md);
+    color: var(--color-base-black);
+    scale: 1;
+    transition: scale var(--motion-duration-state-change)
+      var(--motion-easing-smooth-out);
+  }
+
+  .chat-panel-image-compare-knob > svg {
+    flex: none;
+    margin-inline: calc(var(--spacing-xs) * -1);
+  }
+
+  .chat-panel-image-compare-divider:active > .chat-panel-image-compare-knob {
+    scale: var(--motion-scale-pressed);
+    transition: scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+  }
+
+  .chat-panel-image-compare-divider:focus-visible > .chat-panel-image-compare-knob {
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--color-alpha-black-10),
+      var(--shadow-md),
+      var(--shadow-focus-gray-shadow-xs);
+  }
+
+  /* The viewer is the whole preview area, with the preview's close button in
+     its top right corner. Like the image viewer, it leaves the area around the
+     pictures to the preview: a press there closes it. */
+  .chat-panel-media-preview-dialog:has(> .chat-panel-image-compare-viewer) {
+    width: 100%;
+    height: 100%;
+  }
+
+  .chat-panel-image-compare-viewer {
+    --chat-panel-image-compare-inset: var(--spacing-none);
+
+    display: grid;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: var(--spacing-xl);
+    padding: var(--spacing-xl);
+    color: var(--color-base-white);
+    container: chat-panel-image-compare-viewer / inline-size;
+  }
+
+  /* On the close button's line, and clear of the button. */
+  .chat-panel-image-compare-header {
+    min-width: 0;
+    padding-inline-end: var(--spacing-7xl);
+  }
+
+  /* With several comparisons, the way between them is in the middle of the line: as much space
+     after it as before it, which also keeps the close button clear. */
+  .chat-panel-image-compare-header[data-paged="true"] {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: var(--spacing-lg);
+    padding-inline-end: var(--spacing-none);
+  }
+
+  .chat-panel-image-compare-title {
+    overflow: hidden;
+    margin: 0;
+    font-size: var(--text-md);
+    font-weight: var(--font-weight-semibold);
+    line-height: var(--spacing-5xl);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The same ground as the switches under the pictures. */
+  .chat-panel-image-compare-pager {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-xxs);
+    padding: var(--spacing-xxs);
+    border-radius: var(--radius-lg);
+    background: var(--color-bg-secondary);
+    box-shadow:
+      0 0 0 var(--border-width-0-5) var(--color-alpha-white-10),
+      var(--shadow-sm);
+    pointer-events: auto;
+  }
+
+  /* Its width holds while the number changes. */
+  .chat-panel-image-compare-position {
+    min-width: var(--spacing-5xl);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+    font-weight: var(--font-weight-medium);
+    line-height: var(--text-sm--line-height);
+    text-align: center;
+  }
+
+  /* One view, or two as large as each other when the pictures show side by side. */
+  .chat-panel-image-compare-stage {
+    display: grid;
+    min-height: 0;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    grid-template-rows: minmax(0, 1fr);
+    gap: var(--spacing-2xl);
+  }
+
+  /* A pane with what it shows under it, the two in the middle of the view.
+     The pane is the pictures' size: as large as the view allows with their
+     ratio kept, and at most twice their size. */
+  .chat-panel-image-compare-view {
+    --chat-panel-image-compare-legend-space: calc(
+      var(--spacing-3xl) + var(--spacing-lg)
+    );
+    --chat-panel-image-compare-pane-width: min(
+      100cqi,
+      (100cqb - var(--chat-panel-image-compare-legend-space)) *
+        var(--chat-panel-image-compare-natural-width, 16) /
+        var(--chat-panel-image-compare-natural-height, 10),
+      var(--chat-panel-image-compare-natural-width, 16) * 2px
+    );
+
+    display: flex;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-lg);
+    margin: 0;
+    container-type: size;
+  }
+
+  /* Side by side, each pane lies against the space between the two, so the pair reads as one. */
+  .chat-panel-image-compare-stage[data-mode="side-by-side"]
+    > .chat-panel-image-compare-view:first-child {
+    align-items: flex-end;
+  }
+
+  .chat-panel-image-compare-stage[data-mode="side-by-side"]
+    > .chat-panel-image-compare-view:last-child {
+    align-items: flex-start;
+  }
+
+  /* The pictures lie on the preview's dark ground, where a faint edge keeps a dark picture apart. */
+  .chat-panel-image-compare-pane {
+    overflow: hidden;
+    width: var(--chat-panel-image-compare-pane-width);
+    flex: none;
+    aspect-ratio: var(--chat-panel-image-compare-natural-width, 16) /
+      var(--chat-panel-image-compare-natural-height, 10);
+    border-radius: var(--radius-md);
+    box-shadow: 0 0 0 var(--border-width-0-5) var(--color-alpha-white-20);
+    pointer-events: auto;
+  }
+
+  /* At a set zoom the pane is the pictures' size at that zoom, or the view's when they are larger: they scroll in it. */
+  .chat-panel-image-compare-stage[data-zoom="set"] .chat-panel-image-compare-view {
+    --chat-panel-image-compare-pane-width: min(
+      100cqi,
+      var(--chat-panel-image-compare-natural-width, 16) *
+        var(--chat-panel-image-compare-zoom, 1) * 1px
+    );
+  }
+
+  .chat-panel-image-compare-stage[data-zoom="set"] .chat-panel-image-compare-pane {
+    height: min(
+      100cqb - var(--chat-panel-image-compare-legend-space),
+      var(--chat-panel-image-compare-natural-height, 10) *
+        var(--chat-panel-image-compare-zoom, 1) * 1px
+    );
+    aspect-ratio: auto;
+  }
+
+  /* A frame that fits is sized from the pane, in container units. */
+  .chat-panel-image-compare-pane-viewport {
+    height: 100%;
+    container-type: size;
+  }
+
+  .chat-panel-image-compare-pane-content {
+    display: grid;
+    min-height: 100%;
+    place-items: center;
+  }
+
+  /* The picture steps back on a white ground so the changed pixels stand out on it. */
+  .chat-panel-image-compare-stage[data-mode="difference"]
+    .chat-panel-image-compare-frame {
+    background: var(--color-base-white);
+  }
+
+  .chat-panel-image-compare-stage[data-mode="difference"]
+    .chat-panel-image-compare-layer
+    img {
+    filter: grayscale(1);
+    opacity: var(--opacity-disabled);
+  }
+
+  /* Its text colour is the colour the changed pixels are painted in. */
+  .chat-panel-image-compare-mask {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    color: var(--color-bg-brand-solid);
+    pointer-events: none;
+  }
+
+  .chat-panel-image-compare-region {
+    position: absolute;
+    border-radius: var(--radius-xs);
+    outline: var(--border-width-default) dashed var(--color-border-brand);
+    outline-offset: var(--spacing-xs);
+    pointer-events: none;
+  }
+
+  /* As tall with the opacity slider as without it, so the pane keeps its size
+     across modes. Side by side it is as wide as its pane, and its text is in
+     the middle of that. */
+  .chat-panel-image-compare-legend {
+    display: flex;
+    min-height: var(--spacing-3xl);
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-3xl);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+  }
+
+  .chat-panel-image-compare-stage[data-mode="side-by-side"]
+    .chat-panel-image-compare-legend {
+    width: var(--chat-panel-image-compare-pane-width);
+    min-width: max-content;
+  }
+
+  .chat-panel-image-compare-caption {
+    display: inline-flex;
+    min-width: 0;
+    align-items: baseline;
+    gap: var(--spacing-md);
+    white-space: nowrap;
+  }
+
+  .chat-panel-image-compare-role {
+    font-weight: var(--font-weight-medium);
+  }
+
+  .chat-panel-image-compare-facts {
+    color: var(--color-alpha-white-60);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chat-panel-image-compare-control {
+    display: flex;
+    width: var(--spacing-11xl);
+    min-width: 0;
+    align-items: center;
+    pointer-events: auto;
+  }
+
+  .chat-panel-image-compare-summary {
+    color: var(--color-alpha-white-80);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+
+  .chat-panel-image-compare-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-lg);
+  }
+
+  .chat-panel-image-compare-toolbar > fieldset {
+    box-shadow:
+      0 0 0 var(--border-width-0-5) var(--color-alpha-white-10),
+      var(--shadow-sm);
+    pointer-events: auto;
+  }
+
+  /* A narrow viewer: the two views one above the other, each against the space between them. */
+  @container chat-panel-image-compare-viewer (max-width: 600px) {
+    .chat-panel-image-compare-stage[data-mode="side-by-side"] {
+      grid-auto-flow: row;
+      grid-auto-rows: minmax(0, 1fr);
+      grid-template-rows: none;
+      gap: var(--spacing-lg);
+    }
+
+    .chat-panel-image-compare-stage[data-mode="side-by-side"]
+      > .chat-panel-image-compare-view:first-child {
+      align-items: center;
+      justify-content: flex-end;
+    }
+
+    .chat-panel-image-compare-stage[data-mode="side-by-side"]
+      > .chat-panel-image-compare-view:last-child {
+      align-items: center;
+      justify-content: flex-start;
+    }
+
+    /* The two pictures' facts stay on one line. */
+    .chat-panel-image-compare-legend {
+      gap: var(--spacing-xs) var(--spacing-xl);
+      font-size: var(--text-xs);
+      line-height: var(--text-xs--line-height);
+    }
+
+    /* The opacity slider or the difference has a line of its own, over the facts. */
+    .chat-panel-image-compare-stage:is(
+        [data-mode="onion-skin"],
+        [data-mode="difference"]
+      )
+      .chat-panel-image-compare-view {
+      --chat-panel-image-compare-legend-space: calc(
+        var(--spacing-3xl) * 2 + var(--spacing-lg)
+      );
+    }
+
+    .chat-panel-image-compare-stage:is(
+        [data-mode="onion-skin"],
+        [data-mode="difference"]
+      )
+      .chat-panel-image-compare-legend {
+      width: 100%;
+      flex-wrap: wrap;
+    }
+
+    .chat-panel-image-compare-control,
+    .chat-panel-image-compare-summary {
+      width: 100%;
+      justify-content: center;
+      order: -1;
+    }
+
+    /* The switches take the viewer's whole width, so the four modes stay on one line. */
+    .chat-panel-image-compare-toolbar {
+      margin-inline: calc(var(--spacing-xl) * -1);
+    }
+  }
+
+  @media (forced-colors: active) {
+    .chat-panel-image-compare-divider:focus-visible > .chat-panel-image-compare-knob {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
+}

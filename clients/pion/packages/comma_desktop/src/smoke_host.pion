@@ -1,0 +1,229 @@
+// `--smoke-test`'s steps of the desktop host beside the app chain (smoke.pion), with the real file system, threads and
+// programs, no window, nothing left behind:
+//
+// - the microphone's thread records a scripted second (48 kHz stereo) through the same loop a device feeds, and keeps
+//   it as a mono 16 kHz WAV file; the system's own device is opened and said as it is (a headless machine has none:
+//   said, never faked);
+// - the desk worker keeps and reads back the preferences and site permissions, and the app reset removes the
+//   desktop's files and only those;
+// - the helpers are probed (each said available or unavailable with its guide); a Synchronicity `synch`, an MCP
+//   stdio server and an mDNS browser stood in by scripts on PATH answer through the same code the real ones do
+//   (POSIX systems: Windows has no `/bin/sh`, its helpers said unavailable there).
+
+import "comma_host"
+import "json"
+
+fn smoke_tmp(w : World) -> String {
+  let base = match env_get(w, "TMPDIR") {
+    Some(t) => if t != "" { t } else { "/tmp" }
+    None => if desktop_os() == DesktopOs::Windows { env_get(w, "TEMP").unwrap_or(".") } else { "/tmp" }
+  }
+  let dir = base + "/comma-smoke-" + clock_monotonic_us().to_string()
+  let _ = fs_mkdir_p(w, dir)
+  dir
+}
+
+fn write_script(w : World, path : String, body : String) -> Unit {
+  let _ = fs_write(w, path, "#!/bin/sh\n" + body)
+  let _ = fs_chmod(w, path, 493)
+}
+
+// (Windows' own separators, for its shell)
+fn backslashed(p : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<p.length() {
+    if p.code_unit_at(i) == 0x2F {
+      sb.write_string("\\")
+    } else {
+      sb.write_string(p.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn le32_at(b : Bytes, at : Int) -> Int {
+  if at + 4 > b.length() {
+    return -1
+  }
+  b[at].to_int() + b[at + 1].to_int() * 256 + b[at + 2].to_int() * 65536 + b[at + 3].to_int() * 16777216
+}
+
+///|
+/// The host's steps: each passed step marked, each failure said; `said` what is reported as found (not a failure).
+pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+  let dir = smoke_tmp(w)
+  // The microphone: a scripted second through the recording thread's own loop.
+  let events : Channel[String] = Channel::new(0)
+  let ctl = AtomicInt::new(0)
+  let wav_path = dir + "/recording-smoke.wav"
+  let levels = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      audio_step(w, AudioCmd::Record("", wav_path, 48000, ctl), fn(ev : AudioEv) {
+        match ev {
+          AudioEv::Level(_) => levels.store(levels.load() + 1)
+          AudioEv::Saved(p, ms, _) => events.send("saved " + p + " " + ms.to_string())
+          AudioEv::NoAudio => events.send("no audio")
+          AudioEv::Failed(e) => events.send("failed " + e)
+          _ => ()
+        }
+      })
+      events.send("ended")
+    })
+    // (the scripted second is fed: 10 levels at 100 ms each; then Stop)
+    let t0 = clock_monotonic_us()
+    while levels.load() < 10 && clock_monotonic_us() - t0 < 10000000L {
+      sleep_ms(w, 10)
+    }
+    ctl.store(2)
+  })
+  let mut saved = ""
+  while true {
+    match events.recv() {
+      Some("ended") => break
+      Some(e) => saved = e
+      None => break
+    }
+  }
+  match fs_read_bytes(w, wav_path) {
+    Ok(b) =>
+    if saved == "saved " + wav_path + " 1000" && b.length() == 44 + 32000 && le32_at(b, 24) == 16000 && le32_at(b, 40) == 32000 {
+      mark("audio_recorded_1s_mono_16k_wav")
+    } else {
+      failures.push("the recording was kept wrong: " + saved + ", " + b.length().to_string() + " bytes")
+    }
+    Err(e) => failures.push("the recording was not kept: " + saved + " (" + e + ")")
+  }
+  // (the system's own microphone, stopped at once: what it is here; only where asked (COMMA_SMOKE_DEVICE=1), as a
+  // CI machine's privacy prompt would hold the run)
+  let ctl2 = AtomicInt::new(2)
+  let device : Array[String] = ["none"]
+  if env_get(w, "COMMA_SMOKE_DEVICE").unwrap_or("") == "1" {
+    audio_step(w, AudioCmd::Record("", dir + "/recording-device.wav", 0, ctl2), fn(ev : AudioEv) {
+      device[0] = match ev {
+        AudioEv::Started(rate, ch) => "opened " + rate.to_string() + " Hz x" + ch.to_string()
+        AudioEv::Unavailable(_) => "unavailable"
+        AudioEv::Denied => "denied"
+        AudioEv::NoAudio => if device[0].starts_with("opened") { device[0] + ", stopped" } else { "no audio" }
+        AudioEv::Failed(e) => "failed: " + e
+        _ => device[0]
+      }
+    })
+  } else {
+    device[0] = "not opened (COMMA_SMOKE_DEVICE=1 opens it)"
+  }
+  said.push(("audio_device", device[0]))
+  said.push(("audio_inputs", input_devices().join(", ")))
+
+  // The desk worker: what it keeps, read back; the reset removes the desktop's files and only those.
+  let sites = comma_host::SitePermissions::new()
+  sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
+  let prefs = DeskPrefs::{ awake_while_working: true }
+  desk_step(w, DeskCmd::Save(dir + "/site-permissions.json", sites.to_json()), fn(_e : DeskEv) { () })
+  desk_step(w, DeskCmd::Save(dir + "/desktop-prefs.json", prefs.to_json()), fn(_e : DeskEv) { () })
+  desk_step(w, DeskCmd::Load(dir), fn(e : DeskEv) {
+    match e {
+      DeskEv::Loaded(p, s) => {
+        let back = comma_host::SitePermissions::new()
+        back.load(s)
+        if desk_prefs_of(p) == prefs && back.check("https://meet.google.com", "audio") && !back.check("https://meet.google.com", "video") {
+          mark("desk_prefs_and_site_permissions_kept")
+        } else {
+          failures.push("the desk's files read back wrong: " + p + " " + s)
+        }
+      }
+      _ => failures.push("the desk did not read its files")
+    }
+  })
+  let _ = fs_write(w, dir + "/cache.sqlite", "the core's cache stays for the core's own wipe")
+  desk_step(w, DeskCmd::Reset(dir), fn(e : DeskEv) {
+    match e {
+      DeskEv::ResetDone(n, failed) =>
+      if failed.length() == 0 && !fs_exists(w, dir + "/desktop-prefs.json") && !fs_exists(w, dir + "/site-permissions.json") && !fs_exists(w, wav_path) && fs_exists(w, dir + "/cache.sqlite") {
+        mark("app_reset_removed_desk_files")
+        said.push(("app_reset_removed", n.to_string()))
+      } else {
+        failures.push("the reset left desk files or removed others (" + n.to_string() + " removed)")
+      }
+      _ => failures.push("the reset did not answer")
+    }
+  })
+
+  // The helpers: probed; stood in by scripts where the system runs them through /bin/sh.
+  let posix = desktop_os() != DesktopOs::Windows
+  let bin = dir + "/bin"
+  let _ = fs_mkdir_p(w, bin)
+  if posix {
+    write_script(w, bin + "/synch", "if [ \"$3\" = daemon ] && [ \"$4\" = status ]; then echo 'daemon running (smoke)'; exit 0; fi\nexit 2\n")
+    write_script(w, bin + "/MacAppsHost", "while IFS= read -r l; do case \"$l\" in *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}';; *'\"id\":2'*) echo 'not json'; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_events\"}]}}';; esac; done\n")
+    write_script(w, bin + "/avahi-browse", "printf '%s\\n' '=;lo;IPv4;Lin\\039s\\032Mac;_comma-nearby._tcp;local;lin.local;127.0.0.1;48123;\"id=r-1\" \"airDrop=ad-9\"' '=;lo;IPv4;Me;_comma-nearby._tcp;local;me.local;127.0.0.1;40000;\"id=smoke-self\"'\n")
+    write_script(w, bin + "/dns-sd", "case \"$1\" in -B) echo '10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin'\"'\"'s Mac'; sleep 5;; -L) echo \"$2._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\"; echo ' id=r-1 airDrop=ad-9'; sleep 5;; esac\n")
+  }
+  let path = bin + (if posix { ":" } else { ";" }) + env_get(w, "PATH").unwrap_or("")
+  desk_step(w, DeskCmd::Probe("", "", path, dir), fn(e : DeskEv) {
+    match e {
+      DeskEv::Probed(helpers, synch) => {
+        let items = match json::parse(helpers) {
+          Ok(v) => v.as_array().unwrap_or([])
+          Err(_) => []
+        }
+        let mut structured = items.length() == all_helpers().length()
+        for it in items {
+          let st = it.get_str("status").unwrap_or("")
+          structured = structured && (st == "available" && it.get_str("path").unwrap_or("") != "" || st == "unavailable" && it.get_str("reason").unwrap_or("") != "")
+          said.push(("helper_" + it.get_str("helper").unwrap_or("?"), st))
+        }
+        if structured {
+          mark("helpers_probed_structured")
+        } else {
+          failures.push("a helper's state is not said as available or unavailable: " + helpers)
+        }
+        let st = match json::parse(synch) {
+          Ok(v) => v.get_str("status").unwrap_or("")
+          Err(_) => ""
+        }
+        if !posix || st == "running" {
+          if posix {
+            mark("synch_daemon_status_read")
+          }
+        } else {
+          failures.push("Synchronicity's daemon was not asked through its CLI: " + synch)
+        }
+      }
+      _ => failures.push("the probe did not answer")
+    }
+  })
+  if posix {
+    desk_step(w, DeskCmd::Rpc(bin + "/MacAppsHost", ["serve"].to_imm(), "tools/list", "{}"), fn(e : DeskEv) {
+      match e {
+        DeskEv::Answered(true, r) => if r.contains("calendar_events") { mark("helper_mcp_call_answered") } else { failures.push("the MCP call answered wrong: " + r) }
+        DeskEv::Answered(false, why) => failures.push("the MCP call failed: " + why)
+        _ => failures.push("the MCP call did not answer")
+      }
+    })
+    let tool = bin + (if desktop_os() == DesktopOs::MacOS { "/dns-sd" } else { "/avahi-browse" })
+    desk_step(w, DeskCmd::Browse(tool, "smoke-self"), fn(e : DeskEv) {
+      match e {
+        DeskEv::Browsed(true, found) =>
+        if found.contains("\"id\":\"r-1\"") && !found.contains("smoke-self") && found.contains("Lin's Mac") {
+          mark("nearby_receivers_found")
+        } else {
+          failures.push("nearby found wrong: " + found)
+        }
+        DeskEv::Browsed(false, why) => failures.push("nearby could not browse: " + why)
+        _ => failures.push("the browse did not answer")
+      }
+    })
+  }
+  // (nothing left behind: the files, then their folders)
+  let gone : Array[String] = []
+  let _ = remove_tree(w, dir, gone)
+  let left = if posix {
+    proc_exec_capture(w, ["/bin/rm", "-rf", dir]) is Ok(_)
+  } else {
+    proc_exec_capture(w, ["cmd", "/c", "rd", "/s", "/q", backslashed(dir)]) is Ok(_)
+  }
+  if !left || fs_exists(w, dir) {
+    said.push(("smoke_left", dir))
+  }
+}

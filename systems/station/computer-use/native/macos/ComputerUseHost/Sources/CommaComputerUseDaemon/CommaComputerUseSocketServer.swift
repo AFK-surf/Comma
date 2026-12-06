@@ -1,3 +1,5 @@
+import CUBackground
+import CUShared
 import CUStream
 import Darwin
 import Foundation
@@ -17,6 +19,10 @@ final class CommaComputerUseSocketServer {
     private let ownershipInterval: DispatchTimeInterval
 
     var onRequest: (@MainActor (CommaComputerUseRequest) async -> CommaComputerUseResponse)?
+    /// Synchronous handler invoked directly on the socket queue for `user-hold`
+    /// control messages so remote takeover can abort in-flight `@MainActor`
+    /// action batches without waiting for MainActor drain.
+    var onRemoteUserHold: ((Bool) -> Void)?
     var onShutdownRequested: (() -> Void)?
     /// The socket path no longer names this server's socket: another daemon took it, or it was removed. No connector
     /// can reach this process again. Called once, off the main thread.
@@ -252,6 +258,12 @@ final class CommaComputerUseSocketServer {
             return
         }
 
+        if let held = request.userHoldValue {
+            onRemoteUserHold?(held)
+            sendStreamMessage(.final(.success()), to: clientSocket)
+            return
+        }
+
         let semaphore = DispatchSemaphore(value: 0)
         let resultStateQueue = DispatchQueue(label: "CommaComputerUse.SocketServer.ResultState")
         var response = CommaComputerUseResponse.failure("No handler")
@@ -366,6 +378,8 @@ struct CommaComputerUseRequest {
     let sessionId: String?
     /// Set for the `screen.view` control: the connection becomes a screen view (ScreenStreamConnection.swift).
     let viewOptions: [String: Any]?
+    /// Set for the `user-hold` control: remote Control state toggled in Comma's screen panel.
+    let userHoldValue: Bool?
 
     var isWaitAction: Bool {
         if case let .action(action) = kind {
@@ -406,6 +420,7 @@ struct CommaComputerUseRequest {
 
         let control = (object["control"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         viewOptions = control == "screen.view" ? (object["view"] as? [String: Any] ?? [:]) : nil
+        userHoldValue = control?.lowercased() == "user-hold" ? (object["held"] as? Bool ?? false) : nil
 
         if let control = object["control"] as? String,
            !control.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -563,6 +578,50 @@ struct CommaComputerUseResponse: Codable {
         CommaComputerUseResponse(ok: false, error: message)
     }
 
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    private static func hasPNGSignature(_ data: Data) -> Bool {
+        data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)
+    }
+
+    private static func readValidatedSnapshotScreenshot(at path: String) -> Data? {
+        guard ComputerUseSnapshotStore.isAllowedScreenshotPath(path),
+              let data = FileManager.default.contents(atPath: path),
+              hasPNGSignature(data)
+        else {
+            return nil
+        }
+        return data
+    }
+
+    /// Converts a structured `DaemonResponse` into a socket response without
+    /// scraping untrusted `Screenshot:` lines from accessibility text.
+    static func fromDaemonResponse(_ response: DaemonResponse) -> CommaComputerUseResponse {
+        guard let text = response.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .success()
+        }
+        if let image = imageResponse(from: text) {
+            return image
+        }
+        if let path = response.screenshotPath,
+           let imageData = readValidatedSnapshotScreenshot(at: path)
+        {
+            let screenshotLine = "Screenshot: \(path)"
+            let kept = text
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { $0 != screenshotLine }
+            return CommaComputerUseResponse(
+                ok: true,
+                text: kept.joined(separator: "\n"),
+                imageData: imageData,
+                imageContentType: "image/png",
+                imageWidth: response.screenshotWidth,
+                imageHeight: response.screenshotHeight
+            )
+        }
+        return .success(text: text)
+    }
+
     static func fromDaemonText(_ text: String?) -> CommaComputerUseResponse {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .success()
@@ -576,10 +635,8 @@ struct CommaComputerUseResponse: Codable {
         return .success(text: text)
     }
 
-    /// Background snapshots (get_app_state and every action's settled
-    /// result) name their screenshot by a daemon-local path. Attach the image
-    /// itself so the model sees the new state in the same tool result, and
-    /// keep the accessibility tree as the text beside it.
+    /// Legacy text-only fallback retained for direct callers; strictly enforces
+    /// snapshot directory containment and PNG signature verification.
     static func backgroundStateResponse(from text: String) -> CommaComputerUseResponse? {
         guard text.hasPrefix("Computer Use state (") else { return nil }
         var path: String?
@@ -600,7 +657,7 @@ struct CommaComputerUseResponse: Codable {
             }
             kept.append(line)
         }
-        guard let path, let imageData = FileManager.default.contents(atPath: path) else {
+        guard let path, let imageData = readValidatedSnapshotScreenshot(at: path) else {
             return nil
         }
         return CommaComputerUseResponse(

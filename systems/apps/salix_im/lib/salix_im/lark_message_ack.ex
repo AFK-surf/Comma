@@ -1,71 +1,99 @@
 defmodule SalixIM.LarkMessageAck do
   @moduledoc """
-  Marks a delivered Feishu or Lark message for the bot with the `OnIt`
-  reaction at ingress.
+  The `OnIt` reaction on a Feishu or Lark request for the bot.
 
-  Feishu and Lark show nothing while a message waits for the Router's turn,
-  so a message queued behind other work looked unanswered for minutes. The
-  reaction is added as soon as ingress has handed the message on, off the
-  callback process, and never affects delivery. Every person's message
-  delivered because it is for the bot is marked: one of a private chat, one
-  that mentions the bot, or a reply on a conversation the bot takes part in.
-  A bot's message, a control command, and group talk not for the bot are not.
+  A request is a person's message of a private chat, one that mentions the
+  bot, one that answers a question card still open in its chat, or a reply
+  in a group thread where one person alone talks with the bot
+  (`assigned?/4`). Other group talk is delivered to the Router as before and
+  gets no reaction. `SalixIM.LarkSuiteProgressCardActor` owns the reaction:
+  it adds it as the Router accepts the request and removes it when the
+  request's turn ends, answered or silent.
   """
 
-  require Logger
-
+  alias SalixIM.{OpenQuestionCards, ThreadPeople}
+  alias SalixIM.Provider.LarkSuite.Addressee
   alias SalixIM.Provider.{Feishu, Lark}
 
   import SalixIM.Provider.Util, only: [str: 1]
 
-  @task_supervisor SalixIM.LarkMessageAckTasks
   @emoji_type "OnIt"
 
   @doc """
-  Whether a message that ingress delivered to the Router is marked: a
-  person's message is, a bot's (`sender_type` `app`) is not. Delivery is the
-  decision that the message is for the bot. The Feishu and Lark progress card
-  (`SalixIM.LarkSuiteProgressCard`) starts for the same messages.
+  Whether a delivered Feishu or Lark message is a request for the bot. A
+  bot's message (`sender_type` `app`) never is. A plain reply in a group
+  thread is one only when the thread is one person's alone
+  (`SalixIM.ThreadPeople`) and it mentions no one else. Every delivered
+  group message is recorded there, a request or not. As before, a sender
+  that does not say it is an app counts as a person.
   """
-  @spec marked?(term()) :: boolean()
-  def marked?(sender_type), do: str(sender_type) |> String.trim() != "app"
+  @spec assigned?(:feishu | :lark, map(), map(), boolean()) :: boolean()
+  def assigned?(provider, connect, envelope, bot_mentioned?) do
+    event = envelope["event"] || %{}
+    message = event["message"] || %{}
 
-  @spec acknowledge(:feishu | :lark, map(), term()) :: :ok
-  def acknowledge(provider, connect, message_id)
-      when provider in [:feishu, :lark] and is_map(connect) do
-    message_id = str(message_id)
+    one_on_one? =
+      case ThreadPeople.lark_suite_thread(envelope) do
+        {chat, root, person, root?} ->
+          ThreadPeople.one_on_one?(provider, connect, chat, root, person, root?: root?)
 
-    if message_id != "" do
-      case SystemsRuntime.TaskSupervisor.start_child(@task_supervisor, fn ->
-             add_reaction(provider, connect, message_id)
-           end) do
-        {:ok, _pid} ->
-          :ok
-
-        {:error, reason} ->
-          Logger.warning("#{provider} message ack not started: #{inspect(reason)}")
+        nil ->
+          false
       end
-    end
 
-    :ok
-  catch
-    :exit, reason ->
-      Logger.warning("#{provider} message ack not started: #{inspect(reason)}")
-      :ok
+    str(get_in(event, ["sender", "sender_type"])) != "app" and
+      (str(message["chat_type"]) == "p2p" or bot_mentioned? or
+         OpenQuestionCards.answers_open_card?(provider, connect, envelope) or
+         (one_on_one? and str(message["root_id"]) != "" and
+            Addressee.for_message(connect, message) == "none"))
   end
 
-  def acknowledge(_provider, _connect, _message_id), do: :ok
+  @doc """
+  Records the author of a group message ingress drops (one that mentions
+  only someone else, or is not for the bot) in its thread's people.
+  """
+  @spec record_dropped(:feishu | :lark, map(), map()) :: :ok
+  def record_dropped(provider, connect, envelope) do
+    case ThreadPeople.lark_suite_thread(envelope) do
+      {chat, root, person, false} -> ThreadPeople.record(provider, connect, chat, root, person)
+      _root_or_none -> :ok
+    end
+  end
 
-  defp add_reaction(provider, connect, message_id) do
-    {module, api} =
-      case provider do
-        :feishu -> {Feishu, "feishu.add_reaction"}
-        :lark -> {Lark, "lark.add_reaction"}
-      end
+  @doc "Adds `OnIt` to one message. Answers the reaction ID to remove it."
+  @spec add(:feishu | :lark, map(), String.t()) :: {:ok, String.t()} | {:error, term()}
+  def add(provider, connect, message_id) do
+    {module, api} = api(provider, "add_reaction")
 
-    case module.call(nil, connect, api, %{"message_id" => message_id, "emoji_type" => @emoji_type}) do
+    case module.call(nil, connect, api, %{
+           "message_id" => message_id,
+           "emoji_type" => @emoji_type
+         }) do
+      {:ok, %{"reaction_id" => reaction_id}} when is_binary(reaction_id) and reaction_id != "" ->
+        {:ok, reaction_id}
+
+      {:ok, _result} ->
+        {:error, :no_reaction_id}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  @doc "Removes the `OnIt` reaction `add/3` answered."
+  @spec remove(:feishu | :lark, map(), String.t(), String.t()) :: :ok | {:error, term()}
+  def remove(provider, connect, message_id, reaction_id) do
+    {module, api} = api(provider, "remove_reaction")
+
+    case module.call(nil, connect, api, %{
+           "message_id" => message_id,
+           "reaction_id" => reaction_id
+         }) do
       {:ok, _result} -> :ok
-      {:error, reason} -> Logger.warning("#{provider} message ack failed: #{inspect(reason)}")
+      {:error, _reason} = error -> error
     end
   end
+
+  defp api(:feishu, name), do: {Feishu, "feishu." <> name}
+  defp api(:lark, name), do: {Lark, "lark." <> name}
 end

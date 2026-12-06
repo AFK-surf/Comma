@@ -20,8 +20,8 @@ pub fn cause(f : () -> Unit) -> Unit {
 /// A panel at the trailing end of `row` while `open` holds, `width()` wide (RightSidebar.tsx's aside and its surface):
 /// its room in the row taken in one step, the panel itself (what `body` makes in it, its own ground) sliding in from
 /// the row's trailing edge over `--motion-duration-panel-enter` on surface-smooth-out, and out the same way over what
-/// the row holds while its room is given back at once (right-sidebar-tabs.css: the aside takes its width in one step,
-/// the surface moves by transform). The row clips it.
+/// the row holds while its room is given back at once (RightSidebar.tsx:277-278, right-sidebar-tabs.css: the aside
+/// takes its width in one step, the surface moves by transform). The row clips it.
 pub fn side_panel_node(row : view::View, open : () -> Bool, width : () -> Double, body : (view::View) -> Unit) -> Unit {
   let ms = comma_tokens::ms_panel_enter
   // (its room in the row: there while it is open, given back as it closes)

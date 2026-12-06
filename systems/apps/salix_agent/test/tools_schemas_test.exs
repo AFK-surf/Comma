@@ -92,6 +92,22 @@ defmodule SalixAgent.Tools.SchemasTest do
     end
   end
 
+  test "browser.actions and browser.snapshot schemas declare control-flow and diff fields" do
+    actions = SalixAgent.Tools.Browser.schema("actions")
+    assert actions["required"] == ["tab_id", "steps"]
+    assert actions["properties"]["diff"] == %{"type" => "boolean"}
+    assert actions["properties"]["steps"]["maxItems"] == 20
+    step_props = actions["properties"]["steps"]["items"]["properties"]
+    assert "extract" in step_props["op"]["enum"]
+    assert "if_visible" in step_props["op"]["enum"]
+    assert "repeat_until" in step_props["op"]["enum"]
+    assert step_props["then"]["items"]["properties"]["op"]["enum"] |> Enum.member?("extract")
+    assert step_props["until"]["properties"]["negate"] == %{"type" => "boolean"}
+
+    snapshot = SalixAgent.Tools.Browser.schema("snapshot")
+    assert snapshot["properties"]["diff"] == %{"type" => "boolean"}
+  end
+
   defp tool_ctx(agent_id) do
     ctx =
       %{agent_id: agent_id, role: "worker", runtime_kind: :internal}

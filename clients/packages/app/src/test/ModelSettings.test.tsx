@@ -1354,3 +1354,49 @@ it("renames the Router from its row's rename button", async () => {
     { workspace, agent: "router", name: "Atlas" },
   ]);
 });
+
+it("clears a prior profile action error after re-authorizing a subscription", async () => {
+  installNativeBridgeMock({ platform: "electron" });
+  const claude: ModelProfile = {
+    id: "profile-claude",
+    credential_kind: "subscription_oauth",
+    source: "claude",
+    provider: "claude",
+    name: "claude@example.com",
+    email: "claude@example.com",
+    disabled: false,
+    status: "expired",
+    version: "v1",
+  };
+  const state: State = { profiles: [claude] };
+  const t = await openModels(state, {
+    "models.refreshQuota": () => {
+      throw Object.assign(new Error("failed"), { code: "failed", status: 400 });
+    },
+    "models.signIn.loopback": () => {
+      state.profiles = [{ ...claude, status: "active", version: "v2" }];
+      t.changed();
+      return state.profiles[0];
+    },
+  });
+  await openProfile(t.user, "claude@example.com");
+  await t.user.click(settingsContent().getByRole("button", { name: "Check now" }));
+  expect(
+    await screen.findByText("Something went wrong. Try again.")
+  ).toBeInTheDocument();
+
+  await t.user.click(
+    within(screen.getByRole("status")).getByRole("button", { name: "Sign in again" })
+  );
+  await waitFor(() =>
+    expect(screen.queryByText("Something went wrong. Try again.")).toBeNull()
+  );
+  expect(t.called("models.signIn.loopback")).toEqual([
+    {
+      workspace,
+      provider: "claude",
+      account: "profile-claude",
+      version: "v1",
+    },
+  ]);
+});

@@ -55,6 +55,7 @@ import {
   browserSidebarNavigateCapability,
   browserSidebarOpenCapability,
   browserSidebarOpenTabRequestedEvent,
+  browserSidebarSetAgentControlCapability,
   browserSidebarShowPermissionsCapability,
   browserSidebarUpdateCapability,
   chatPickAttachmentsCapability,
@@ -284,6 +285,7 @@ export const generatedNativeCapabilityContracts = {
   browserSidebarClose: browserSidebarCloseCapability.contract,
   browserSidebarInspect: browserSidebarInspectCapability.contract,
   browserSidebarDismissPasskey: browserSidebarDismissPasskeyCapability.contract,
+  browserSidebarSetAgentControl: browserSidebarSetAgentControlCapability.contract,
   browserSidebarShowPermissions: browserSidebarShowPermissionsCapability.contract,
   browserSidebarListImportProfiles: browserSidebarListImportProfilesCapability.contract,
   browserSidebarImportCookies: browserSidebarImportCookiesCapability.contract,
@@ -446,6 +448,7 @@ export const generatedNativeWebFallbacks = {
   browserSidebarClose: browserSidebarCloseCapability.webFallback,
   browserSidebarInspect: browserSidebarInspectCapability.webFallback,
   browserSidebarDismissPasskey: browserSidebarDismissPasskeyCapability.webFallback,
+  browserSidebarSetAgentControl: browserSidebarSetAgentControlCapability.webFallback,
   browserSidebarShowPermissions: browserSidebarShowPermissionsCapability.webFallback,
   browserSidebarListImportProfiles:
     browserSidebarListImportProfilesCapability.webFallback,
@@ -640,6 +643,7 @@ export const generatedNativePreloadBindings = {
     close: browserSidebarCloseCapability.contract,
     inspect: browserSidebarInspectCapability.contract,
     dismissPasskey: browserSidebarDismissPasskeyCapability.contract,
+    setAgentControl: browserSidebarSetAgentControlCapability.contract,
     showPermissions: browserSidebarShowPermissionsCapability.contract,
     listImportProfiles: browserSidebarListImportProfilesCapability.contract,
     importCookies: browserSidebarImportCookiesCapability.contract,
@@ -1528,6 +1532,15 @@ export const generatedNativeMainBindingsById = {
     sessionAdmission: browserSidebarDismissPasskeyCapability.sessionAdmission,
     sessionAdmissionRationale:
       browserSidebarDismissPasskeyCapability.sessionAdmissionRationale,
+  },
+  "browserSidebar.setAgentControl": {
+    contract: browserSidebarSetAgentControlCapability.contract,
+    id: browserSidebarSetAgentControlCapability.id,
+    method: "setAgentControl",
+    provider: "browserSidebar",
+    sessionAdmission: browserSidebarSetAgentControlCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      browserSidebarSetAgentControlCapability.sessionAdmissionRationale,
   },
   "browserSidebar.showPermissions": {
     contract: browserSidebarShowPermissionsCapability.contract,
@@ -2937,6 +2950,17 @@ export const generatedNativeCapabilityManifest = [
     sessionAdmissionRationale:
       browserSidebarDismissPasskeyCapability.sessionAdmissionRationale,
     transport: browserSidebarDismissPasskeyCapability.transport,
+  },
+  {
+    bridge: browserSidebarSetAgentControlCapability.bridge,
+    channel: browserSidebarSetAgentControlCapability.channel,
+    id: browserSidebarSetAgentControlCapability.id,
+    payloadClass: browserSidebarSetAgentControlCapability.payloadClass,
+    permission: browserSidebarSetAgentControlCapability.permission,
+    sessionAdmission: browserSidebarSetAgentControlCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      browserSidebarSetAgentControlCapability.sessionAdmissionRationale,
+    transport: browserSidebarSetAgentControlCapability.transport,
   },
   {
     bridge: browserSidebarShowPermissionsCapability.bridge,
@@ -5678,6 +5702,27 @@ export const generatedNativeCapabilityIndex = {
       browserSidebarDismissPasskeyCapability.sessionAdmissionRationale,
     transport: browserSidebarDismissPasskeyCapability.transport,
   },
+  "browserSidebar.setAgentControl": {
+    artifacts: {
+      contract: "browserSidebarSetAgentControlContract",
+      handlerType: 'NativeCapabilityHandlerTypeMap["browserSidebar.setAgentControl"]',
+      leaf: "browserSidebarSetAgentControlCapability",
+      mainBinding: 'generatedNativeMainBindingsById["browserSidebar.setAgentControl"]',
+      mock: "browserSidebarSetAgentControlCapability.mock",
+      preloadBinding: "generatedNativePreloadBindings.browserSidebar.setAgentControl",
+      webFallback: "generatedNativeWebFallbacks.browserSidebarSetAgentControl",
+    },
+    bridge: browserSidebarSetAgentControlCapability.bridge,
+    channel: browserSidebarSetAgentControlCapability.channel,
+    handler: browserSidebarSetAgentControlCapability.handler,
+    id: browserSidebarSetAgentControlCapability.id,
+    payloadClass: browserSidebarSetAgentControlCapability.payloadClass,
+    permission: browserSidebarSetAgentControlCapability.permission,
+    sessionAdmission: browserSidebarSetAgentControlCapability.sessionAdmission,
+    sessionAdmissionRationale:
+      browserSidebarSetAgentControlCapability.sessionAdmissionRationale,
+    transport: browserSidebarSetAgentControlCapability.transport,
+  },
   "browserSidebar.showPermissions": {
     artifacts: {
       contract: "browserSidebarShowPermissionsContract",
@@ -7982,6 +8027,8 @@ export const browserSidebarInspectContract =
   generatedNativeCapabilityContracts.browserSidebarInspect;
 export const browserSidebarDismissPasskeyContract =
   generatedNativeCapabilityContracts.browserSidebarDismissPasskey;
+export const browserSidebarSetAgentControlContract =
+  generatedNativeCapabilityContracts.browserSidebarSetAgentControl;
 export const browserSidebarShowPermissionsContract =
   generatedNativeCapabilityContracts.browserSidebarShowPermissions;
 export const browserSidebarListImportProfilesContract =
@@ -8197,6 +8244,7 @@ export type NativeCapabilityTypeMap = {
   "browserSidebar.close": typeof browserSidebarCloseCapability;
   "browserSidebar.inspect": typeof browserSidebarInspectCapability;
   "browserSidebar.dismissPasskey": typeof browserSidebarDismissPasskeyCapability;
+  "browserSidebar.setAgentControl": typeof browserSidebarSetAgentControlCapability;
   "browserSidebar.showPermissions": typeof browserSidebarShowPermissionsCapability;
   "browserSidebar.listImportProfiles": typeof browserSidebarListImportProfilesCapability;
   "browserSidebar.importCookies": typeof browserSidebarImportCookiesCapability;
@@ -8555,6 +8603,9 @@ export type GeneratedNativeBridge = {
     inspect: GeneratedNativeCommandBridgeMethod<typeof browserSidebarInspectCapability>;
     dismissPasskey: GeneratedNativeCommandBridgeMethod<
       typeof browserSidebarDismissPasskeyCapability
+    >;
+    setAgentControl: GeneratedNativeCommandBridgeMethod<
+      typeof browserSidebarSetAgentControlCapability
     >;
     showPermissions: GeneratedNativeCommandBridgeMethod<
       typeof browserSidebarShowPermissionsCapability
@@ -9057,6 +9108,11 @@ export function createGeneratedNativePreloadBridge(
           typeof browserSidebarDismissPasskeyCapability
         >
       ) => helpers.invoke(browserSidebarDismissPasskeyCapability.contract, input),
+      setAgentControl: (
+        input: GeneratedNativeCommandInput<
+          typeof browserSidebarSetAgentControlCapability
+        >
+      ) => helpers.invoke(browserSidebarSetAgentControlCapability.contract, input),
       showPermissions: (
         input: GeneratedNativeCommandInput<
           typeof browserSidebarShowPermissionsCapability
@@ -9542,6 +9598,11 @@ export function createGeneratedNativeWebBridge(): GeneratedNativeBridge {
           typeof browserSidebarDismissPasskeyCapability
         >
       ) => browserSidebarDismissPasskeyCapability.webFallback,
+      setAgentControl: async (
+        _input: GeneratedNativeCommandInput<
+          typeof browserSidebarSetAgentControlCapability
+        >
+      ) => browserSidebarSetAgentControlCapability.webFallback,
       showPermissions: async (
         _input: GeneratedNativeCommandInput<
           typeof browserSidebarShowPermissionsCapability
@@ -10128,6 +10189,13 @@ export function createGeneratedNativeBridgeMock(
             typeof browserSidebarDismissPasskeyCapability
           >
         ) => browserSidebarDismissPasskeyCapability.mock
+      ),
+      setAgentControl: helpers.command(
+        async (
+          _input: GeneratedNativeCommandInput<
+            typeof browserSidebarSetAgentControlCapability
+          >
+        ) => browserSidebarSetAgentControlCapability.mock
       ),
       showPermissions: helpers.command(
         async (

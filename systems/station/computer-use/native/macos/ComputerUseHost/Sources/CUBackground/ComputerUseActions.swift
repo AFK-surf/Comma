@@ -6,24 +6,29 @@ import Foundation
 public enum ComputerUseAction {
     public static func getAppState(
         appIdentifier: String,
-        windowTitle: String?
+        windowTitle: String?,
+        options: ComputerUseOutputOptions = .init()
     ) throws -> ComputerUseCommandOutput {
+        let policy = screenshotPolicy(explicit: options.screenshot, preferScreenshot: true)
         let snapshot = try ComputerUseCore.captureSnapshot(
             appIdentifier: appIdentifier,
             selection: WindowSelection(titleSubstring: windowTitle),
-            includeScreenshot: true
+            screenshotPolicy: policy
         )
-        return try ComputerUseCore.persistAndFormat(snapshot: snapshot)
+        return try ComputerUseCore.persistAndFormat(snapshot: snapshot, forceFull: true)
     }
 
     public static func recaptureMigratedSnapshot(
         matching metadata: ComputerUseSnapshotMetadata
     ) throws -> ComputerUseCommandOutput {
+        let policy: ScreenshotCapturePolicy = metadata.screenshotPath != nil
+            ? .always
+            : .auto(prefer: false)
         let snapshot = try ComputerUseCore.recaptureMigratedSnapshot(
             metadata: metadata,
-            includeScreenshot: true
+            screenshotPolicy: policy
         )
-        return try ComputerUseCore.persistAndFormat(snapshot: snapshot)
+        return try ComputerUseCore.persistAndFormat(snapshot: snapshot, forceFull: true)
     }
 
     public static func listApps() -> ComputerUseCommandOutput {
@@ -37,23 +42,33 @@ public enum ComputerUseAction {
         snapshotID: String,
         elementIndex: Int?,
         x: Double?,
-        y: Double?
+        y: Double?,
+        options: ComputerUseOutputOptions = .init()
     ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
+        let metadata: ComputerUseSnapshotMetadata
+        let current: RuntimeAppSnapshot
+        let usedCoordinates: Bool
+        let fromCache: Bool
 
         if let elementIndex {
-            let node = try ComputerUseCore.resolveCachedElement(
-                cachedIndex: elementIndex,
-                metadata: metadata,
-                fresh: current
+            let resolved = try ComputerUseCore.resolveActionElement(
+                snapshotID: snapshotID,
+                elementIndex: elementIndex
             )
-            try click(node: node, in: current)
+            metadata = resolved.metadata
+            current = resolved.snapshot
+            fromCache = resolved.fromCache
+            usedCoordinates = false
+            try click(node: resolved.node, in: current)
         } else if let x, let y {
-            try ComputerUseCore.ensureStableFrameForCoordinateAction(
-                metadata: metadata,
-                fresh: current
+            let resolved = try ComputerUseCore.resolveLiveSnapshot(
+                snapshotID: snapshotID,
+                requireStableFrame: true
             )
+            metadata = resolved.metadata
+            current = resolved.snapshot
+            fromCache = resolved.fromCache
+            usedCoordinates = true
             let point = try screenshotPointToWindowLocal(
                 screenshotSize: metadata.screenshotSize,
                 windowFrame: current.windowFrame,
@@ -65,22 +80,376 @@ public enum ComputerUseAction {
             throw ComputerUseError.invalidArgument("click requires either --element-index or --x/--y")
         }
 
-        return try settledOutput(afterActionOn: current)
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: usedCoordinates),
+            forceFull: options.full
+        )
     }
 
     public static func typeText(
         snapshotID: String,
         text: String,
-        elementIndex: Int?
+        elementIndex: Int?,
+        options: ComputerUseOutputOptions = .init()
     ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        let node = try editableNode(
-            in: current,
+        let metadata: ComputerUseSnapshotMetadata
+        let current: RuntimeAppSnapshot
+        let node: RuntimeAXNode
+        let fromCache: Bool
+
+        if let elementIndex {
+            let resolved = try ComputerUseCore.resolveActionElement(
+                snapshotID: snapshotID,
+                elementIndex: elementIndex
+            )
+            metadata = resolved.metadata
+            current = resolved.snapshot
+            fromCache = resolved.fromCache
+            guard resolved.node.isValueSettable else {
+                throw ComputerUseError.elementNotSettable(elementIndex)
+            }
+            node = resolved.node
+        } else {
+            let resolved = try ComputerUseCore.resolveLiveSnapshot(snapshotID: snapshotID)
+            metadata = resolved.metadata
+            current = resolved.snapshot
+            fromCache = resolved.fromCache
+            node = try liveFocusedEditableNode(in: current, metadata: metadata)
+        }
+
+        try performTypeText(text, on: node, in: current)
+
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
+            forceFull: options.full
+        )
+    }
+
+    public static func setValue(
+        snapshotID: String,
+        elementIndex: Int,
+        value: String,
+        options: ComputerUseOutputOptions = .init()
+    ) throws -> ComputerUseCommandOutput {
+        let (metadata, current, node, fromCache) = try ComputerUseCore.resolveActionElement(
+            snapshotID: snapshotID,
+            elementIndex: elementIndex
+        )
+        guard node.isValueSettable else {
+            throw ComputerUseError.elementNotSettable(elementIndex)
+        }
+
+        try performSetValue(value, on: node, in: current)
+
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
+            forceFull: options.full,
+            fastSinglePassWhenChanged: true
+        )
+    }
+
+    public static func pressKey(
+        snapshotID: String,
+        key: String,
+        options: ComputerUseOutputOptions = .init()
+    ) throws -> ComputerUseCommandOutput {
+        let (metadata, current, fromCache) = try ComputerUseCore.resolveLiveSnapshot(snapshotID: snapshotID)
+        let dispatcher = BackgroundKeyboardDispatcher(targetPID: current.app.processIdentifier)
+        try dispatcher.press(keyCombination: key)
+
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
+            forceFull: options.full
+        )
+    }
+
+    public static func scroll(
+        snapshotID: String,
+        elementIndex: Int,
+        direction: String,
+        pages: Int,
+        options: ComputerUseOutputOptions = .init()
+    ) throws -> ComputerUseCommandOutput {
+        let (metadata, current, node, fromCache) = try ComputerUseCore.resolveActionElement(
+            snapshotID: snapshotID,
+            elementIndex: elementIndex
+        )
+        try performScroll(node: node, direction: direction, pages: pages, in: current)
+
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
+            forceFull: options.full
+        )
+    }
+
+    public static func performSecondaryAction(
+        snapshotID: String,
+        elementIndex: Int,
+        action: String,
+        options: ComputerUseOutputOptions = .init()
+    ) throws -> ComputerUseCommandOutput {
+        let (metadata, current, node, fromCache) = try ComputerUseCore.resolveActionElement(
+            snapshotID: snapshotID,
+            elementIndex: elementIndex
+        )
+        try performSecondary(node: node, action: action, in: current)
+
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
+            forceFull: options.full
+        )
+    }
+
+    public static func drag(
+        snapshotID: String,
+        fromX: Double,
+        fromY: Double,
+        toX: Double,
+        toY: Double,
+        options: ComputerUseOutputOptions = .init()
+    ) throws -> ComputerUseCommandOutput {
+        let (metadata, current, fromCache) = try ComputerUseCore.resolveLiveSnapshot(
+            snapshotID: snapshotID,
+            requireStableFrame: true
+        )
+        try performDrag(
             metadata: metadata,
-            explicitIndex: elementIndex
+            snapshot: current,
+            fromX: fromX,
+            fromY: fromY,
+            toX: toX,
+            toY: toY
         )
 
+        return try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: true),
+            forceFull: options.full
+        )
+    }
+
+    /// Executes up to `ComputerUseCLI.maxBatchSteps` sequential background steps
+    /// against `snapshotID` without intermediate AX tree walks, settling once at
+    /// the end (or on mid-batch failure after at least one step mutated UI).
+    public static func actions(
+        snapshotID: String,
+        steps: [ComputerUseBatchStep],
+        options: ComputerUseOutputOptions = .init(),
+        shouldAbort: (() -> Bool)? = nil
+    ) throws -> ComputerUseCommandOutput {
+        guard !steps.isEmpty else {
+            throw ComputerUseError.invalidArgument("actions requires at least one step")
+        }
+        func abortError() -> ComputerUseError {
+            if SessionRegistry.shared.isPausedByUser {
+                return .pausedByUser(SessionRegistry.shared.currentPauseMessage)
+            }
+            return .stoppedByUser
+        }
+
+        if shouldAbort?() == true {
+            throw abortError()
+        }
+        let anyCoordinates = steps.contains(where: \.usesCoordinates)
+        let (metadata, initialCurrent, fromCache) = try ComputerUseCore.resolveLiveSnapshot(
+            snapshotID: snapshotID,
+            requireStableFrame: anyCoordinates
+        )
+        var current = initialCurrent
+
+        func checkAbort() throws {
+            if shouldAbort?() == true {
+                throw abortError()
+            }
+        }
+
+        func pumpCheckingAbort(duration: TimeInterval) throws {
+            let chunk: TimeInterval = 0.05
+            var remaining = duration
+            while remaining > 0 {
+                try checkAbort()
+                let step = min(chunk, remaining)
+                ActionOverlayRuntime.pump(for: step)
+                remaining -= step
+            }
+            try checkAbort()
+        }
+
+        func resolveBatchNode(_ elementIndex: Int) throws -> RuntimeAXNode {
+            if let liveWindowFrame = cuFrame(current.windowElement) {
+                current = current.withWindowFrame(liveWindowFrame)
+            }
+            if var node = try? current.node(index: elementIndex),
+               let liveRole = cuAttribute(node.element, name: kAXRoleAttribute as String) as String?,
+               liveRole == node.role
+            {
+                if let liveFrame = cuFrame(node.element) {
+                    node.frame = liveFrame
+                }
+                return node
+            }
+            let fresh = try ComputerUseCore.validateSnapshot(metadata)
+            current = fresh
+            return try ComputerUseCore.resolveCachedElement(
+                cachedIndex: elementIndex,
+                metadata: metadata,
+                fresh: fresh
+            )
+        }
+
+        var completed = 0
+        var previousWasClick = false
+        for (idx, step) in steps.enumerated() {
+            do {
+                try checkAbort()
+                switch step {
+                case let .click(elementIndex, x, y):
+                    if let elementIndex {
+                        let node = try resolveBatchNode(elementIndex)
+                        try click(node: node, in: current)
+                    } else if let x, let y {
+                        let point = try screenshotPointToWindowLocal(
+                            screenshotSize: metadata.screenshotSize,
+                            windowFrame: current.windowFrame,
+                            x: x,
+                            y: y
+                        )
+                        try clickAtLocalPoint(point, in: current)
+                    } else {
+                        throw ComputerUseError.invalidArgument("click requires element_index or x/y")
+                    }
+                    previousWasClick = true
+
+                case let .typeText(text, elementIndex):
+                    if previousWasClick && elementIndex == nil {
+                        try pumpCheckingAbort(duration: 0.02)
+                    }
+                    let node: RuntimeAXNode
+                    if let elementIndex {
+                        let resolved = try resolveBatchNode(elementIndex)
+                        guard resolved.isValueSettable else {
+                            throw ComputerUseError.elementNotSettable(elementIndex)
+                        }
+                        node = resolved
+                    } else {
+                        node = try liveFocusedEditableNode(in: current, metadata: metadata)
+                    }
+                    try performTypeText(text, on: node, in: current)
+                    previousWasClick = false
+
+                case let .setValue(elementIndex, value):
+                    let node = try resolveBatchNode(elementIndex)
+                    guard node.isValueSettable else {
+                        throw ComputerUseError.elementNotSettable(elementIndex)
+                    }
+                    try performSetValue(value, on: node, in: current)
+                    previousWasClick = false
+
+                case let .pressKey(key):
+                    if previousWasClick {
+                        try pumpCheckingAbort(duration: 0.02)
+                    }
+                    let dispatcher = BackgroundKeyboardDispatcher(targetPID: current.app.processIdentifier)
+                    try dispatcher.press(keyCombination: key)
+                    previousWasClick = false
+
+                case let .scroll(elementIndex, direction, pages):
+                    let node = try resolveBatchNode(elementIndex)
+                    try performScroll(node: node, direction: direction, pages: pages, in: current)
+                    previousWasClick = false
+
+                case let .performSecondaryAction(elementIndex, action):
+                    let node = try resolveBatchNode(elementIndex)
+                    try performSecondary(node: node, action: action, in: current)
+                    previousWasClick = false
+
+                case let .drag(fromX, fromY, toX, toY):
+                    try performDrag(
+                        metadata: metadata,
+                        snapshot: current,
+                        fromX: fromX,
+                        fromY: fromY,
+                        toX: toX,
+                        toY: toY
+                    )
+                    previousWasClick = false
+
+                case let .wait(milliseconds):
+                    if milliseconds > 0 {
+                        try pumpCheckingAbort(duration: Double(milliseconds) / 1000.0)
+                    }
+                    previousWasClick = false
+                }
+                completed += 1
+            } catch {
+                if case ComputerUseError.stoppedByUser = error {
+                    throw error
+                }
+                if case ComputerUseError.pausedByUser = error {
+                    throw error
+                }
+                if shouldAbort?() == true {
+                    throw abortError()
+                }
+                // If step 1 failed before any UI mutation, surface the error directly.
+                if completed == 0 {
+                    throw error
+                }
+                let settled = try settledOutput(
+                    afterActionOn: current,
+                    previousID: metadata.id,
+                    canDiffAgainstPrevious: fromCache,
+                    screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: anyCoordinates),
+                    forceFull: options.full,
+                    shouldAbort: shouldAbort
+                )
+                return ComputerUseCommandOutput(
+                    text: "Batch stopped at step \(idx + 1)/\(steps.count) (\(step.opName)): \(error)\nCompleted \(completed)/\(steps.count) steps.\n\(settled.text)",
+                    metadata: settled.metadata
+                )
+            }
+        }
+
+        try checkAbort()
+        let settled = try settledOutput(
+            afterActionOn: current,
+            previousID: metadata.id,
+            canDiffAgainstPrevious: fromCache,
+            screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: anyCoordinates),
+            forceFull: options.full,
+            shouldAbort: shouldAbort
+        )
+        return ComputerUseCommandOutput(
+            text: "Completed \(completed)/\(steps.count) steps.\n\(settled.text)",
+            metadata: settled.metadata
+        )
+    }
+
+    private static func performTypeText(
+        _ text: String,
+        on node: RuntimeAXNode,
+        in current: RuntimeAppSnapshot
+    ) throws {
         let performType: () throws -> Void = {
             if cuIsAttributeSettable(node.element, name: kAXFocusedAttribute as String) {
                 _ = AXUIElementSetAttributeValue(
@@ -101,32 +470,19 @@ public enum ComputerUseAction {
                 fallbackScreenPoint: overlayScreenPoint(for: node, in: current),
                 fallbackWindowFrame: current.windowFrame,
                 tracking: overlayTracking(for: node, in: current),
+                nonBlocking: true,
                 perform: performType
             )
         } else {
             try performType()
         }
-
-        return try settledOutput(afterActionOn: current)
     }
 
-    public static func setValue(
-        snapshotID: String,
-        elementIndex: Int,
-        value: String
-    ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        let node = try ComputerUseCore.resolveCachedElement(
-            cachedIndex: elementIndex,
-            metadata: metadata,
-            fresh: current
-        )
-
-        guard node.isValueSettable else {
-            throw ComputerUseError.elementNotSettable(elementIndex)
-        }
-
+    private static func performSetValue(
+        _ value: String,
+        on node: RuntimeAXNode,
+        in current: RuntimeAppSnapshot
+    ) throws {
         let performSet: () throws -> Void = {
             let result = AXUIElementSetAttributeValue(
                 node.element,
@@ -145,52 +501,33 @@ public enum ComputerUseAction {
                 fallbackScreenPoint: overlayScreenPoint(for: node, in: current),
                 fallbackWindowFrame: current.windowFrame,
                 tracking: overlayTracking(for: node, in: current),
+                nonBlocking: true,
                 perform: performSet
             )
         } else {
             try performSet()
         }
-
-        return try settledOutput(afterActionOn: current)
     }
 
-    public static func pressKey(
-        snapshotID: String,
-        key: String
-    ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        let dispatcher = BackgroundKeyboardDispatcher(targetPID: current.app.processIdentifier)
-        try dispatcher.press(keyCombination: key)
-
-        return try settledOutput(afterActionOn: current)
-    }
-
-    public static func scroll(
-        snapshotID: String,
-        elementIndex: Int,
+    private static func performScroll(
+        node: RuntimeAXNode,
         direction: String,
-        pages: Int
-    ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        let node = try ComputerUseCore.resolveCachedElement(
-            cachedIndex: elementIndex,
-            metadata: metadata,
-            fresh: current
-        )
+        pages: Int,
+        in current: RuntimeAppSnapshot
+    ) throws {
         let action = try resolveScrollAction(node: node, direction: direction)
         let overlayPoint = overlayScreenPoint(for: node, in: current)
-        let overlayTarget = overlayTarget(for: current)
+        let target = overlayTarget(for: current)
         let tracking = overlayTracking(for: node, in: current)
 
         for _ in 0 ..< max(1, pages) {
             try DaemonCursor.shared.runApproachThenAction(
                 kind: .scroll(direction: direction),
-                target: overlayTarget,
+                target: target,
                 fallbackScreenPoint: overlayPoint,
                 fallbackWindowFrame: current.windowFrame,
-                tracking: tracking
+                tracking: tracking,
+                nonBlocking: true
             ) {
                 let result = AXUIElementPerformAction(node.element, action as CFString)
                 guard result == .success else {
@@ -198,22 +535,13 @@ public enum ComputerUseAction {
                 }
             }
         }
-
-        return try settledOutput(afterActionOn: current)
     }
 
-    public static func performSecondaryAction(
-        snapshotID: String,
-        elementIndex: Int,
-        action: String
-    ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        let node = try ComputerUseCore.resolveCachedElement(
-            cachedIndex: elementIndex,
-            metadata: metadata,
-            fresh: current
-        )
+    private static func performSecondary(
+        node: RuntimeAXNode,
+        action: String,
+        in current: RuntimeAppSnapshot
+    ) throws {
         let rawAction = try resolveSecondaryAction(node: node, requestedAction: action)
 
         try DaemonCursor.shared.runApproachThenAction(
@@ -221,30 +549,24 @@ public enum ComputerUseAction {
             target: overlayTarget(for: current),
             fallbackScreenPoint: overlayScreenPoint(for: node, in: current),
             fallbackWindowFrame: current.windowFrame,
-            tracking: overlayTracking(for: node, in: current)
+            tracking: overlayTracking(for: node, in: current),
+            nonBlocking: true
         ) {
             let result = AXUIElementPerformAction(node.element, rawAction as CFString)
             guard result == .success else {
                 throw UIElementError.axError(result, action: rawAction)
             }
         }
-
-        return try settledOutput(afterActionOn: current)
     }
 
-    public static func drag(
-        snapshotID: String,
+    private static func performDrag(
+        metadata: ComputerUseSnapshotMetadata,
+        snapshot current: RuntimeAppSnapshot,
         fromX: Double,
         fromY: Double,
         toX: Double,
         toY: Double
-    ) throws -> ComputerUseCommandOutput {
-        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
-        let current = try ComputerUseCore.validateSnapshot(metadata)
-        try ComputerUseCore.ensureStableFrameForCoordinateAction(
-            metadata: metadata,
-            fresh: current
-        )
+    ) throws {
         let fromLocal = try screenshotPointToWindowLocal(
             screenshotSize: metadata.screenshotSize,
             windowFrame: current.windowFrame,
@@ -290,6 +612,7 @@ public enum ComputerUseAction {
             endScreenPoint: endScreen,
             fallbackWindowFrame: current.windowFrame,
             approachTracking: tracking,
+            nonBlockingApproach: true,
             onDragDown: {
                 currentAnchor = fromLocal
                 handle = try dispatcher.startDrag(at: fromLocal, button: .left)
@@ -307,8 +630,60 @@ public enum ComputerUseAction {
                 try handle?.release(at: toLocal)
             }
         )
+    }
 
-        return try settledOutput(afterActionOn: current)
+    private static func liveFocusedEditableNode(
+        in current: RuntimeAppSnapshot,
+        metadata: ComputerUseSnapshotMetadata
+    ) throws -> RuntimeAXNode {
+        if let focusedElement = cuAttribute(
+            current.appElement,
+            name: kAXFocusedUIElementAttribute as String
+        ) as AXUIElement? {
+            if var matched = current.nodes.first(where: { CFEqual($0.element, focusedElement) }) {
+                if let liveFrame = cuFrame(matched.element) {
+                    matched.frame = liveFrame
+                }
+                guard matched.isValueSettable || cuIsAttributeSettable(matched.element, name: kAXValueAttribute as String) else {
+                    throw ComputerUseError.elementNotSettable(matched.index)
+                }
+                return matched
+            }
+            if cuIsAttributeSettable(focusedElement, name: kAXValueAttribute as String) {
+                return RuntimeAXNode(
+                    index: -1,
+                    depth: 0,
+                    element: focusedElement,
+                    role: cuAttribute(focusedElement, name: kAXRoleAttribute as String) as String? ?? "AXUnknown",
+                    subrole: "",
+                    title: "",
+                    value: nil,
+                    help: "",
+                    identifier: "",
+                    url: nil,
+                    enabled: true,
+                    selected: nil,
+                    expanded: nil,
+                    focused: true,
+                    frame: cuFrame(focusedElement),
+                    actions: [],
+                    isValueSettable: true,
+                    valueTypeDescription: nil
+                )
+            }
+        }
+        let fresh = try ComputerUseCore.validateSnapshot(metadata)
+        return try editableNode(in: fresh, metadata: metadata, explicitIndex: nil)
+    }
+
+    private static func screenshotPolicy(
+        explicit: Bool?,
+        preferScreenshot: Bool
+    ) -> ScreenshotCapturePolicy {
+        if let explicit {
+            return explicit ? .always : .never
+        }
+        return .auto(prefer: preferScreenshot)
     }
 
     private static func click(
@@ -328,7 +703,8 @@ public enum ComputerUseAction {
                 target: overlayTarget(for: snapshot),
                 fallbackScreenPoint: overlayScreenPoint(for: node, in: snapshot),
                 fallbackWindowFrame: snapshot.windowFrame,
-                tracking: overlayTracking(for: node, in: snapshot)
+                tracking: overlayTracking(for: node, in: snapshot),
+                nonBlocking: true
             ) {
                 let result = AXUIElementPerformAction(node.element, pressLikeAction as CFString)
                 guard result == .success else {
@@ -377,7 +753,8 @@ public enum ComputerUseAction {
             target: target,
             fallbackScreenPoint: overlayPoint,
             fallbackWindowFrame: snapshot.windowFrame,
-            tracking: tracking
+            tracking: tracking,
+            nonBlocking: true
         ) {
             try dispatcher.click(at: localPoint)
         }
@@ -504,12 +881,25 @@ public enum ComputerUseAction {
     }
 
     private static func settledOutput(
-        afterActionOn snapshot: RuntimeAppSnapshot
+        afterActionOn snapshot: RuntimeAppSnapshot,
+        previousID: String,
+        canDiffAgainstPrevious: Bool,
+        screenshotPolicy: ScreenshotCapturePolicy,
+        forceFull: Bool,
+        fastSinglePassWhenChanged: Bool = false,
+        shouldAbort: (() -> Bool)? = nil
     ) throws -> ComputerUseCommandOutput {
         let updated = try ComputerUseCore.captureSettledSnapshot(
             afterActionOn: snapshot,
-            includeScreenshot: true
+            screenshotPolicy: screenshotPolicy,
+            fastSinglePassWhenChanged: fastSinglePassWhenChanged,
+            shouldAbort: shouldAbort
         )
-        return try ComputerUseCore.persistAndFormat(snapshot: updated)
+        return try ComputerUseCore.persistAndFormat(
+            snapshot: updated,
+            diffAgainst: canDiffAgainstPrevious ? snapshot : nil,
+            previousID: previousID,
+            forceFull: forceFull
+        )
     }
 }

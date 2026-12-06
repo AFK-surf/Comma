@@ -4416,6 +4416,8 @@ export interface RecordingTranscript {
 
 /** The most UTF-8 bytes a Quick Chat message takes; the server refuses longer text (400), so Main sends none. */
 export const QUICK_CHAT_TEXT_MAX_BYTES = 16_000;
+/** The longest first message `coding.start` takes: its words and the lines naming its files. */
+export const CODING_START_TEXT_MAX = 16_000;
 
 /** A ticket for live dictation (`quickChat.dictationTicket`): open `url` with `?ticket=` before `expires_at`. */
 export interface QuickChatDictationTicket {
@@ -7500,8 +7502,9 @@ export interface Calls {
   };
   /**
    * Signs a Codex, Claude or Gemini subscription in through the browser, which comes back to the desktop app's loopback
-   * listener; the profiles are read again. One at a time; cancelled with the call. Fails `authorization_port_in_use`,
-   * `authorization_denied`, `authorization_expired` (15 minutes, or the session ended) or `authorization_failed`.
+   * listener; the profiles are read again. One at a time (a newer call replaces an earlier one); cancelled with the
+   * call. Fails `authorization_port_in_use`, `authorization_denied`, `authorization_expired` (15 minutes, or the
+   * session ended) or `authorization_failed`.
    */
   "models.signIn.loopback": {
     params: {
@@ -7514,8 +7517,8 @@ export interface Calls {
   };
   /**
    * Connects TokenDance through the browser (the desktop app): its key, kept by the core, is saved as profile `name`
-   * serving every chat model TokenDance lists. One at a time; cancelled with the call. Fails as `models.signIn.loopback`
-   * does, `invalid_model_configuration` (no chat model) or `model_save_failed`.
+   * serving every chat model TokenDance lists. One at a time (a newer call replaces an earlier one); cancelled with the
+   * call. Fails as `models.signIn.loopback` does, `invalid_model_configuration` (no chat model) or `model_save_failed`.
    */
   "models.tokenDance.connect": {
     params: { workspace: string; name: string };
@@ -7855,6 +7858,16 @@ export interface Calls {
     params: { workspaceId: string; page?: number };
     result: CodingRepo[];
   };
+  /** The first page of repositories this account last read for the workspace, or null: shown while `coding.repos` reads again. */
+  "coding.cachedRepos": {
+    params: { workspaceId: string };
+    result: CodingRepo[] | null;
+  };
+  /** Reads the repositories ahead of the window; nothing within a minute of a read or 30 seconds of a failure. Never fails. */
+  "coding.prefetchRepos": {
+    params: { workspaceId: string };
+    result: null;
+  };
   /** The connected account and one page of its GitHub organizations. */
   "coding.repoOwners": {
     params: { workspaceId: string; page?: number };
@@ -7884,6 +7897,11 @@ export interface Calls {
   "coding.branches": {
     params: { workspaceId: string; owner: string; name: string; page?: number };
     result: string[];
+  };
+  /** The first page of branches this account last read for the repository, or null. */
+  "coding.cachedBranches": {
+    params: { workspaceId: string; owner: string; name: string };
+    result: string[] | null;
   };
   /**
    * A coding session: a Task, owned by the person, that runs on a cloud sandbox of its own with `repo` checked out

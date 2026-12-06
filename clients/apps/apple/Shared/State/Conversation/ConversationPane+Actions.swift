@@ -21,7 +21,13 @@ extension ConversationPane {
             let failed = pendingSends.contains { $0.id == request && $0.status == .failed }
             if !hasResponse && !failed { return String(localized: "Thinking…") }
         }
-        guard participantStatuses.contains(where: { $0.state == "active" }) else { return nil }
+        return Self.participantReplyActivity(for: participantStatuses, hasResponse: hasResponse)
+    }
+
+    static func participantReplyActivity(for statuses: [ParticipantStatus], hasResponse: Bool) -> String? {
+        let active = statuses.filter { $0.state == "active" && $0.loopWake != true }
+        guard !active.isEmpty else { return nil }
+        if active.contains(where: { $0.waiting == true }) { return String(localized: "Waiting for an update") }
         return hasResponse ? String(localized: "Working…") : String(localized: "Thinking…")
     }
 

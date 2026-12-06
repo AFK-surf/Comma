@@ -261,3 +261,20 @@ test "sse: comments, last-field wins, empty event/id, mixed boundaries, lone CR 
   debug_assert(events.length() == 2 && ids.length() == 1, "comment ignored")
   r.finish()
 }
+
+// React: MarkdownStream.test.tsx:2675 "renders each label in bold through streaming completion" (Chinese bold labels)
+test "markdown: Chinese bold labels ending in a full-width colon are bold while streaming and once final" {
+  let lines = ["- **做什么：**它是模型。", "- **和普通大模型有什么不同：**它返回结构化结果。", "- **为什么引人关注：**主打速度和成本。", "- **怎么用：**发布说明。"]
+  let md = IncrementalMarkdown::new()
+  let mut text = ""
+  for l in lines {
+    text = text + l + "\n"
+    let html = md_blocks_html(md.update(text, false))
+    debug_assert(!html.contains("**"), "no ** while streaming: " + html)
+  }
+  let html = md_blocks_html(md.update(text, true))
+  for label in ["做什么：", "和普通大模型有什么不同：", "为什么引人关注：", "怎么用："] {
+    debug_assert(html.contains("<strong>" + label + "</strong>"), "bold once final: " + label + " in " + html)
+  }
+  debug_assert(!html.contains("**") && html.contains("它是模型。"), "the words after the label: " + html)
+}

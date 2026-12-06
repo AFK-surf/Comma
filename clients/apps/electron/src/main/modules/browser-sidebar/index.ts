@@ -18,6 +18,7 @@ import {
   browserSidebarOpenInputSchema,
   browserSidebarCloseTabRequestSchema,
   browserSidebarOpenTabRequestSchema,
+  browserSidebarSetAgentControlInputSchema,
   browserSidebarUpdateInputSchema,
   maxBrowserSidebarFaviconBytes,
   maxBrowserSidebarFaviconDataUrlLength,
@@ -32,6 +33,7 @@ import {
   type BrowserSidebarNavigateInput,
   type BrowserSidebarOpenInput,
   type BrowserSidebarOpenTabRequest,
+  type BrowserSidebarSetAgentControlInput,
   type BrowserSidebarState,
   type BrowserSidebarUpdateInput,
   type SurfaceBounds,
@@ -49,6 +51,9 @@ import { BrowserMeetingProbe } from "./meeting-presence";
 import { BrowserTabPasskeys } from "./passkeys";
 import {
   BROWSER_AGENT_COMMAND_TIMEOUT_MS,
+  BROWSER_AGENT_PRESENCE_IDLE_MS,
+  BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+  BrowserAgentError,
   BrowserAgentSession,
   type BrowserAgentInput,
   type BrowserAgentOperation,
@@ -114,6 +119,7 @@ const BROWSER_INSPECTION_SCREENSHOT_MAX_EDGE = 1568;
 export const CLIENT_CDP_TIMEOUT_MS = 10_000;
 export const CLIENT_BROWSER_OPEN_TIMEOUT_MS = 10_000;
 export const CLIENT_BROWSER_CLOSE_TIMEOUT_MS = 10_000;
+export const CLIENT_AGENT_PRESENCE_IDLE_MS = BROWSER_AGENT_PRESENCE_IDLE_MS;
 const CLIENT_SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024;
 const CLIENT_SCREENSHOT_MAX_BASE64_CHARS =
   Math.ceil(CLIENT_SCREENSHOT_MAX_BYTES / 3) * 4;
@@ -210,9 +216,14 @@ interface BrowserSidebarWebContentsLike {
       event: "message",
       listener: (event: unknown, method: string, params: unknown) => void
     ): unknown;
+    on(event: "detach", listener: (event: unknown, reason: string) => void): unknown;
     removeListener(
       event: "message",
       listener: (event: unknown, method: string, params: unknown) => void
+    ): unknown;
+    removeListener(
+      event: "detach",
+      listener: (event: unknown, reason: string) => void
     ): unknown;
     sendCommand(
       method: string,
@@ -386,6 +397,9 @@ export interface BrowserSidebarProvider {
   dismissPasskey(
     input: BrowserSidebarCloseInput
   ): Promise<BrowserSidebarState> | BrowserSidebarState;
+  setAgentControl(
+    input: BrowserSidebarSetAgentControlInput
+  ): Promise<BrowserSidebarState> | BrowserSidebarState;
   inspect(
     input: BrowserSidebarInspectInput
   ): Promise<BrowserSidebarInspectResult> | BrowserSidebarInspectResult;
@@ -400,13 +414,29 @@ export interface BrowserSidebarProvider {
   ): Promise<BrowserSidebarState> | BrowserSidebarState;
 }
 
+interface AgentPresenceState {
+  cancelTimer: () => void;
+  entered: boolean;
+  generation: number;
+  inFlight: number;
+  releaseDetachListener: () => void;
+}
+
 interface ActiveBrowserSidebar {
   /** The document the agent's element refs belong to, and the next ref. */
   agentRefs?: BrowserAgentRefs | undefined;
   /** Where the agent's cursor last was in the tab, kept across its documents. */
   agentCursor?: BrowserAgentPoint | undefined;
-  /** The agent's session, kept attached while a page dialog waits for its answer. */
+  /** Persistent per-tab agent presence lease: keeps CDP attached & glow steady. */
+  agentPresence?: AgentPresenceState | undefined;
+  /** True while the user explicitly clicked Take control to hold the tab from the agent. */
+  agentControlTaken: boolean;
+  /** Monotonic token incremented whenever presence starts, renews or ends. */
+  agentPresenceGeneration: number;
+  /** The agent's session, kept attached across active presence and waiting dialogs. */
   agentSession?: BrowserAgentSession | undefined;
+  /** Nesting depth of synthetic CDP Input.* calls, excluded from human takeover. */
+  agentSyntheticInputDepth: number;
   closing: boolean;
   closePromise?: Promise<void> | undefined;
   destructionObserved: Promise<void>;
@@ -689,8 +719,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
 
     return new Promise<ClientBrowserTarget>((resolve, reject) => {
       const cancelTimer = this.#clock.setTimer(CLIENT_BROWSER_OPEN_TIMEOUT_MS, () => {
-        if (!this.#pendingClientTabOpens.delete(tabId)) return;
-        reject(
+        this.#rejectPendingClientTabOpen(
+          tabId,
           new Error(
             `Timed out waiting for in-app browser tab ${tabId} to become ready.`
           )
@@ -724,6 +754,11 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
    */
   async closeClientTab(input: { tabId: string }): Promise<void> {
     const target = this.#requireClientTarget(input.tabId);
+    if (target.agentControlTaken) {
+      throw new BrowserAgentError("user_took_control", {
+        message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+      });
+    }
     const { ownerWindowId, tabId } = target;
     const waiting = this.#pendingClientTabCloses.get(tabId);
     if (waiting) return waiting.promise;
@@ -954,6 +989,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     const webContents = view.webContents;
     const destructionSignal = createDestructionSignal();
     const active: ActiveBrowserSidebar = {
+      agentControlTaken: false,
+      agentPresenceGeneration: 0,
+      agentSyntheticInputDepth: 0,
       closing: false,
       destructionObserved: destructionSignal.promise,
       id: browserSidebarViewId(ownerWindowId, parsed.sessionId),
@@ -990,6 +1028,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         sitePermissions: this.#sitePermissions,
         handleAppLink: this.#handleAppLink,
       });
+      this.#installAgentPresenceTakeover(active);
       this.#sitePermissions?.register(
         webContents,
         owner,
@@ -1023,6 +1062,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         role: BROWSER_SIDEBAR_ROLE,
         view,
       });
+      if (this.#pendingClientTabOpens.has(active.tabId)) {
+        await this.#armAgentPresenceForClientTabOpen(active);
+      }
       void this.#startNavigation(active, active.url);
       void nextMainTurn()
         .then(() => {
@@ -1132,9 +1174,28 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     this.#requireClientTarget(input.tabId);
     return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
-      return this.#withClientDebugger(active, (debuggerApi) =>
-        debuggerApi.sendCommand(input.method, input.params)
-      );
+      if (active.agentControlTaken) {
+        throw new BrowserAgentError("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
+      return this.#withClientDebugger(active, async (debuggerApi, presence) => {
+        const result = await debuggerApi.sendCommand(input.method, input.params);
+        if (active.agentControlTaken) {
+          throw new BrowserAgentError("user_took_control", {
+            message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+          });
+        }
+        const session =
+          active.agentSession ?? this.#createAgentSession(active, debuggerApi);
+        active.agentSession = session;
+        await session.activatePresence(
+          presence.entered ? "steady" : "enter",
+          CLIENT_AGENT_PRESENCE_IDLE_MS
+        );
+        presence.entered = true;
+        return result;
+      });
     });
   }
 
@@ -1149,28 +1210,28 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     this.#requireClientTarget(input.tabId);
     return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
-      let session: BrowserAgentSession | undefined;
-      try {
-        return await this.#withClientDebugger(
-          active,
-          async (debuggerApi) => {
-            session =
-              active.agentSession ?? this.#createAgentSession(active, debuggerApi);
-            active.agentSession = undefined;
-            const result = await session.command(op, input);
-            if (session.holding) active.agentSession = session;
-            else session.stop();
-            return result;
-          },
-          undefined,
-          BROWSER_AGENT_COMMAND_TIMEOUT_MS
-        );
-      } catch (error) {
-        // A command that timed out may still await the page: end its session
-        // so that it neither listens nor sends after Main detached.
-        session?.stop();
-        throw error;
+      if (active.agentControlTaken) {
+        return {
+          tabId: input.tabId,
+          error: "user_took_control",
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        };
       }
+      return this.#withClientDebugger(
+        active,
+        async (debuggerApi, presence) => {
+          const session =
+            active.agentSession ?? this.#createAgentSession(active, debuggerApi);
+          active.agentSession = session;
+          const result = await session.command(op, input);
+          if (!active.agentControlTaken) {
+            presence.entered = true;
+          }
+          return result;
+        },
+        undefined,
+        BROWSER_AGENT_COMMAND_TIMEOUT_MS
+      );
     });
   }
 
@@ -1205,6 +1266,20 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         await this.#startNavigation(active, url);
         return active.reason;
       },
+      onDialogClosed: () => {
+        if (
+          active.agentPresence &&
+          active.agentPresence.inFlight === 0 &&
+          !active.agentSession?.holding
+        ) {
+          this.#scheduleAgentPresenceTimeout(active);
+        }
+      },
+      onInputDispatch: (dispatching) => {
+        active.agentSyntheticInputDepth = dispatching
+          ? active.agentSyntheticInputDepth + 1
+          : Math.max(0, active.agentSyntheticInputDepth - 1);
+      },
       platform: process.platform,
       tabId: active.tabId,
       title: () => active.webContents.getTitle(),
@@ -1217,30 +1292,52 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     this.#requireClientTarget(input.tabId);
     return this.#enqueueClientOperation(input.tabId, async () => {
       const active = this.#requireClientTarget(input.tabId);
+      if (active.agentControlTaken) {
+        throw new BrowserAgentError("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
+      let screenshot!: Buffer;
       // capturePage() has no painted frame for a hidden WebContentsView on
       // macOS. CDP remains bound to this exact tab's WebContents, and captures
       // its compositor surface without selecting or flashing the tab in UI.
-      const result = await this.#withClientDebugger(
+      await this.#withClientDebugger(
         active,
-        (debuggerApi) =>
-          debuggerApi.sendCommand("Page.captureScreenshot", {
+        async (debuggerApi, presence) => {
+          const result = await debuggerApi.sendCommand("Page.captureScreenshot", {
             captureBeyondViewport: false,
             format: "png",
             fromSurface: true,
-          }),
+          });
+          if (active.agentControlTaken) {
+            throw new BrowserAgentError("user_took_control", {
+              message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+            });
+          }
+          const data = (result as { data?: unknown } | null)?.data;
+          if (
+            typeof data !== "string" ||
+            data.length > CLIENT_SCREENSHOT_MAX_BASE64_CHARS
+          ) {
+            throw new Error("Browser screenshot exceeds its decoded limit.");
+          }
+          const decoded = Buffer.from(data, "base64");
+          if (decoded.byteLength > CLIENT_SCREENSHOT_MAX_BYTES) {
+            throw new Error("Browser screenshot exceeds its decoded limit.");
+          }
+          screenshot = decoded;
+          const session =
+            active.agentSession ?? this.#createAgentSession(active, debuggerApi);
+          active.agentSession = session;
+          await session.activatePresence(
+            presence.entered ? "steady" : "enter",
+            CLIENT_AGENT_PRESENCE_IDLE_MS
+          );
+          presence.entered = true;
+          return result;
+        },
         CLIENT_SCREENSHOT_MAX_BASE64_CHARS + 256
       );
-      const data = (result as { data?: unknown } | null)?.data;
-      if (
-        typeof data !== "string" ||
-        data.length > CLIENT_SCREENSHOT_MAX_BASE64_CHARS
-      ) {
-        throw new Error("Browser screenshot exceeds its decoded limit.");
-      }
-      const screenshot = Buffer.from(data, "base64");
-      if (screenshot.byteLength > CLIENT_SCREENSHOT_MAX_BYTES) {
-        throw new Error("Browser screenshot exceeds its decoded limit.");
-      }
       return {
         pngImage: screenshot,
         target: this.#clientTarget(active),
@@ -1271,7 +1368,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     if (!pending || pending.ownerWindowId !== active.ownerWindowId) return;
     this.#pendingClientTabOpens.delete(active.tabId);
     pending.cancelTimer();
-    pending.resolve(this.#clientTarget(active));
+    void this.#finishClientTabOpenPresence(active).finally(() => {
+      pending.resolve(this.#clientTarget(active));
+    });
   }
 
   #resolvePendingClientTabOpenIfReady(active: ActiveBrowserSidebar) {
@@ -1289,6 +1388,12 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     if (!pending) return;
     this.#pendingClientTabOpens.delete(tabId);
     pending.cancelTimer();
+    const active = this.#activeByTabId.get(tabId);
+    if (active?.agentPresence) {
+      void this.#enqueueClientOperation(tabId, () =>
+        this.#releaseAgentPresence(active)
+      ).catch(() => undefined);
+    }
     pending.reject(error);
   }
 
@@ -1325,31 +1430,256 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     }
   }
 
+  #installAgentPresenceTakeover(active: ActiveBrowserSidebar) {
+    const onTakeover = () => {
+      if (
+        active.closing ||
+        active.webContents.isDestroyed() ||
+        active.agentSyntheticInputDepth > 0 ||
+        active.agentSession?.holding ||
+        active.agentControlTaken ||
+        !active.agentPresence
+      ) {
+        return;
+      }
+      // Transition directly from "agent" to "human" without queueing behind
+      // in-flight commands: keeps the control bar mounted (no 40px viewport
+      // jump on mouseDown), interrupts the agent immediately, and preserves
+      // the Return to agent button once the user finishes interacting.
+      void this.#takeAgentControl(active, { focusWebContents: false })
+        .then(() => this.#publishState(active))
+        .catch(() => undefined);
+    };
+    active.webContents.on("before-mouse-event", (_event, input) => {
+      if (input.type === "mouseDown") onTakeover();
+    });
+    active.webContents.on("before-input-event", (_event, input) => {
+      if (isAgentPresenceKeyboardTakeover(input)) onTakeover();
+    });
+  }
+
+  async #takeAgentControl(
+    active: ActiveBrowserSidebar,
+    options: { focusWebContents: boolean }
+  ) {
+    active.agentControlTaken = true;
+    // The user may mutate or navigate the page during takeover; force a fresh
+    // snapshot before any ref-based agent action runs after control returns.
+    active.agentRefs = undefined;
+    active.agentPresence?.cancelTimer();
+    const session = active.agentSession;
+    if (session && !this.#isWebContentsDestroyed(active)) {
+      try {
+        await session.abortForUserTakeover();
+      } catch {
+        // Takeover cleanup must always leave the user in control.
+      }
+    }
+    this.#clearAgentPresenceSync(active, {
+      detach: !this.#isWebContentsDestroyed(active),
+    });
+    if (options.focusWebContents && !this.#isWebContentsDestroyed(active)) {
+      try {
+        active.webContents.focus();
+      } catch {
+        // Best-effort focus handoff.
+      }
+    }
+  }
+
+  #attachAgentPresence(
+    active: ActiveBrowserSidebar,
+    debuggerApi: NonNullable<BrowserSidebarWebContentsLike["debugger"]>
+  ) {
+    const generation = ++active.agentPresenceGeneration;
+    const onDetach = () => {
+      this.#clearAgentPresenceSync(active, { detach: false });
+    };
+    debuggerApi.on("detach", onDetach);
+    const presence: AgentPresenceState = {
+      cancelTimer: () => undefined,
+      entered: false,
+      generation,
+      inFlight: 0,
+      releaseDetachListener: () => debuggerApi.removeListener("detach", onDetach),
+    };
+    active.agentPresence = presence;
+    if (!active.closing && !this.#isWebContentsDestroyed(active)) {
+      void this.#publishState(active).catch(() => undefined);
+    }
+    return presence;
+  }
+
+  #scheduleAgentPresenceTimeout(active: ActiveBrowserSidebar) {
+    const presence = active.agentPresence;
+    if (
+      !presence ||
+      active.closing ||
+      active.webContents.isDestroyed() ||
+      presence.inFlight > 0 ||
+      active.agentSession?.holding ||
+      this.#pendingClientTabOpens.has(active.tabId)
+    ) {
+      return;
+    }
+    presence.cancelTimer();
+    const generation = presence.generation;
+    presence.cancelTimer = this.#clock.setTimer(CLIENT_AGENT_PRESENCE_IDLE_MS, () => {
+      if (
+        active.closing ||
+        active.webContents.isDestroyed() ||
+        active.agentPresence?.generation !== generation ||
+        active.agentPresence.inFlight > 0 ||
+        active.agentSession?.holding ||
+        this.#pendingClientTabOpens.has(active.tabId)
+      ) {
+        return;
+      }
+      void this.#enqueueClientOperation(active.tabId, async () => {
+        if (
+          active.closing ||
+          active.webContents.isDestroyed() ||
+          active.agentPresence?.generation !== generation ||
+          active.agentPresence.inFlight > 0 ||
+          active.agentSession?.holding ||
+          this.#pendingClientTabOpens.has(active.tabId)
+        ) {
+          return;
+        }
+        await this.#releaseAgentPresence(active);
+      }).catch(() => undefined);
+    });
+  }
+
+  async #armAgentPresenceForClientTabOpen(active: ActiveBrowserSidebar) {
+    const debuggerApi = active.webContents.debugger;
+    if (!debuggerApi || debuggerApi.isAttached() || active.agentPresence) return;
+    try {
+      debuggerApi.attach("1.3");
+      const presence = this.#attachAgentPresence(active, debuggerApi);
+      presence.inFlight += 1;
+      try {
+        const session = this.#createAgentSession(active, debuggerApi);
+        active.agentSession = session;
+        await session.armPresenceOnNewDocument("enter", CLIENT_AGENT_PRESENCE_IDLE_MS);
+      } finally {
+        presence.inFlight = Math.max(0, presence.inFlight - 1);
+      }
+    } catch {
+      this.#clearAgentPresenceSync(active, { detach: true });
+    }
+  }
+
+  async #finishClientTabOpenPresence(active: ActiveBrowserSidebar) {
+    if (active.closing || active.webContents.isDestroyed() || !active.agentPresence) {
+      return;
+    }
+    const generation = active.agentPresence.generation;
+    await this.#enqueueClientOperation(active.tabId, async () => {
+      const presence = active.agentPresence;
+      const session = active.agentSession;
+      if (
+        !presence ||
+        !session ||
+        presence.generation !== generation ||
+        active.closing ||
+        active.webContents.isDestroyed()
+      ) {
+        return;
+      }
+      presence.cancelTimer();
+      presence.inFlight += 1;
+      try {
+        await session.activatePresence("steady", CLIENT_AGENT_PRESENCE_IDLE_MS);
+        presence.entered = true;
+      } catch {
+        // Best-effort transition after tab open.
+      } finally {
+        presence.inFlight = Math.max(0, presence.inFlight - 1);
+      }
+      if (active.agentPresence === presence) {
+        this.#scheduleAgentPresenceTimeout(active);
+      }
+    }).catch(() => undefined);
+  }
+
+  async #releaseAgentPresence(active: ActiveBrowserSidebar) {
+    const session = active.agentSession;
+    if (session && !active.closing && !active.webContents.isDestroyed()) {
+      try {
+        await session.deactivatePresence();
+      } catch {
+        // Cleanup must never leave the debugger or timers behind.
+      }
+    }
+    this.#clearAgentPresenceSync(active, {
+      detach: !this.#isWebContentsDestroyed(active),
+    });
+  }
+
+  #clearAgentPresenceSync(
+    active: ActiveBrowserSidebar,
+    { detach }: { detach: boolean }
+  ) {
+    const presence = active.agentPresence;
+    active.agentPresence = undefined;
+    active.agentPresenceGeneration += 1;
+    active.agentSyntheticInputDepth = 0;
+    if (presence) {
+      presence.cancelTimer();
+      try {
+        presence.releaseDetachListener();
+      } catch {
+        // WebContents may already be gone.
+      }
+    }
+    const session = active.agentSession;
+    active.agentSession = undefined;
+    session?.stop();
+    if (detach && !this.#isWebContentsDestroyed(active)) {
+      const debuggerApi = active.webContents.debugger;
+      try {
+        if (debuggerApi?.isAttached()) debuggerApi.detach();
+      } catch {
+        // Detach is cleanup. Never hide a primary failure.
+      }
+    }
+    if (presence && !active.closing && !this.#isWebContentsDestroyed(active)) {
+      void this.#publishState(active).catch(() => undefined);
+    }
+  }
+
   async #withClientDebugger<T>(
     active: ActiveBrowserSidebar,
     operation: (
-      debuggerApi: NonNullable<BrowserSidebarWebContentsLike["debugger"]>
+      debuggerApi: NonNullable<BrowserSidebarWebContentsLike["debugger"]>,
+      presence: AgentPresenceState
     ) => Promise<T>,
     maxResultChars = 512 * 1024,
     timeoutMs = CLIENT_CDP_TIMEOUT_MS
   ) {
     const debuggerApi = active.webContents.debugger;
     if (!debuggerApi) throw new Error("CDP is unavailable for this browser target.");
-    // An agent session that waits on a page dialog keeps its attachment.
-    if (active.agentSession && !debuggerApi.isAttached()) {
-      active.agentSession.stop();
-      active.agentSession = undefined;
+    if (active.agentPresence && !debuggerApi.isAttached()) {
+      this.#clearAgentPresenceSync(active, { detach: false });
     }
-    if (!active.agentSession) {
+    let presence = active.agentPresence;
+    if (!presence) {
       if (debuggerApi.isAttached()) {
         throw new Error("The browser target is already attached to a debugger.");
       }
       debuggerApi.attach("1.3");
+      presence = this.#attachAgentPresence(active, debuggerApi);
+    } else {
+      presence.generation = ++active.agentPresenceGeneration;
+      presence.cancelTimer();
     }
+    presence.inFlight += 1;
+    let succeeded = false;
     try {
       const result = await withWallTimeout(
         this.#clock,
-        operation(debuggerApi),
+        operation(debuggerApi, presence),
         timeoutMs,
         "CDP command timed out."
       );
@@ -1357,12 +1687,14 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       if (encoded !== undefined && encoded.length > maxResultChars) {
         throw new Error("CDP result exceeds its response limit.");
       }
+      succeeded = true;
       return result;
     } finally {
-      try {
-        if (!active.agentSession && debuggerApi.isAttached()) debuggerApi.detach();
-      } catch {
-        // Detach is cleanup. Never hide the command's timeout or protocol error.
+      presence.inFlight = Math.max(0, presence.inFlight - 1);
+      if (!succeeded) {
+        this.#clearAgentPresenceSync(active, { detach: true });
+      } else if (active.agentPresence === presence) {
+        this.#scheduleAgentPresenceTimeout(active);
       }
     }
   }
@@ -1450,6 +1782,26 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     if (!active || active.closing) return availableInactiveState(parsed.sessionId);
     active.passkeys?.dismiss();
     return this.#state(ownerWindowId, parsed.sessionId);
+  }
+
+  async setAgentControl(
+    input: BrowserSidebarSetAgentControlInput
+  ): Promise<BrowserSidebarState> {
+    this.#requireAvailable();
+    const parsed = browserSidebarSetAgentControlInputSchema.parse(input);
+    const ownerWindowId = this.#getCallerWindowId();
+    const active = this.#active(ownerWindowId, parsed.sessionId);
+    if (!active || active.closing) return availableInactiveState(parsed.sessionId);
+
+    if (parsed.action === "take") {
+      await this.#takeAgentControl(active, { focusWebContents: true });
+    } else {
+      active.agentControlTaken = false;
+    }
+
+    const next = await this.#state(ownerWindowId, parsed.sessionId);
+    this.#onStateChanged?.(ownerWindowId, next);
+    return next;
   }
 
   async disposeOwner(ownerWindowId: string) {
@@ -1631,8 +1983,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
 
   async #performClose(active: ActiveBrowserSidebar) {
     active.closing = true;
-    active.agentSession?.stop();
-    active.agentSession = undefined;
+    this.#clearAgentPresenceSync(active, {
+      detach: !this.#isWebContentsDestroyed(active),
+    });
     this.#invalidateNavigation(active);
     await this.#cancelInspection(active);
     this.#disposeInspectionComposerSurface(active);
@@ -1708,6 +2061,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
 
   async #handleExternallyDestroyed(active: ActiveBrowserSidebar) {
     active.closing = true;
+    this.#clearAgentPresenceSync(active, { detach: false });
     this.#deleteActive(active);
     try {
       active.owner.contentView.removeChildView(active.view.nativeView ?? active.view);
@@ -1764,6 +2118,11 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       title: active.webContents.getTitle(),
       ...(active.favicon ? { favicon: active.favicon } : {}),
       ...(active.passkeys?.prompt ? { passkey: active.passkeys.prompt } : {}),
+      ...(active.agentControlTaken
+        ? { agentControl: "human" as const }
+        : active.agentPresence
+          ? { agentControl: "agent" as const }
+          : {}),
       visible: active.view.getVisible(),
     };
   }
@@ -2079,7 +2438,14 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   #pauseNavigation(active: ActiveBrowserSidebar) {
     // A tab an agent opened (`openClientTab`) loads its first page wherever
     // the user is: the renderer hides it at once when no browser panel shows.
-    if (this.#pendingClientTabOpens.has(active.tabId)) return;
+    // A tab with active agent presence also keeps navigating when the renderer
+    // hides the live view behind a full-window DOM overlay or another tab.
+    if (
+      this.#pendingClientTabOpens.has(active.tabId) ||
+      active.agentPresence !== undefined
+    ) {
+      return;
+    }
     const resumableUrl =
       active.navigationPendingGeneration === active.navigationGeneration
         ? active.navigationUrl
@@ -2450,6 +2816,8 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   }
 
   #deleteActive(active: ActiveBrowserSidebar) {
+    active.agentControlTaken = false;
+    this.#clearAgentPresenceSync(active, { detach: false });
     active.passkeys?.dispose();
     if (this.#foregroundSessionIds.get(active.ownerWindowId) === active.sessionId) {
       this.#foregroundSessionIds.delete(active.ownerWindowId);
@@ -2750,6 +3118,25 @@ export function installBrowserSidebarSecurity(
       callback(false);
     }
   );
+}
+
+const BARE_MODIFIER_KEYS = new Set([
+  "",
+  "Alt",
+  "AltGraph",
+  "CapsLock",
+  "Control",
+  "Fn",
+  "Meta",
+  "OS",
+  "Shift",
+  "Super",
+]);
+
+function isAgentPresenceKeyboardTakeover(input: BrowserSidebarKeyboardInputLike) {
+  if (input.type !== "keyDown" || typeof input.key !== "string") return false;
+  if (input.alt || input.control || input.meta) return false;
+  return !BARE_MODIFIER_KEYS.has(input.key);
 }
 
 function isBrowserSidebarKeyboardActivation(input: BrowserSidebarKeyboardInputLike) {

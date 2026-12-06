@@ -55,6 +55,7 @@ import type { ChatSessionIdentity, TaskSummary } from "../contract.ts";
 import type { Workspaces } from "../workspaces.ts";
 import { readFile } from "../files.ts";
 import type { Ctx } from "../ctx.ts";
+import { refusedWithWhy } from "../refusal.ts";
 import type { ClientLocation } from "../location-sharing.ts";
 import {
   CommaApiError,
@@ -1431,14 +1432,4 @@ export class Chat {
         }),
     };
   }
-}
-
-/** A refusal of the server's (`{error: "refused", message}`) as the core's error, with its words for the person. */
-function refusedWithWhy(failure: Error): Error {
-  const refusal = failure as Partial<CoreError>;
-  const why = (refusal.detail as { message?: unknown } | undefined)?.message;
-  return (refusal.code === "refused" || refusal.code === "machine_offline") &&
-    typeof why === "string"
-    ? new CoreError(refusal.code, why, refusal.status)
-    : failure;
 }

@@ -50,6 +50,8 @@ struct MiniRuns {
   // App ids reloading: their page loads again once their session is open again with its bundle.
   reloads : Map[String, Bool]
   mut open_window : Option[(String) -> Unit]
+  // How the host closes a running app's own window, the app back in its place on the page.
+  mut close_window : Option[(String) -> Unit]
   // The calls frames made, by session and call: (op, args), kept until answered (a grant makes its call again).
   calls : Map[String, (String, String)]
   // Apps running in a window of their own.
@@ -72,6 +74,7 @@ fn new_mini_runs() -> MiniRuns {
     platform: "mac",
     reloads: Map::new(),
     open_window: None,
+    close_window: None,
     calls: Map::new(),
     windowed: signals::signal([]),
   }
@@ -123,6 +126,13 @@ pub fn Bridge::on_app_window(self : Bridge, f : Option[(String) -> Unit]) -> Uni
 }
 
 ///|
+/// How the host closes a running app's own window, the app moved back to the page (none: the page's Move back only
+/// brings the window to the front).
+pub fn Bridge::on_app_window_close(self : Bridge, f : Option[(String) -> Unit]) -> Unit {
+  self.mini.close_window = f
+}
+
+///|
 /// Whether the app `id` runs in a window of its own now (the page shows where it is instead).
 pub fn Bridge::set_app_windowed(self : Bridge, id : String, on : Bool) -> Unit {
   let next : Array[String] = []
@@ -145,6 +155,8 @@ pub fn Bridge::app_windowed(self : Bridge, id : String) -> Bool {
 
 // The Apps page's host (comma_app `AppsHost`), over this bridge.
 fn Bridge::install_apps_host(self : Bridge) -> Unit {
+  // (Settings › Apps: an app removed from this Comma, the list read again as the core answers)
+  comma_app::set_apps_uninstall(Some(fn(id : String) { send_mini(self, comma_core::MiniAppCmd::Uninstall(id)) }))
   comma_app::set_apps_host(Some(comma_app::AppsHost::{
     status: fn(id : String) { self.mini_status_words(id) },
     details: fn(id : String) { self.mini_details(id) },
@@ -155,6 +167,12 @@ fn Bridge::install_apps_host(self : Bridge) -> Unit {
     elsewhere: fn(id : String) { self.mini.windowed.get().contains(id) },
     open_window: fn(id : String) {
       match self.mini.open_window {
+        Some(f) => f(id)
+        None => ()
+      }
+    },
+    move_back: fn(id : String) {
+      match self.mini.close_window {
         Some(f) => f(id)
         None => ()
       }

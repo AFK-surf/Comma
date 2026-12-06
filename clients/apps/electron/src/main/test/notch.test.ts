@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NotchService } from "../notch";
+import { NotchService, notchBridgeSocketPathForRuntime } from "../notch";
 
 const replacementFixturePath = fileURLToPath(
   new URL("../../../test/fixtures/notch-host-replacement.cjs", import.meta.url)
@@ -643,6 +643,96 @@ describe("NotchService with Main's own Tasks", () => {
   });
 });
 
+describe("NotchService Computer Use bridge pairing", () => {
+  it("computes distinct short socket paths under macOS's 104-byte Unix limit", () => {
+    const prod = notchBridgeSocketPathForRuntime(
+      "/Users/test/Library/Application Support/@comma",
+      "/tmp"
+    );
+    const staging = notchBridgeSocketPathForRuntime(
+      "/Users/test/Library/Application Support/@comma-staging",
+      "/tmp"
+    );
+    expect(prod).not.toBe(staging);
+    expect(Buffer.byteLength(prod) + 1).toBeLessThanOrEqual(104);
+
+    const longTmp = `/var/folders/${"a".repeat(90)}/T`;
+    const fallback = notchBridgeSocketPathForRuntime(
+      "/Users/test/Library/Application Support/@comma",
+      longTmp
+    );
+    expect(Buffer.byteLength(fallback) + 1).toBeLessThanOrEqual(104);
+    expect(fallback.startsWith("/tmp/comma-n-")).toBe(true);
+  });
+
+  it("starts NotchHost and delivers the bridge config even with zero Tasks", async () => {
+    const hosts: FakeNotchHost[] = [];
+    const service = new NotchService({
+      isSupportedPlatform: () => true,
+      pathExists: () => true,
+      resolveHostPath: () => "/comma/NotchHost",
+      spawnHost: (_path, environment) => {
+        const host = new FakeNotchHost();
+        host.environment = environment;
+        hosts.push(host);
+        return host as unknown as ChildProcessWithoutNullStreams;
+      },
+    });
+    try {
+      service.setBridgeConfig({
+        socketPath: "/tmp/comma-notch/a.sock",
+        token: "secret-bridge-token",
+      });
+      expect(hosts).toHaveLength(1);
+      const first = hosts[0]!;
+      // Token must go over stdin, never process environment.
+      expect(first.environment).not.toHaveProperty("COMMA_NOTCH_BRIDGE_TOKEN");
+      await expect(answered(first)).resolves.toMatchObject({ method: "configure" });
+      await expect(answered(first)).resolves.toMatchObject({
+        bridge: {
+          socketPath: "/tmp/comma-notch/a.sock",
+          token: "secret-bridge-token",
+        },
+        method: "bridge",
+      });
+      await expect(answered(first)).resolves.toMatchObject({ method: "start" });
+
+      // Turning Notch off stops the host; turning it back on restarts for CU bridge.
+      service.setPresentation({ sideWidth: 156, visible: false });
+      expect(first.killed).toBe(true);
+
+      service.setPresentation({ sideWidth: 156, visible: true });
+      expect(hosts).toHaveLength(2);
+      const second = hosts[1]!;
+      await expect(answered(second)).resolves.toMatchObject({ method: "configure" });
+      await expect(answered(second)).resolves.toMatchObject({
+        bridge: {
+          socketPath: "/tmp/comma-notch/a.sock",
+          token: "secret-bridge-token",
+        },
+        method: "bridge",
+      });
+      await expect(answered(second)).resolves.toMatchObject({ method: "start" });
+
+      // Unexpected NotchHost exit with 0 Tasks but active bridgeConfig restarts the host.
+      second.emit("exit", 1);
+      expect(hosts).toHaveLength(3);
+      const third = hosts[2]!;
+      await expect(answered(third)).resolves.toMatchObject({ method: "configure" });
+      await expect(answered(third)).resolves.toMatchObject({
+        bridge: {
+          socketPath: "/tmp/comma-notch/a.sock",
+          token: "secret-bridge-token",
+        },
+        method: "bridge",
+      });
+      await expect(answered(third)).resolves.toMatchObject({ method: "start" });
+    } finally {
+      service.dispose();
+    }
+  });
+});
+
 /** The host's next command, answered. */
 async function answered(host: FakeNotchHost) {
   const request = await host.nextRequest();
@@ -664,6 +754,7 @@ function waitForHostValue(service: NotchService, expectedValue: string) {
 }
 
 interface HostRequest {
+  bridge?: Record<string, unknown>;
   id: string;
   method: string;
   payload?: Record<string, unknown>;

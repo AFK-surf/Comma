@@ -27,7 +27,7 @@
   const UNIT = SIZE / 101;
   const TIP_X = 17 * UNIT;
   const TIP_Y = 13 * UNIT;
-  const IDLE_MS = 3000;
+  const IDLE_MS = 30000;
   const ENTER_MS = 600;
   // The edge has two layers. Each is a colour wheel that turns behind a mask,
   // and the mask says how much of the wheel shows by distance from the
@@ -100,15 +100,25 @@
   let bloom;
   let spin = [];
   let edgeTimer;
+  let pressTimer;
   let body;
   let arrow;
   let x;
   let y;
   let docked = false;
+  let active = false;
+  let currentHoldMs = IDLE_MS;
+  let pendingActivate = null;
+  let docObserver = null;
+  let rootObserver = null;
+  let observedRoot = null;
 
   // at: where the cursor was on the tab's previous document (Main keeps it).
-  function ensure(at) {
+  function ensure(at, { steady = false } = {}) {
     if (host && host.isConnected) return;
+    for (const stale of document.querySelectorAll("comma-agent-cursor")) {
+      stale.remove();
+    }
     host = document.createElement("comma-agent-cursor");
     host.setAttribute("aria-hidden", "true");
     const hostStyle = host.style;
@@ -124,7 +134,7 @@
     }
     const root = host.attachShadow({ mode: "closed" });
     spin = [];
-    edge = buildEdge();
+    edge = buildEdge(steady);
     root.append(edge);
     body = document.createElement("div");
     Object.assign(body.style, {
@@ -133,7 +143,7 @@
       top: "0",
       width: SIZE + "px",
       height: SIZE + "px",
-      opacity: "0",
+      opacity: steady ? "1" : "0",
       transition: "opacity 200ms ease",
       willChange: "transform",
     });
@@ -169,11 +179,15 @@
     // bottom-left corner, and activate brings it in from there.
     if (x === undefined) {
       if (at) {
-        x = Math.min(Math.max(at.x, 0), innerWidth);
-        y = Math.min(Math.max(at.y, 0), innerHeight);
-      } else {
+        x = innerWidth > 0 ? Math.min(Math.max(at.x, 0), innerWidth) : at.x;
+        y = innerHeight > 0 ? Math.min(Math.max(at.y, 0), innerHeight) : at.y;
+      } else if (innerWidth > 0 && innerHeight > 0) {
         x = 24;
         y = innerHeight - 24;
+        docked = true;
+      } else {
+        x = 24;
+        y = 24;
         docked = true;
       }
     }
@@ -181,13 +195,13 @@
   }
 
   // The edge: the rim and, under it, the bloom.
-  function buildEdge() {
+  function buildEdge(steady) {
     const frame = document.createElement("div");
     Object.assign(frame.style, {
       position: "absolute",
       inset: "0",
       overflow: "hidden",
-      opacity: "0",
+      opacity: steady ? "1" : "0",
       transition: "opacity 300ms ease",
     });
     // The bloom goes round at an uneven pace: it never stops and never runs
@@ -257,15 +271,138 @@
     y = toY;
   }
 
+  function syncMotion() {
+    // With less motion asked, the edge keeps its colours and does not turn.
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const animation of spin) {
+      if (reduced) animation.pause();
+      else animation.play();
+    }
+  }
+
+  function stopObservers() {
+    if (docObserver) {
+      docObserver.disconnect();
+      docObserver = null;
+    }
+    if (rootObserver) {
+      rootObserver.disconnect();
+      rootObserver = null;
+    }
+    observedRoot = null;
+  }
+
+  function waitForRoot() {
+    if (docObserver || document.documentElement) return;
+    docObserver = new MutationObserver(() => {
+      if (!document.documentElement) return;
+      docObserver.disconnect();
+      docObserver = null;
+      if (!active || globalThis[NAME] !== C) return;
+      const pending = pendingActivate;
+      pendingActivate = null;
+      if (pending) {
+        C.activate(pending.holdMs, pending.at, { mode: pending.mode });
+      } else {
+        healIfDetached();
+      }
+    });
+    docObserver.observe(document, { childList: true });
+  }
+
+  function healIfDetached() {
+    if (!active || globalThis[NAME] !== C) {
+      stopObservers();
+      return;
+    }
+    if (!document.documentElement) {
+      if (rootObserver) {
+        rootObserver.disconnect();
+        rootObserver = null;
+        observedRoot = null;
+      }
+      waitForRoot();
+      return;
+    }
+    if (!host || !host.isConnected) {
+      ensure(x !== undefined && y !== undefined ? { x, y } : null, { steady: true });
+      edge.style.opacity = "1";
+      body.style.opacity = "1";
+      syncMotion();
+    }
+    watchHost();
+  }
+
+  function watchHost() {
+    if (!active || !document.documentElement) return;
+    if (!docObserver) {
+      docObserver = new MutationObserver(() => {
+        healIfDetached();
+      });
+      docObserver.observe(document, { childList: true });
+    }
+    if (rootObserver && observedRoot !== document.documentElement) {
+      rootObserver.disconnect();
+      rootObserver = null;
+    }
+    if (!rootObserver) {
+      observedRoot = document.documentElement;
+      rootObserver = new MutationObserver(() => {
+        if (!host || !host.isConnected) healIfDetached();
+      });
+      rootObserver.observe(observedRoot, { childList: true });
+    }
+  }
+
+  function fadeOut() {
+    active = false;
+    pendingActivate = null;
+    stopObservers();
+    clearTimeout(edgeTimer);
+    clearTimeout(pressTimer);
+    if (arrow) arrow.style.transform = "scale(1)";
+    if (!edge || !body) return;
+    edge.style.opacity = "0";
+    body.style.opacity = "0";
+    // Nothing turns behind a hidden edge.
+    edgeTimer = setTimeout(() => {
+      for (const animation of spin) animation.pause();
+    }, 400);
+  }
+
+  function scheduleFade(holdMs) {
+    clearTimeout(edgeTimer);
+    edgeTimer = setTimeout(() => {
+      fadeOut();
+    }, holdMs);
+  }
+
   // Shows the edge and the cursor, where it last pointed, while the agent
-  // works, for holdMs (the length of a command, then a short tail after
-  // it); they fade once nothing renews it. A docked cursor glides from the
-  // corner to the page's centre as the agent starts. Returns where the
-  // cursor goes.
-  C.activate = (holdMs = IDLE_MS, at = null) => {
-    ensure(at);
-    // An edge that comes in arrives strong and settles.
-    if (edge.style.opacity !== "1") {
+  // works, for holdMs; they fade once Main deactivates them or nothing renews
+  // the fallback lease. A docked cursor glides from the corner to the page's
+  // centre on initial entry; steady mode continues across navigations without
+  // replaying the arrival surge. Returns where the cursor goes.
+  C.activate = (holdMs = IDLE_MS, at = null, options = {}) => {
+    const mode = options && options.mode === "steady" ? "steady" : "enter";
+    currentHoldMs = holdMs;
+    active = true;
+    if (!document.documentElement) {
+      pendingActivate = { holdMs, at, mode };
+      waitForRoot();
+      if (at) {
+        x = at.x;
+        y = at.y;
+        return { x, y };
+      }
+      return x !== undefined && y !== undefined ? { x, y } : null;
+    }
+    pendingActivate = null;
+    const steady = mode === "steady";
+    const fresh = !host || !host.isConnected;
+    ensure(at, { steady: steady && fresh });
+    // An edge that comes in arrives strong and settles; steady continuation
+    // across documents holds the settled bloom without surging again.
+    if (!steady && edge.style.opacity !== "1") {
       bloom.animate([{ opacity: BLOOM_ARRIVE }, { opacity: BLOOM_REST }], {
         duration: 1400,
         easing: "ease-in-out",
@@ -273,55 +410,72 @@
     }
     edge.style.opacity = "1";
     body.style.opacity = "1";
-    if (docked) {
+    if (docked && innerWidth > 0 && innerHeight > 0) {
       docked = false;
+      place(24, innerHeight - 24, 0);
       void body.getBoundingClientRect();
-      place(innerWidth / 2, innerHeight / 2, ENTER_MS);
+      place(innerWidth / 2, innerHeight / 2, steady ? 0 : ENTER_MS);
     }
-    // With less motion asked, the edge keeps its colours and does not turn.
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    for (const animation of spin) {
-      if (reduced) animation.pause();
-      else animation.play();
-    }
-    clearTimeout(edgeTimer);
-    edgeTimer = setTimeout(() => {
-      edge.style.opacity = "0";
-      body.style.opacity = "0";
-      // Nothing turns behind a hidden edge.
-      edgeTimer = setTimeout(() => {
-        for (const animation of spin) animation.pause();
-      }, 400);
-    }, holdMs);
+    syncMotion();
+    watchHost();
+    scheduleFade(holdMs);
     return { x, y };
   };
 
+  // Smoothly fades the edge and cursor out and stops DOM self-healing.
+  C.deactivate = () => {
+    fadeOut();
+    return true;
+  };
+
   // Moves the cursor to a point in viewport coordinates. With animate, it
-  // glides there and the returned promise settles with the point once it
-  // has arrived; a tab nobody sees moves it at once. press adds the
-  // click's dip.
+  // starts gliding immediately without blocking the agent's action pipeline;
+  // press triggers the click dip asynchronously as the cursor lands.
   C.moveTo = (toX, toY, { animate = true, press = false } = {}, at = null) => {
-    ensure(at);
+    if (!document.documentElement) {
+      x = toX;
+      y = toY;
+      docked = false;
+      active = true;
+      pendingActivate = {
+        holdMs: currentHoldMs,
+        at: { x: toX, y: toY },
+        mode: "steady",
+      };
+      waitForRoot();
+      return Promise.resolve({ x: toX, y: toY });
+    }
+    const wasHidden =
+      !host ||
+      !host.isConnected ||
+      edge.style.opacity !== "1" ||
+      body.style.opacity !== "1";
+    ensure(at, { steady: wasHidden });
+    active = true;
+    if (wasHidden) {
+      edge.style.opacity = "1";
+      body.style.opacity = "1";
+      syncMotion();
+      scheduleFade(currentHoldMs);
+    }
+    watchHost();
     docked = false;
     const distance = Math.hypot(toX - x, toY - y);
-    const ms = animate ? Math.round(Math.min(380, Math.max(120, distance * 0.6))) : 0;
+    const ms = animate ? Math.round(Math.min(220, Math.max(80, distance * 0.4))) : 0;
     // Let the browser take the start position before the transition.
     void body.getBoundingClientRect();
     place(toX, toY, ms);
-    return new Promise((resolve) => {
-      setTimeout(
-        () => {
-          if (press && animate) {
-            arrow.style.transform = "scale(0.82)";
-            setTimeout(() => {
-              arrow.style.transform = "scale(1)";
-            }, 110);
-          }
-          resolve({ x: toX, y: toY });
-        },
-        ms + (animate ? 40 : 0)
-      );
-    });
+    clearTimeout(pressTimer);
+    if (arrow) arrow.style.transform = "scale(1)";
+    if (press && animate) {
+      pressTimer = setTimeout(() => {
+        arrow.style.transform = "scale(0.82)";
+        pressTimer = setTimeout(() => {
+          arrow.style.transform = "scale(1)";
+        }, 110);
+      }, ms);
+    }
+    return Promise.resolve({ x: toX, y: toY });
   };
 
   // Points at an element's centre, when it is on screen.

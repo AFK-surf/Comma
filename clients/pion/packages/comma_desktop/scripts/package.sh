@@ -144,6 +144,9 @@ case "$(uname -s)" in
   <key>CFBundleVersion</key><string>$code</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- what macOS says when it asks for the microphone and the camera (dictation, recordings, a page's call) -->
+  <key>NSMicrophoneUsageDescription</key><string>$app_name uses the microphone for dictation and recordings you start.</string>
+  <key>NSCameraUsageDescription</key><string>$app_name lets websites you allow use the camera.</string>
   <!-- the channel's links: the host says each to the app -->
   <key>CFBundleURLTypes</key>
   <array>
@@ -164,11 +167,11 @@ PLIST
     ident="${APPLE_SIGN_IDENTITY:-${COMMA_MACOS_SIGN_IDENTITY:-}}"
     notary="${APPLE_NOTARY_PROFILE:-${COMMA_MACOS_NOTARY_PROFILE:-}}"
     if [ -n "$ident" ]; then
-      codesign --force --options runtime --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$app"
+      codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.plist" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$app"
       codesign --verify --strict --verbose=2 "$app"
       signed="Developer ID"
     else
-      codesign --force --sign - "$app" > /dev/null 2>&1 || true
+      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$app" > /dev/null 2>&1 || true
       signed="ad hoc"
     fi
     zip="$out/$mac_stem-$code-arm64-mac.zip"

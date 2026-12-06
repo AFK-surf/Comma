@@ -338,6 +338,56 @@ defmodule BridgeForTeams.ObservabilityTest do
              event.evidence
   end
 
+  test "a Slack ignored callback diagnostic keeps named reason_class and non-PII event shape", %{
+    project: project
+  } do
+    assert :ok =
+             SalixIMSink.record(%{
+               provider: "slack",
+               source: "salix.im",
+               domain: "integration",
+               event_type: "slack.callback.ignored",
+               severity: "warning",
+               status: "ignored",
+               reason_class: "thread_left",
+               summary: "Slack callback ignored",
+               group_id: project.salix_group_id,
+               connect_id: "conn_slack",
+               provider_event_type: "message",
+               provider_event_id: "Ev-ignored-file-share",
+               event_subtype: "file_share",
+               author_kind: "human",
+               has_text: false,
+               has_files: true,
+               is_thread_reply: true,
+               # Must never cross the allowlist into Operations evidence.
+               text: "private message content"
+             })
+
+    assert [event] =
+             Repo.all(
+               from(e in ObservabilityEvent,
+                 where:
+                   e.project_id == ^project.id and e.source == "salix.im" and
+                     e.event_type == "slack.callback.ignored"
+               )
+             )
+
+    assert event.status == "ignored"
+    assert event.reason_class == "thread_left"
+
+    assert %{
+             "provider_event_id" => "Ev-ignored-file-share",
+             "event_subtype" => "file_share",
+             "author_kind" => "human",
+             "has_text" => "false",
+             "has_files" => "true",
+             "is_thread_reply" => "true"
+           } = event.evidence
+
+    refute Map.has_key?(event.evidence, "text")
+  end
+
   test "a Lark diagnostic of a project's Swarm becomes an Operations event", %{
     org: org,
     project: project

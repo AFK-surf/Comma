@@ -141,7 +141,7 @@ struct CommaNotchActivityTrailingSlotView: View {
     }
 }
 
-private struct CommaNotchRollingNumberText: View {
+struct CommaNotchRollingNumberText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let number: Int
 
@@ -187,51 +187,15 @@ struct CommaNotchTasksView: View {
             }
             .frame(height: NotchTaskMetrics.listHeaderHeight, alignment: .topLeading)
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: NotchTaskMetrics.listItemSpacing) {
-                    ForEach(tasks, id: \.id) { task in
-                        CommaNotchTaskCardView(
-                            task: task,
-                            openChatLabel: openChatLabel,
-                            dismissTaskLabel: dismissTaskLabel,
-                            onOpen: { onOpen(task.id) },
-                            onDismiss: { onDismiss(task.id) }
-                        )
-                        .transition(reduceMotion ? .opacity : .commaTaskCardMutation)
-                    }
-                }
-                .padding(.bottom, NotchTaskMetrics.listBottomInset)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .animation(
-                    reduceMotion
-                        ? .easeOut(duration: 0.15)
-                        : .spring(response: 0.34, dampingFraction: 0.84, blendDuration: 0.08),
-                    value: tasks.map(\.id)
-                )
-            }
-            .scrollIndicators(.hidden)
-            .overlay(alignment: .bottom) {
-                if tasks.count > 3 {
-                    Rectangle()
-                        .fill(.clear)
-                        .background(.ultraThinMaterial)
-                        .mask(alignment: .bottom) {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black.opacity(0), location: 0),
-                                    .init(color: .black.opacity(0.2), location: 0.38),
-                                    .init(color: .black.opacity(0.7), location: 0.72),
-                                    .init(color: .black, location: 1),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                        .frame(height: NotchTaskMetrics.listBottomEdgeBlurHeight)
-                        .padding(.horizontal, -NotchTaskMetrics.contentHorizontalPadding)
-                        .allowsHitTesting(false)
-                }
-            }
+            CommaNotchTaskListView(
+                tasks: tasks,
+                openChatLabel: openChatLabel,
+                dismissTaskLabel: dismissTaskLabel,
+                showsBottomBlur: tasks.count > 3,
+                bottomInset: NotchTaskMetrics.listBottomInset,
+                onOpen: onOpen,
+                onDismiss: onDismiss
+            )
         }
         .padding(.horizontal, NotchTaskMetrics.contentHorizontalPadding)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -243,6 +207,67 @@ struct CommaNotchTasksView: View {
             NotchTaskMetrics.maximumListSurfaceHeight
         )
         return CGSize(width: 600, height: notchHeight + contentHeight)
+    }
+}
+
+/// Shared scrollable Task rows used by both the Tasks-only Notch view and the
+/// unified Computer Use + Tasks Notch view.
+struct CommaNotchTaskListView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let tasks: [CommaNotchScenePayloadTask]
+    let openChatLabel: String
+    let dismissTaskLabel: String
+    let showsBottomBlur: Bool
+    let bottomInset: CGFloat
+    let onOpen: (String) -> Void
+    let onDismiss: (String) -> Void
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: NotchTaskMetrics.listItemSpacing) {
+                ForEach(tasks, id: \.id) { task in
+                    CommaNotchTaskCardView(
+                        task: task,
+                        openChatLabel: openChatLabel,
+                        dismissTaskLabel: dismissTaskLabel,
+                        onOpen: { onOpen(task.id) },
+                        onDismiss: { onDismiss(task.id) }
+                    )
+                    .transition(reduceMotion ? .opacity : .commaTaskCardMutation)
+                }
+            }
+            .padding(.bottom, bottomInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(
+                reduceMotion
+                    ? .easeOut(duration: 0.15)
+                    : .spring(response: 0.34, dampingFraction: 0.84, blendDuration: 0.08),
+                value: tasks.map(\.id)
+            )
+        }
+        .scrollIndicators(.hidden)
+        .overlay(alignment: .bottom) {
+            if showsBottomBlur {
+                Rectangle()
+                    .fill(.clear)
+                    .background(.ultraThinMaterial)
+                    .mask(alignment: .bottom) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black.opacity(0), location: 0),
+                                .init(color: .black.opacity(0.2), location: 0.38),
+                                .init(color: .black.opacity(0.7), location: 0.72),
+                                .init(color: .black, location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .frame(height: NotchTaskMetrics.listBottomEdgeBlurHeight)
+                    .padding(.horizontal, -NotchTaskMetrics.contentHorizontalPadding)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 

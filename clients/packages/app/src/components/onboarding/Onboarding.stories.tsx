@@ -388,6 +388,19 @@ const meta = {
     save: { control: "inline-radio", options: ["saved", "hang", "fail"] },
     locale: { control: "inline-radio", options: ["en", "zh-CN"] },
   },
+  // The shortcut stories show a Mac keyboard on every browser host.
+  beforeEach: ({ args }) => {
+    if (!args.shortcuts) return;
+    const platform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    Object.defineProperty(navigator, "platform", {
+      configurable: true,
+      value: "MacIntel",
+    });
+    return () => {
+      if (platform) Object.defineProperty(navigator, "platform", platform);
+      else Reflect.deleteProperty(navigator, "platform");
+    };
+  },
   render: (args) => <OnboardingStory {...args} />,
 } satisfies Meta<OnboardingStoryArgs>;
 

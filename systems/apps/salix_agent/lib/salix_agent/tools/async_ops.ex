@@ -102,6 +102,7 @@ defmodule SalixAgent.Tools.AsyncOps do
        "Provide only the reason you are waiting. " <>
        "The default timeout is #{@wait_for_recommended_timeout} seconds. Only use longer waits, " <>
        "up to #{@wait_for_max_timeout} seconds, for clearly explained long-running monitoring or background work. " <>
+       "When a person asks you to notify them once a fast-changing external state updates, send a brief acknowledgement before waiting and choose a short timeout that matches its timescale within the consecutive timeout wait budget (keep longer follow-ups in a durable Task or schedule). " <>
        "While a Worker on one of your delegated Tasks is still working, the runtime keeps this wait open past its timeout on its own; the Worker's report, or a runtime notice that it stopped or failed, wakes you as Task input. Do not pick a timeout in order to check on a Worker. " <>
        "After waking, check the current task/monitoring state before deciding to wait again. If the same user-input blocker remains with no new facts, end the turn without another unchanged status message. " <>
        "In a Router, a generic wait without running tools may yield the current source as blocked when another provider request is queued; it does not claim completion or delivery. Keep ongoing follow-up in a durable Task or schedule, not only in a wait reason. " <>

@@ -344,7 +344,7 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
         let _ = b.box(fn(p : view::View) -> Unit {
           let _ = p.fill().padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
           if report != "" {
-            let _ = comma_ui::markdown_block_node(p, report)
+            let _ = comma_ui::markdown_block_node(p, report, loc=locale())
           } else {
             let _ = p.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
             let _ = words_node(p, fn() { match t { Some(x) => status_of(x.state).label(locale()); None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })

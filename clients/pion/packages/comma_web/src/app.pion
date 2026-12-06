@@ -77,6 +77,8 @@ pub fn start_of(page : String) -> Option[(comma_app_state::Route, Option[comma_a
 pub fn start_app(page : String, dark : Option[Bool], palette : Bool) -> comma_bridge::Bridge {
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), false))
+  // (sign-in is the browser's here: comma_app's page is LegacyLoginScreen's; channel comes from HostInfo via Bridge)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
   app.on_step(fn() { b.sync() })
   app.start()
   match dark {

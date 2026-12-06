@@ -102,10 +102,17 @@ public enum ActionOverlayRuntime {
             return
         }
 
-        let until = Date(timeIntervalSinceNow: duration)
-        while Date() < until {
-            _ = RunLoop.current.run(mode: .default, before: until)
-            _ = RunLoop.current.run(mode: .eventTracking, before: until)
+        let deadline = ProcessInfo.processInfo.systemUptime + duration
+        while true {
+            // Drain ready AppKit/UI events without blocking in `RunLoop.run(before:)`,
+            // which macOS background timer coalescing can pad from 30 ms to ~170 ms.
+            _ = CFRunLoopRunInMode(.defaultMode, 0, true)
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                break
+            }
+            let slice = min(remaining, 0.008)
+            usleep(useconds_t(slice * 1_000_000))
         }
     }
 }

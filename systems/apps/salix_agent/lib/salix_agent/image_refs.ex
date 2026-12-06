@@ -2,11 +2,13 @@ defmodule SalixAgent.ImageRefs do
   @moduledoc """
   Resolve workspace and temporary device image blocks at LLM-request build time.
 
-  An image reaches a model on exactly one route: the agent read it with a tool,
-  and `SalixAgent.MediaResolver.supports_images?/2` says the selected request model
-  accepts image input. Both conditions are checked here, at the one seam every
-  provider request passes through, so no producer of image blocks can add a
-  second route by accident.
+  An image reaches a model through the single verified-kernel source gate here
+  (`Attachments.source` / `trusted_source_blocks/2`): only trusted tool outputs
+  whose blocks are safe text or native `file_ref` blocks can be materialized,
+  either into internal provider requests (`inline/2`, gated by
+  `SalixAgent.MediaResolver.supports_images?/2`) or into transient MCP `image`
+  content items for external runtimes (`resolve_mcp_content/3`). No untrusted
+  producer can inject raw base64 or arbitrary paths as model image input.
 
   An inbound attachment is never model input. A user who sends a photo gets the
   same treatment as one who sends a PDF: the kernel presents the attachment
@@ -31,6 +33,7 @@ defmodule SalixAgent.ImageRefs do
 
   # Anthropic's hard per-image cap is 5MB; use one cap across providers.
   @max_inline_bytes 5 * 1024 * 1024
+  @max_mcp_inline_image_bytes 7 * 1024 * 1024
 
   # Keep the outbound image set to formats accepted by both OpenAI Responses
   # and Anthropic. `SalixMedia.ImageInput` converts HEIC/HEIF, BMP, TIFF and AVIF
@@ -143,28 +146,164 @@ defmodule SalixAgent.ImageRefs do
   defp image_blocks({:error, reason}, block, path),
     do: [image_fallback_block(block, path, reason)]
 
+  @doc """
+  Materializes verified-kernel-trusted image blocks from a tool result into
+  standard MCP `image` content items (`%{"type" => "image", "data" => base64,
+  "mimeType" => mime}`) for external runtimes.
+
+  Gated by `trusted_source_blocks/2` (`VerifiedKernel.Session.Attachments.source`),
+  so only trusted image-producing tools with safe text / native `file_ref` blocks
+  are materialized. Untrusted tools, raw inline `data`, arbitrary `path` fields,
+  or JSON files that merely contain image-shaped objects return `:no_images`.
+  Never invokes a server-side auxiliary vision describer.
+  """
+  @spec resolve_mcp_content(String.t(), term(), map()) :: {:ok, [map()]} | :no_images
+  def resolve_mcp_content(tool_name, content, ctx)
+      when is_binary(tool_name) and (is_binary(content) or is_list(content)) do
+    case trusted_source_blocks(
+           %{"role" => "tool", "tool_name" => tool_name, "content" => content},
+           ctx
+         ) do
+      {:ok, blocks, _source} when is_list(blocks) ->
+        resolve_mcp_blocks(blocks, ctx)
+
+      _ ->
+        :no_images
+    end
+  end
+
+  def resolve_mcp_content(_tool_name, _content, _ctx), do: :no_images
+
+  defp resolve_mcp_blocks(blocks, ctx) do
+    if Enum.any?(blocks, &match?(%{"type" => "image"}, &1)) do
+      {items, _used} =
+        Enum.reduce(blocks, {[], 0}, fn block, {acc, used} ->
+          {item, next_used} = resolve_mcp_block(block, ctx, used)
+          {[item | acc], next_used}
+        end)
+
+      {:ok, Enum.reverse(items)}
+    else
+      :no_images
+    end
+  end
+
+  defp resolve_mcp_block(%{"type" => type, "text" => text}, _ctx, used)
+       when type in ["text", "input_text", "output_text"] and is_binary(text),
+       do: {%{"type" => "text", "text" => text}, used}
+
+  defp resolve_mcp_block(
+         %{"type" => "image", "file_ref" => %{"environment_id" => "vfs", "path" => path}} = block,
+         ctx,
+         used
+       )
+       when is_binary(path) do
+    materialize_mcp_ref(block, path, ctx, used)
+  end
+
+  defp resolve_mcp_block(
+         %{
+           "type" => "image",
+           "file_ref" => %{
+             "device_id" => device,
+             "environment_id" => env,
+             "path" => path
+           }
+         } = block,
+         ctx,
+         used
+       )
+       when is_binary(device) and device != "" and is_binary(env) and env not in ["", "vfs"] and
+              is_binary(path) do
+    materialize_mcp_ref(block, path, ctx, used)
+  end
+
+  defp resolve_mcp_block(%{"type" => "image"} = block, _ctx, used),
+    do: {mcp_image_fallback_block(block, file_path(block), :unavailable), used}
+
+  defp resolve_mcp_block(other, _ctx, used) do
+    text =
+      case Jason.encode(other) do
+        {:ok, encoded} -> encoded
+        {:error, _} -> inspect(other)
+      end
+
+    {%{"type" => "text", "text" => text}, used}
+  end
+
+  defp materialize_mcp_ref(block, path, ctx, used) do
+    case prepare_image_bytes(block, path, ctx) do
+      {:ok, preview, preview_mime} ->
+        encoded = Base.encode64(preview)
+
+        if used + byte_size(encoded) <= @max_mcp_inline_image_bytes do
+          {%{"type" => "image", "data" => encoded, "mimeType" => preview_mime},
+           used + byte_size(encoded)}
+        else
+          {mcp_image_fallback_block(block, path, :oversized), used}
+        end
+
+      {:error, reason} ->
+        {mcp_image_fallback_block(block, path, reason), used}
+    end
+  end
+
+  defp mcp_image_fallback_block(block, path, :screenshot_expired),
+    do: image_fallback_block(block, path, :screenshot_expired)
+
+  defp mcp_image_fallback_block(block, path, reason) do
+    reason_str = normalize_fallback_reason(reason)
+
+    location =
+      if is_binary(get_in(block, ["file_ref", "device_id"])) and
+           get_in(block, ["file_ref", "environment_id"]) != "vfs",
+         do: "device screenshot",
+         else: "VFS path"
+
+    %{
+      "type" => "text",
+      "text" =>
+        "[Attached image could not be included as native image input: " <>
+          "#{file_name(block, path)} (#{location}: #{path}); reason=#{reason_str}. " <>
+          if(location == "device screenshot",
+            do: "Do not infer image contents. Capture again if you need the screen.]",
+            else: "Report the failure explicitly; do not guess at its contents.]"
+          )
+    }
+  end
+
+  defp normalize_fallback_reason(:oversized), do: "oversized"
+  defp normalize_fallback_reason(:unsupported_format), do: "unsupported_format"
+  defp normalize_fallback_reason(:animated_gif), do: "animated_gif"
+  defp normalize_fallback_reason(:not_found), do: "not_found"
+  defp normalize_fallback_reason(:device_unreachable), do: "device_unreachable"
+  defp normalize_fallback_reason(:device_timeout), do: "device_timeout"
+  defp normalize_fallback_reason(:device_read_failed), do: "device_read_failed"
+  defp normalize_fallback_reason(:unsupported_model), do: "model_does_not_support_images"
+  defp normalize_fallback_reason(_), do: "unavailable"
+
   defp prepare_image(block, path, ctx) do
+    with {:ok, preview, preview_mime} <- prepare_image_bytes(block, path, ctx) do
+      {:ok,
+       [
+         %{
+           "type" => "image_url",
+           "image_url" => %{
+             "url" => "data:#{preview_mime};base64," <> Base.encode64(preview)
+           }
+         }
+       ]}
+    end
+  end
+
+  defp prepare_image_bytes(block, path, ctx) do
     with {:ok, mime} <- native_image_mime(block, path) do
       case read_body(ctx, path, block) do
         {:ok, body} when byte_size(body) <= @max_inline_bytes ->
           if animated_gif?(mime, body) do
             {:error, :animated_gif}
           else
-            case SalixMedia.ImageInput.prepare(body, mime) do
-              {:ok, preview, preview_mime} ->
-                {:ok,
-                 [
-                   %{
-                     "type" => "image_url",
-                     "image_url" => %{
-                       "url" => "data:#{preview_mime};base64," <> Base.encode64(preview)
-                     }
-                   }
-                 ]}
-
-              {:error, reason} ->
-                {:error, reason}
-            end
+            SalixMedia.ImageInput.prepare(body, mime)
           end
 
         {:ok, _body} ->

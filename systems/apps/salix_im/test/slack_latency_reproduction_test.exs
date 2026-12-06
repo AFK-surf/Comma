@@ -615,7 +615,9 @@ defmodule SalixIM.SlackLatencyReproductionTest do
   defp assert_target(params) do
     assert params["channel_id"] == "C-LATENCY"
     assert params["thread_ts"] == "1700000000.000001"
-    assert params["status"] == @shown_status
+    # The first status may be the queued one, shown before the Router's
+    # activation holds the new request (`SalixIM.SlackStatusText.queued/0`).
+    assert params["status"] in [SalixIM.SlackStatusText.queued(), @shown_status]
   end
 
   # The old activation's wait does not yield to the new person: the input

@@ -155,7 +155,7 @@ pub fn rail_fits_frame(frame_width : Double, content_min_width : Double, chat_si
 
 ///|
 /// The route's width in a window `window_width` wide: the frame less the rail's column (when the rail keeps it) and
-/// the content panel's trailing inset (the panel sits `space-md` from the window's right edge in the baselines).
+/// the content panel's trailing inset (`--comma-window-gutter: var(--spacing-xs)` = 4px).
 pub fn route_width_for(window_width : Double, rail : Bool, trailing_inset : Double) -> Double {
   window_width - (if rail { left_rail_width } else { 0.0 }) - trailing_inset
 }

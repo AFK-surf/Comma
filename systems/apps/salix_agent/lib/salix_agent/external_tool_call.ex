@@ -129,7 +129,8 @@ defmodule SalixAgent.ExternalToolCall do
              ),
            :ok <- commit_session_events(agent_id, session_id, events(result)) do
         SalixAgent.Tools.emit_deferred_tool_observations([result])
-        {:ok, SalixAgent.Tools.strip_deferred_tool_observations(result)}
+        result = SalixAgent.Tools.strip_deferred_tool_observations(result)
+        {:ok, maybe_materialize_mcp_images(tool_name, result, ctx, opts)}
       else
         {:error, _} = error -> error
         other -> {:error, {:tool_dispatch, other}}
@@ -356,9 +357,30 @@ defmodule SalixAgent.ExternalToolCall do
       runtime_kind: :internal,
       tool_disclosure: config.tool_disclosure,
       defer_tool_observations: true,
+      model_supports_images: true,
+      disable_vision_describer: true,
       visible_reply_phase: :clean,
       visible_reply_guard: :clean
     }
+  end
+
+  defp maybe_materialize_mcp_images(tool_name, result, ctx, opts) do
+    failed? =
+      Map.get(result, :error) in [true, "true"] or
+        Map.get(result, "error") in [true, "true"] or
+        Map.get(result, :status) == "guidance" or
+        Map.get(result, "status") == "guidance"
+
+    if Keyword.get(opts, :materialize_mcp_images, false) and not failed? do
+      content = Map.get(result, :content) || Map.get(result, "content")
+
+      case SalixAgent.ImageRefs.resolve_mcp_content(tool_name, content, ctx) do
+        {:ok, mcp_content} -> Map.put(result, :mcp_content, mcp_content)
+        :no_images -> result
+      end
+    else
+      result
+    end
   end
 
   @doc """

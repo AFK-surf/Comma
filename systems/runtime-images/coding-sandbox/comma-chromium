@@ -1,0 +1,21 @@
+#!/bin/sh
+# Ensures the coding sandbox's virtual display (:99) is running before launching
+# Chromium in headed mode. Headless invocations (--headless) skip display setup
+# so pure CLI/headless runs never start Xvfb.
+set -eu
+
+headless=
+for arg in "$@"; do
+  case "$arg" in
+    --headless|--headless=*|--version|--help|-h|--product-version)
+      headless=1
+      break
+      ;;
+  esac
+done
+
+if [ -z "$headless" ]; then
+  "${COMMA_ENSURE_DISPLAY:-/usr/local/bin/comma-ensure-display}"
+fi
+
+exec "${COMMA_CHROMIUM_REAL:-/usr/bin/chromium}" "$@"

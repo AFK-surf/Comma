@@ -12,6 +12,9 @@ import {
 const WS = "wsp_1";
 const BASE = `/v1/comma/workspaces/${WS}/coding`;
 
+const repoReads = (t: ReturnType<typeof setup>) =>
+  t.host.api.requests.filter((r) => r.path === `${BASE}/repos?page=1`);
+
 function setup() {
   const host = new FakeHost();
   const core = startTestCore(host);
@@ -64,6 +67,77 @@ describe("coding sessions", () => {
     expect(t.host.api.requests.map((r) => r.path)).toContain(
       `${BASE}/repos/acme/api/branches?page=2`
     );
+  });
+
+  it("keeps the first page of repositories and branches for the next window, shares reads, and prefetches at a measured pace", async () => {
+    const t = setup();
+    const pass = (ms: number) => t.host.time!.pass(ms);
+    t.host.api
+      .on("GET", `${BASE}/repos`, {
+        repos: [{ owner: "acme", name: "api", default_branch: "main", private: true }],
+      })
+      .on("GET", `${BASE}/repos/acme/api/branches`, { branches: ["main", "dev"] });
+    const place = { workspaceId: WS, owner: "acme", name: "api" };
+    expect(await t.client.call("coding.cachedRepos", { workspaceId: WS })).toBeNull();
+    expect(await t.client.call("coding.cachedBranches", place)).toBeNull();
+
+    // Two asks meanwhile make one request.
+    const release = t.host.api.hold("GET", `${BASE}/repos`);
+    const first = t.client.call("coding.repos", { workspaceId: WS });
+    const second = t.client.call("coding.repos", { workspaceId: WS });
+    await pass(10);
+    release();
+    await pass(10);
+    expect(await first).toEqual(await second);
+    expect(repoReads(t)).toHaveLength(1);
+    await t.client.call("coding.branches", place);
+    expect(await t.client.call("coding.cachedRepos", { workspaceId: WS })).toEqual([
+      { owner: "acme", name: "api", defaultBranch: "main", private: true },
+    ]);
+    expect(await t.client.call("coding.cachedBranches", place)).toEqual([
+      "main",
+      "dev",
+    ]);
+
+    // Read a moment ago: a prefetch asks nothing; a minute on, it does.
+    await t.client.call("coding.prefetchRepos", { workspaceId: WS });
+    expect(repoReads(t)).toHaveLength(1);
+    await pass(61_000);
+    await t.client.call("coding.prefetchRepos", { workspaceId: WS });
+    expect(repoReads(t)).toHaveLength(2);
+  });
+
+  it("does not show a failed prefetch's silence as a list, and waits 30 seconds before it asks again", async () => {
+    const t = setup();
+    const pass = (ms: number) => t.host.time!.pass(ms);
+    t.host.api.on("GET", `${BASE}/repos`, json(502, { error: "github" }));
+    expect(await t.client.call("coding.prefetchRepos", { workspaceId: WS })).toBeNull();
+    expect(await t.client.call("coding.cachedRepos", { workspaceId: WS })).toBeNull();
+    await t.client.call("coding.prefetchRepos", { workspaceId: WS });
+    expect(repoReads(t)).toHaveLength(1);
+    await pass(31_000);
+    await t.client.call("coding.prefetchRepos", { workspaceId: WS });
+    expect(repoReads(t)).toHaveLength(2);
+  });
+
+  it("tells why a coding Task was refused in the server's words", async () => {
+    const t = setup();
+    t.host.api.on(
+      "POST",
+      `${BASE}/sessions`,
+      json(409, { error: "refused", message: "The workspace has no free sandbox." })
+    );
+    await expect(
+      t.client.call("coding.start", {
+        workspaceId: WS,
+        key: "k1",
+        text: "fix it",
+        repo: { owner: "acme", name: "api" },
+      })
+    ).rejects.toMatchObject({
+      code: "refused",
+      message: "The workspace has no free sandbox.",
+    });
   });
 
   it("browses owners and sends a scoped repository search to the server", async () => {

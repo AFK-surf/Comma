@@ -1,39 +1,70 @@
 defmodule SalixIM.SlackRouterStatusActor do
   @moduledoc """
-  Per-thread Slack assistant status for one Slack connect, on the Router owner.
+  Per-thread Slack assistant status and request marks for one Slack connect,
+  on the Router owner. This actor is the only writer of both.
 
-  The Router runs one session for many Slack threads. A thread shows a status
-  only while the Router's activation holds one of that thread's source
-  messages. The status is a short, fixed phrase: "is thinking...", "is working
-  on it...", "is writing a reply..." or "is still working on it..." (any wait).
-  It never names a tool, a wait reason or an id. When the activation also
-  holds a source of another thread or chat, the thread shows only the generic
-  "is working on it...", so no step of another thread reaches it.
+  Ingress hands every delivered message here with what it knows of it
+  (`assignment`): `direct` (a DM), `mention` (it mentions the bot), `card`
+  (it answers an open question card of the thread, by the card's decider),
+  `thread` (a reply in a thread the bot takes part in, with neither) or
+  `none` (an app's message, or one that is not for the bot), and whether the
+  thread is one person's alone with the bot (`one_on_one`, from
+  `SalixIM.ThreadPeople`). A message is a request for the bot when it is
+  `direct`, `mention` or `card`, or a `thread` reply in a one-to-one thread
+  that mentions no one else. Every other message is delivered to the Router
+  as it was and gets neither a mark nor a status.
 
-  End states, per thread:
+  The status is a short, fixed phrase: "is queued...", "is thinking...", "is
+  working on it...", "is writing a reply..." or "is still working on it..."
+  (any wait). It never names a tool, a wait reason or an id. A thread shows a
+  status only for its requests: "is queued..." while the Router works on
+  other messages and its activation does not hold the request yet, then the
+  phrase of the step. When the activation also holds a source of another
+  thread or chat, the thread shows only the generic "is working on it...",
+  so no step of another thread reaches it. A Task thread shows its Worker's
+  status (`SalixIM.SlackConversationStatus`).
 
-    * The turn ends without a reply (the source leaves the activation): the
-      status is cleared. The `:eyes:` ingress reaction stays and means "seen".
-    * A visible reply was sent (`provider_reply_sent/3`): the status is cleared
-      and set again only while the Router keeps working on the thread.
-    * The session reports `error` while it holds the thread's source: the
-      status is cleared and the thread's last source message gets one
-      `:warning:` reaction. The reaction is sent at most once per source
-      message.
-    * The same status text is shown for 30 minutes with no change: it is
-      cleared and stays cleared until the projected text changes or the
+  A request in a DM or a one-to-one thread shows the status only. Any other
+  request (a top-level mention in a channel, a mention or a card answer in a
+  thread of several people) gets an `:eyes:` reaction as it is queued,
+  before any status write. A request whose status Slack refuses, fails to
+  show, or cannot show yet because writes wait for a retry, gets `:eyes:` in
+  the same pass. Each request keeps its own mark, removed when that request
+  ends:
+
+    * A visible reply was sent in the thread (`provider_reply_sent/3`): the
+      requests the activation held end. If it held none of them, the Router
+      answered before any read, and every request of the thread ends. The
+      status is cleared and set again only while the Router keeps working on
+      the thread.
+    * The request left the Router's activation, or the Task thread's Worker
+      stopped showing a status after it showed one: the request ends.
+    * The Router is idle 10 seconds after the request with no read that
+      showed it held (a turn too short to read): the request ends. A Task
+      thread whose Worker has not shown a status yet keeps waiting.
+    * The session reports `error` after it held the request: the request
+      ends, and the thread's last source message gets one `:warning:`
+      reaction, at most once per source message.
+    * No read showed the request held for 30 minutes: the request ends.
+    * The same status text is shown for 30 minutes with no change: the status
+      is cleared and stays cleared until the projected text changes or the
       thread gets a new message.
 
-  Provider writes settle as follows. A transient Slack failure retries after
-  Slack's `Retry-After` or 5 seconds. A permanent `invalid_arguments`
-  rejection is kept for that exact status, so the same arguments are not
-  retried. No TLA+ model covers this projection; implementation tests do.
+  A request queued while the Router answers an older one of the same thread
+  is not ended by that answer.
+
+  Provider writes settle as follows. A transient Slack status failure
+  retries after Slack's `Retry-After` or 5 seconds. A permanent
+  `invalid_arguments` rejection is kept for that exact status, so the same
+  arguments are not retried. A reaction is sent once and not retried. No
+  TLA+ model covers this projection; implementation tests do.
 
   Bounds per connect: one actor, at most 20 threads (the oldest thread is
-  evicted and its status cleared), at most 8 remembered source ids per thread,
-  one activity subscription per source session, one refresh timer. A tick
-  writes at most one status per thread, so at most 20 `setStatus` calls; a
-  shown status is refreshed every 90 seconds.
+  evicted, its status cleared and its marks removed), at most 8 remembered
+  source ids and 8 open requests per thread, one activity subscription per
+  source session, one refresh timer. A tick writes at most one status per
+  thread, so at most 20 `setStatus` calls; a shown status is refreshed every
+  90 seconds.
   """
 
   use SystemsRuntime.Server
@@ -54,13 +85,18 @@ defmodule SalixIM.SlackRouterStatusActor do
   # Keep the moduledoc bounds in sync with these values.
   @max_targets 20
   @max_thread_sources 8
+  @max_requests 8
+  @default_unseen_ms 10_000
+  @default_request_live_ms 30 * 60_000
+  @reaction "eyes"
+  @assignments ~w(direct mention card thread none)
   @default_refresh_ms 90_000
   @default_retry_ms 5_000
   @default_stale_ms 30 * 60_000
   @reaction_request_options [timeout_ms: 4_000, pool_retries: 0]
 
   @record_fields ~w(record_type tenant_id group_id connect_id agent_id session_id last_inbound_at targets created_at updated_at)
-  @target_fields ~w(channel_id thread_ts last_message_ts last_source_message_id last_inbound_at source_kind source_agent_id source_session_id source_sessions conversation_id excluded_agent_id last_status last_status_at status_since stale_status source_message_ids warned_source_message_id rejected_projection)
+  @target_fields ~w(channel_id thread_ts last_message_ts last_source_message_id last_inbound_at source_kind source_agent_id source_session_id source_sessions conversation_id excluded_agent_id last_status last_status_at status_since stale_status source_message_ids warned_source_message_id rejected_projection requests)
 
   defstruct connect_id: nil,
             record: %{},
@@ -233,7 +269,56 @@ defmodule SalixIM.SlackRouterStatusActor do
   defp activate_window(state, attrs) do
     timestamp = now()
     incoming = Map.put(attrs["target"], "last_inbound_at", timestamp)
+
+    case admit(incoming, timestamp) do
+      :skip -> state
+      {:track, incoming} -> track_inbound(state, attrs, incoming, timestamp)
+    end
+  end
+
+  # Whether one delivered message is a request (`:track`) or thread talk the
+  # window keeps nothing of (`:skip`). A message without `assignment` comes
+  # from an older ingress and is tracked as before.
+  defp admit(incoming, timestamp) do
+    assignment = str(incoming["assignment"])
+    one_on_one? = incoming["one_on_one"] == true
+    mentions_others? = incoming["mentions_others"] == true
+    incoming = Map.drop(incoming, ["assignment", "one_on_one", "mentions_others"])
+
+    assigned? =
+      assignment in ~w(direct mention card) or
+        (assignment == "thread" and one_on_one? and not mentions_others?)
+
+    cond do
+      assignment not in @assignments ->
+        {:track, incoming}
+
+      assigned? ->
+        thread_reply? = str(incoming["last_message_ts"]) != str(incoming["thread_ts"])
+
+        mode =
+          if assignment == "direct" or (thread_reply? and one_on_one?),
+            do: "status",
+            else: "eyes"
+
+        request = %{
+          "source_message_id" => str(incoming["last_source_message_id"]),
+          "message_ts" => str(incoming["last_message_ts"]),
+          "mode" => mode,
+          "queued_at" => timestamp,
+          "live_at" => timestamp
+        }
+
+        {:track, Map.put(incoming, "requests", [request])}
+
+      true ->
+        :skip
+    end
+  end
+
+  defp track_inbound(state, attrs, incoming, timestamp) do
     {targets, evicted} = upsert_target(window_targets(state.record), incoming)
+    {targets, dropped} = bound_requests(targets, target_key(incoming))
 
     record =
       state.record
@@ -246,6 +331,7 @@ defmodule SalixIM.SlackRouterStatusActor do
     case persist(state, record) do
       {:ok, state} ->
         clear_evicted(state.record, evicted)
+        clear_evicted(state.record, dropped)
 
         # Only the new message forces a write. Eviction clears the evicted
         # thread alone, so it does not rewrite every kept thread.
@@ -316,8 +402,16 @@ defmodule SalixIM.SlackRouterStatusActor do
                target["excluded_agent_id"],
                subscribed_sessions
              ) do
-          {:ok, status, session_refs, subscribed} -> {status, session_refs, subscribed}
-          {:unknown, session_refs, subscribed} -> {:unknown, session_refs, subscribed}
+          # A Task thread's status is the Worker's: a shown step holds every
+          # request of the thread, and none shown holds none.
+          {:ok, "", session_refs, subscribed} ->
+            {{"", :quiet}, session_refs, subscribed}
+
+          {:ok, status, session_refs, subscribed} ->
+            {{status, :working}, session_refs, subscribed}
+
+          {:unknown, session_refs, subscribed} ->
+            {{:unknown, :unknown}, session_refs, subscribed}
         end
 
       @router_source ->
@@ -335,16 +429,31 @@ defmodule SalixIM.SlackRouterStatusActor do
       {:ok, subscribed} ->
         case SessionActivity.get(agent_id, session_id) do
           {:ok, activity} when is_map(activity) ->
-            {visible_router_status(activity, target), projected_sessions, subscribed}
+            {{visible_router_status(activity, target), request_view(activity)},
+             projected_sessions, subscribed}
 
           _unavailable ->
-            {:unknown, projected_sessions, subscribed}
+            {{:unknown, :unknown}, projected_sessions, subscribed}
         end
 
       {:error, _reason} ->
-        {:unknown, projected_sessions, subscribed_sessions}
+        {{:unknown, :unknown}, projected_sessions, subscribed_sessions}
     end
   end
+
+  # What the Router's activity says of requests: which sources it holds.
+  defp request_view(%{"state" => "stopped"}), do: :idle
+
+  defp request_view(%{"state" => state} = activity) when state in ["active", "error"] do
+    if is_list(activity["_active_source_message_ids"]) do
+      active = MapSet.new(active_sources(activity))
+      if state == "error", do: {:error, active}, else: {:active, active}
+    else
+      :unknown
+    end
+  end
+
+  defp request_view(_activity), do: :unknown
 
   defp subscribe_session(session_ref, subscribed_sessions) do
     if MapSet.member?(subscribed_sessions, session_ref) do
@@ -407,48 +516,182 @@ defmodule SalixIM.SlackRouterStatusActor do
         {target, :skip}, retry_at ->
           {target, retry_at}
 
-        {target, desired}, retry_at ->
+        {target, {desired, view}}, retry_at ->
+          replied? = MapSet.member?(cleared_targets, target_key(target))
+
           target =
-            if MapSet.member?(cleared_targets, target_key(target)),
+            if replied?,
               do: abandon_assertion(target, timestamp),
               else: target
 
+          target = settle_requests(state.record, target, view, replied?, timestamp)
+          # A request shown by `:eyes:` gets it before any status write.
+          target = mark_requests(state.record, target, false)
           {target, desired} = settle_error(state.record, target, desired)
+          desired = queued_status(target, desired, view)
           {target, desired} = apply_stale_bound(state.record, target, desired, timestamp)
           {target, rejected?} = reconcile_rejected_projection(target, desired)
 
           last = str(target["last_status"])
           force? = MapSet.member?(force_targets, target_key(target))
 
-          cond do
-            rejected? ->
-              {target, retry_at}
+          # A status Slack will not show now (rejected, or every write waits
+          # for a retry) leaves a request shown by status to `:eyes:`.
+          blocked? =
+            rejected? or
+              (retry_at > timestamp and is_binary(desired) and desired != "" and desired != last)
 
-            retry_at > timestamp ->
-              {target, retry_at}
+          {target, retry_at} =
+            cond do
+              rejected? ->
+                {target, retry_at}
 
-            desired == :unknown and last != "" and
-                (force? or
-                   timestamp - int_or(target["last_status_at"], 0) >= refresh_ms()) ->
-              write_target(state.record, target, "", timestamp)
+              retry_at > timestamp ->
+                {target, retry_at}
 
-            desired == :unknown ->
-              {target, retry_at}
+              desired == :unknown and last != "" and
+                  (force? or
+                     timestamp - int_or(target["last_status_at"], 0) >= refresh_ms()) ->
+                write_target(state.record, target, "", timestamp)
 
-            desired == "" and last == "" ->
-              {target, retry_at}
+              desired == :unknown ->
+                {target, retry_at}
 
-            not force? and desired == last and
-                timestamp - int_or(target["last_status_at"], 0) < refresh_ms() ->
-              {target, retry_at}
+              desired == "" and last == "" ->
+                {target, retry_at}
 
-            true ->
-              write_target(state.record, target, desired, timestamp)
-          end
+              not force? and desired == last and
+                  timestamp - int_or(target["last_status_at"], 0) < refresh_ms() ->
+                {target, retry_at}
+
+              true ->
+                write_target(state.record, target, desired, timestamp)
+            end
+
+          {status_failed?, target} = Map.pop(target, "status_failed", false)
+          {mark_requests(state.record, target, blocked? or status_failed?), retry_at}
       end)
 
     %{state | record: Map.put(state.record, "targets", targets), retry_at: retry_at}
   end
+
+  # Each request ends on its own (see the moduledoc); an ended request loses
+  # its mark. A reply ends the requests the activation held. When it held
+  # none of them, the Router answered before any read: every request queued
+  # before the reply ends. A request queued while the Router answers another
+  # one of the thread was never held, so that answer does not end it.
+  defp settle_requests(record, target, view, replied?, timestamp) do
+    requests = Enum.map(requests(target), &observe_request(&1, view, timestamp))
+
+    reply =
+      cond do
+        not replied? -> :none
+        Enum.any?(requests, &(&1["seen"] == true)) -> :held
+        true -> :all
+      end
+
+    {kept, ended} =
+      Enum.split_with(requests, &(not request_ended?(&1, view, reply, timestamp)))
+
+    Enum.each(ended, &remove_mark(record, target, &1))
+    Map.put(target, "requests", kept)
+  end
+
+  # Only a read that shows the request held renews it: a request that waits
+  # behind other work, or one held by a failed session, still expires.
+  defp observe_request(request, view, timestamp) do
+    if held?(request, view) do
+      request = Map.put(request, "seen", true)
+
+      if match?({:error, _active}, view),
+        do: request,
+        else: Map.put(request, "live_at", timestamp)
+    else
+      request
+    end
+  end
+
+  defp held?(request, {state, %MapSet{} = active}) when state in [:active, :error],
+    do: MapSet.member?(active, request["source_message_id"])
+
+  defp held?(_request, :working), do: true
+  defp held?(_request, _view), do: false
+
+  defp request_ended?(request, view, reply, timestamp) do
+    seen? = request["seen"] == true
+
+    cond do
+      reply == :all -> true
+      reply == :held and seen? -> true
+      match?({:error, _active}, view) and seen? -> true
+      match?({:active, _active}, view) and seen? and not held?(request, view) -> true
+      view in [:idle, :quiet] and seen? -> true
+      # An idle Router took a request it never showed held: a turn too short
+      # to read. A Task thread's Worker may take longer to start, so a quiet
+      # Task thread keeps waiting.
+      view == :idle and timestamp - int_or(request["queued_at"], 0) >= unseen_ms() -> true
+      true -> timestamp - int_or(request["live_at"], 0) >= request_live_ms()
+    end
+  end
+
+  # A request waits behind the Router's work on other messages.
+  defp queued_status(target, "", {:active, _active}) do
+    if Enum.any?(requests(target), &(&1["seen"] != true)),
+      do: SlackStatusText.queued(),
+      else: ""
+  end
+
+  defp queued_status(_target, desired, _view), do: desired
+
+  # A request that shows by `:eyes:` gets it once; a request that shows by
+  # status gets it only when Slack did not show the status.
+  defp mark_requests(record, target, status_failed?) do
+    requests =
+      Enum.map(requests(target), fn request ->
+        if is_nil(request["eyes"]) and (request["mode"] == "eyes" or status_failed?) do
+          Map.put(request, "eyes", add_mark(record, target, request))
+        else
+          request
+        end
+      end)
+
+    Map.put(target, "requests", requests)
+  end
+
+  defp add_mark(record, target, request) do
+    case react(record, target, request["message_ts"], :add) do
+      {:ok, _response} -> "added"
+      {:error, _error} -> "failed"
+    end
+  end
+
+  defp remove_mark(record, target, %{"eyes" => "added"} = request) do
+    _ = react(record, target, request["message_ts"], :remove)
+    :ok
+  end
+
+  defp remove_mark(_record, _target, _request), do: :ok
+
+  defp react(record, target, message_ts, action) do
+    result =
+      with_connect(record, fn connect ->
+        Slack.react(connect, target["channel_id"], message_ts, @reaction, action)
+      end)
+
+    case result do
+      {:ok, _response} ->
+        result
+
+      {:error, error} ->
+        Logger.warning(
+          "slack request mark #{action} failed connect=#{record["connect_id"]} channel=#{target["channel_id"]} thread=#{target["thread_ts"]}: #{error_message(error)}"
+        )
+
+        result
+    end
+  end
+
+  defp requests(target), do: target["requests"] |> List.wrap() |> Enum.filter(&is_map/1)
 
   # The session failed while it held this thread's source. The thread loses
   # its status and the last source message gets one warning reaction.
@@ -516,6 +759,8 @@ defmodule SalixIM.SlackRouterStatusActor do
         Logger.warning(
           "slack status update failed connect=#{record["connect_id"]} channel=#{target["channel_id"]} thread=#{target["thread_ts"]} operation=#{if(status == "", do: "clear", else: "set")} status_chars=#{String.length(status)} status_bytes=#{byte_size(status)} validation=#{inspect(if(is_map(error), do: Map.get(error, :validation, []), else: []))}: #{error_message(error)}"
         )
+
+        target = Map.put(target, "status_failed", status != "")
 
         if permanent_status_rejection?(error) do
           # Slack rejected this exact projection target. Retrying the same
@@ -596,6 +841,8 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp clear_evicted(record, targets) do
     Enum.each(targets, fn target ->
+      Enum.each(requests(target), &remove_mark(record, target, &1))
+
       if str(target["last_status"]) != "" do
         case call_slack(record, target, "") do
           {:ok, _response} ->
@@ -638,25 +885,43 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp next_tick_delay(state) do
     timestamp = now()
-    active_targets = Enum.filter(window_targets(state.record), &refreshable_assertion?/1)
+
+    deadlines =
+      state.record
+      |> window_targets()
+      |> Enum.flat_map(&target_deadlines(&1, timestamp))
 
     cond do
       state.retry_at > timestamp ->
         max(state.retry_at - timestamp, 1)
 
-      active_targets == [] ->
+      deadlines == [] ->
         nil
 
       true ->
-        active_targets
-        |> Enum.map(&target_reconcile_at/1)
+        deadlines
         |> Enum.min()
         |> then(&max(&1 - timestamp, 1))
     end
   end
 
-  defp target_reconcile_at(target) do
-    int_or(target["last_status_at"], 0) + refresh_ms()
+  defp target_deadlines(target, timestamp) do
+    refresh =
+      if refreshable_assertion?(target),
+        do: [int_or(target["last_status_at"], 0) + refresh_ms()],
+        else: []
+
+    refresh ++ Enum.map(requests(target), &request_deadline(&1, timestamp))
+  end
+
+  # An unseen request is checked once the Router could have left it unread;
+  # every request is checked when it would expire.
+  defp request_deadline(request, timestamp) do
+    unseen_at = int_or(request["queued_at"], 0) + unseen_ms()
+
+    if request["seen"] != true and unseen_at > timestamp,
+      do: unseen_at,
+      else: int_or(request["live_at"], 0) + request_live_ms()
   end
 
   defp cancel_tick(%{tick_ref: nil} = state), do: state
@@ -715,7 +980,31 @@ defmodule SalixIM.SlackRouterStatusActor do
       "last_message_ts" => message_value(message, :message_ts, "message_ts"),
       "last_source_message_id" => message_value(message, :source_message_id, "source_message_id")
     }
+    |> put_assignment(message)
   end
+
+  # What ingress knows of the message (see the moduledoc). Absent from an
+  # older ingress, which leaves the message tracked as before.
+  defp put_assignment(target, message) do
+    case message_value(message, :assignment, "assignment") do
+      "" ->
+        target
+
+      assignment ->
+        target
+        |> Map.put("assignment", assignment)
+        |> Map.put("one_on_one", message_field(message, :one_on_one, "one_on_one") == true)
+        |> Map.put(
+          "mentions_others",
+          message_field(message, :mentions_others, "mentions_others") == true
+        )
+    end
+  end
+
+  defp message_field(message, atom_key, string_key) when is_map(message),
+    do: Map.get(message, atom_key, Map.get(message, string_key))
+
+  defp message_field(_message, _atom_key, _string_key), do: nil
 
   defp group_router_agent_id(group_id) do
     case GroupDirectory.get_group(group_id) do
@@ -768,6 +1057,7 @@ defmodule SalixIM.SlackRouterStatusActor do
           current
           |> Map.merge(incoming)
           |> Map.put("source_message_ids", sources)
+          |> Map.put("requests", requests(current) ++ requests(incoming))
           |> Map.delete("stale_status")
           |> restart_status_since(incoming["last_inbound_at"])
           |> normalize_target()
@@ -776,6 +1066,27 @@ defmodule SalixIM.SlackRouterStatusActor do
     [target | Enum.reject(targets, &(target_key(&1) == key))]
     |> Enum.sort_by(&{str(&1["last_message_ts"]), int_or(&1["last_inbound_at"], 0)}, :desc)
     |> Enum.split(@max_targets)
+  end
+
+  # A thread keeps its newest requests; an older one beyond the bound ends
+  # and loses its mark (returned as a thread with no status to clear).
+  defp bound_requests(targets, key) do
+    Enum.map_reduce(targets, [], fn target, dropped ->
+      requests = requests(target)
+      overflow = length(requests) - @max_requests
+
+      if target_key(target) == key and overflow > 0 do
+        {Map.put(target, "requests", Enum.drop(requests, overflow)),
+         [
+           target
+           |> Map.put("requests", Enum.take(requests, overflow))
+           |> Map.put("last_status", "")
+           | dropped
+         ]}
+      else
+        {target, dropped}
+      end
+    end)
   end
 
   # A new message in the thread restarts the stale bound of a shown status.
@@ -847,7 +1158,7 @@ defmodule SalixIM.SlackRouterStatusActor do
   defp active_target_keys(record) do
     record
     |> window_targets()
-    |> Enum.filter(&refreshable_assertion?/1)
+    |> Enum.filter(&(refreshable_assertion?(&1) or requests(&1) != []))
     |> MapSet.new(&target_key/1)
   end
 
@@ -888,11 +1199,34 @@ defmodule SalixIM.SlackRouterStatusActor do
       "last_status" => last_status,
       "last_status_at" => last_status_at,
       "status_since" => if(last_status == "", do: 0, else: int_or(target["status_since"], 0)),
-      "source_message_ids" => normalize_source_ids(target)
+      "source_message_ids" => normalize_source_ids(target),
+      "requests" => normalize_requests(target)
     })
     |> normalize_optional_text("stale_status")
     |> normalize_optional_text("warned_source_message_id")
     |> normalize_rejected_projection(target["rejected_projection"])
+  end
+
+  defp normalize_requests(target) do
+    target
+    |> requests()
+    |> Enum.map(fn request ->
+      %{
+        "source_message_id" => str(request["source_message_id"]),
+        "message_ts" => str(request["message_ts"]),
+        "mode" => if(request["mode"] == "status", do: "status", else: "eyes"),
+        "queued_at" => int_or(request["queued_at"], 0),
+        "live_at" => int_or(request["live_at"], 0),
+        "seen" => request["seen"] == true
+      }
+      |> then(fn normalized ->
+        if request["eyes"] in ["added", "failed"],
+          do: Map.put(normalized, "eyes", request["eyes"]),
+          else: normalized
+      end)
+    end)
+    |> Enum.reject(&(&1["source_message_id"] == "" or &1["message_ts"] == ""))
+    |> Enum.uniq_by(& &1["source_message_id"])
   end
 
   defp normalize_source_ids(target) do
@@ -1041,6 +1375,10 @@ defmodule SalixIM.SlackRouterStatusActor do
 
   defp refresh_ms, do: config_ms(:slack_router_status_refresh_ms, @default_refresh_ms)
   defp stale_ms, do: config_ms(:slack_router_status_stale_ms, @default_stale_ms)
+  defp unseen_ms, do: config_ms(:slack_router_status_unseen_ms, @default_unseen_ms)
+
+  defp request_live_ms,
+    do: config_ms(:slack_router_status_request_live_ms, @default_request_live_ms)
 
   defp config_ms(key, default) do
     case SystemsRuntime.get_env(:salix_im, key, default) do

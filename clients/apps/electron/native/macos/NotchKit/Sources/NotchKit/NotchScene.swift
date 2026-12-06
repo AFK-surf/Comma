@@ -2,6 +2,9 @@ import SwiftUI
 
 public struct NotchScene {
     public var hasActivity: Bool
+    /// Keeps the Notch visible over full-screen spaces (e.g. while a live
+    /// Computer Use session is active so Stop remains reachable).
+    public var visibleInFullScreen: Bool
     public var notificationToken: AnyHashable?
     public var compactSideWidth: CGFloat
     public var compactLeadingWidth: CGFloat?
@@ -16,6 +19,7 @@ public struct NotchScene {
 
     public init(
         hasActivity: Bool,
+        visibleInFullScreen: Bool = false,
         notificationToken: AnyHashable? = nil,
         compactSideWidth: CGFloat = 0,
         compactLeadingWidth: CGFloat? = nil,
@@ -29,6 +33,7 @@ public struct NotchScene {
         expandedSizing: NotchExpandedSizing = .intrinsic
     ) {
         self.hasActivity = hasActivity
+        self.visibleInFullScreen = visibleInFullScreen
         self.notificationToken = notificationToken
         self.compactSideWidth = compactSideWidth
         self.compactLeadingWidth = compactLeadingWidth

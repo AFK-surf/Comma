@@ -40,7 +40,8 @@ import { type Connect, type HubConfig, runtimeNamed } from "./config.ts";
 import { INTERNAL_CONNECT, type InternalChat, nextTsAt } from "./internal.ts";
 import { TASK_CONNECT, TASK_SURFACE } from "../tasks/names.ts";
 import type { Coding } from "../tasks/coding.ts";
-import { browserInstructions, codingInstructions, salixToolsInstructions, sandboxPersistInstructions } from "../agents/instructions.ts";
+import { browserInstructions, codingInstructions, salixToolsInstructions, sandboxMemoryInstructions, sandboxPersistInstructions } from "../agents/instructions.ts";
+import { getOomReader } from "../ops/oom.ts";
 import { ChainTail, LiveHub, type TranscriptUsage, type UsageCounts } from "./live.ts";
 import type { Jobs } from "./neighbours.ts";
 import { agentHomePaths } from "./agent-home.ts";
@@ -903,6 +904,9 @@ export class Hub {
             : null,
           this.tasks?.salixHost?.(key) ? salixToolsInstructions : null,
           process.env.COMMA_PERSIST_DIR === "/persist" ? sandboxPersistInstructions : null,
+          process.env.SALIX_CONNECTOR_JOIN === "1" || process.env.COMMA_PERSIST_DIR === "/persist"
+            ? sandboxMemoryInstructions(getOomReader().readMemInfo())
+            : null,
           this.drivers.get(this.store.getSession(key)?.runtime ?? "")?.browser?.() ? browserInstructions : null,
         ].filter((p): p is string => p !== null);
         return parts.length === 0 ? null : parts.join("\n\n");

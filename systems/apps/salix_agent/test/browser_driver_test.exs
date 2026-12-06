@@ -56,6 +56,21 @@ defmodule SalixAgent.BrowserDriverTest do
       )
     end
 
+    defp page(%{request_path: "/page/" <> num} = conn, _) do
+      page_num = String.to_integer(num)
+
+      next_link =
+        if page_num < 3,
+          do: "<a id=\"next-page\" href=\"/page/#{page_num + 1}\">Next page</a>",
+          else: "<span id=\"done\">End</span>"
+
+      Plug.Conn.send_resp(
+        conn,
+        200,
+        "<html><title>Page #{page_num}</title><body><ul><li class=\"item\">SSR-#{page_num}A</li><li class=\"item\">SSR-#{page_num}B</li></ul>#{next_link}</body></html>"
+      )
+    end
+
     defp page(conn, _) do
       Plug.Conn.send_resp(
         conn,
@@ -904,6 +919,351 @@ defmodule SalixAgent.BrowserDriverTest do
     GenServer.stop(conn, :normal)
     settle_receive({:waited, {:error, :browser_outcome_unknown}})
     settle_receive({:DOWN, ^monitor, :process, ^driver, _})
+  end
+
+  test "reuses the cached isolated world on the same document and recovers after navigation", %{
+    driver: driver,
+    tab: tab
+  } do
+    server =
+      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    base = "http://127.0.0.1:#{port}"
+
+    assert {:ok, _} =
+             Driver.request(driver, "navigate", %{"tab_id" => tab, "url" => "#{base}/links"})
+
+    session = :sys.get_state(driver, :infinity).commands.tabs[tab]
+    first_world = :sys.get_state(driver, :infinity).commands.worlds[session]
+    assert is_integer(first_world.context_id)
+
+    assert {:ok, _} = Driver.request(driver, "snapshot", %{"tab_id" => tab})
+    assert :sys.get_state(driver, :infinity).commands.worlds[session] == first_world
+
+    assert {:ok, receipt} =
+             Driver.request(driver, "navigate", %{"tab_id" => tab, "url" => "#{base}/"})
+
+    assert receipt["snapshot"] =~ ~r/button "Loaded"/
+    second_world = :sys.get_state(driver, :infinity).commands.worlds[session]
+    assert is_integer(second_world.context_id)
+    assert second_world.context_id != first_world.context_id
+  end
+
+  test "actions support extract, if_visible and repeat_until across SPA and SSR pagination", %{
+    driver: driver,
+    tab: tab
+  } do
+    set_content(driver, tab, """
+    <div id="cookie-banner">
+      <p>We use cookies</p>
+      <button id="dismiss-cookie" onclick="document.getElementById('cookie-banner').remove()">Accept cookies</button>
+    </div>
+    <input id="secret" type="password" value="super-secret-token">
+    <input id="email" type="email" value="lin@example.com">
+    <a class="doc-link" href="https://example.com/docs">Docs</a>
+    <a class="doc-link" href="javascript:alert(1)">BadLink</a>
+    <p class="row" style="display:none">HiddenRow</p>
+    <table id="tbl"><tbody></tbody></table>
+    <button id="next-btn">Next</button>
+    <span id="page-num">1</span>
+    <script>
+      const pages = [
+        ["Alice | Active", "Bob | Pending"],
+        ["Carol | Active", "Dave | Closed"],
+        ["Eve | Active", "Frank | Pending"]
+      ];
+      let p = 0;
+      function render() {
+        document.querySelector('#tbl tbody').innerHTML =
+          pages[p].map(r => '<tr class="row"><td>' + r + '</td></tr>').join('');
+        document.getElementById('page-num').textContent = String(p + 1);
+        document.getElementById('next-btn').disabled = (p >= pages.length - 1);
+      }
+      document.getElementById('next-btn').onclick = () => { if (p < pages.length - 1) { p++; render(); } };
+      render();
+    </script>
+    """)
+
+    assert {:ok, receipt} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "steps" => [
+                 %{
+                   "op" => "if_visible",
+                   "selector" => "#cookie-banner",
+                   "then" => [%{"op" => "click", "target" => "css=#dismiss-cookie"}]
+                 },
+                 %{
+                   "op" => "if_visible",
+                   "selector" => "#never-there",
+                   "then" => [%{"op" => "click", "target" => "css=#missing-button"}],
+                   "else" => [
+                     %{
+                       "op" => "extract",
+                       "selector" => "input, a.doc-link",
+                       "fields" => ["text", "href", "value"],
+                       "label" => "meta"
+                     }
+                   ]
+                 },
+                 %{"op" => "extract", "selector" => "tr.row", "label" => "page"},
+                 %{
+                   "op" => "repeat_until",
+                   "max_iterations" => 5,
+                   "until" => %{"selector" => "#next-btn:not(:disabled)", "negate" => true},
+                   "steps" => [
+                     %{"op" => "click", "target" => "css=#next-btn"},
+                     %{"op" => "extract", "selector" => "tr.row", "label" => "page"}
+                   ]
+                 }
+               ]
+             })
+
+    assert receipt["steps_completed"] == 4
+    refute Map.has_key?(receipt, "failed_step")
+    assert eval(driver, tab, "document.getElementById('cookie-banner')") == nil
+
+    [meta | page_extracts] = receipt["extracted"]
+    assert meta["label"] == "meta"
+    meta_json = Jason.encode!(meta["items"])
+    refute meta_json =~ "super-secret-token"
+    refute meta_json =~ "javascript:"
+    assert Enum.any?(meta["items"], &(&1["value"] == "lin@example.com"))
+    assert Enum.any?(meta["items"], &(&1["href"] == "https://example.com/docs"))
+
+    all_rows = Enum.flat_map(page_extracts, & &1["items"])
+
+    assert all_rows == [
+             "Alice | Active",
+             "Bob | Pending",
+             "Carol | Active",
+             "Dave | Closed",
+             "Eve | Active",
+             "Frank | Pending"
+           ]
+
+    # When `until` is already satisfied, repeat_until runs 0 iterations.
+    assert {:ok, zero_iters} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "steps" => [
+                 %{
+                   "op" => "repeat_until",
+                   "max_iterations" => 3,
+                   "until" => %{"text" => "Eve | Active"},
+                   "steps" => [%{"op" => "click", "target" => "css=#does-not-exist"}]
+                 }
+               ]
+             })
+
+    assert zero_iters["steps_completed"] == 1
+    refute Map.has_key?(zero_iters, "failed_step")
+
+    # Multi-page full HTTP navigation inside repeat_until settles automatically.
+    server =
+      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    assert {:ok, ssr} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "steps" => [
+                 %{"op" => "navigate", "url" => "http://127.0.0.1:#{port}/page/1"},
+                 %{"op" => "extract", "selector" => "li.item"},
+                 %{
+                   "op" => "repeat_until",
+                   "max_iterations" => 5,
+                   "until" => %{"selector" => "#next-page", "negate" => true},
+                   "steps" => [
+                     %{"op" => "click", "target" => "css=#next-page"},
+                     %{"op" => "extract", "selector" => "li.item"}
+                   ]
+                 }
+               ]
+             })
+
+    assert ssr["steps_completed"] == 3
+    refute Map.has_key?(ssr, "failed_step")
+    assert ssr["title"] == "Page 3"
+
+    assert Enum.flat_map(ssr["extracted"], & &1["items"]) == [
+             "SSR-1A",
+             "SSR-1B",
+             "SSR-2A",
+             "SSR-2B",
+             "SSR-3A",
+             "SSR-3B"
+           ]
+  end
+
+  test "snapshot and actions support incremental diff on the same document", %{
+    driver: driver,
+    tab: tab
+  } do
+    items = Enum.map_join(1..18, "", &"<li>Item #{&1}</li>")
+
+    set_content(driver, tab, """
+    <h1>Dashboard</h1>
+    <ul>#{items}</ul>
+    <input aria-label="Note" value="initial">
+    <button onclick="document.querySelector('output').textContent='saved'">Save</button>
+    <output>idle</output>
+    """)
+
+    # First diff request has no prior snapshot: returns full snapshot with diff=false.
+    assert {:ok, first} =
+             Driver.request(driver, "snapshot", %{"tab_id" => tab, "diff" => true})
+
+    assert first["diff"] == false
+    assert first["snapshot"] =~ ~r/heading "Dashboard"/
+    full_len = byte_size(first["snapshot"])
+
+    # Unchanged snapshot collapses to "(unchanged)".
+    assert {:ok, same} =
+             Driver.request(driver, "snapshot", %{"tab_id" => tab, "diff" => true})
+
+    assert same["diff"] == true
+    assert same["unchanged"] == true
+    assert same["snapshot"] == "(unchanged)"
+
+    # Small mutation via actions(diff: true) returns a compact +/- diff.
+    assert {:ok, mutated} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "diff" => true,
+               "steps" => [
+                 %{
+                   "op" => "fill",
+                   "target" => "role=textbox[name=\"Note\"]",
+                   "text" => "updated"
+                 },
+                 %{"op" => "click", "target" => "text=Save"}
+               ]
+             })
+
+    assert mutated["diff"] == true
+    assert mutated["unchanged"] == false
+    assert mutated["snapshot"] =~ ~r/\+ - textbox "Note" \[e\d+\] value="updated"/
+    assert mutated["snapshot"] =~ ~r/\+ - status "saved"/
+    assert byte_size(mutated["snapshot"]) < div(full_len, 2)
+
+    # Navigating inside actions(diff: true) crosses a document generation so diff falls back to full.
+    server =
+      start_supervised!({Bandit, plug: Page, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    assert {:ok, after_nav} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "diff" => true,
+               "steps" => [
+                 %{"op" => "navigate", "url" => "http://127.0.0.1:#{port}/links"}
+               ]
+             })
+
+    assert after_nav["diff"] == false
+    assert after_nav["snapshot"] =~ ~r/link "Slow page"/
+
+    # A subsequent snapshot(diff: true) on the new document compares against the navigation receipt.
+    assert {:ok, steady} =
+             Driver.request(driver, "snapshot", %{"tab_id" => tab, "diff" => true})
+
+    assert steady["diff"] == true
+    assert steady["unchanged"] == true
+  end
+
+  test "extract skips hidden nodes before counting, diff falls back on truncated pages, and repeat_until keeps prior extracted data on dialog",
+       %{driver: driver, tab: tab} do
+    # 1. 220 hidden rows preceding 3 visible rows must not starve extract().
+    hidden =
+      Enum.map_join(1..220, "", fn i -> "<div class='row' style='display:none'>H#{i}</div>" end)
+
+    visible =
+      "<div class='row'>Alpha</div><div class='row'>Beta</div><div class='row'>Gamma</div>"
+
+    set_content(driver, tab, "<!doctype html><main>#{hidden}#{visible}</main>")
+
+    assert {:ok, res} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "steps" => [
+                 %{"op" => "extract", "selector" => ".row", "label" => "rows"}
+               ]
+             })
+
+    assert [
+             %{
+               "label" => "rows",
+               "items" => ["Alpha", "Beta", "Gamma"],
+               "count" => 3,
+               "truncated" => false
+             }
+           ] =
+             res["extracted"]
+
+    # 2. Truncated snapshots must never return diff: true / (unchanged).
+    filler =
+      Enum.map_join(1..40, "", fn i ->
+        "<button id='b#{i}'>Action button number #{i} with padding text</button>"
+      end)
+
+    set_content(driver, tab, "<!doctype html><main>#{filler}</main>")
+
+    assert {:ok, first} =
+             Driver.request(driver, "snapshot", %{
+               "tab_id" => tab,
+               "max_chars" => 500,
+               "diff" => true
+             })
+
+    assert first["truncated"] == true
+    assert first["diff"] == false
+
+    assert {:ok, second} =
+             Driver.request(driver, "snapshot", %{
+               "tab_id" => tab,
+               "max_chars" => 500,
+               "diff" => true
+             })
+
+    assert second["truncated"] == true
+    assert second["diff"] == false
+    refute second["unchanged"] == true
+
+    # 3. repeat_until hitting dialog_open on iteration 1 preserves iteration 0's extracted rows.
+    set_content(
+      driver,
+      tab,
+      """
+      <!doctype html>
+      <div class="item">Page-1</div>
+      <button id="next" onclick="alert('Confirm page 2?')">Next</button>
+      """
+    )
+
+    assert {:ok, loop_res} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "steps" => [
+                 %{
+                   "op" => "repeat_until",
+                   "max_iterations" => 3,
+                   "until" => %{"text" => "Done"},
+                   "steps" => [
+                     %{"op" => "extract", "selector" => ".item", "label" => "pages"},
+                     %{"op" => "click", "target" => "#next"}
+                   ]
+                 }
+               ]
+             })
+
+    assert loop_res["failed_step"]["error"] == "dialog_open"
+    assert loop_res["failed_step"]["iteration"] == 1
+    assert [%{"label" => "pages", "items" => ["Page-1"]}] = loop_res["extracted"]
+    assert loop_res["dialog"]["type"] == "alert"
   end
 
   # The browser may open connections ahead and close some unused: the

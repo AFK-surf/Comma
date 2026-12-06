@@ -1522,6 +1522,13 @@
       var(--motion-easing-surface-smooth-out) both;
   }
 
+  /* Their own fades wait with the overlay for a native surface to hide. */
+  :root[data-native-surface-hiding="true"]
+    .chat-panel-media-preview-modal[data-shared-transition="opening"]
+    :is(.chat-panel-media-preview-actions, .chat-panel-image-filmstrip-navigation) {
+    animation-play-state: paused;
+  }
+
   .chat-panel-media-preview-modal[data-shared-transition]
     .chat-panel-image-filmstrip-frame {
     visibility: hidden !important;

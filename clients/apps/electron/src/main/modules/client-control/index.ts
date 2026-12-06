@@ -16,6 +16,7 @@ import { realMainClock } from "../../clock";
 import type { AirDropService } from "../airdrop";
 import { airDropSendInputSchema, type AirDropSendInput } from "../airdrop/sender";
 import {
+  BrowserAgentError,
   browserAgentInputSchemas,
   type BrowserAgentInput,
   type BrowserAgentOperation,
@@ -550,6 +551,18 @@ export function createCommaClientControlRegistry({
               await browser.closeClientTab({ tabId });
               return { closed: { tabId } };
             } catch (error) {
+              if (
+                error instanceof BrowserAgentError &&
+                error.reason === "user_took_control"
+              ) {
+                return {
+                  error: error.reason,
+                  message:
+                    typeof error.details.message === "string"
+                      ? error.details.message
+                      : error.message,
+                };
+              }
               return {
                 error: "browser_operation_failed",
                 message: error instanceof Error ? error.message : String(error),
@@ -571,11 +584,29 @@ export function createCommaClientControlRegistry({
         {
           description:
             "Send one raw CDP command to the exact requested tab id. Prefer snapshot and the action APIs.",
-          handler: async (input) => ({
-            result: await browser.sendClientCdpCommand(
-              input as z.output<typeof cdpInputSchema>
-            ),
-          }),
+          handler: async (input) => {
+            try {
+              return {
+                result: await browser.sendClientCdpCommand(
+                  input as z.output<typeof cdpInputSchema>
+                ),
+              };
+            } catch (error) {
+              if (
+                error instanceof BrowserAgentError &&
+                error.reason === "user_took_control"
+              ) {
+                return {
+                  error: error.reason,
+                  message:
+                    typeof error.details.message === "string"
+                      ? error.details.message
+                      : error.message,
+                };
+              }
+              throw error;
+            }
+          },
           id: "send-cdp-command",
           input: cdpInputSchema,
           usage: `comma call in-app-browser send-cdp-command --json '{"tabId":"...","method":"Runtime.evaluate","params":{"expression":"document.title"}}'`,
@@ -583,12 +614,29 @@ export function createCommaClientControlRegistry({
         {
           description:
             "Capture the exact requested tab's WebContentsView into a unique bounded local PNG artifact.",
-          handler: async (input) =>
-            writeScreenshot(
-              await browser.captureClientScreenshot(
-                input as z.output<typeof browserTabInputSchema>
-              )
-            ),
+          handler: async (input) => {
+            try {
+              return writeScreenshot(
+                await browser.captureClientScreenshot(
+                  input as z.output<typeof browserTabInputSchema>
+                )
+              );
+            } catch (error) {
+              if (
+                error instanceof BrowserAgentError &&
+                error.reason === "user_took_control"
+              ) {
+                return {
+                  error: error.reason,
+                  message:
+                    typeof error.details.message === "string"
+                      ? error.details.message
+                      : error.message,
+                };
+              }
+              throw error;
+            }
+          },
           id: "capture-screenshot",
           input: browserTabInputSchema,
           usage: `comma call in-app-browser capture-screenshot --json '{"tabId":"..."}'`,

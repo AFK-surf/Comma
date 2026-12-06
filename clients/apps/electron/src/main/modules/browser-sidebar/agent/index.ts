@@ -26,7 +26,14 @@ const POLL_MS = 100;
 export const BROWSER_AGENT_BATCH_MS = 20_000;
 /** The longest one command can take: a batch, then its receipt. */
 export const BROWSER_AGENT_COMMAND_TIMEOUT_MS = 28_000;
+/** How long agent presence stays lit and attached while idle between commands. */
+export const BROWSER_AGENT_PRESENCE_IDLE_MS = 30_000;
+export const BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE =
+  "The user took control of this browser tab. Stop calling browser commands on this tab immediately and wait until the user returns control; once control is returned, call snapshot before acting.";
+const PRESENCE_OP_TIMEOUT_MS = 3_000;
 const MAX_STEPS = 10;
+
+export type BrowserAgentPresenceMode = "enter" | "steady";
 
 // Failures before any input reached the page. A batch reports them as its
 // failed step; every other failure is an unknown outcome and fails the batch.
@@ -168,6 +175,10 @@ export interface BrowserAgentTab {
   url(): string;
   /** Whether the person can see the tab now: the agent's cursor glides only then. */
   visible(): boolean;
+  /** Called when a page JavaScript dialog closes (including external user dismissal). */
+  onDialogClosed?: (() => void) | undefined;
+  /** Called around synthetic CDP Input.* dispatches so Main ignores them for human takeover. */
+  onInputDispatch?: ((active: boolean) => void) | undefined;
   refs: BrowserAgentRefs | undefined;
   /** Kept across documents, so a new page shows the cursor where it was. */
   cursor: BrowserAgentPoint | undefined;
@@ -190,7 +201,7 @@ export class BrowserAgentError extends Error {
     readonly reason: string,
     readonly details: Record<string, unknown> = {}
   ) {
-    super(reason);
+    super(typeof details.message === "string" ? details.message : reason);
   }
 }
 
@@ -200,9 +211,9 @@ const fail = (reason: string, details?: Record<string, unknown>): never => {
 
 /**
  * The agent's control of one tab while the debugger is attached to it.
- * Main attaches for one call and detaches after it, except while a dialog
- * the page opened is waiting: only the session that saw it open can answer
- * it, so Main keeps the session (`holding`) until the dialog closes.
+ * Main keeps the session attached across active agent presence (idle soft
+ * lease) and while a page dialog waits for an answer (`holding`), tearing it
+ * down cleanly on lease expiry, human takeover, external detach, or errors.
  */
 export class BrowserAgentSession {
   readonly #tab: BrowserAgentTab;
@@ -222,6 +233,15 @@ export class BrowserAgentSession {
   #commandDeadline = Infinity;
   #stopped = false;
   #focusEmulated = false;
+  #worldContextId: number | undefined;
+  #pageLoaded = false;
+  #cursorLoaded = false;
+  #cursorBootScriptId: string | undefined;
+  #presenceScriptId: string | undefined;
+  #presenceScriptKey: string | undefined;
+  #presenceActive = false;
+  #abortedForTakeover = false;
+  #abortWaiters = new Set<() => void>();
 
   constructor(tab: BrowserAgentTab) {
     this.#tab = tab;
@@ -246,30 +266,150 @@ export class BrowserAgentSession {
       this.#tab.clock.now() + BROWSER_AGENT_COMMAND_TIMEOUT_MS - 1_000;
     try {
       if (!this.#started) await this.#start();
-      // The page shows that the agent works on it for the whole command,
-      // then for a short while after.
-      await this.#present(BROWSER_AGENT_COMMAND_TIMEOUT_MS);
+      // Keep the page lit across the command and across subsequent LLM
+      // thinking pauses; enter surges once per presence window, then stays steady.
+      const mode: BrowserAgentPresenceMode = this.#presenceActive ? "steady" : "enter";
+      await this.#present(BROWSER_AGENT_PRESENCE_IDLE_MS, mode);
       try {
-        return await this.#run(op, input);
+        const result = await this.#run(op, input);
+        if (this.#abortedForTakeover) {
+          fail("user_took_control", {
+            message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+          });
+        }
+        return result;
       } finally {
-        if (!this.#stopped) await this.#present();
+        if (!this.#stopped && !this.#dialog) {
+          await this.#present(BROWSER_AGENT_PRESENCE_IDLE_MS, "steady");
+        }
       }
     } catch (error) {
       if (error instanceof BrowserAgentError) {
         return { tabId: this.#tab.tabId, error: error.reason, ...error.details };
       }
       throw error;
+    } finally {
+      this.#commandDeadline = Infinity;
+    }
+  }
+
+  /**
+   * Arms top-frame document_start cursor injection so the tab's first or next
+   * navigation renders the edge glow immediately with zero blank gap.
+   */
+  async armPresenceOnNewDocument(
+    mode: BrowserAgentPresenceMode = "enter",
+    holdMs = BROWSER_AGENT_PRESENCE_IDLE_MS
+  ): Promise<void> {
+    await this.#withPresenceDeadline(async () => {
+      if (!this.#started) await this.#start();
+      this.#presenceActive = true;
+      await this.#ensureCursorBootScript();
+      await this.#syncPresenceScript(mode, holdMs);
+    });
+  }
+
+  /**
+   * Activates or renews cursor presence on the current document and keeps
+   * new-document continuation armed in steady mode.
+   */
+  async activatePresence(
+    mode: BrowserAgentPresenceMode = "steady",
+    holdMs = BROWSER_AGENT_PRESENCE_IDLE_MS
+  ): Promise<void> {
+    await this.#withPresenceDeadline(async () => {
+      if (!this.#started) await this.#start();
+      await this.#present(holdMs, mode);
+    });
+  }
+
+  /**
+   * Removes new-document continuation scripts and smoothly fades out the
+   * current document's overlay.
+   */
+  async deactivatePresence(): Promise<void> {
+    await this.#withPresenceDeadline(async () => {
+      this.#presenceActive = false;
+      await this.#removePresenceScripts();
+      if (!this.#stopped && !this.#dialog && this.#started) {
+        await this.#evaluate(
+          "globalThis.__commaAgentCursor && globalThis.__commaAgentCursor.deactivate ? globalThis.__commaAgentCursor.deactivate() : false",
+          { needCursor: false, needPage: false }
+        );
+      }
+    });
+  }
+
+  /**
+   * Immediately interrupts any in-flight command because the user explicitly
+   * clicked Take control, removes new-document continuation scripts, and fades
+   * out the overlay before ending the session.
+   */
+  async abortForUserTakeover(): Promise<void> {
+    this.#abortedForTakeover = true;
+    this.#presenceActive = false;
+    for (const wake of this.#abortWaiters) wake();
+    this.#abortWaiters.clear();
+    if (!this.#stopped) {
+      const ids = [this.#presenceScriptId, this.#cursorBootScriptId].filter(
+        (id): id is string => id !== undefined
+      );
+      this.#presenceScriptId = undefined;
+      this.#presenceScriptKey = undefined;
+      this.#cursorBootScriptId = undefined;
+      for (const identifier of ids) {
+        await this.#tab.cdp
+          .send("Page.removeScriptToEvaluateOnNewDocument", { identifier })
+          .catch(() => undefined);
+      }
+      if (!this.#dialog && this.#worldContextId !== undefined) {
+        await this.#tab.cdp
+          .send("Runtime.evaluate", {
+            contextId: this.#worldContextId,
+            expression:
+              "globalThis.__commaAgentCursor && globalThis.__commaAgentCursor.deactivate ? globalThis.__commaAgentCursor.deactivate() : false",
+            returnByValue: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    this.stop();
+  }
+
+  async #withPresenceDeadline(work: () => Promise<void>) {
+    if (this.#stopped) return;
+    const restore = this.#commandDeadline === Infinity;
+    if (restore) {
+      this.#commandDeadline = this.#tab.clock.now() + PRESENCE_OP_TIMEOUT_MS;
+    }
+    try {
+      await work();
+    } catch (error) {
+      if (!(error instanceof BrowserAgentError)) throw error;
+    } finally {
+      if (restore) this.#commandDeadline = Infinity;
     }
   }
 
   async #start() {
+    if (this.#started) return;
     this.#started = true;
     this.#unsubscribe = this.#tab.cdp.onEvent((method, params) =>
       this.#event(method, params)
     );
     // Enabling the domain reports a dialog that is already open.
     await this.#send("Page.enable", {}, { raceDialog: false });
-    if (!this.#dialog) await this.#readFrame();
+    if (!this.#dialog) {
+      await this.#readFrame().catch((error: unknown) => {
+        if (
+          this.#abortedForTakeover ||
+          !(error instanceof BrowserAgentError) ||
+          error.reason === "user_took_control"
+        ) {
+          throw error;
+        }
+      });
+    }
   }
 
   /** Ends the session: its event subscription, and any command still running sends nothing more. */
@@ -354,39 +494,62 @@ export class BrowserAgentSession {
           await this.#pointAt({ x: step.x, y: step.y }, true);
           return this.#click(step.x, step.y);
         }
-        const ref = await this.#resolve(target);
+        this.#noDialog();
+        this.#checkStaleRef(target);
+        let resolvedRef: string | undefined;
         const point = await this.#waitUntil(this.#remaining(deadline), async () => {
-          const result = (await this.#elementCall(ref, "clickPoint")) as {
-            error?: string;
-            x: number;
-            y: number;
-          };
+          const lookup = resolvedRef ? { ref: resolvedRef } : target;
+          const result = (await this.#evaluate(
+            `__commaAgent.resolveClick(${JSON.stringify(lookup)}, ${JSON.stringify(this.#refOptions())}, true)`
+          )) as Record<string, unknown>;
+          if (!isRecord(result)) return fail("browser_operation_failed");
+          if (typeof result.next === "number") this.#keepRefs(result.next);
+          if (typeof result.ref === "string") resolvedRef = result.ref;
           if (result.error === "browser_operation_failed") return undefined;
-          if (result.error) return fail(result.error);
-          return result;
+          if (typeof result.error === "string") {
+            return fail(
+              result.error,
+              result.candidates
+                ? { candidates: result.candidates, count: result.count }
+                : {}
+            );
+          }
+          if (typeof result.x !== "number" || typeof result.y !== "number") {
+            return fail("browser_operation_failed");
+          }
+          return { x: result.x, y: result.y };
         });
+        const ref = resolvedRef ?? fail("browser_operation_failed");
         this.#noDialog();
         await this.#pointAt(point, true);
-        await this.#elementCall(ref, "armClick");
         await this.#click(point.x, point.y);
         // A window that is not on screen drops mouse input. The element then
         // gets the click from the page instead.
         if (!this.#dialog && this.#loads === loads) {
           // The click may have removed the element: it was not missed then.
           await this.#elementCall(ref, "clickIfMissed").catch((error: unknown) => {
-            if (!(error instanceof BrowserAgentError)) throw error;
+            if (
+              this.#abortedForTakeover ||
+              !(error instanceof BrowserAgentError) ||
+              error.reason === "user_took_control"
+            ) {
+              throw error;
+            }
           });
         }
         return;
       }
       case "fill": {
-        const ref = await this.#resolve(targetOf(step) ?? fail("invalid_input"));
+        const target = targetOf(step) ?? fail("invalid_input");
         this.#noDialog();
-        await this.#pointAt({ ref }, false);
-        const reason =
-          (await this.#elementCall(ref, "numberFill", [step.text])) ??
-          (await this.#elementCall(ref, "prepareFill"));
-        if (reason) fail(reason as string);
+        this.#checkStaleRef(target);
+        const result = await this.#resolveAction(
+          `__commaAgent.resolveFill(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.text)})`
+        );
+        const point = pointOf(result.point);
+        if (point) await this.#pointAt(point, false);
+        else if (typeof result.ref === "string")
+          await this.#pointAt({ ref: result.ref }, false);
         if (step.text === "") await this.#press("Backspace");
         else await this.#send("Input.insertText", { text: step.text });
         return;
@@ -395,9 +558,15 @@ export class BrowserAgentSession {
         const chord = parseChord(step.key, this.#tab.platform);
         const target = targetOf(step);
         if (target) {
-          const ref = await this.#resolve(target);
-          await this.#pointAt({ ref }, false);
-          await this.#elementCall(ref, "focus");
+          this.#noDialog();
+          this.#checkStaleRef(target);
+          const result = await this.#resolveAction(
+            `__commaAgent.resolveFocus(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`
+          );
+          const point = pointOf(result.point);
+          if (point) await this.#pointAt(point, false);
+          else if (typeof result.ref === "string")
+            await this.#pointAt({ ref: result.ref }, false);
         }
         this.#noDialog();
         return this.#pressChord(chord);
@@ -405,10 +574,15 @@ export class BrowserAgentSession {
       case "scroll": {
         const target = targetOf(step);
         if (target) {
-          const ref = await this.#resolve(target);
-          const reason = await this.#elementCall(ref, "scrollTo");
-          if (reason) fail(reason as string);
-          await this.#pointAt({ ref }, false);
+          this.#noDialog();
+          this.#checkStaleRef(target);
+          const result = await this.#resolveAction(
+            `__commaAgent.resolveScrollTo(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`
+          );
+          const point = pointOf(result.point);
+          if (point) await this.#pointAt(point, false);
+          else if (typeof result.ref === "string")
+            await this.#pointAt({ ref: result.ref }, false);
           return;
         }
         if (step.y === undefined) return fail("invalid_input");
@@ -417,13 +591,18 @@ export class BrowserAgentSession {
         return;
       }
       case "select": {
-        const ref = await this.#resolve(targetOf(step) ?? fail("invalid_input"));
+        const target = targetOf(step) ?? fail("invalid_input");
         this.#noDialog();
-        await this.#pointAt({ ref }, true);
+        this.#checkStaleRef(target);
         // A dialog opened by the change handler means the option was selected.
         try {
-          const reason = await this.#elementCall(ref, "selectOption", [step.value]);
-          if (reason) fail(reason as string);
+          const result = await this.#resolveAction(
+            `__commaAgent.resolveSelect(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.value)})`
+          );
+          const point = pointOf(result.point);
+          if (point) await this.#pointAt(point, true);
+          else if (typeof result.ref === "string")
+            await this.#pointAt({ ref: result.ref }, true);
         } catch (error) {
           if (!(error instanceof BrowserAgentError && error.reason === "dialog_open")) {
             throw error;
@@ -494,6 +673,11 @@ export class BrowserAgentSession {
     if (!condition && step.urlContains === undefined) fail("invalid_input");
     const until = this.#tab.clock.now() + timeout;
     for (;;) {
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       this.#noDialog();
       const urlHolds =
         step.urlContains === undefined || this.#tab.url().includes(step.urlContains);
@@ -505,20 +689,24 @@ export class BrowserAgentSession {
         if (result === true) return;
         if (isRecord(result) && typeof result.error === "string") fail(result.error);
       }
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       if (this.#tab.clock.now() >= until) fail("wait_timeout");
-      await clockSleep(this.#tab.clock, POLL_MS);
+      await this.#sleepAbortable(POLL_MS);
     }
   }
 
-  // Resolves a target to a ref of the current document. Refs need the
-  // snapshot that issued them to belong to the current document.
-  async #resolve(target: Target) {
-    this.#noDialog();
-    const entry = this.#tab.refs;
-    if ("ref" in target && entry?.document !== this.#document) fail("stale_element");
-    const result = await this.#evaluate(
-      `__commaAgent.resolve(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`
-    );
+  #checkStaleRef(target: Target) {
+    if ("ref" in target && this.#tab.refs?.document !== this.#document) {
+      fail("stale_element");
+    }
+  }
+
+  async #resolveAction(expression: string) {
+    const result = await this.#evaluate(expression);
     if (!isRecord(result)) return fail("browser_operation_failed");
     if (typeof result.next === "number") this.#keepRefs(result.next);
     if (typeof result.error === "string") {
@@ -528,9 +716,7 @@ export class BrowserAgentSession {
         result.candidates ? { candidates: result.candidates, count: result.count } : {}
       );
     }
-    return typeof result.ref === "string"
-      ? result.ref
-      : fail("browser_operation_failed");
+    return result;
   }
 
   #refOptions() {
@@ -550,6 +736,9 @@ export class BrowserAgentSession {
   // failed observation never fails the action that already happened.
   async #receipt(mark: number, extra: Record<string, unknown>) {
     await this.#settle(mark);
+    if (this.#abortedForTakeover) {
+      fail("user_took_control", { message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE });
+    }
     let value: Record<string, unknown>;
     if (this.#dialog) {
       value = { tabId: this.#tab.tabId, dialog: this.#dialog };
@@ -564,9 +753,18 @@ export class BrowserAgentSession {
           scope: "viewport",
         });
       } catch (error) {
-        if (!(error instanceof BrowserAgentError)) throw error;
+        if (
+          this.#abortedForTakeover ||
+          !(error instanceof BrowserAgentError) ||
+          error.reason === "user_took_control"
+        ) {
+          throw error;
+        }
         value = { tabId: this.#tab.tabId, snapshotError: error.reason };
       }
+    }
+    if (this.#abortedForTakeover) {
+      fail("user_took_control", { message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE });
     }
     return {
       url: this.#tab.url(),
@@ -589,7 +787,13 @@ export class BrowserAgentSession {
           : undefined;
       });
     } catch (error) {
-      if (!(error instanceof BrowserAgentError)) throw error;
+      if (
+        this.#abortedForTakeover ||
+        !(error instanceof BrowserAgentError) ||
+        error.reason === "user_took_control"
+      ) {
+        throw error;
+      }
     }
   }
 
@@ -650,6 +854,7 @@ export class BrowserAgentSession {
       case "Page.javascriptDialogClosed":
         this.#closedDialog = this.#dialog ?? this.#closedDialog;
         this.#dialog = undefined;
+        this.#tab.onDialogClosed?.();
         return;
       case "Page.frameStartedLoading":
         if (params.frameId === this.#mainFrame) {
@@ -664,6 +869,7 @@ export class BrowserAgentSession {
           this.#document = String(frame.loaderId);
           this.#unreachable =
             typeof frame.unreachableUrl === "string" ? frame.unreachableUrl : undefined;
+          this.#resetWorld();
           if (this.#phase === "navigating") this.#phase = "committed";
         }
         return;
@@ -688,44 +894,102 @@ export class BrowserAgentSession {
     if (this.#dialog) fail("dialog_open", { dialog: this.#dialog });
   }
 
-  // Evaluates an expression after the page helpers in the agent's world. A
-  // document that commits between creating the world and evaluating in it
-  // destroys the world: the next attempt evaluates in the new document's.
-  async #evaluate(expression: string): Promise<unknown> {
+  #resetWorld() {
+    this.#worldContextId = undefined;
+    this.#pageLoaded = false;
+    this.#cursorLoaded = false;
+  }
+
+  // Evaluates an expression in the cached isolated world, injecting page.js
+  // (and cursor.js when needed) once per document. A document that commits
+  // between evaluations destroys the world or swaps the main frame: reset and
+  // retry in the new one.
+  async #evaluate(
+    expression: string,
+    {
+      needCursor = false,
+      needPage = true,
+    }: { needCursor?: boolean; needPage?: boolean } = {}
+  ): Promise<unknown> {
     for (let attempt = 1; ; attempt += 1) {
       try {
-        return await this.#evaluateOnce(expression);
+        return await this.#evaluateOnce(expression, { needCursor, needPage });
       } catch (error) {
-        const lostContext =
+        const message =
           error instanceof BrowserAgentError &&
-          typeof error.details.message === "string" &&
-          /context/i.test(error.details.message);
+          typeof error.details.message === "string"
+            ? error.details.message
+            : undefined;
+        const lostFrame =
+          message !== undefined && /No frame for given id/i.test(message);
+        const staleContext =
+          message !== undefined &&
+          /cannot find context with specified id|unique context id not found|context missing helper/i.test(
+            message
+          );
+        const lostCursorContext =
+          !needPage &&
+          message !== undefined &&
+          /execution context was destroyed/i.test(message);
+        const lostContext = lostFrame || staleContext || lostCursorContext;
         if (!lostContext || attempt === 3) throw error;
+        this.#resetWorld();
+        if (lostFrame) this.#mainFrame = undefined;
       }
     }
   }
 
-  async #evaluateOnce(expression: string, prelude = pageScript) {
+  async #evaluateOnce(
+    expression: string,
+    {
+      needCursor = false,
+      needPage = true,
+    }: { needCursor?: boolean; needPage?: boolean } = {}
+  ) {
     if (!this.#mainFrame) await this.#readFrame();
-    const world = (await this.#send("Page.createIsolatedWorld", {
-      frameId: this.#mainFrame,
-      worldName: WORLD_NAME,
-    })) as { executionContextId?: number };
+    if (this.#worldContextId === undefined) {
+      const world = (await this.#send("Page.createIsolatedWorld", {
+        frameId: this.#mainFrame,
+        worldName: WORLD_NAME,
+      })) as { executionContextId?: number };
+      this.#worldContextId = world.executionContextId;
+      this.#pageLoaded = false;
+      this.#cursorLoaded = false;
+    }
+    const loadPage = needPage && !this.#pageLoaded;
+    const loadCursor = needCursor && !this.#cursorLoaded;
+    const chunks: string[] = [];
+    if (loadPage) chunks.push(pageScript);
+    if (loadCursor) chunks.push(cursorScript);
+    chunks.push(expression);
     const result = (await this.#send("Runtime.evaluate", {
       awaitPromise: true,
-      contextId: world.executionContextId,
-      expression: `${prelude}\n${expression}`,
+      contextId: this.#worldContextId,
+      expression: chunks.join("\n"),
       returnByValue: true,
-    })) as { exceptionDetails?: unknown; result?: { value?: unknown } };
-    if (result.exceptionDetails) return fail("browser_operation_failed");
+    })) as {
+      exceptionDetails?: {
+        exception?: { description?: string };
+        text?: string;
+      };
+      result?: { value?: unknown };
+    };
+    if (result.exceptionDetails) {
+      const detail = `${result.exceptionDetails.text ?? ""} ${result.exceptionDetails.exception?.description ?? ""}`;
+      if (/__commaAgent|ReferenceError/i.test(detail)) {
+        this.#resetWorld();
+        return fail("browser_operation_failed", { message: "context missing helper" });
+      }
+      return fail("browser_operation_failed");
+    }
+    if (loadPage) this.#pageLoaded = true;
+    if (loadCursor) this.#cursorLoaded = true;
     return result.result?.value;
   }
 
-  // Calls a page helper, or one of ELEMENT_CALLS, on the element a ref names.
+  // Calls a page helper on the element a ref names.
   async #elementCall(ref: string, method: string, args: unknown[] = []) {
-    const call =
-      ELEMENT_CALLS[method] ??
-      `__commaAgent.${method}(el${args.map((arg) => `, ${JSON.stringify(arg)}`).join("")})`;
+    const call = `__commaAgent.${method}(el${args.map((arg) => `, ${JSON.stringify(arg)}`).join("")})`;
     const result = await this.#evaluate(
       `(async () => { const el = __commaAgent.element(${JSON.stringify(ref)}); if (!el) return { stale: true }; return { value: await ${call} }; })()`
     );
@@ -734,38 +998,125 @@ export class BrowserAgentSession {
   }
 
   // Shows the person watching the tab where the agent acts: the cursor glides
-  // to the point or element first (cursor.js). It never fails the action.
+  // to the point or element without blocking execution. It never fails the action.
   async #pointAt(target: BrowserAgentPoint | { ref: string }, press: boolean) {
     const options = JSON.stringify({ animate: this.#tab.visible(), press });
     const at = JSON.stringify(this.#tab.cursor ?? null);
-    const move =
-      "ref" in target
-        ? `(() => { const el = __commaAgent.element(${JSON.stringify(target.ref)}); return el ? __commaAgentCursor.moveToElement(el, ${options}, ${at}) : false; })()`
-        : `__commaAgentCursor.moveTo(${target.x}, ${target.y}, ${options}, ${at})`;
-    await this.#cursorCall(move);
+    const byRef = "ref" in target;
+    const move = byRef
+      ? `(() => { const el = __commaAgent.element(${JSON.stringify(target.ref)}); return el ? __commaAgentCursor.moveToElement(el, ${options}, ${at}) : false; })()`
+      : `__commaAgentCursor.moveTo(${target.x}, ${target.y}, ${options}, ${at})`;
+    await this.#cursorCall(move, { needPage: byRef });
   }
 
-  async #present(holdMs?: number) {
+  async #present(
+    holdMs = BROWSER_AGENT_PRESENCE_IDLE_MS,
+    mode: BrowserAgentPresenceMode = "steady"
+  ) {
     if (this.#dialog) return;
+    this.#presenceActive = true;
+    await this.#ensureCursorBootScript();
     await this.#cursorCall(
-      `__commaAgentCursor.activate(${holdMs ?? "undefined"}, ${JSON.stringify(this.#tab.cursor ?? null)})`
+      `__commaAgentCursor.activate(${holdMs}, ${JSON.stringify(this.#tab.cursor ?? null)}, ${JSON.stringify({ mode })})`,
+      { needPage: false }
     );
+    await this.#syncPresenceScript("steady", holdMs);
   }
 
   // Runs a cursor.js call and keeps where it left the cursor.
-  async #cursorCall(call: string) {
+  async #cursorCall(call: string, { needPage = false }: { needPage?: boolean } = {}) {
     try {
-      const point = await this.#evaluateOnce(call, `${pageScript}\n${cursorScript}`);
+      const point = await this.#evaluate(call, { needCursor: true, needPage });
       if (
         !this.#stopped &&
         isRecord(point) &&
         typeof point.x === "number" &&
         typeof point.y === "number"
       ) {
+        const prev = this.#tab.cursor;
+        const changed = !prev || prev.x !== point.x || prev.y !== point.y;
         this.#tab.cursor = { x: point.x, y: point.y };
+        if (changed && this.#presenceActive) {
+          await this.#syncPresenceScript("steady", BROWSER_AGENT_PRESENCE_IDLE_MS);
+        }
+      }
+    } catch (error) {
+      if (
+        this.#abortedForTakeover ||
+        !(error instanceof BrowserAgentError) ||
+        error.reason === "user_took_control"
+      ) {
+        throw error;
+      }
+    }
+  }
+
+  async #ensureCursorBootScript() {
+    if (this.#stopped || this.#cursorBootScriptId !== undefined) return;
+    try {
+      const added = (await this.#send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+          source: `if (window === window.top) {\n${cursorScript}\n}`,
+          worldName: WORLD_NAME,
+        },
+        { raceDialog: false }
+      )) as { identifier?: unknown };
+      if (typeof added?.identifier === "string") {
+        this.#cursorBootScriptId = added.identifier;
       }
     } catch (error) {
       if (!(error instanceof BrowserAgentError)) throw error;
+    }
+  }
+
+  async #syncPresenceScript(mode: BrowserAgentPresenceMode, holdMs: number) {
+    if (this.#stopped) return;
+    const atJson = JSON.stringify(this.#tab.cursor ?? null);
+    const optionsJson = JSON.stringify({ mode });
+    const key = `${holdMs}:${atJson}:${mode}`;
+    if (this.#presenceScriptKey === key && this.#presenceScriptId !== undefined) {
+      return;
+    }
+    try {
+      const added = (await this.#send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+          source: `if (window === window.top && globalThis.__commaAgentCursor) { globalThis.__commaAgentCursor.activate(${holdMs}, ${atJson}, ${optionsJson}); }`,
+          worldName: WORLD_NAME,
+        },
+        { raceDialog: false }
+      )) as { identifier?: unknown };
+      const nextId =
+        typeof added?.identifier === "string" ? added.identifier : undefined;
+      const prevId = this.#presenceScriptId;
+      this.#presenceScriptId = nextId;
+      this.#presenceScriptKey = nextId ? key : undefined;
+      if (prevId) {
+        await this.#send(
+          "Page.removeScriptToEvaluateOnNewDocument",
+          { identifier: prevId },
+          { raceDialog: false }
+        ).catch(() => undefined);
+      }
+    } catch (error) {
+      if (!(error instanceof BrowserAgentError)) throw error;
+    }
+  }
+
+  async #removePresenceScripts() {
+    const ids = [this.#presenceScriptId, this.#cursorBootScriptId].filter(
+      (id): id is string => id !== undefined
+    );
+    this.#presenceScriptId = undefined;
+    this.#presenceScriptKey = undefined;
+    this.#cursorBootScriptId = undefined;
+    for (const identifier of ids) {
+      await this.#send(
+        "Page.removeScriptToEvaluateOnNewDocument",
+        { identifier },
+        { raceDialog: false }
+      ).catch(() => undefined);
     }
   }
 
@@ -829,6 +1180,11 @@ export class BrowserAgentSession {
     params: Record<string, unknown> = {},
     { raceDialog = true }: { raceDialog?: boolean } = {}
   ) {
+    if (this.#abortedForTakeover) {
+      return fail("user_took_control", {
+        message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+      });
+    }
     if (this.#stopped) {
       return fail("browser_operation_failed", { message: "The session ended." });
     }
@@ -851,20 +1207,40 @@ export class BrowserAgentSession {
       wake = () => resolve(DIALOG_OPENED);
       if (raceDialog) this.#dialogWaiters.add(wake);
     });
+    let wakeAbort: (() => void) | undefined;
+    const aborted = new Promise<typeof USER_TOOK_CONTROL>((resolve) => {
+      wakeAbort = () => resolve(USER_TOOK_CONTROL);
+      this.#abortWaiters.add(wakeAbort);
+    });
+    const syntheticInput = method.startsWith("Input.");
+    if (syntheticInput) this.#tab.onInputDispatch?.(true);
     const command = this.#tab.cdp.send(method, params);
     try {
-      const result = await Promise.race([command, dialogOpened]);
+      const result = await Promise.race([command, dialogOpened, aborted]);
+      if (result === USER_TOOK_CONTROL) {
+        command.catch(() => undefined);
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       if (result !== DIALOG_OPENED) return result;
       command.catch(() => undefined);
-      if (method.startsWith("Input.")) return {};
+      if (syntheticInput) return {};
       return fail("dialog_open", { dialog: this.#dialog });
     } catch (error) {
       if (error instanceof BrowserAgentError) throw error;
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       return fail("browser_operation_failed", {
         message: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      if (syntheticInput) this.#tab.onInputDispatch?.(false);
       if (wake) this.#dialogWaiters.delete(wake);
+      if (wakeAbort) this.#abortWaiters.delete(wakeAbort);
     }
   }
 
@@ -879,32 +1255,47 @@ export class BrowserAgentSession {
   ): Promise<T> {
     const until = this.#tab.clock.now() + timeout;
     for (;;) {
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       const value = await check();
       if (value !== undefined) return value;
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
       if (this.#tab.clock.now() >= until) return fail("browser_operation_failed");
-      await clockSleep(this.#tab.clock, POLL_MS);
+      await this.#sleepAbortable(POLL_MS);
+    }
+  }
+
+  async #sleepAbortable(ms: number) {
+    if (this.#abortedForTakeover) return;
+    let wakeAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => {
+      wakeAbort = () => resolve();
+      this.#abortWaiters.add(wakeAbort);
+    });
+    try {
+      await Promise.race([clockSleep(this.#tab.clock, ms), aborted]);
+    } finally {
+      if (wakeAbort) this.#abortWaiters.delete(wakeAbort);
     }
   }
 }
 
 const DIALOG_OPENED = Symbol("dialog opened");
+const USER_TOOK_CONTROL = Symbol("user took control");
 
-// Element calls that are not page.js helpers, so page.js stays the cloud
-// browser's copy. `armClick` notes whether the next press reaches the
-// element's window; `clickIfMissed` clicks from the page when it did not.
-// Pointer events always fire, while a page that cancels pointerdown gets no
-// mousedown, so pointerdown (or the click itself) counts as reached.
-const ELEMENT_CALLS: Record<string, string> = {
-  focus: "(el.focus(), null)",
-  armClick:
-    "(() => { const win = el.ownerDocument.defaultView; const token = (__commaAgent.clickToken || 0) + 1; " +
-    "__commaAgent.clickToken = token; __commaAgent.pressed = false; " +
-    "const reached = () => { if (__commaAgent.clickToken === token) __commaAgent.pressed = true; }; " +
-    "for (const type of ['pointerdown', 'mousedown', 'click']) win.addEventListener(type, reached, { capture: true, once: true }); " +
-    "return null; })()",
-  clickIfMissed:
-    "(() => { if (__commaAgent.pressed) return false; el.focus(); el.click(); return true; })()",
-};
+function pointOf(value: unknown): BrowserAgentPoint | undefined {
+  if (isRecord(value) && typeof value.x === "number" && typeof value.y === "number") {
+    return { x: value.x, y: value.y };
+  }
+  return undefined;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;

@@ -494,6 +494,32 @@ describe("holdScreenStream", () => {
       held.release();
     });
 
+    it("keeps Control unbroken across a same-commit handoff when the last holder releases, and drops Control once microtasks flush if nobody re-attaches", async () => {
+      const control = vi.fn(() => true);
+      vi.mocked(openMeshScreenStream).mockImplementation((peer) => {
+        mesh.push(peer);
+        return { send: vi.fn(), close: vi.fn(), control };
+      });
+      const shared = meshSource();
+      const panel = holdScreenStream(
+        { source: shared, ...options, control: true },
+        () => undefined
+      );
+      // Same-commit move (e.g., sidebar panel -> pop-out window): unmount releases, mount re-holds.
+      panel.release();
+      const popped = holdScreenStream(
+        { source: shared, ...options, control: true },
+        () => undefined
+      );
+      await Promise.resolve();
+      expect(control.mock.calls).toEqual([]);
+      // True unmount with no replacement drops Control once the microtask flushes (well before 1000ms linger).
+      popped.release();
+      expect(control.mock.calls).toEqual([]);
+      await Promise.resolve();
+      expect(control.mock.calls).toEqual([[false]]);
+    });
+
     it("says why it failed to whoever holds it", () => {
       const views: HeldScreenStreamView[] = [];
       const held = holdScreenStream({ source: meshSource(), ...options }, (view) =>

@@ -15,11 +15,16 @@
 // - `coding.terminal`: the link to the sandbox's web terminal on L4ES, which the member opens signed in with Comma.
 // - `coding.keepalive`, `coding.releaseKeepalive`: the person's member sandbox keepalive, and releasing all its leases.
 //
-// Bounds: each call is one request, made when the person asks; reads of the same changes asked while one is on its way
-// (the Task's surfaces after a turn) share its answer.
+// - `coding.cachedRepos`, `coding.cachedBranches`: what the first page of each read last gave this account (kept as
+//   account documents, so another account never sees it and every window of the account shares it), or null. A window
+//   shows it at once and reads again behind. `coding.prefetchRepos` reads the repositories ahead of the window.
+//
+// Bounds: each call is one request, made when the person asks; reads of the same changes, repositories or branches asked
+// while one is on its way (the Task's surfaces after a turn) share its answer. A prefetch asks nothing for a minute after
+// a read and for 30 seconds after a failure. At most 40 first pages are kept per account, the least recently read go first.
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError } from "@comma/core-kernel";
-import { Deferred, Effect } from "effect";
+import { Deferred, Effect, Option } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import {
@@ -27,6 +32,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
 } from "./chat/model/protocol.ts";
 import { historyItems } from "./coding-history.ts";
+import { CODING_START_TEXT_MAX } from "./contract.ts";
 import {
   pullRequestSchema,
   toCodingUsage,
@@ -41,7 +47,9 @@ import type {
   CodingRepo,
   CodingSession,
 } from "./contract.ts";
+import type { Account } from "./account.ts";
 import type { Ctx } from "./ctx.ts";
+import { refusedWithWhy } from "./refusal.ts";
 
 const text = (raw: unknown, name: string, max = 256): string => {
   const v = (raw as Record<string, unknown> | null)?.[name];
@@ -49,6 +57,14 @@ const text = (raw: unknown, name: string, max = 256): string => {
     throw CoreError.invalid(`${name} is required`);
   return v;
 };
+
+const PREFETCH_FRESH_MS = 60_000;
+const PREFETCH_BACKOFF_MS = 30_000;
+const KEPT_DOCS = 40;
+const KEPT_INDEX = "codingKept";
+const reposDoc = (workspace: string) => `codingRepos:${workspace}`;
+const branchesDoc = (workspace: string, owner: string, name: string) =>
+  `codingBranches:${workspace}/${owner}/${name}`;
 
 /** A commit, named by its full sha. */
 const SHA = /^[0-9a-f]{40}$/;
@@ -77,7 +93,8 @@ const message = (raw: unknown): string => {
     typeof words === "string" ? words : "",
     uploads(raw)
   );
-  if (v.trim() === "" || v.length > 16_000) throw CoreError.invalid("text is required");
+  if (v.trim() === "" || v.length > CODING_START_TEXT_MAX)
+    throw CoreError.invalid("text is required");
   return v;
 };
 
@@ -305,13 +322,97 @@ export function registerCoding(ctx: Ctx): void {
   );
   // The changes reads on their way, by what they read: one asked again meanwhile waits for the same answer.
   const changesReads = new Map<string, Deferred.Deferred<CodingChanges, CoreError>>();
+  // The first-page reads of repositories and branches on their way, by account and what they read.
+  const listReads = new Map<string, Deferred.Deferred<unknown, CoreError>>();
+  const prefetchFailedAt = new Map<string, number>();
+
+  /** Keeps a first page as an account document; beyond 40, the least recently read go. */
+  const remember = (account: Account, name: string, value: unknown) => {
+    const now = ctx.now();
+    account.putDoc(name, value, now);
+    const index = (account.doc<string[]>(KEPT_INDEX)?.value ?? []).filter(
+      (n) => n !== name
+    );
+    index.push(name);
+    for (const old of index.splice(0, Math.max(0, index.length - KEPT_DOCS)))
+      account.deleteDoc(old);
+    account.putDoc(KEPT_INDEX, index, now);
+  };
+
+  /** Runs `read` once for whoever asks the same `key` meanwhile, to its end even if the first asker lets go. */
+  const once = <A>(key: string, read: Effect.Effect<A, CoreError>) =>
+    Effect.gen(function* () {
+      const shared = listReads.get(key);
+      if (shared) return (yield* Deferred.await(shared)) as A;
+      const answer = yield* Deferred.make<unknown, CoreError>();
+      listReads.set(key, answer);
+      ctx.runner.fork(
+        read.pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => Deferred.done(answer, exit)),
+          Effect.ensuring(Effect.sync(() => listReads.delete(key)))
+        )
+      );
+      return (yield* Deferred.await(answer)) as A;
+    });
+
+  const readRepos = (workspace: string) =>
+    ctx.session.account().pipe(
+      Effect.flatMap((account) =>
+        once(
+          `${account.dbName}\trepos\t${workspace}`,
+          request(
+            "GET",
+            `${base(workspace)}/repos?page=1`,
+            z.object({ repos: z.array(repoSchema).max(100) })
+          ).pipe(
+            Effect.map(({ repos }) =>
+              repos.map(
+                (r): CodingRepo => ({
+                  owner: r.owner,
+                  name: r.name,
+                  defaultBranch: r.default_branch ?? null,
+                  private: r.private ?? false,
+                })
+              )
+            ),
+            Effect.tap((repos) =>
+              Effect.sync(() => remember(account, reposDoc(workspace), repos))
+            )
+          )
+        )
+      )
+    );
+
+  const readBranches = (workspace: string, owner: string, name: string) =>
+    ctx.session.account().pipe(
+      Effect.flatMap((account) =>
+        once(
+          `${account.dbName}\tbranches\t${workspace}/${owner}/${name}`,
+          request(
+            "GET",
+            `${base(workspace)}${route`/repos/${owner}/${name}/branches`}?page=1`,
+            z.object({ branches: z.array(z.string()).max(100) })
+          ).pipe(
+            Effect.map(({ branches }) => branches),
+            Effect.tap((branches) =>
+              Effect.sync(() =>
+                remember(account, branchesDoc(workspace, owner, name), branches)
+              )
+            )
+          )
+        )
+      )
+    );
 
   ctx.kernel.calls({
     "coding.repos": {
-      run: (p) =>
-        request(
+      run: (p) => {
+        const workspace = text(p, "workspaceId");
+        if (page(p) === 1) return readRepos(workspace);
+        return request(
           "GET",
-          `${base(text(p, "workspaceId"))}/repos?page=${page(p)}`,
+          `${base(workspace)}/repos?page=${page(p)}`,
           z.object({ repos: z.array(repoSchema).max(100) })
         ).pipe(
           Effect.map(({ repos }) =>
@@ -324,7 +425,46 @@ export function registerCoding(ctx: Ctx): void {
               })
             )
           )
+        );
+      },
+    },
+    "coding.cachedRepos": {
+      run: (p) =>
+        ctx.session.account().pipe(
+          Effect.option,
+          Effect.map(
+            (account) =>
+              (Option.isSome(account)
+                ? account.value.doc<CodingRepo[]>(reposDoc(text(p, "workspaceId")))
+                    ?.value
+                : null) ?? null
+          )
         ),
+    },
+    "coding.prefetchRepos": {
+      run: (p) => {
+        const workspace = text(p, "workspaceId");
+        return ctx.session.account().pipe(
+          Effect.flatMap((account) => {
+            const now = ctx.now();
+            const readAt = account.doc(reposDoc(workspace))?.readAt ?? 0;
+            const key = `${account.dbName}\t${workspace}`;
+            if (
+              now - readAt < PREFETCH_FRESH_MS ||
+              now - (prefetchFailedAt.get(key) ?? 0) < PREFETCH_BACKOFF_MS
+            )
+              return Effect.void;
+            return readRepos(workspace).pipe(
+              Effect.tapError(() =>
+                Effect.sync(() => prefetchFailedAt.set(key, ctx.now()))
+              ),
+              Effect.ignore
+            );
+          }),
+          Effect.ignore,
+          Effect.as(null)
+        );
+      },
     },
     "coding.repoOwners": {
       run: (p) =>
@@ -396,12 +536,35 @@ export function registerCoding(ctx: Ctx): void {
       },
     },
     "coding.branches": {
-      run: (p) =>
-        request(
+      run: (p) => {
+        const workspace = text(p, "workspaceId");
+        const owner = text(p, "owner", 100);
+        const name = text(p, "name", 100);
+        if (page(p) === 1) return readBranches(workspace, owner, name);
+        return request(
           "GET",
-          `${base(text(p, "workspaceId"))}${route`/repos/${text(p, "owner", 100)}/${text(p, "name", 100)}/branches`}?page=${page(p)}`,
+          `${base(workspace)}${route`/repos/${owner}/${name}/branches`}?page=${page(p)}`,
           z.object({ branches: z.array(z.string()).max(100) })
-        ).pipe(Effect.map(({ branches }) => branches)),
+        ).pipe(Effect.map(({ branches }) => branches));
+      },
+    },
+    "coding.cachedBranches": {
+      run: (p) =>
+        ctx.session.account().pipe(
+          Effect.option,
+          Effect.map(
+            (account) =>
+              (Option.isSome(account)
+                ? account.value.doc<string[]>(
+                    branchesDoc(
+                      text(p, "workspaceId"),
+                      text(p, "owner", 100),
+                      text(p, "name", 100)
+                    )
+                  )?.value
+                : null) ?? null
+          )
+        ),
     },
     "coding.start": {
       doing: true,
@@ -448,7 +611,9 @@ export function registerCoding(ctx: Ctx): void {
           z.object({ task_id: z.string(), group_id: z.string() }),
           body
         ).pipe(
-          Effect.map((made) => ({ taskId: made.task_id, groupId: made.group_id }))
+          Effect.map((made) => ({ taskId: made.task_id, groupId: made.group_id })),
+          // A refusal says why in the server's words, as a Task made anywhere else does.
+          Effect.mapError((failure) => refusedWithWhy(failure))
         );
       },
     },

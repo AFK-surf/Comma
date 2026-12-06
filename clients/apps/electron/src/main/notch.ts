@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, normalize, resolve as resolvePath } from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { app, BrowserWindow } from "electron";
@@ -25,6 +26,46 @@ export interface NotchPresentation {
   visible: boolean;
   /** Points the compact Notch reaches past each side of the physical notch. */
   sideWidth: number;
+}
+
+/** Per-runtime pairing details handed to NotchHost so Computer Use can merge into it. */
+export interface NotchBridgeConfig {
+  socketPath: string;
+  token: string;
+}
+
+const NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES = 104;
+const NOTCH_BRIDGE_STAGING_RESERVE_BYTES = 12;
+
+/**
+ * Computes a short, per-runtime Unix-domain socket path for NotchHost <-> ComputerUse
+ * pairing that always satisfies macOS's 104-byte `sun_path` limit (including the
+ * atomic staging filename beside it).
+ */
+export function notchBridgeSocketPathForRuntime(
+  runtimeRoot: string,
+  tempRoot = normalize(tmpdir())
+): string {
+  let canonical = resolvePath(runtimeRoot);
+  try {
+    canonical = normalize(realpathSync(canonical));
+  } catch {
+    canonical = normalize(canonical);
+  }
+  const digest = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  const fileName = `${digest}.sock`;
+  const dir = join(tempRoot, "comma-notch");
+  const candidate = join(dir, fileName);
+  const stagingBudget =
+    Buffer.byteLength(dir) + 1 + NOTCH_BRIDGE_STAGING_RESERVE_BYTES + 1;
+  if (
+    Buffer.byteLength(candidate) + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES &&
+    stagingBudget <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES
+  ) {
+    return candidate;
+  }
+  const tempDigest = createHash("sha256").update(tempRoot).digest("hex").slice(0, 12);
+  return join("/tmp", `comma-n-${tempDigest}`, fileName);
 }
 
 interface PendingRequest {
@@ -96,6 +137,7 @@ export interface NotchServiceOptions {
 
 type NotchCommand =
   | "start"
+  | "bridge"
   | "status"
   | "configure"
   | "show"
@@ -184,6 +226,7 @@ export class NotchService implements MainNotchTasks {
     sideWidth: notchSideWidthRange.default,
     visible: true,
   };
+  private bridgeConfig: NotchBridgeConfig | undefined;
   /**
    * The scene the writers have described since the last `hide`, merged the way
    * NotchHost merges it, except the Tasks below. Writes keep arriving while the
@@ -285,6 +328,12 @@ export class NotchService implements MainNotchTasks {
         this.command("update", scene).catch((error: unknown) => {
           log.warn(`NotchHost could not restore its scene: ${errorMessage(error)}`);
         });
+      } else if (this.bridgeConfig) {
+        this.command("start").catch((error: unknown) => {
+          log.warn(
+            `NotchHost could not start for Computer Use bridge: ${errorMessage(error)}`
+          );
+        });
       }
       return;
     }
@@ -293,6 +342,38 @@ export class NotchService implements MainNotchTasks {
         compactSideWidth: next.sideWidth,
       }).catch((error: unknown) => {
         log.warn(`NotchHost could not apply its width: ${errorMessage(error)}`);
+      });
+    }
+  }
+
+  /**
+   * Configures or clears the authenticated local bridge socket that allows
+   * Computer Use to render inside this NotchHost instead of opening a second
+   * overlapping notch window.
+   */
+  setBridgeConfig(config: NotchBridgeConfig | undefined) {
+    const same =
+      this.bridgeConfig?.socketPath === config?.socketPath &&
+      this.bridgeConfig?.token === config?.token;
+    if (same) return;
+
+    this.bridgeConfig = config ? { ...config } : undefined;
+    if (!this.#isSupportedPlatform() || !this.presentation.visible) return;
+
+    if (this.isLiveHost(this.host)) {
+      this.sendBridge(this.host, this.bridgeConfig).catch((error: unknown) => {
+        log.warn(
+          `NotchHost could not update its Computer Use bridge: ${errorMessage(error)}`
+        );
+      });
+      return;
+    }
+
+    if (this.bridgeConfig) {
+      this.command("start").catch((error: unknown) => {
+        log.warn(
+          `NotchHost could not start for Computer Use bridge: ${errorMessage(error)}`
+        );
       });
     }
   }
@@ -397,6 +478,7 @@ export class NotchService implements MainNotchTasks {
     this.dismissedTasks.clear();
     this.lastHostRestore = Number.NEGATIVE_INFINITY;
     this.presentation = { sideWidth: notchSideWidthRange.default, visible: true };
+    this.bridgeConfig = undefined;
   }
 
   private retainScene(payload: NotchHostScenePayload) {
@@ -551,10 +633,16 @@ export class NotchService implements MainNotchTasks {
   private send(
     host: NotchHostGeneration,
     method: NotchCommand,
-    payload?: NotchHostScenePayload
+    payload?: NotchHostScenePayload,
+    bridge?: NotchBridgeConfig
   ): Promise<NotchHostEvent> {
     const id = randomUUID();
-    const message = JSON.stringify({ id, method, payload });
+    const message = JSON.stringify({
+      id,
+      method,
+      ...(payload !== undefined ? { payload } : {}),
+      ...(bridge !== undefined ? { bridge } : {}),
+    });
 
     return new Promise<NotchHostEvent>((resolve, reject) => {
       let pending: PendingRequest;
@@ -643,7 +731,19 @@ export class NotchService implements MainNotchTasks {
       log.warn(`NotchHost could not apply its width: ${errorMessage(error)}`);
     });
 
+    if (this.bridgeConfig) {
+      this.sendBridge(host, this.bridgeConfig).catch((error: unknown) => {
+        log.warn(
+          `NotchHost could not start its Computer Use bridge: ${errorMessage(error)}`
+        );
+      });
+    }
+
     return host;
+  }
+
+  private sendBridge(host: NotchHostGeneration, bridge: NotchBridgeConfig | undefined) {
+    return this.send(host, "bridge", undefined, bridge);
   }
 
   private isLiveHost(
@@ -823,8 +923,12 @@ export class NotchService implements MainNotchTasks {
    * otherwise the Notch stays empty until a writer's next change.
    */
   private restoreScene() {
+    if (!this.presentation.visible) {
+      return;
+    }
     const scene = this.keptScene();
-    if (!this.presentation.visible || Object.keys(scene).length === 0) {
+    const hasScene = Object.keys(scene).length > 0;
+    if (!hasScene && !this.bridgeConfig) {
       return;
     }
     const now = this.#clock.now();
@@ -833,9 +937,17 @@ export class NotchService implements MainNotchTasks {
       return;
     }
     this.lastHostRestore = now;
-    this.command("update", scene).catch((error: unknown) => {
-      log.warn(`NotchHost could not restore its scene: ${errorMessage(error)}`);
-    });
+    if (hasScene) {
+      this.command("update", scene).catch((error: unknown) => {
+        log.warn(`NotchHost could not restore its scene: ${errorMessage(error)}`);
+      });
+    } else {
+      this.command("start").catch((error: unknown) => {
+        log.warn(
+          `NotchHost could not restart its Computer Use bridge: ${errorMessage(error)}`
+        );
+      });
+    }
   }
 
   private retireHost(host: NotchHostGeneration, error: Error) {

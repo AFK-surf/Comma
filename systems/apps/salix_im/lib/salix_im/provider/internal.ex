@@ -49,6 +49,7 @@ defmodule SalixIM.Provider.Internal do
   @station_task_attentions ~w(need done failed)
   @compact_guest_budget 16_384 - 256
   @compact_detail_reserve 128
+  @tail_read_char_budget 15_000
   @compact_message_fields ~w(
     seq message_id kind actor_type agent_id user_id participant_id sender_name
     agent_name user_name created_at updated_at reply_to_message_id mentions content platform_message
@@ -3692,16 +3693,52 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
+  defp filter_visible_messages(messages, conversation, current, opts \\ [])
+
   defp filter_visible_messages(
          messages,
          %{"kind" => "agent_task", "multi_session" => true},
-         %{"participant_id" => participant_id, "actor_type" => "agent", "role_label" => "worker"}
+         %{"participant_id" => participant_id, "actor_type" => "agent", "role_label" => "worker"},
+         _opts
        )
        when is_binary(participant_id) and participant_id != "" do
     Enum.filter(messages, &SalixIM.ConversationMessage.visible_to?(participant_id, &1))
   end
 
-  defp filter_visible_messages(messages, _conversation, _current), do: messages
+  defp filter_visible_messages(messages, %{"kind" => "user_chat"}, _current, opts) do
+    if Keyword.get(opts, :explicit_message?, false) do
+      messages
+    else
+      Enum.reject(messages, &hidden_user_chat_delivery?/1)
+    end
+  end
+
+  defp filter_visible_messages(messages, _conversation, _current, _opts), do: messages
+
+  defp hidden_user_chat_delivery?(%{"actor_type" => "system"} = message) do
+    cond do
+      is_map(message["platform_message"]) ->
+        false
+
+      message["kind"] == "app_event" and SalixIM.ConversationMessage.internal_delivery?(message) ->
+        true
+
+      is_map(message["agent_input"]) ->
+        voice_provider_input?(message)
+
+      true ->
+        false
+    end
+  end
+
+  defp hidden_user_chat_delivery?(_message), do: false
+
+  defp voice_provider_input?(message) do
+    get_in(message, ["metadata", "provider"]) == "voice" or
+      match?("provider-input:im_provider:voice:" <> _, message["idempotency_key"]) or
+      get_in(message, ["agent_input", :trusted_origin, "provider"]) == "voice" or
+      get_in(message, ["agent_input", "trusted_origin", "provider"]) == "voice"
+  end
 
   defp resolve_compact_read_participant(scope, %{"kind" => "agent_task"} = conversation) do
     conversation_id = conversation["conversation_id"]
@@ -4540,23 +4577,78 @@ defmodule SalixIM.Provider.Internal do
            ),
          {:ok, current} <-
            resolve_read_conversation_participant(scope, effective_conversation, participants),
-         messages = filter_visible_messages(messages, effective_conversation, current),
+         raw_count = length(messages),
+         messages =
+           filter_visible_messages(messages, effective_conversation, current,
+             explicit_message?: message_id != ""
+           ),
+         hidden_count =
+           if(effective_conversation["kind"] == "user_chat" and message_id == "",
+             do: max(raw_count - length(messages), 0),
+             else: 0
+           ),
          {:ok, messages} <- ConversationAttachments.materialize_messages(scope.agent_id, messages),
          {:ok, task_lifecycle} <- public_task_lifecycle(effective_conversation) do
       state = build_read_state(effective_conversation["kind"], current, participants, messages)
+      public_messages = Enum.map(messages, &public_message/1)
 
-      result =
+      base_result =
         %{
           "conversation_id" => conversation_id,
           "state" => state,
           "participants" => public_participants(participants),
-          "messages" => Enum.map(messages, &public_message/1)
+          "messages" => []
         }
         |> put_present("task_lifecycle", task_lifecycle)
         |> put_present("current_participant_id", current && current["participant_id"])
+        |> then(
+          &if(hidden_count > 0, do: Map.put(&1, "hidden_message_count", hidden_count), else: &1)
+        )
+
+      {kept_messages, truncated?} =
+        if tail > 0 and message_id == "" do
+          trim_tail_messages(public_messages, base_result, @tail_read_char_budget)
+        else
+          {public_messages, false}
+        end
+
+      result =
+        base_result
+        |> Map.put("messages", kept_messages)
+        |> then(&if(truncated?, do: Map.put(&1, "messages_truncated", true), else: &1))
 
       {:ok, result}
     end
+  end
+
+  defp trim_tail_messages([], _base_result, _budget), do: {[], false}
+
+  defp trim_tail_messages(messages, base_result, budget) do
+    # The Loop encodes the provider JSON again as the `content` string inside
+    # the tool result envelope, so budget against double-encoded length.
+    envelope = %{
+      "tool" => "im_api.internal.read_conversation",
+      "error" => false,
+      "content" => Jason.encode!(Map.put(base_result, "messages_truncated", true))
+    }
+
+    base_chars = envelope |> Jason.encode!() |> String.length()
+    available = max(budget - base_chars, 0)
+
+    {kept, _used, truncated?} =
+      messages
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], 0, false}, fn message, {acc, used, _truncated?} ->
+        chars = (message |> Jason.encode!() |> Jason.encode!() |> String.length()) - 1
+
+        if acc == [] or used + chars <= available do
+          {:cont, {[message | acc], used + chars, false}}
+        else
+          {:halt, {acc, used, true}}
+        end
+      end)
+
+    {kept, truncated?}
   end
 
   defp read_compact_conversation(scope, params) do
@@ -5324,10 +5416,11 @@ defmodule SalixIM.Provider.Internal do
   defp public_task_lifecycle(_conversation), do: {:ok, nil}
 
   defp public_message(message) when is_map(message) do
-    # Message metadata and immutable attachment refs are private delivery state.
+    # Message metadata, agent_input, and immutable attachment refs are private delivery state.
     message
     |> Map.drop([
       "metadata",
+      "agent_input",
       "owner_inline_task_refs_v1",
       ProviderRecipientIdentity.owner_field()
     ])
@@ -5715,7 +5808,13 @@ defmodule SalixIM.Provider.Internal do
       case block_task_ref_group(group_id, ref["group_id"]) do
         {:ok, target_group} ->
           {:cont,
-           {:ok, Map.update(by_group, target_group, [ref["conversation_id"]], &[ref["conversation_id"] | &1])}}
+           {:ok,
+            Map.update(
+              by_group,
+              target_group,
+              [ref["conversation_id"]],
+              &[ref["conversation_id"] | &1]
+            )}}
 
         {:error, reason} ->
           {:halt, {:error, reason}}

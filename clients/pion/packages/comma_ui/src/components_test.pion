@@ -1,0 +1,485 @@
+// The diagram, media, mascot and model picker parts: Mermaid read and laid out (flowchart in every direction, a
+// sequence, a state diagram, what is not read), the image group's deck and sizes, the lightbox's keys, the player's
+// controls over Invar's player, the mascot's poses and its moments, the model picker's rules and panel.
+// (React: markdown-stream/test/MarkdownStream.test.tsx's mermaid blocks; chat-panel/test/{ChatPanelImageGroup,
+// ChatPanelMedia,imageFilmstripGeometry}.test.tsx; comma-mascot/test/{CommaMascot,eyeMorph,mascotGeometry}.test.ts;
+// no React test of ModelPicker: its rules as ModelPicker.tsx says them)
+
+import "comma_tokens"
+import "mbt_compat"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+test "mermaid: a flowchart's boxes, shapes, chained and labelled lines, `&` groups, comments and styles left out" {
+  let d = parse_mermaid("flowchart LR\n  %% a comment\n  A[Start] --> B{Is it ok?}\n  B -->|yes| C(Ship it)\n  B -- no --> D((Fix))\n  D -.-> B\n  C & D ==> E([Done])\n  classDef x fill:#f00\n  style A fill:#fff")
+  debug_assert(d.kind == MermaidKind::Flowchart && d.dir == "LR", "flowchart LR")
+  debug_assert(d.nodes.length() == 5, "five boxes: \{d.nodes.length()}")
+  debug_assert(d.nodes[0].label == "Start" && d.nodes[0].shape == MermaidShape::Rect, "A[Start]")
+  debug_assert(d.nodes[1].shape == MermaidShape::Diamond && d.nodes[1].label == "Is it ok?", "B{…}")
+  debug_assert(d.nodes[2].shape == MermaidShape::Round && d.nodes[3].shape == MermaidShape::Circle && d.nodes[4].shape == MermaidShape::Stadium, "(), (()), ([])")
+  debug_assert(d.edges.length() == 6, "six lines: \{d.edges.length()}")
+  debug_assert(d.edges[1].label == "yes" && d.edges[2].label == "no", "|yes| and -- no -->")
+  debug_assert(d.edges[3].dashed && d.edges[3].arrow, "-.-> dotted")
+  debug_assert(d.edges[4].thick && d.edges[5].thick && d.edges[4].to == "E" && d.edges[5].from == "D", "C & D ==> E: two thick lines")
+}
+
+test "mermaid: laid out in layers, TD down and LR across, boxes apart, lines from edge to edge" {
+  let td = layout_mermaid(parse_mermaid("graph TD\nA-->B\nA-->C\nB-->D\nC-->D"))
+  let by_id = fn(l : MermaidLayout, id : String) -> MermaidBox {
+    for b in l.boxes {
+      if b.node.id == id {
+        return b
+      }
+    }
+    abort("no box \{id}")
+  }
+  let a = by_id(td, "A")
+  let b = by_id(td, "B")
+  let c = by_id(td, "C")
+  let d = by_id(td, "D")
+  debug_assert(a.y + a.h < b.y && b.y == c.y && c.y + c.h < d.y, "TD: layers go down")
+  debug_assert(b.x + b.w <= c.x, "B and C side by side, apart")
+  debug_assert(a.x + a.w <= td.width && d.y + d.h <= td.height, "inside the diagram")
+  let lr = layout_mermaid(parse_mermaid("graph LR\nA-->B-->C"))
+  let la = by_id(lr, "A")
+  let lb = by_id(lr, "B")
+  debug_assert(la.x + la.w < lb.x && (la.y + la.h / 2.0 - (lb.y + lb.h / 2.0)).abs() < 0.5, "LR: across, on one line")
+  for line in td.lines {
+    let (_, pts) = line
+    debug_assert(pts[0].1 < pts[pts.length() - 1].1, "TD lines run down")
+  }
+  // (a line over a layer goes round what lies in it: a waypoint beside the box there)
+  let skip = layout_mermaid(parse_mermaid("graph TD\nA-->B\nB-->C\nA-->C"))
+  let mut bent = false
+  for line in skip.lines {
+    let (e, pts) = line
+    if e.from == "A" && e.to == "C" {
+      bent = pts.length() == 3
+      let mid = pts[1]
+      let b = by_id(skip, "B")
+      debug_assert(mid.0 < b.x - 1.0 || mid.0 > b.x + b.w + 1.0, "its waypoint is clear of B")
+    }
+  }
+  debug_assert(bent, "A→C has a waypoint in B's layer")
+  // (a cycle does not loop the layout)
+  let cyc = layout_mermaid(parse_mermaid("graph TD\nA-->B\nB-->C\nC-->A"))
+  debug_assert(cyc.boxes.length() == 3 && cyc.height > 0.0, "a cycle lays out")
+  let bt = layout_mermaid(parse_mermaid("graph BT\nA-->B"))
+  debug_assert(by_id(bt, "A").y > by_id(bt, "B").y, "BT: up")
+  // (a line back against an LR flow goes round under both boxes, never over the line forward between them)
+  let loop_back = layout_mermaid(parse_mermaid("graph LR\nA[Draft] --> B{OK?}\nB -- no --> A"))
+  let ba = by_id(loop_back, "A")
+  let bb = by_id(loop_back, "B")
+  let mut under = false
+  for line in loop_back.lines {
+    let (e, pts) = line
+    if e.from == "B" && e.to == "A" {
+      under = pts.length() == 4 && pts[1].1 > ba.y + ba.h && pts[1].1 > bb.y + bb.h && pts[2].1 == pts[1].1 && pts[1].1 < loop_back.height
+    }
+  }
+  debug_assert(under, "the line back runs below both boxes, inside the drawing")
+}
+
+test "mermaid: a sequence's participants, messages, notes and self messages; a state diagram's start and end" {
+  let s = parse_mermaid("sequenceDiagram\n  participant A as Alice\n  actor B as Bob\n  A->>B: Hello\n  B-->>A: Hi back\n  loop Every minute\n  A->>A: Think\n  end\n  Note over A,B: A note")
+  debug_assert(s.kind == MermaidKind::Sequence && s.nodes.length() == 2 && s.nodes[0].label == "Alice", "participants")
+  debug_assert(s.edges.length() == 4 && s.edges[1].dashed && s.edges[3].note, "messages and a note")
+  let l = layout_mermaid(s)
+  debug_assert(l.lifelines.length() == 2, "a lifeline each")
+  let (_, pts) = l.lines[0]
+  debug_assert(pts[0].0 < pts[1].0 && pts[0].1 == pts[1].1, "A→B across")
+  let svg = mermaid_strokes_svg(l)
+  debug_assert(svg.contains("stroke-dasharray=\"3 3\"") && svg.contains("stroke-dasharray=\"4 3\""), "dotted lifelines and the dotted reply")
+  let st = parse_mermaid("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running : start\n  Running --> [*]\n  state \"Waiting for review\" as Review\n  Running --> Review")
+  debug_assert(st.kind == MermaidKind::State, "state")
+  debug_assert(st.nodes[0].shape == MermaidShape::Start && st.edges[1].label == "start", "[*] start and a label")
+  let mut ended = false
+  for n in st.nodes {
+    if n.shape == MermaidShape::End {
+      ended = true
+    }
+    if n.id == "Review" {
+      debug_assert(n.label == "Waiting for review", "state as")
+    }
+  }
+  debug_assert(ended, "[*] end")
+  debug_assert(parse_mermaid("pie title Pets\n\"Dogs\" : 3").kind == MermaidKind::Unknown, "pie is not read")
+}
+
+test "mermaid block: the diagram drawn natively, Source shows its words, Copy puts the source on the clipboard, unknown kinds show their source" {
+  let src = "graph TD\nA[Start] --> B[Done]"
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, src)
+    })
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, "pie title Pets\n\"Dogs\" : 3", label="Pie")
+    })
+  })
+  debug_assert(t.find("Start") is Some(_) && t.find("Done") is Some(_), "the boxes' words drawn")
+  debug_assert(t.query(view::Role::Status, label="This diagram is shown as its source.") is Some(_), "a pie shows its source")
+  debug_assert(t.query(view::Role::Radio, label="Preview") is Some(_), "Preview and Source, as MarkdownStream's switch")
+  t.click(view::Role::Radio, label="Source")
+  t.run_shown(300.0)
+  debug_assert(t.find("graph") is Some(_), "Source shows the words")
+  let copies = t.all(view::Role::Button, label="Copy Mermaid code")
+  let (cx, cy, cw, ch) = copies[0].rect
+  t.tap(cx + cw / 2.0, cy + ch / 2.0)
+  t.run_shown(100.0)
+  debug_assert(t.clipboard().contains("A[Start] --> B[Done]"), "copied: \{t.clipboard()}")
+  t.dispose()
+}
+
+test "image group: one picture keeps its ratio within 320, two or three are 3:4 cards, four or more fan into a deck" {
+  debug_assert(single_image_size(1600.0, 900.0, 1000.0) == (320.0, 180.0), "wide: 320 across")
+  debug_assert(single_image_size(600.0, 1200.0, 1000.0) == (160.0, 320.0), "tall: 320 down")
+  debug_assert(single_image_size(100.0, 50.0, 1000.0) == (100.0, 50.0), "small: as it is")
+  debug_assert(single_image_size(1600.0, 900.0, 200.0) == (200.0, 112.5), "a narrow column shrinks it")
+  debug_assert(single_image_size(0.0, 0.0, 1000.0) == (320.0, 240.0), "unknown: 4:3")
+  // (stackSlotForDistance)
+  debug_assert(stack_slot(0, 0, 5) == 0 && stack_slot(1, 0, 5) == 1 && stack_slot(2, 0, 5) == 2 && stack_slot(3, 0, 5) == 3, "all on the right at first")
+  debug_assert(stack_slot(0, 1, 5, left_count=1) == -1 && stack_slot(4, 1, 5, left_count=1) == 3, "one flipped past sits left")
+  let opened = ui::ref_new(-1)
+  let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third", uploading=true)]
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = image_group_node(p, imgs, open=fn(i : Int) { opened.v = i })
+  })
+  let (_, _, w, h) = rect_of(t, view::Role::Button, "First")
+  debug_assert((w - image_card_width).abs() < 0.5 && (h - image_card_width * 4.0 / 3.0).abs() < 0.5, "a 165 × 220 card: \{w}×\{h}")
+  debug_assert(t.query(view::Role::Status, label="Uploading Third") is Some(_), "an uploading picture says so")
+  t.click(view::Role::Button, label="Second")
+  debug_assert(opened.v == 1, "a press opens its index")
+  t.dispose()
+  let five = [group_image("1", "One"), group_image("2", "Two"), group_image("3", "Three"), group_image("4", "Four"), group_image("5", "Five", failed=true)]
+  let shown = signals::signal(false)
+  let opened2 = ui::ref_new(-1)
+  let t2 = layered(fn(p : view::View, _layer : Layer) {
+    let _ = image_group_node(p, five, expanded=shown, open=fn(i : Int) { opened2.v = i })
+  })
+  debug_assert(t2.query(view::Role::Button, label="5 images") is Some(_), "the N images pill")
+  // (the chevrons come with the pointer on the deck)
+  let (dx, dy, dw, dh) = rect_of(t2, view::Role::Button, "One")
+  t2.move_to(dx + dw / 2.0, dy + dh / 2.0)
+  t2.run_shown(300.0)
+  t2.click(view::Role::Button, label="Next image")
+  t2.run_shown(400.0)
+  let (tx, ty, tw0, th) = rect_of(t2, view::Role::Button, "Two")
+  t2.tap(tx + tw0 / 2.0, ty + th / 2.0)
+  debug_assert(opened2.v == 1, "Two came to the front and takes the press: \{opened2.v}")
+  t2.click(view::Role::Button, label="5 images")
+  t2.run_shown(400.0)
+  debug_assert(shown.get() && t2.find("Image unavailable") is Some(_), "laid out as a row, a failed picture says so")
+  t2.dispose()
+}
+
+test "lightbox: opens on a picture, ← → move and stop at the ends, + zooms, Escape closes" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let copied = ui::ref_new(-1)
+  let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third")]
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, imgs, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos", copy=fn(i : Int) { copied.v = i })
+  })
+  t.click(view::Role::Button, label="Second")
+  t.run_shown(400.0)
+  debug_assert(open.get() && t.query(view::Role::Dialog, label="Photos") is Some(_), "open")
+  debug_assert(t.find("Photos  2 / 3") is Some(_), "its place")
+  t.key(ui::key_code_right)
+  t.run_shown(100.0)
+  t.key(ui::key_code_right)
+  t.run_shown(100.0)
+  debug_assert(index.get() == 2, "stops at the end: \{index.get()}")
+  t.click(view::Role::Button, label="Copy image")
+  debug_assert(copied.v == 2, "copies the one shown")
+  debug_assert(lightbox_zoom_step(1.0, 1) == 1.5 && lightbox_zoom_step(4.0, 1) == 4.0 && lightbox_zoom_step(1.5, -1) == 1.0 && lightbox_zoom_step(1.0, -1) == 1.0, "zoom steps")
+  debug_assert(lightbox_step(0, -1, 3) == 0, "stops at the start")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && t.query(view::Role::Dialog, label="Photos") is None, "Escape closes it")
+  t.dispose()
+}
+
+test "player: its controls play, step the speed, mute and seek over Invar's player; times as m:ss" {
+  debug_assert(media_time(0.0) == "0:00" && media_time(65000.0) == "1:05" && media_time(3723000.0) == "1:02:03" && media_time(-1.0) == "--:--", "times")
+  debug_assert(media_speed_label(1.0) == "1×" && media_speed_label(1.25) == "1.25×", "speeds")
+  let m = player::Media::new(key="test-player")
+  m.pin(media_status_at(12000.0, 60000.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(w, layer, m, kind=MediaKind::Audio, label="Voice note")
+    })
+  })
+  debug_assert(t.find("0:12") is Some(_) && t.find("1:00") is Some(_), "where it is and its length")
+  debug_assert(t.query(view::Role::Slider, label="Seek") is Some(_), "a seek slider")
+  let before = m.speed()
+  t.click(view::Role::Button, label="Speed 1×")
+  debug_assert(m.speed() != before, "a press steps the speed: \{m.speed()}")
+  let (_, muted0) = m.volume()
+  t.click(view::Role::Button, label="Mute")
+  let (_, muted1) = m.volume()
+  debug_assert(muted1 != muted0, "mute")
+  t.dispose()
+}
+
+test "player (video): picture in picture moves the picture to a floating window and back" {
+  let m = player::Media::new(key="test-video")
+  m.pin(media_status_at(0.0, 10000.0))
+  let pip = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(w, layer, m, pip=pip)
+    })
+  })
+  t.click(view::Role::Button, label="Picture in picture")
+  t.run_shown(600.0)
+  debug_assert(pip.get() && t.query(view::Role::Region, label="Picture in picture") is Some(_), "a floating window")
+  let (x, y, w, h) = rect_of(t, view::Role::Region, "Picture in picture")
+  debug_assert(x + w <= 900.0 && y + h <= 700.0 && w > 300.0, "inside the window, 320 wide: \{x},\{y} \{w}×\{h}")
+  t.click(view::Role::Button, label="Move back")
+  t.run_shown(600.0)
+  debug_assert(!pip.get() && t.query(view::Role::Region, label="Picture in picture") is None, "moved back")
+  t.dispose()
+}
+
+test "mascot: every pose has 12 points an eye, morphs point by point, its curve closes, its moments are fixed" {
+  for e in mascot_expressions() {
+    let (l, r) = mascot_eyes(e)
+    debug_assert(l.length() == 12 && r.length() == 12, "every pose has 12 points an eye")
+  }
+  let a = mascot_eyes(Mascot::Neutral)
+  let b = mascot_eyes(Mascot::Happy)
+  let half = mascot_eyes_between(a, b, 0.5)
+  debug_assert((half.0[0].0 - (a.0[0].0 + b.0[0].0) / 2.0).abs() < 1.0e-9, "halfway point by point")
+  debug_assert(mascot_eyes_between(a, b, 1.0).0[3] == b.0[3], "all the way")
+  let path = mascot_curve([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], sharp=[1])
+  debug_assert(path.starts_with("M 0 0") && path.ends_with(" Z") && path.contains(" L 10 0") && path.contains(" C "), "closed, straight where sharp: \{path}")
+  debug_assert(mascot_body_svg().contains("viewBox=\"0 0 256 256\""), "the 256 box")
+  // (deterministic moments: f(now - start))
+  debug_assert(mascot_blink_at(0.0) == 0.0 && mascot_blink_at(mascot_blink_every - comma_tokens::ms_feedback_out) == 1.0, "a blink closes at its time")
+  debug_assert(mascot_blink_at(mascot_blink_every - 0.01) < 0.01, "and is open again by its cycle's end")
+  debug_assert(mascot_blink_at(1234.0) == mascot_blink_at(1234.0 + mascot_blink_every), "every cycle the same")
+  debug_assert(mascot_breath(0.0) == 1.0 && mascot_breath(0.5) < 1.0 && mascot_breath(0.5) > comma_tokens::motion_scale_tactile_pressed, "breathes within half a tactile press")
+  debug_assert(mascot_drift(Mascot::Neutral, 0.0) == (-1.25, 0.0) && mascot_drift(Mascot::Neutral, 0.5) == (1.25, 0.0), "neutral drifts ±1.25px")
+}
+
+test "mascot node: read out as an image, its pose morphs as its expression changes, still with motion reduced" {
+  let ex = signals::signal(Mascot::Neutral)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = mascot_node(p, fn() { ex.get() }, side=96.0)
+  })
+  let (_, _, w, h) = rect_of(t, view::Role::Image, "Comma")
+  debug_assert(w <= 96.0 && w > 90.0 && (w - h).abs() < 0.01, "96 across, breathing: \{w}×\{h}")
+  let a = t.frame_hash()
+  cause(fn() { ex.set(Mascot::Happy) })
+  t.run_shown(400.0)
+  debug_assert(t.frame_hash() != a, "the face changed")
+  t.dispose()
+}
+
+test "model picker: a new model waits for its effort; closing saves it at its default; an account it cannot use is dropped" {
+  let saved : signals::Signal[Array[ModelChoice]] = signals::signal([])
+  let models = [picker_model("opus", "Opus 5", family="Opus", efforts=["low", "high"]), picker_model("haiku", "Haiku 5", family="Haiku"), picker_model("gpt", "GPT", family="GPT")]
+  let accounts = fn(m : String) { if m == "opus" { [picker_account("p1", "Work"), picker_account("p2", "Personal", note="3% left", warning=true)] } else { [picker_account("p3", "Team key")] } }
+  let pk = ModelPicker::new(models, accounts_for=accounts, paid_only=fn(m : String) { m == "gpt" }, on_change=fn(c : ModelChoice) { let all = signals::untracked(fn() { saved.get() }).copy(); all.push(c); saved.set(all) })
+  pk.open_on(model_choice(Some("haiku"), profile=Some("p3")))
+  let closes = pk.pick_model(Some("opus"))
+  debug_assert(!closes && saved.get().length() == 0 && pk.awaiting_effort.get(), "opus waits for its effort")
+  debug_assert(pk.draft.get().profile is None, "p3 cannot run opus: dropped")
+  pk.choose_effort(Some("high"))
+  debug_assert(saved.get().length() == 1 && saved.get()[0] == model_choice(Some("opus"), effort=Some("high")), "saved with its effort")
+  pk.pick_model(Some("opus"))
+  debug_assert(saved.get().length() == 1, "the same model again does nothing")
+  // (a model only pay-per-use serves turns it on, and says so; another model turns it off again)
+  let _ = pk.pick_model(Some("gpt"))
+  debug_assert(pk.draft.get().allow_paid && pk.auto_paid.get(), "gpt turns pay-per-use on")
+  let _ = pk.pick_model(Some("haiku"))
+  debug_assert(!pk.draft.get().allow_paid && !pk.auto_paid.get(), "haiku turns it off again")
+  // (closing while an effort is awaited saves the model at its default)
+  let _ = pk.pick_model(Some("opus"))
+  let n = saved.get().length()
+  pk.close()
+  debug_assert(saved.get().length() == n + 1 && saved.get()[n].effort is None && saved.get()[n].model == Some("opus"), "closing saves it at its default")
+}
+
+test "model picker: its trigger names what is in effect; its panel lists families, efforts and accounts" {
+  let value = signals::signal(model_choice(Some("opus"), effort=Some("high"), profile=Some("p1")))
+  let models = [picker_model("opus", "Opus 5", family="Opus", efforts=["low", "high"]), picker_model("haiku", "Haiku 5", family="Haiku")]
+  let accounts = fn(_m : String) { [picker_account("p1", "Work"), picker_account("p2", "Personal")] }
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let pk = ModelPicker::new(models, accounts_for=accounts, on_change=fn(c : ModelChoice) { value.set(c) })
+    let _ = model_picker_node(p, layer, pk, fn() { value.get() }, label="Agent model")
+  })
+  debug_assert(t.find("Opus 5") is Some(_) && t.find("high") is Some(_) && t.find("Work") is Some(_), "model, effort and account on the trigger")
+  t.click(view::Role::Button, label="Agent model")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label="Agent model") is Some(_), "the panel")
+  debug_assert(t.find("Opus") is Some(_) && t.find("Haiku") is Some(_), "two families, each named")
+  t.click(view::Role::Button, label="low")
+  t.run_shown(100.0)
+  debug_assert(value.get().effort == Some("low"), "an effort takes effect at once")
+  t.click(view::Role::Button, label="Haiku 5")
+  t.run_shown(100.0)
+  debug_assert(value.get().model == Some("haiku"), "a model without efforts takes effect at once")
+  t.click(view::Role::Button, label="Account")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Personal")
+  t.run_shown(400.0)
+  debug_assert(value.get().profile == Some("p2"), "an account chosen")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label="Agent model") is None, "Escape closes it")
+  t.dispose()
+}
+
+test "the parts page lays out light and dark with each floating part open, nothing unseen taking a press" {
+  ui::host_image_bytes_known([("parts", 16 * 1024 * 1024)])
+  for dark in [false, true] {
+    for o in [PartsOpen::Nothing, PartsOpen::ContextMenu, PartsOpen::HoverCard, PartsOpen::ModelPicker, PartsOpen::Lightbox, PartsOpen::Pip] {
+      let t = case(fn(root : view::View) { parts_page(root, open=o) }, dark=dark, w=1440.0, h=1240.0)
+      t.run_shown(1500.0)
+      debug_assert(t.find("Request") is Some(_) && t.find("Stream reply") is Some(_), "the diagrams are there")
+      debug_assert(t.find("0:42") is Some(_) && t.find("0:08") is Some(_), "both players are there")
+      match o {
+        PartsOpen::ContextMenu => debug_assert(t.query(view::Role::Menu, label="Message actions") is Some(_), "the context menu is open")
+        PartsOpen::HoverCard => debug_assert(t.query(view::Role::Group, label="Quote preview") is Some(_), "the hover card is open")
+        PartsOpen::ModelPicker => debug_assert(t.query(view::Role::Dialog, label="Agent model") is Some(_), "the picker is open")
+        PartsOpen::Lightbox => debug_assert(t.query(view::Role::Dialog, label="Photos") is Some(_), "the lightbox is open")
+        PartsOpen::Pip => debug_assert(t.query(view::Role::Region, label="Picture in picture") is Some(_), "the floating player is there")
+        PartsOpen::Nothing => ()
+      }
+      t.assert_unseen_press(label="parts \{dark}")
+      t.dispose()
+    }
+  }
+}
+
+test "player: a press at the timeline's middle seeks to the middle of its length" {
+  let m = player::Media::new(key="test-seek")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(w, layer, m, kind=MediaKind::Audio, label="Seek test")
+    })
+  })
+  m.open(player::MediaTrack::{ name: "a.mp3", mime: "audio/mpeg", audio: true, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" })
+  t.run_shown(200.0)
+  let d = m.duration()
+  debug_assert(d > 0.0, "its length is known: \{d}")
+  let (x, y, w, h) = rect_of(t, view::Role::Slider, "Seek")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(100.0)
+  let mut sought = -1.0
+  for v in t.views() {
+    if v.starts_with("control") && v.contains(" 3 ") {
+      let parts = v.split(" ")
+      match mbt_compat::str_try_parse_double(parts[parts.length() - 1].to_string()) {
+        Ok(x0) => sought = x0
+        Err(_) => ()
+      }
+    }
+  }
+  debug_assert((sought - d / 2.0).abs() < d * 0.05, "sought to the middle: \{sought} of \{d}")
+  t.dispose()
+}
+
+test "image group (touch): the deck's chevrons are there for a finger, and its front card turns" {
+  let five = [group_image("1", "One"), group_image("2", "Two"), group_image("3", "Three"), group_image("4", "Four"), group_image("5", "Five")]
+  let opened = ui::ref_new(-1)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = image_group_node(p, five, open=fn(i : Int) { opened.v = i })
+  })
+  t.host_says_finger(Some(true))
+  t.tap(880.0, 680.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Next image")
+  t.run_shown(400.0)
+  let (x, y, w, h) = rect_of(t, view::Role::Button, "Two")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  debug_assert(opened.v == 1, "a finger turned the deck: \{opened.v}")
+  debug_assert(t.query(view::Role::Button, label="Three") is None, "a card behind is no button")
+  t.host_says_finger(None)
+  t.dispose()
+}
+
+test "mermaid: words that only begin like keywords, kebab-case ids, brackets in quotes, arrows in a message's words" {
+  let d = parse_mermaid("graph TD\n  endpoint --> db\n  end_state --> idle\n  title_bar --> body\n  api-gw[API] --> auth-svc[Auth]\n  A[\"f(x)\"] --> B[\"arr[0]\"]\n  A-->B\n  end")
+  let has = fn(a : String, b : String) -> Bool {
+    for e in d.edges {
+      if e.from == a && e.to == b {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(has("endpoint", "db") && has("end_state", "idle") && has("title_bar", "body"), "lines starting with end/title kept")
+  debug_assert(has("api-gw", "auth-svc"), "kebab-case ids")
+  let mut quoted = false
+  for n in d.nodes {
+    if n.id == "A" && n.label == "f(x)" {
+      quoted = true
+    }
+    if n.id == "B" {
+      debug_assert(n.label == "arr[0]", "brackets in quotes: \{n.label}")
+    }
+  }
+  debug_assert(quoted, "a ( in quotes does not end the box")
+  debug_assert(d.edges.length() == 6, "A-->B still read, `end` left out: \{d.edges.length()}")
+  let s = parse_mermaid("sequenceDiagram\n  A->B: map x -->> y")
+  debug_assert(s.edges.length() == 1 && s.edges[0].from == "A" && s.edges[0].to == "B" && s.edges[0].label == "map x -->> y" && !s.edges[0].dashed, "the arrow is the head's")
+}
+
+test "lightbox: its pictures follow what it is given, and it takes no press once it is closing" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let pics = signals::signal([group_image("a", "First")])
+  let under = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let b = button_node(p, fn() { "Under" }, fn() { under.v = under.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
+    lightbox_node(layer, fn() { pics.get() }, open, index, title="Photos", owner=b)
+  })
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Under")
+  cause(fn() { open.set(true) })
+  t.run_shown(400.0)
+  debug_assert(t.find("Photos  1 / 2") is None && t.find("Photos") is Some(_), "one picture")
+  cause(fn() { pics.set([group_image("a", "First"), group_image("b", "Second")]) })
+  t.run_shown(100.0)
+  debug_assert(t.find("Photos  1 / 2") is Some(_), "two now")
+  t.key(ui::key_escape)
+  t.run_shown(30.0)
+  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  debug_assert(under.v == 1, "what is under it is pressed as it leaves")
+  t.dispose()
+}
+
+test "model picker: more than eight models are searched and scrolled; a search with no match says so" {
+  let models : Array[PickerModel] = []
+  for i in 0..<12 {
+    models.push(picker_model("m\{i}", "Model \{i}", family=if i < 6 { "Alpha" } else { "Beta" }))
+  }
+  let value = signals::signal(model_choice(Some("m0")))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let pk = ModelPicker::new(models, choose_account=false, on_change=fn(c : ModelChoice) { value.set(c) })
+    let _ = model_picker_node(p, layer, pk, fn() { value.get() }, label="Agent model")
+  })
+  t.click(view::Role::Button, label="Agent model")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::ScrollArea, label="Models") is Some(_), "the list scrolls")
+  let (_, _, _, lh) = rect_of(t, view::Role::ScrollArea, "Models")
+  debug_assert(lh <= tw(80.0) + 0.5, "held to max-h-80: \{lh}")
+  t.click(view::Role::TextField, label="Search models")
+  t.type_text("model 11")
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label="Model 11") is Some(_) && t.query(view::Role::Button, label="Model 3") is None, "filtered")
+  t.type_text("x")
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Status, label="No model matches") is Some(_), "no match said")
+  debug_assert(picker_listed(models, "beta").length() == 0 && picker_listed(models, "m1").length() == 3, "by name or id")
+  t.dispose()
+}

@@ -821,6 +821,27 @@ describe("Electron app protocol", () => {
     expect(signalOfUpstreamCall(0).aborted).toBe(true);
   });
 
+  it("passes a 304 Not Modified through to the conditional read", async () => {
+    const { authority } = fakeCredentialAuthority();
+    electronMocks.fetch.mockResolvedValue(
+      new Response(null, { headers: { etag: '"v1"' }, status: 304 })
+    );
+    const response = await proxyCommaApiRequest(
+      commaApiRequest({}, { "if-none-match": '"v1"' }),
+      new URL("assets://./v1/comma/groups/grp1/conversations?archive=include&limit=50"),
+      authority,
+      electronMocks.fetch
+    );
+
+    expect(response.status).toBe(304);
+    expect(response.headers.get("etag")).toBe('"v1"');
+    expect(response.body).toBeNull();
+    expect(electronMocks.fetch).toHaveBeenCalledTimes(1);
+    expect(
+      new Headers(electronMocks.fetch.mock.calls[0]![1]!.headers).get("if-none-match")
+    ).toBe('"v1"');
+  });
+
   it("settles the exact lease before delivery and reports only a current 401", async () => {
     const current = { value: true };
     const { authority, lease, reportUnauthorized } = fakeCredentialAuthority({

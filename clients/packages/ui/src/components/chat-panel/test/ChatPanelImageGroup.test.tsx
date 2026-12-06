@@ -9,6 +9,10 @@ import {
 } from "@comma/test-utils/render";
 import { stubProperty } from "@comma/test-utils/stub-property";
 import { describe, expect, it, vi } from "vitest";
+import {
+  markNativeSurfaceHidden,
+  markNativeSurfaceVisible,
+} from "../../native-surface/nativeSurfaceSuppression";
 import { ChatPanel } from "../ChatPanel";
 import { ChatPanelImageGroup, stackSlotForDistance } from "../ChatPanelImageGroup";
 import type { ChatPanelMediaDownloadCapability } from "../ChatPanelMediaDownload";
@@ -550,6 +554,55 @@ describe("ChatPanelImageGroup", () => {
 
     await waitFor(() => expect(dialog).not.toBeInTheDocument());
     expect(cards[1]).not.toHaveAttribute("data-shared-hidden");
+  });
+
+  it("holds the opening flight until a native surface has hidden", async () => {
+    const user = userEvent.setup();
+    const animateCalls = stubSharedFlightLayout();
+    markNativeSurfaceVisible("browser-pane");
+
+    try {
+      const { container } = render(
+        <ChatPanelImageGroup align="start" images={sampleImages(4)} />
+      );
+      const cards = stackCards(container);
+      await user.click(cards[0]!);
+      await screen.findByRole("dialog", { name: "Preview image" });
+      expect(
+        document.querySelector(".chat-panel-image-group-shared-flight")
+      ).toBeNull();
+      expect(cards[0]).not.toHaveAttribute("data-shared-hidden");
+      expect(animateCalls).toHaveLength(0);
+
+      act(() => markNativeSurfaceHidden("browser-pane"));
+      await waitFor(() => expect(animateCalls.length).toBeGreaterThanOrEqual(1));
+      expect(cards[0]).toHaveAttribute("data-shared-hidden", "true");
+    } finally {
+      markNativeSurfaceHidden("browser-pane");
+    }
+  });
+
+  it("closes without a flight when dismissed before a native surface has hidden", async () => {
+    const user = userEvent.setup();
+    const animateCalls = stubSharedFlightLayout();
+    markNativeSurfaceVisible("browser-pane");
+
+    try {
+      const { container } = render(
+        <ChatPanelImageGroup align="start" images={sampleImages(4)} />
+      );
+      await user.click(stackCards(container)[0]!);
+      const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(animateCalls).toHaveLength(0);
+      expect(
+        document.querySelector(".chat-panel-image-group-shared-flight")
+      ).toBeNull();
+    } finally {
+      markNativeSurfaceHidden("browser-pane");
+    }
   });
 
   it("hands over to the filmstrip at once when the preview is browsed during the opening flight", async () => {

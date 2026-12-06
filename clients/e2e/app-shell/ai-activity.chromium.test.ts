@@ -957,52 +957,55 @@ async function readGlyphInk(page: Page, line: Locator) {
   }, `data:image/png;base64,${image.toString()}`);
 }
 
-test("a shining line draws its strokes as heavy as the line at rest", async ({
-  page,
-}) => {
-  await page.goto(fixtureUrl);
-  await page.waitForFunction(() => Boolean(window.aiActivityFixture));
+// This screenshot comparison uses the macOS glyph rasterizer.
+test(
+  "a shining line draws its strokes as heavy as the line at rest",
+  { tags: ["macos-host-only"] },
+  async ({ page }) => {
+    await page.goto(fixtureUrl);
+    await page.waitForFunction(() => Boolean(window.aiActivityFixture));
 
-  const activity = page
-    .getByTestId("ai-activity-fixture")
-    .locator('[data-slot="ai-activity"]')
-    .first();
-  const summary = activity.locator('[data-shimmer="true"]');
-  await expect(summary).toHaveAttribute("data-shimmer-ready", "true");
-  await activity.getByRole("button", { name: "Thinking" }).click();
-  const workerCopy = activity.locator(".comma-ai-worker-activity-copy");
-  await expect(workerCopy).toHaveClass(/\bcomma-shine\b/);
-  // The details finish opening.
-  await testClock().advance(1_000);
+    const activity = page
+      .getByTestId("ai-activity-fixture")
+      .locator('[data-slot="ai-activity"]')
+      .first();
+    const summary = activity.locator('[data-shimmer="true"]');
+    await expect(summary).toHaveAttribute("data-shimmer-ready", "true");
+    await activity.getByRole("button", { name: "Thinking" }).click();
+    const workerCopy = activity.locator(".comma-ai-worker-activity-copy");
+    await expect(workerCopy).toHaveClass(/\bcomma-shine\b/);
+    // The details finish opening.
+    await testClock().advance(1_000);
 
-  // Without its band, the shine leaves the text masked to its glyphs. One dark
-  // colour for both states compares stroke weight alone: a light text colour
-  // draws a little lighter through a glyph mask than as text.
-  await page.evaluate(() =>
-    document.documentElement.setAttribute("data-comma-reduced-motion", "true")
-  );
-  const lines = [
-    [
-      summary,
-      (element: HTMLElement) => {
-        delete element.dataset.shimmerReady;
-      },
-    ],
-    [workerCopy, (element: HTMLElement) => element.classList.remove("comma-shine")],
-  ] as const;
-  for (const [line, rest] of lines) {
-    await line.evaluate((element) => {
-      element.style.color = "rgb(0, 0, 0)";
-    });
-    const shining = await readGlyphInk(page, line);
-    await line.evaluate(rest);
-    const atRest = await readGlyphInk(page, line);
-    // Glyphs painted in colour and masked to the same glyphs took their
-    // anti-aliasing twice and drew about a tenth lighter.
-    expect(shining).toBeGreaterThan(atRest * 0.97);
-    expect(shining).toBeLessThan(atRest * 1.03);
+    // Without its band, the shine leaves the text masked to its glyphs. One dark
+    // colour for both states compares stroke weight alone: a light text colour
+    // draws a little lighter through a glyph mask than as text.
+    await page.evaluate(() =>
+      document.documentElement.setAttribute("data-comma-reduced-motion", "true")
+    );
+    const lines = [
+      [
+        summary,
+        (element: HTMLElement) => {
+          delete element.dataset.shimmerReady;
+        },
+      ],
+      [workerCopy, (element: HTMLElement) => element.classList.remove("comma-shine")],
+    ] as const;
+    for (const [line, rest] of lines) {
+      await line.evaluate((element) => {
+        element.style.color = "rgb(0, 0, 0)";
+      });
+      const shining = await readGlyphInk(page, line);
+      await line.evaluate(rest);
+      const atRest = await readGlyphInk(page, line);
+      // Glyphs painted in colour and masked to the same glyphs took their
+      // anti-aliasing twice and drew about a tenth lighter.
+      expect(shining).toBeGreaterThan(atRest * 0.97);
+      expect(shining).toBeLessThan(atRest * 1.03);
+    }
   }
-});
+);
 
 test("exact Participant active status uses the WAAPI shimmer", async ({ page }) => {
   await page.goto(fixtureUrl);

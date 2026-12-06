@@ -161,9 +161,10 @@ Browser work follows the Router's routing rules for Tasks.
    `browser.wait` for `text`, a CSS `selector` or `url_contains` instead of
    repeated snapshots.
 5. When the next steps are already known, send them as one `browser.actions`
-   call: up to ten steps, each `{ "op": "fill", "target": ..., "text": ... }`.
-   The batch stops at the first step that cannot run and reports it in
-   `failed_step` with `steps_completed`, together with the receipt.
+   call: up to 20 steps (including `extract`, `if_visible`, and `repeat_until`
+   for pagination/conditionals, plus `diff: true` on `snapshot` or actions for
+   compact Myers diffs). The batch stops at the first step that cannot run and
+   reports it in `failed_step` with `steps_completed`, together with the receipt.
 6. A receipt or error with `dialog` means a JavaScript dialog is open. Answer
    it with `browser.dialog` (`accept` or `dismiss`, `prompt_text` for a
    prompt) before any other action. A `new_tabs` entry names a tab the action
@@ -187,9 +188,9 @@ Use it for sites that block the cloud browser or need the user's own device.
 
 1. Resolve the initiating Message's client device and its Comma environment
    with `device.list` and `device.get`. Run the commands below with `env.exec`.
-2. Run `comma describe in-app-browser` to confirm the live schema.
+2. Skip `comma describe in-app-browser` unless a call fails with a schema error.
 3. `comma call in-app-browser open-tab --json '{"url":"https://..."}'`
-   returns a `tabId`. `list-targets` lists open tabs.
+   returns `{target: {tabId, title, url, visible}}` (extract with `jq -r .target.tabId`). `list-targets` returns `{targets: [...]}`.
 4. The commands follow the cloud browser (section 2), with camelCase fields
    and without `new_tabs`: a popup opens in its own window.
    `navigate`, `click`, `fill`, `press`, `scroll`, `select` and `wait` return

@@ -8,10 +8,33 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Cause, Clock, Duration, Effect } from "effect";
 import { killGroup, runBounded, spawnGroup } from "./child.ts";
+import { runComputerUseCodeAct } from "./code-act.ts";
 import { COMPUTER_USE_HELLO_MESSAGE, COMPUTER_USE_SOCKET_DIRECTORY_NAME } from "./computer-use-paths.ts";
 import { makeWindowsComputerUse, screenshotNotKept } from "./computer-use-windows.ts";
 import { Mutex } from "./locks.ts";
 import { platform } from "../platform/index.ts";
+import type { DesktopScreenControl } from "../screens/helper.ts";
+
+export type ComputerUseDesktopControl = Pick<DesktopScreenControl, "held" | "watchHold" | "touchAgent" | "endAgent">;
+
+export const COMPUTER_USE_USER_TOOK_CONTROL_CODE = "user_took_control";
+export const COMPUTER_USE_USER_TOOK_CONTROL_ERROR =
+  "user_took_control: The user took control of the screen in Comma. Pause and wait for the user to return control before acting, then call get_app_state to refresh before continuing.";
+const COMPUTER_USE_START_HELD_NOTE =
+  "Note: the user is currently in Control of this screen in Comma. Pause and wait until they return control before calling get_app_state or acting.";
+/** Read-only/cleanup actions still permitted while a person holds Control in Comma. */
+const HOLD_ALLOWED_ACTIONS = new Set([
+  "end",
+  "stop",
+  "status",
+  "permissions_status",
+  "mode_help",
+  "read_image",
+  "list_apps",
+  "list_applications",
+  "list_windows",
+]);
+const SESSION_GONE_PATTERN = /no active session|stopped this Computer Use session from the notch|Session ended by user/i;
 
 export * from "./computer-use-paths.ts";
 
@@ -111,11 +134,18 @@ export type DaemonResponse = {
   coordinate?: number[];
 };
 
-type DaemonRequest = { action?: Record<string, unknown>; control?: string; display?: number; thinking?: string; session_id?: string; auth_token?: string };
+type DaemonRequest = { action?: Record<string, unknown>; control?: string; held?: boolean; display?: number; thinking?: string; session_id?: string; auth_token?: string };
 type Result = Record<string, unknown>;
 
 const darwin = platform.hasComputerUse;
 const failure = (error: string): Result => ({ ok: false, error });
+const isUserTookControlError = (message: string) =>
+  message.startsWith(`${COMPUTER_USE_USER_TOOK_CONTROL_CODE}:`);
+const userTookControl = (): Result => ({
+  ok: false,
+  error_code: COMPUTER_USE_USER_TOOK_CONTROL_CODE,
+  error: COMPUTER_USE_USER_TOOK_CONTROL_ERROR,
+});
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const isImageName = (name: string) => basename(name) === name && name.startsWith("capture-") && (name.endsWith(".png") || name.endsWith(".jpg"));
 
@@ -127,7 +157,12 @@ export function computerUseHelperOpenArgs(helperApp: string, socketPath: string,
   return [...args, "--env", `COMMA_COMPUTER_USE_AUTH_TOKEN=${authToken}`, helperApp];
 }
 
-export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Effect<void>) => void, daemons?: ComputerUseDaemons) {
+export function makeComputerUse(
+  cfg: ComputerUseConfig,
+  fork: (effect: Effect.Effect<void>) => void,
+  daemons?: ComputerUseDaemons,
+  desktopControl?: ComputerUseDesktopControl,
+) {
   let imagesScheduled = false;
   const images = new Mutex();
   const lease = daemons ? daemons.acquire(cfg.computerUseSocketPath) : singleDaemonLease();
@@ -135,6 +170,7 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
   const ownedSessions = new Set<string>();
   const env = Object.fromEntries(Object.entries(cfg.env).filter((e): e is [string, string] => e[1] !== undefined));
   const token = lease.authToken;
+  const sessionKeyFor = (sessionId?: string) => (sessionId ?? "").trim() || connectorSessionId;
 
   const available = () => {
     if (!cfg.computerUseHelperApp) return false;
@@ -156,7 +192,7 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
   /** One request on a fresh connection: notice lines lift the deadline, the final line answers. */
   const send = (action: string, request: DaemonRequest): Effect.Effect<{ response: DaemonResponse; raw: Record<string, unknown>; notices: string[] }, Error> =>
     Effect.gen(function* () {
-      const timeout = action === "wait" ? null : action === "hello" || action === "shutdown" ? Duration.seconds(2) : Duration.seconds(60);
+      const timeout = action === "wait" ? null : action === "hello" || action === "shutdown" || action === "user-hold" ? Duration.seconds(2) : Duration.seconds(60);
       const deadline = timeout === null ? null : (yield* Clock.currentTimeMillis) + Duration.toMillis(timeout);
       const conn = yield* Effect.callback<ReturnType<typeof createConnection>, Error>((resume) => {
         const socket = createConnection({ path: cfg.computerUseSocketPath });
@@ -273,12 +309,27 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
     }
   };
 
+  const holdSyncLock = new Mutex();
+  let daemonSyncedHeld = false;
+
+  const syncDaemonRemoteHold = (explicit?: boolean): Effect.Effect<void> =>
+    holdSyncLock.with(
+      Effect.gen(function* () {
+        if (!darwin || windows || !cfg.computerUseSocketPath.trim()) return;
+        const desired = explicit ?? (desktopControl?.held() === true);
+        if (!(yield* socketReady)) return;
+        const sent = yield* Effect.exit(send("user-hold", { control: "user-hold", held: desired }));
+        if (sent._tag === "Success") daemonSyncedHeld = desired;
+      }),
+    );
+
   const ensureDaemon: Effect.Effect<void, Error> = lease.lock.with(
     Effect.gen(function* () {
       if (!darwin) return yield* Effect.fail(new Error("computer_use is only supported on macOS"));
       if (!cfg.computerUseHelperApp) return yield* Effect.fail(new Error("computer_use helper app is not configured"));
       if (!available()) return yield* Effect.fail(new Error(`computer_use helper app was not found at ${cfg.computerUseHelperApp}`));
       if (yield* socketReady) return;
+      daemonSyncedHeld = false;
       yield* Effect.try({ try: () => prepareSocketPath(cfg.computerUseSocketPath), catch: (error) => error as Error });
       rmSync(cfg.computerUseSocketPath, { force: true });
       const { command, args } = yield* helperCommand(token());
@@ -294,17 +345,27 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
       );
       const until = (yield* Clock.currentTimeMillis) + 15_000;
       while ((yield* Clock.currentTimeMillis) < until) {
-        if (yield* socketReady) return;
+        if (yield* socketReady) {
+          if (desktopControl?.held()) yield* syncDaemonRemoteHold();
+          return;
+        }
         yield* Effect.sleep(Duration.millis(100));
       }
       return yield* Effect.fail(new Error("computer_use daemon did not become ready within 15s"));
     }),
   );
 
+  const unwatchHold = desktopControl?.watchHold((held) => {
+    if (darwin && !windows && (ownedSessions.size > 0 || held || daemonSyncedHeld)) {
+      fork(syncDaemonRemoteHold());
+    }
+  });
+
   const releaseOwnedSessions: Effect.Effect<void> = Effect.gen(function* () {
-    if (windows || !darwin || !cfg.computerUseSocketPath.trim() || ownedSessions.size === 0) return;
     const toRelease = [...ownedSessions];
     ownedSessions.clear();
+    for (const sessionId of toRelease) desktopControl?.endAgent(sessionId);
+    if (windows || !darwin || !cfg.computerUseSocketPath.trim() || toRelease.length === 0) return;
     if (!(yield* socketReady)) return;
     for (const sessionId of toRelease) {
       yield* Effect.exit(send("end", { action: { end: {} }, session_id: sessionId }));
@@ -312,6 +373,7 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
   });
 
   const shutdown: Effect.Effect<void> = Effect.gen(function* () {
+    unwatchHold?.();
     yield* releaseOwnedSessions;
     yield* lease.shutdownIfLast(
       Effect.gen(function* () {
@@ -428,6 +490,7 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
         cursorThemes: join(dirname(cfg.computerUseHelperApp), "cursor-themes"),
         env,
         storeImage,
+        ...(desktopControl ? { isHeld: desktopControl.held, watchHold: desktopControl.watchHold } : {}),
       })
     : null;
 
@@ -457,6 +520,81 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
       }),
     );
 
+  /** Runs an isolated JS Code-Act script against this connector's Computer Use session (macOS or Windows). */
+  const runScript = (params: Record<string, unknown>): Effect.Effect<Result> =>
+    Effect.tryPromise({
+      try: async (signal) => {
+        const args =
+          params.args && typeof params.args === "object" && !Array.isArray(params.args)
+            ? (params.args as Record<string, unknown>)
+            : {};
+        const code = typeof args.code === "string" ? args.code : "";
+        const timeoutMs =
+          typeof args.timeout_ms === "number"
+            ? args.timeout_ms
+            : typeof args.timeoutMs === "number"
+              ? args.timeoutMs
+              : undefined;
+        if (!code.trim()) return failure("'code' is required for action=\"script\"");
+        if (desktopControl?.held()) return userTookControl();
+        const sessionId = text(params.session_id).trim();
+        const holdAbort = new AbortController();
+        let abortedByHold = false;
+        const onOuterAbort = () => holdAbort.abort(signal.reason);
+        if (signal.aborted) holdAbort.abort(signal.reason);
+        else signal.addEventListener("abort", onOuterAbort, { once: true });
+        const stopWatchingHold = desktopControl?.watchHold((held) => {
+          if (!held) return;
+          abortedByHold = true;
+          holdAbort.abort(new Error(COMPUTER_USE_USER_TOOK_CONTROL_ERROR));
+        });
+        try {
+          const { outcome, state } = await runComputerUseCodeAct({
+            code,
+            timeoutMs,
+            signal: holdAbort.signal,
+            invoke: (subAction, subArgs, rpcSignal) =>
+              Effect.runPromise(
+                call({
+                  ...(sessionId ? { session_id: sessionId } : {}),
+                  ...(params.display !== undefined ? { display: params.display } : {}),
+                  action: subAction,
+                  args: subArgs,
+                }),
+                { signal: rpcSignal },
+              ),
+          });
+          const summary = JSON.stringify({
+            ...outcome,
+            ...(state.lastSnapshotId ? { last_snapshot_id: state.lastSnapshotId } : {}),
+          });
+          if (abortedByHold || desktopControl?.held()) {
+            return {
+              ...userTookControl(),
+              text: summary,
+            };
+          }
+          if (!outcome.ok) {
+            const error = outcome.error ?? "computer_use script failed";
+            return {
+              ok: false,
+              ...(isUserTookControlError(error) ? { error_code: COMPUTER_USE_USER_TOOK_CONTROL_CODE } : {}),
+              error,
+              text: summary,
+            };
+          }
+          if (state.lastImageResult && typeof state.lastImageResult.image_path === "string") {
+            return { ...state.lastImageResult, ok: true, text: summary };
+          }
+          return { ok: true, text: summary };
+        } finally {
+          stopWatchingHold?.();
+          signal.removeEventListener("abort", onOuterAbort);
+        }
+      },
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+    }).pipe(Effect.catch((err) => Effect.succeed(failure(err.message))));
+
   /** The `computer_use` method: failures are results ({ ok: false, error }), as the agent reads them. */
   const call = (params: Record<string, unknown>): Effect.Effect<Result> =>
     Effect.gen(function* () {
@@ -464,12 +602,44 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
       if (!action) return failure("'action' is required");
       const normalized = normalizeComputerUseAction(action);
       if (normalized === "read_image") return yield* readImage(text((params.args as Record<string, unknown> | undefined)?.path));
+      if (normalized === "script") return yield* runScript(params);
+      const isHoldProtected = normalized !== "start" && !HOLD_ALLOWED_ACTIONS.has(normalized);
+      if (isHoldProtected && desktopControl?.held()) return userTookControl();
+      const sessionKey = sessionKeyFor(text(params.session_id));
       if (windows) {
         if (normalized === "mode_help") return { ok: true, mode: "background", help: computerUseBackgroundHelp("windows") };
         if (!available()) return failure(`computer_use helper was not found at ${cfg.computerUseHelperApp}`);
         const args = params.args && typeof params.args === "object" && !Array.isArray(params.args) ? (params.args as Record<string, unknown>) : {};
-        const result = yield* windows.call(normalized, args);
-        return normalized === "start" && result.ok ? { ...result, help: computerUseBackgroundHelp("windows") } : result;
+        const result = yield* windows.call(normalized, args, sessionKey);
+        if (isHoldProtected && desktopControl?.held()) return userTookControl();
+        if (result.ok) {
+          if (normalized === "start") {
+            ownedSessions.add(sessionKey);
+            desktopControl?.touchAgent(sessionKey);
+          } else if (normalized === "end" || normalized === "stop") {
+            ownedSessions.delete(sessionKey);
+            desktopControl?.endAgent(sessionKey);
+          } else if (ownedSessions.has(sessionKey)) {
+            desktopControl?.touchAgent(sessionKey);
+          }
+        } else if (typeof result.error === "string" && SESSION_GONE_PATTERN.test(result.error)) {
+          ownedSessions.delete(sessionKey);
+          desktopControl?.endAgent(sessionKey);
+        }
+        if (normalized === "start" && result.ok) {
+          const heldNow = desktopControl?.held() === true;
+          return {
+            ...result,
+            help: computerUseBackgroundHelp("windows"),
+            ...(heldNow
+              ? {
+                  held_by_person: true,
+                  text: [text(result.text).trim(), COMPUTER_USE_START_HELD_NOTE].filter(Boolean).join("\n\n"),
+                }
+              : {}),
+          };
+        }
+        return result;
       }
       let request: DaemonRequest;
       if (normalized === "mode_help") {
@@ -487,12 +657,28 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
       }
       const ready = yield* Effect.exit(ensureDaemon);
       if (ready._tag === "Failure") return failure(errorText(ready.cause));
+      const heldBeforeSend = desktopControl?.held() === true;
+      if ((normalized === "start" && heldBeforeSend) || daemonSyncedHeld !== heldBeforeSend) {
+        yield* syncDaemonRemoteHold();
+      }
+      if (isHoldProtected && desktopControl?.held()) return userTookControl();
       const sent = yield* Effect.exit(send(normalized, request));
       if (sent._tag === "Failure") return failure(errorText(sent.cause));
       const { response, raw, notices } = sent.value;
+      if (isHoldProtected && desktopControl?.held()) return userTookControl();
       if (response.ok && request.session_id) {
-        if (normalized === "start") ownedSessions.add(request.session_id);
-        else if (normalized === "end" || normalized === "stop") ownedSessions.delete(request.session_id);
+        if (normalized === "start") {
+          ownedSessions.add(request.session_id);
+          desktopControl?.touchAgent(request.session_id);
+        } else if (normalized === "end" || normalized === "stop") {
+          ownedSessions.delete(request.session_id);
+          desktopControl?.endAgent(request.session_id);
+        } else if (ownedSessions.has(request.session_id)) {
+          desktopControl?.touchAgent(request.session_id);
+        }
+      } else if (!response.ok && request.session_id && SESSION_GONE_PATTERN.test(text(response.error) || text(response.message))) {
+        ownedSessions.delete(request.session_id);
+        desktopControl?.endAgent(request.session_id);
       }
       if (response.ok && response.imageData && response.imageData.length > 0) {
         const stored = yield* Effect.exit(storeImage(response));
@@ -508,7 +694,15 @@ export function makeComputerUse(cfg: ComputerUseConfig, fork: (effect: Effect.Ef
         }
         return state ? { ...stored.value, text: state } : stored.value;
       }
-      return connectorResponse(normalized, request, response, raw, notices);
+      const rendered = connectorResponse(normalized, request, response, raw, notices);
+      if (normalized === "start" && rendered.ok && desktopControl?.held()) {
+        return {
+          ...rendered,
+          held_by_person: true,
+          text: [text(rendered.text).trim(), COMPUTER_USE_START_HELD_NOTE].filter(Boolean).join("\n\n"),
+        };
+      }
+      return rendered;
     });
 
   /** Clears expired screenshots left by an earlier process. */
@@ -549,7 +743,13 @@ function connectorResponse(action: string, request: DaemonRequest, response: Dae
   if (!response.ok) {
     let message = ((response.error ?? "").trim() ? response.error! : (response.message ?? "")).trim();
     if (!message && response.interrupted) message = "computer_use was interrupted";
-    const result: Result = { ok: false, error: message || "computer_use failed", interrupted: !!response.interrupted };
+    const finalError = message || "computer_use failed";
+    const result: Result = {
+      ok: false,
+      ...(isUserTookControlError(finalError) ? { error_code: COMPUTER_USE_USER_TOOK_CONTROL_CODE } : {}),
+      error: finalError,
+      interrupted: !!response.interrupted,
+    };
     if (permissions) result.permissions = permissions;
     return result;
   }
@@ -636,23 +836,104 @@ function startPayload(args: Record<string, unknown>): Record<string, unknown> {
   return { apps, mode: computerUseMode(args), ...(title ? { title } : {}) };
 }
 
+function optionalBool(args: Record<string, unknown>, key: string): boolean | undefined {
+  if (!(key in args) || args[key] === undefined || args[key] === null) return undefined;
+  if (typeof args[key] === "boolean") return args[key];
+  if (typeof args[key] === "string") {
+    const v = args[key].trim().toLowerCase();
+    if (v === "true" || v === "1") return true;
+    if (v === "false" || v === "0") return false;
+  }
+  throw new Error(`'${key}' must be a boolean`);
+}
+
+const MAX_BATCH_STEPS = 20;
+
+function validateBatchStep(raw: unknown, stepNumber: number): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`steps[${stepNumber - 1}] must be an object`);
+  }
+  const step = raw as Record<string, unknown>;
+  const op = normalizeComputerUseAction(text(step.op ?? step.action));
+  if (!op) throw new Error(`steps[${stepNumber - 1}] is missing 'op'`);
+  const out: Record<string, unknown> = { op };
+  switch (op) {
+    case "click":
+      if ("element_index" in step && step.element_index !== undefined && step.element_index !== null) {
+        out.element_index = requiredInt(step, "element_index");
+      } else {
+        out.x = requiredInt(step, "x");
+        out.y = requiredInt(step, "y");
+      }
+      return out;
+    case "type_text": {
+      if (!text(step.text)) throw new Error(`steps[${stepNumber - 1}] (type_text): 'text' is required`);
+      out.text = step.text;
+      const idx = optionalInt(step, "element_index");
+      if (idx !== null) out.element_index = idx;
+      return out;
+    }
+    case "set_value":
+      if (typeof step.value !== "string") throw new Error(`steps[${stepNumber - 1}] (set_value): 'value' is required`);
+      out.element_index = requiredInt(step, "element_index");
+      out.value = step.value;
+      return out;
+    case "press_key":
+      out.key = requiredText(step, "key" in step ? "key" : "combo");
+      return out;
+    case "scroll": {
+      out.element_index = requiredInt(step, "element_index");
+      out.direction = requiredText(step, "direction");
+      const pages = optionalInt(step, "pages");
+      if (pages !== null) out.pages = pages;
+      return out;
+    }
+    case "perform_secondary_action":
+      out.element_index = requiredInt(step, "element_index");
+      out.action = requiredText(step, "action");
+      return out;
+    case "drag":
+      for (const key of ["from_x", "from_y", "to_x", "to_y"]) out[key] = requiredInt(step, key);
+      return out;
+    case "wait": {
+      const ms = optionalInt(step, "ms") ?? optionalInt(step, "milliseconds") ?? 200;
+      out.ms = Math.max(0, Math.min(5000, ms));
+      return out;
+    }
+    default:
+      throw new Error(`steps[${stepNumber - 1}]: unsupported op ${JSON.stringify(op)}`);
+  }
+}
+
 /** The background-mode actions, which act on a snapshot from get_app_state. click, scroll and drag exist in both modes;
  * a snapshot_id selects the background form. Null for a foreground action. */
 function backgroundPayload(action: string, args: Record<string, unknown>): Record<string, unknown> | null {
   const snapshotId = text(args.snapshot_id).trim();
+  const screenshot = optionalBool(args, "screenshot");
+  const full = optionalBool(args, "full");
+  const outputFlags: Record<string, unknown> = {
+    ...(screenshot === undefined ? {} : { screenshot }),
+    ...(full === undefined ? {} : { full }),
+  };
   if (action === "get_app_state") {
     const title = text(args.window_title).trim();
-    return { app: requiredText(args, "app"), ...(title ? { window_title: title } : {}) };
+    return { app: requiredText(args, "app"), ...(title ? { window_title: title } : {}), ...outputFlags };
   }
-  if (["type_text", "set_value", "press_key", "perform_secondary_action"].includes(action)) {
+  if (["type_text", "set_value", "press_key", "perform_secondary_action", "actions"].includes(action)) {
     if (!snapshotId) throw new Error("'snapshot_id' is required; call get_app_state first");
   } else if (!["click", "scroll", "drag"].includes(action) || !snapshotId) return null;
-  const payload: Record<string, unknown> = { snapshot_id: snapshotId };
+  const payload: Record<string, unknown> = { snapshot_id: snapshotId, ...outputFlags };
   const optional = (key: string) => {
     const value = optionalInt(args, key);
     if (value !== null) payload[key] = value;
   };
   switch (action) {
+    case "actions": {
+      if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error("'steps' must be a non-empty array");
+      if (args.steps.length > MAX_BATCH_STEPS) throw new Error(`at most ${MAX_BATCH_STEPS} steps are allowed`);
+      payload.steps = args.steps.map((step, index) => validateBatchStep(step, index + 1));
+      break;
+    }
     case "click":
       if ("element_index" in args) payload.element_index = requiredInt(args, "element_index");
       else Object.assign(payload, { x: requiredInt(args, "x"), y: requiredInt(args, "y") });
@@ -818,11 +1099,14 @@ Background mode drives one app window through its accessibility tree. The user k
 Rules:
 - Work on one app at a time: the app named in get_app_state. Name the app the task is about; never act on whatever window happens to be in front.
 - ${launchRule}
-- Every get_app_state and every action returns the window's new state: its accessibility tree as text and its screenshot. Read that result before the next step; you do not need a separate get_app_state after an action.
+- Every get_app_state and every action returns a fresh snapshot_id and the window's updated state (compact <app_state_diff> after actions, or full <app_state> on get_app_state / major view changes / args.full=true). Use the returned snapshot_id directly without calling get_app_state again.
+- Screenshots are captured on get_app_state, coordinate actions, and sparse trees automatically; element actions skip screenshots by default for speed — pass args.screenshot=true whenever you need to inspect visuals.
+- Prefer action="actions" to batch sequential steps (up to 20 steps settled once at the end), or action="script" for loops/conditionals/multi-step extraction in one tool turn.
 - Check that the state is the target app and window before acting. If it is not, call get_app_state for the target app again instead of acting.
 - Prefer element_index from the latest state over x/y. Use x/y (screenshot pixels of the latest state) only for elements missing from the tree.
 - A snapshot_id is valid until the UI changes. On a stale-state error, call get_app_state and retry with the new snapshot_id.
-- Decide what success looks like before acting, and confirm it from the returned tree (for a switch or checkbox, its value) rather than from the screenshot alone.
+- If any call or script fails with \`user_took_control\` (the user took control in Comma or paused/brought windows back from the macOS Notch), stop calling Computer Use actions immediately, tell the user you paused for them, and wait until they return control before calling get_app_state to refresh and continue.
+- Decide what success looks like before acting, and confirm it from the returned tree/diff (for a switch or checkbox, its value) rather than from a screenshot alone.
 
 Session:
 - Only one Computer Use session can be active at a time. If start fails because another task is using Computer Use, wait for it to finish instead of calling stop.
@@ -833,9 +1117,11 @@ Session:
 
 Inspection:
 - list_apps: running apps with their bundle ids
-- get_app_state: args.app (name or bundle id), args.window_title? -> snapshot_id, accessibility tree, screenshot
+- get_app_state: args.app (name or bundle id), args.window_title?, args.screenshot? (default true) -> snapshot_id, full accessibility tree, screenshot
 
-Actions (each takes args.snapshot_id from the latest state and returns the settled new state):
+Actions (each takes args.snapshot_id from the latest state; optional args.screenshot?: boolean, args.full?: boolean; returns the settled new state):
+- actions: args.steps = [{op, ...}, ...] (1..20 sequential steps settled once at the end; ops: click, type_text, set_value, press_key, scroll, perform_secondary_action, drag, wait {ms})
+- script: args.code (async JS body), args.timeout_ms? (default 30000, max 110000) — isolated JS Code-Act runner with global \`cua\` (auto-tracks \`cua.lastSnapshotId\` / \`cua.lastText\`: \`listApps\`, \`getAppState\`, \`click\`, \`typeText\`, \`setValue\`, \`pressKey\`, \`scroll\`, \`secondaryAction\`, \`drag\`, \`actions\`), \`log\`, \`sleep\`, \`help()\`; \`return <value>\` returns JSON.
 - click: args.element_index, or args.x and args.y
 - type_text: args.text, args.element_index? (defaults to the focused element)
 - set_value: args.element_index, args.value

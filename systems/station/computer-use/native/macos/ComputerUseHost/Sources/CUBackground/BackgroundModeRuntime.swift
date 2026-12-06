@@ -22,6 +22,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
     private var preferencesWatcher: DispatchSourceFileSystemObject?
     private var preferencesWatcherFD: Int32 = -1
     private var screenParametersObserver: NSObjectProtocol?
+    private var isDeactivated = false
+    /// Windows brought back to the physical screen during a local Notch/Viewer
+    /// pause so local Resume can re-isolate surviving windows onto the virtual desktop.
+    private var pausedWindowTargets: [MigratedWindowRecord] = []
 
     public init() {
         borderOverlay = BorderOverlay()
@@ -43,22 +47,26 @@ public final class BackgroundModeRuntime: ModeRuntime {
     }
 
     public func activate(payload: SessionControl) async throws {
+        isDeactivated = false
         let args = payload.background ?? BackgroundStartArgs()
         let useVirtualDesktop = Self.shouldUseVirtualDesktop(explicit: args.virtualDesktop)
         let sessionTitle = args.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let taskTitle = (sessionTitle?.isEmpty == false) ? sessionTitle : nil
         let activeApp = args.apps.first
 
+        let remoteHeldAtStart = SessionRegistry.shared.heldByRemoteUser
         guard useVirtualDesktop else {
             configureCursorEffects()
-            if !args.apps.isEmpty {
+            if !args.apps.isEmpty && !remoteHeldAtStart {
                 await virtualDesktop.launchAppsInBackgroundIfNeeded(named: args.apps)
             }
             return
         }
 
         do {
-            let vdID = try await virtualDesktop.start(initialApps: args.apps)
+            // If a remote Comma user already holds desktop Control at start time,
+            // defer hijacking initialApps onto the virtual desktop until they return control.
+            let vdID = try await virtualDesktop.start(initialApps: remoteHeldAtStart ? [] : args.apps)
             let bounds = virtualDesktop.displayBounds
 
             if !bounds.isEmpty {
@@ -71,7 +79,13 @@ public final class BackgroundModeRuntime: ModeRuntime {
                 // Thumbnail-size capture; the viewer raises it to full size while open.
                 await stream.start(displayID: vdID, fps: 30)
                 notchController.onRestoreWindowsRequested = { [weak self] in
-                    _ = self?.virtualDesktop.restoreAllWindows()
+                    self?.takeOverLocally()
+                }
+                notchController.onPauseRequested = { [weak self] in
+                    self?.takeOverLocally()
+                }
+                notchController.onResumeRequested = { [weak self] in
+                    self?.resumeLocally()
                 }
                 notchController.onStopRequested = { [weak self] in
                     self?.stopRequestedByUser()
@@ -84,6 +98,11 @@ public final class BackgroundModeRuntime: ModeRuntime {
                     activeAppName: activeApp,
                     playEntrance: true
                 )
+                if SessionRegistry.shared.pausedByUser {
+                    takeOverLocally()
+                } else if SessionRegistry.shared.heldByRemoteUser {
+                    notchController.setPauseState(.remoteHeld)
+                }
             }
             startScreenParametersObserver()
             if args.virtualDesktop == nil {
@@ -94,6 +113,71 @@ public final class BackgroundModeRuntime: ModeRuntime {
             backgroundBorderLogger.warning(
                 "Virtual desktop unavailable, continuing in plain background mode: \(error.localizedDescription, privacy: .public)"
             )
+        }
+    }
+
+    /// Unified local takeover (triggered from Notch "Pause" or Viewer "Bring Windows Here"):
+    /// pauses the agent non-destructively, invalidates all pre-takeover snapshots, restores
+    /// migrated windows onto the physical screen, and closes the floating read-only viewer
+    /// so it never covers the windows the user just brought back.
+    public func takeOverLocally() {
+        let targets = virtualDesktop.currentMigratedTargets()
+        if !targets.isEmpty {
+            pausedWindowTargets = targets
+        }
+        _ = SessionRegistry.shared.pauseByUser(self)
+        ComputerUseSnapshotStore.invalidateAll()
+        ComputerUseRevisionStore.shared.clear()
+        _ = virtualDesktop.restoreAllWindows()
+        borderOverlay.detach()
+        attachedWindowID = nil
+        if #available(macOS 14.0, *) {
+            notchController?.closeViewer()
+            notchController?.setPauseState(.localPaused)
+        }
+    }
+
+    /// Local Resume from the Notch or Viewer: clears local pause, invalidates snapshots
+    /// created before/during pause, and immediately re-isolates surviving windows back onto
+    /// the virtual desktop without stealing foreground focus.
+    public func resumeLocally() {
+        guard SessionRegistry.shared.resumeByUser(self) else { return }
+        ComputerUseSnapshotStore.invalidateAll()
+        ComputerUseRevisionStore.shared.clear()
+        if SessionRegistry.shared.heldByRemoteUser {
+            if #available(macOS 14.0, *) {
+                notchController?.setPauseState(.remoteHeld)
+            }
+            return
+        }
+        let targets = pausedWindowTargets
+        pausedWindowTargets.removeAll()
+        if virtualDesktop.isActive, !targets.isEmpty {
+            _ = virtualDesktop.remigrateWindows(targets)
+        }
+        if #available(macOS 14.0, *) {
+            notchController?.setPauseState(.resumedWaiting)
+        }
+    }
+
+    /// Synchronizes remote Comma screen-panel Control state with revision caches and Notch UI.
+    /// Does NOT restore windows to the physical screen (remote user drives them via the stream).
+    public func syncRemoteUserHold(_ held: Bool) {
+        ComputerUseRevisionStore.shared.clear()
+        if held {
+            borderOverlay.detach()
+            attachedWindowID = nil
+            if #available(macOS 14.0, *), !SessionRegistry.shared.pausedByUser {
+                notchController?.setPauseState(.remoteHeld)
+            }
+        } else {
+            if #available(macOS 14.0, *) {
+                if SessionRegistry.shared.pausedByUser {
+                    notchController?.setPauseState(.localPaused)
+                } else {
+                    notchController?.setPauseState(.resumedWaiting)
+                }
+            }
         }
     }
 
@@ -160,6 +244,8 @@ public final class BackgroundModeRuntime: ModeRuntime {
         stopScreenParametersObserver()
         if #available(macOS 14.0, *) {
             notchController?.onStopRequested = nil
+            notchController?.onPauseRequested = nil
+            notchController?.onResumeRequested = nil
             notchController?.onRestoreWindowsRequested = nil
             notchController?.tearDown()
             stream?.stopSync()
@@ -273,6 +359,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
     }
 
     public func deactivate() {
+        isDeactivated = true
+        pausedWindowTargets.removeAll()
+        ComputerUseSnapshotStore.invalidateAll()
+        ComputerUseRevisionStore.shared.clear()
         downgradeToPlainBackground(forDeactivation: true)
         borderOverlay.detach()
         attachedWindowID = nil
@@ -317,14 +407,23 @@ public final class BackgroundModeRuntime: ModeRuntime {
     }
 
     public func dispatch(args: [String]) async -> DaemonResponse {
+        if isDeactivated || SessionRegistry.shared.stoppedByUser {
+            return .failure(SessionRegistry.stoppedByUserMessage)
+        }
+        if SessionRegistry.shared.isPausedByUser {
+            return .failure(SessionRegistry.shared.currentPauseMessage)
+        }
+        if #available(macOS 14.0, *) {
+            notchController?.markAgentActive()
+        }
         if virtualDesktop.isActive, preferencesWatcher != nil, !ComputerUsePreferences.showInNotch() {
             downgradeToPlainBackground()
         }
         let dispatchGeneration = virtualDesktop.currentSessionGeneration
         let dispatchEpoch = virtualDesktop.migrationEpoch
         do {
-            let command = try ComputerUseCLI.parse(arguments: args)
-            let preSnapshot = snapshotID(of: command).flatMap { try? ComputerUseSnapshotStore.load(snapshotID: $0) }
+            let (command, options) = try ComputerUseCLI.parseWithOptions(arguments: args)
+            let preSnapshot = snapshotID(of: command).flatMap { try? ComputerUseSnapshotStore.loadMetadata(snapshotID: $0) }
             if #available(macOS 14.0, *) {
                 recordCommandSummaryIfNeeded(command, preSnapshot: preSnapshot)
             }
@@ -349,7 +448,13 @@ public final class BackgroundModeRuntime: ModeRuntime {
                     "pre-action lookup skipped: snapshot \(preSnapshotID, privacy: .public) did not resolve to a CGWindowID"
                 )
             }
-            var output = try await execute(command: command)
+            var output = try await execute(command: command, options: options)
+            if isDeactivated || SessionRegistry.shared.stoppedByUser {
+                return .failure(SessionRegistry.stoppedByUserMessage)
+            }
+            if SessionRegistry.shared.isPausedByUser {
+                return .failure(SessionRegistry.shared.currentPauseMessage)
+            }
             if var post = output.metadata {
                 let epochUnchanged = virtualDesktop.currentSessionGeneration == dispatchGeneration
                     && virtualDesktop.migrationEpoch == dispatchEpoch
@@ -403,7 +508,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
             // target app from the app self-activating during a multi-second action, so
             // automatic focus restoration is scoped strictly to explicit lifecycle operations
             // inside `VirtualDesktopManager` (launch, unhide, unminimize, synchronous migrate).
-            return .success(output.text)
+            return .success(
+                output.text,
+                screenshotPath: output.metadata?.screenshotPath,
+                screenshotWidth: output.metadata?.screenshotSize.map { Int($0.width) },
+                screenshotHeight: output.metadata?.screenshotSize.map { Int($0.height) }
+            )
         } catch {
             return .failure("\(error)")
         }
@@ -411,7 +521,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
 
     // MARK: - Action dispatch
 
-    private func execute(command: ComputerUseCLICommand) async throws -> ComputerUseCommandOutput {
+    private func execute(
+        command: ComputerUseCLICommand,
+        options: ComputerUseOutputOptions = .init()
+    ) async throws -> ComputerUseCommandOutput {
         switch command {
         case .listApps:
             return ComputerUseAction.listApps()
@@ -425,46 +538,59 @@ public final class BackgroundModeRuntime: ModeRuntime {
             } else {
                 await virtualDesktop.launchAppInBackgroundIfNeeded(named: app)
             }
+            if isDeactivated || SessionRegistry.shared.stoppedByUser {
+                throw ComputerUseError.stoppedByUser
+            }
+            if SessionRegistry.shared.isPausedByUser {
+                throw ComputerUseError.pausedByUser(SessionRegistry.shared.currentPauseMessage)
+            }
             return try ComputerUseAction.getAppState(
                 appIdentifier: app,
-                windowTitle: title
+                windowTitle: title,
+                options: options
             )
         case let .click(snapshotID, elementIndex, x, y):
             return try ComputerUseAction.click(
                 snapshotID: snapshotID,
                 elementIndex: elementIndex,
                 x: x,
-                y: y
+                y: y,
+                options: options
             )
         case let .typeText(snapshotID, text, elementIndex):
             return try ComputerUseAction.typeText(
                 snapshotID: snapshotID,
                 text: text,
-                elementIndex: elementIndex
+                elementIndex: elementIndex,
+                options: options
             )
         case let .setValue(snapshotID, elementIndex, value):
             return try ComputerUseAction.setValue(
                 snapshotID: snapshotID,
                 elementIndex: elementIndex,
-                value: value
+                value: value,
+                options: options
             )
         case let .pressKey(snapshotID, key):
             return try ComputerUseAction.pressKey(
                 snapshotID: snapshotID,
-                key: key
+                key: key,
+                options: options
             )
         case let .scroll(snapshotID, elementIndex, direction, pages):
             return try ComputerUseAction.scroll(
                 snapshotID: snapshotID,
                 elementIndex: elementIndex,
                 direction: direction,
-                pages: pages
+                pages: pages,
+                options: options
             )
         case let .performSecondaryAction(snapshotID, elementIndex, action):
             return try ComputerUseAction.performSecondaryAction(
                 snapshotID: snapshotID,
                 elementIndex: elementIndex,
-                action: action
+                action: action,
+                options: options
             )
         case let .drag(snapshotID, fromX, fromY, toX, toY):
             return try ComputerUseAction.drag(
@@ -472,7 +598,17 @@ public final class BackgroundModeRuntime: ModeRuntime {
                 fromX: fromX,
                 fromY: fromY,
                 toX: toX,
-                toY: toY
+                toY: toY,
+                options: options
+            )
+        case let .actions(snapshotID, steps):
+            return try ComputerUseAction.actions(
+                snapshotID: snapshotID,
+                steps: steps,
+                options: options,
+                shouldAbort: { [weak self] in
+                    (self?.isDeactivated ?? true) || SessionRegistry.shared.isInterruptedByUser
+                }
             )
         case let .permissions(permAction):
             if permAction == .status {
@@ -540,7 +676,8 @@ public final class BackgroundModeRuntime: ModeRuntime {
              let .pressKey(id, _),
              let .scroll(id, _, _, _),
              let .performSecondaryAction(id, _, _),
-             let .drag(id, _, _, _, _):
+             let .drag(id, _, _, _, _),
+             let .actions(id, _):
             id
         case .listApps, .getAppState, .permissions:
             nil

@@ -26,6 +26,11 @@ defmodule SalixAgent.Tools do
 
   # Registration order is pinned. Never reorder without accepting prompt-cache
   # churn.
+  @read_file_base_desc "Read content from a visible file path, including VFS files and session runtime files such as /.runtime/compaction-recovery.md and /.runtime/skills. Text files can be read fully, by line with start_line/num_lines, or from the end with tail_lines. Oversized text results keep the head and tail and report omitted middle characters."
+  @read_file_binary_tail_desc "Other binary formats need dedicated readers and are reported as unsupported."
+  @read_file_internal_image_desc "Image files return native image content when the active model supports image input and vision_query is omitted. Passing vision_query (or reading an image on a model without image input) uses the configured vision describer to return a text answer."
+  @read_file_mcp_image_desc "Image files return native MCP image content directly."
+
   @registry [
     {"help",
      "Return tool manuals, schemas, and examples. Discover tool names on demand with tool=mcp_manager, plugin, calendar, inbound_api, ssh, tailnet, colab, browser, or im_api.internal.label; then request help for a returned name. Discover MCP server operations with mcp.list.",
@@ -34,7 +39,7 @@ defmodule SalixAgent.Tools do
      "Create a visible file, or replace one whole. To change an existing file use fs.edit_file instead: rewriting a file you already read sends the whole file back through the model, which is slow, spends output tokens and trips rate limits.",
      &__MODULE__.write_file/2, @normal_auto_wait_seconds},
     {"fs.read_file",
-     "Read content from a visible file path, including VFS files and session runtime files such as /.runtime/compaction-recovery.md and /.runtime/skills. Text files can be read fully, by line with start_line/num_lines, or from the end with tail_lines. Oversized text results keep the head and tail and report omitted middle characters. Image files return native image content when the active model supports image input and vision_query is omitted. Passing vision_query (or reading an image on a model without image input) uses the configured vision describer to return a text answer. Other binary formats need dedicated readers and are reported as unsupported.",
+     "#{@read_file_base_desc} #{@read_file_internal_image_desc} #{@read_file_binary_tail_desc}",
      &__MODULE__.read_file/2, @normal_auto_wait_seconds},
     {"fs.list_files", "List visible file paths under a prefix.", &__MODULE__.list_files/2,
      @normal_auto_wait_seconds},
@@ -80,6 +85,13 @@ defmodule SalixAgent.Tools do
         "fs.stat_file",
         "tool_call.get_result"
       ]
+
+  @doc false
+  def read_file_description(:internal),
+    do: "#{@read_file_base_desc} #{@read_file_internal_image_desc} #{@read_file_binary_tail_desc}"
+
+  def read_file_description(:mcp),
+    do: "#{@read_file_base_desc} #{@read_file_mcp_image_desc} #{@read_file_binary_tail_desc}"
 
   @doc false
   def cancel_speculative_reads(agent_id, pending) do
@@ -2700,7 +2712,7 @@ defmodule SalixAgent.Tools do
           window != nil ->
             read_file_window(path, ctx, window, reader)
 
-          vision_query != "" and image_path?(path) ->
+          vision_query != "" and image_path?(path) and ctx[:disable_vision_describer] != true ->
             read_file_vision(path, vision_query, ctx, reader)
 
           true ->
@@ -3113,19 +3125,28 @@ defmodule SalixAgent.Tools do
   end
 
   defp image_read_mode(ctx) do
-    with {:ok, media} when is_map(media) <- SalixAgent.MediaResolver.resolve(ctx.agent_id) do
-      cond do
-        SalixAgent.MediaResolver.supports_images?(media, ctx) ->
-          :multimodal
+    cond do
+      ctx[:model_supports_images] == true ->
+        :multimodal
 
-        vision_configured?(media["vision_describer_config"]) ->
-          {:vision, media["vision_describer_config"]}
+      ctx[:disable_vision_describer] == true ->
+        :unsupported
 
-        true ->
-          :unsupported
-      end
-    else
-      _ -> :unsupported
+      true ->
+        with {:ok, media} when is_map(media) <- SalixAgent.MediaResolver.resolve(ctx.agent_id) do
+          cond do
+            SalixAgent.MediaResolver.supports_images?(media, ctx) ->
+              :multimodal
+
+            vision_configured?(media["vision_describer_config"]) ->
+              {:vision, media["vision_describer_config"]}
+
+            true ->
+              :unsupported
+          end
+        else
+          _ -> :unsupported
+        end
     end
   end
 

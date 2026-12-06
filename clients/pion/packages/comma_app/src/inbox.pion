@@ -78,42 +78,91 @@ pub fn relative_words(at_ms : Int64, now_ms : Int64) -> String {
 /// An Inbox row in `parent` (InboxRow over TaskListItem's sidebar layout: `rounded-xl gap-lg px-lg py-md text-sm
 /// leading-5 tracking-[-0.14px]`, `hover:bg-sidebar-bg-item`, selected `bg-sidebar-bg-item`; its status glyph in a
 /// `size-5 mr-2` slot, the unread dot (`size-2 bg-utility-brand-400`) in a 16 track that moves the title (`font-normal
-/// text-primary`, one line) past it, and the time `font-medium text-quaternary`). A press opens it. The node.
-pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : () -> Bool, unread : () -> Bool, when : () -> String, press : () -> Unit) -> view::View {
+/// text-primary`, one line) past it, and the time `font-medium text-quaternary`). A press opens it. Given `layer` and
+/// `actions`, its menu (InboxItemMenuPopover: `min-w-52`, rows `h-8`) opens at the pointer on a right press (the
+/// ContextMenu key or Shift+F10 at its foot) and under its "···" (`absolute right-lg top-md size-5 rounded-sm`, shown
+/// while the row is under the pointer or its menu is open, the time hidden then); the row stays lit while its menu is
+/// open. The row's node.
+pub fn inbox_row(parent : view::View, t : comma_app_state::TaskItem, selected : () -> Bool, unread : () -> Bool, when : () -> String, press : () -> Unit, layer? : comma_ui::Layer, actions? : () -> Array[comma_ui::MenuRow]) -> view::View {
   let role = inbox_role()
-  headless::button(parent, fn() { t.title }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
-    let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-    let _ = v
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(comma_tokens::space_lg))
-    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-    .radius(view::Live::Is(comma_tokens::radius_xl))
-    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if selected() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }))
-    let _ = v.box(fn(main : view::View) -> Unit {
-      let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-      let _ = main.box(fn(slot : view::View) -> Unit {
-        let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = status_glyph_node(slot, t.state, comma_tokens::space_2xl)
-      })
-      // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
-      let _ = main.box(fn(track : view::View) -> Unit {
-        let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(if unread() { task_list_item_dot_width } else { 0.0 }) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-        track.show(fn() { unread() }, fn(d : view::View) -> Unit {
-          let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::space_xs)).ground(view::Live::By(fn() { comma_ui::colors().utility_brand_400 }))
+  let cm = comma_ui::ContextMenu::new()
+  let menu_open = fn() { cm.is_open() }
+  let mut row_v : Option[view::View] = None
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.min_width(view::Live::Is(Some(0.0)))
+    let row = headless::button(wrap, fn() { t.title }, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
+      let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) || wrap.pointed_in() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_lg))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      .radius(view::Live::Is(comma_tokens::radius_xl))
+      .ground(view::Live::By(fn() { let c = comma_ui::colors(); if selected() || menu_open() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }))
+      let _ = v.box(fn(main : view::View) -> Unit {
+        let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = main.box(fn(slot : view::View) -> Unit {
+          let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = status_glyph_node(slot, t.state, comma_tokens::space_2xl)
+        })
+        // (the dot's track: 0 wide in the flow, the dot over its start; the title moved by the track's width)
+        let _ = main.box(fn(track : view::View) -> Unit {
+          let _ = track.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(if unread() { task_list_item_dot_width } else { 0.0 }) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          track.show(fn() { unread() }, fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::space_xs)).ground(view::Live::By(fn() { comma_ui::colors().utility_brand_400 }))
+          })
+        })
+        let _ = main.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          .words(view::Live::Is(t.title), look=comma_ui::words_in(role, max_lines=1))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
         })
       })
-      let _ = main.box(fn(w : view::View) -> Unit {
-        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        .words(view::Live::Is(t.title), look=comma_ui::words_in(role, max_lines=1))
-        .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      // (the time gives way to the "···" under the pointer and while the menu is open: `transition-opacity
+      // duration-[50ms]`)
+      let has_menu = actions is Some(_)
+      let _ = v.box(fn(tail : view::View) -> Unit {
+        let _ = tail.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { when() }), look=comma_ui::words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+        .alpha(view::Live::By(fn() { if has_menu && (menu_open() || wrap.pointed_in()) { 0.0 } else { 1.0 } }))
       })
+      comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
     })
-    let _ = v.box(fn(tail : view::View) -> Unit {
-      let _ = tail.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() { when() }), look=comma_ui::words_in(role, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-    })
-    comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
+    row_v = Some(row)
+    match (layer, actions) {
+      (Some(l), Some(acts)) => {
+        let _ = comma_ui::context_menu_on(row, cm)
+        // (the "···": `size-5 p-xxs rounded-sm text-sidebar-icon-primary hover:bg-quaternary-hover`, its glyph size-4)
+        wrap.show(fn() { menu_open() || wrap.pointed_in() || ui::pointing() == ui::Pointing::Finger }, fn(o : view::View) -> Unit {
+          let _ = o.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_lg), None))
+          let _ = plain_button(o, fn() { msg("inbox_item_actions") }, fn() {
+            if signals::untracked(fn() { cm.is_open() }) {
+              cm.close()
+            } else {
+              // (`placement="bottom end"`: its end under the button's)
+              let (ww, _) = wrap.laid_size()
+              cm.open_at(ww - comma_tokens::space_lg - comma_ui::tw(52.0) - comma_tokens::space_xs, comma_tokens::space_md + comma_tokens::space_2xl)
+            }
+          }, fn(b : view::View) {
+            let _ = b.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            .ground(view::Live::By(fn() { if menu_open() || comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+            let _ = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().sidebar_icon_primary })
+          })
+        })
+        comma_ui::context_menu_node(l, wrap, cm, fn() {
+          let out : Array[comma_ui::ContextEntry] = []
+          for r in acts() {
+            out.push(comma_ui::context_row(r))
+          }
+          out
+        }, label=msg("inbox_item_actions"), min_width=comma_ui::tw(52.0))
+      }
+      _ => ()
+    }
   })
+  match row_v {
+    Some(r) => r
+    None => parent
+  }
 }
 
 fn day_label(d : comma_app_state::InboxDay) -> String {
@@ -197,9 +246,29 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       let _ = h.box(fn(tools : view::View) -> Unit {
         let _ = tools.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
         let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) })
+        // (InboxActionsMenu: `w-44`, rows `h-8`; each act on the rows listed now, filters included, disabled where it
+        // has nothing to act on)
         comma_ui::menu_node(f.layer, more, actions_open, fn() {
+          let rows = m.inbox_shown()
+          let unread = m.inbox_unread.get()
+          let mut any_unread = false
+          let mut any_read = false
+          for r in rows {
+            if unread.contains(r.id) { any_unread = true } else { any_read = true }
+          }
           [
-            comma_ui::menu_item(msg("inbox_mark_all_read"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }, icon=ic("InboxMarkUnreadIcon")),
+            comma_ui::menu_item(msg("inbox_mark_all_read"), fn() { m.act(comma_app_state::AppAction::MarkAllRead) }, icon=ic("InboxMarkUnreadIcon"), disabled=!any_unread),
+            comma_ui::menu_item(msg("inbox_delete_all"), fn() {
+              let ids : Array[String] = []
+              for r in signals::untracked(fn() { m.inbox_shown() }) { ids.push(r.id) }
+              m.act(comma_app_state::AppAction::DeleteInbox(ids))
+            }, icon=ic("InboxDeleteIcon"), disabled=rows.length() == 0),
+            comma_ui::menu_item(msg("inbox_delete_all_read"), fn() {
+              let gone = signals::untracked(fn() { m.inbox_unread.get() })
+              let ids : Array[String] = []
+              for r in signals::untracked(fn() { m.inbox_shown() }) { if !gone.contains(r.id) { ids.push(r.id) } }
+              m.act(comma_app_state::AppAction::DeleteInbox(ids))
+            }, icon=ic("InboxDeleteIcon"), disabled=!any_read),
           ]
         }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
         let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { filter_open.set(!signals::untracked(fn() { filter_open.get() })) }) })
@@ -267,7 +336,7 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
                   let _ = gap_node(gv, h=comma_tokens::space_xxs)
                 }
                 first = false
-                let _ = inbox_row(gv, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() { open_row(m, id) })
+                let _ = inbox_row(gv, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() { open_row(m, id) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) })
               }
               })
               }
@@ -291,6 +360,29 @@ pub fn inbox_rail(parent : view::View, f : Frame) -> view::View {
       let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
   })
+}
+
+///|
+/// A notification's menu rows (InboxItemMenuPopover, in order): Mark as read or Mark as unread, Archive task, Delete
+/// notification.
+pub fn inbox_item_actions(m : comma_app_state::AppModel, id : String, unread : Bool) -> Array[comma_ui::MenuRow] {
+  let rows : Array[comma_ui::MenuRow] = [
+    if unread {
+      comma_ui::menu_item(msg("inbox_mark_as_read"), fn() { m.act(comma_app_state::AppAction::MarkRead(id)) }, icon=ic("InboxMarkUnreadIcon"))
+    } else {
+      comma_ui::menu_item(msg("inbox_mark_as_unread"), fn() { m.act(comma_app_state::AppAction::MarkUnread(id)) }, icon=ic("InboxMarkUnreadIcon"))
+    },
+  ]
+  // (Archive task only where the task may be archived (InboxList: `archiveAvailability.allowed`): never while it runs)
+  let running = match comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), id) {
+    Some(t) => t.state == comma_app_state::TaskState::InProgress
+    None => false
+  }
+  if !running {
+    rows.push(comma_ui::menu_item(msg("tasks_archive"), fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id)))) }, icon=ic("ArchiveIcon")))
+  }
+  rows.push(comma_ui::menu_item(msg("inbox_delete_notification"), fn() { m.act(comma_app_state::AppAction::DeleteInbox([id])) }, icon=ic("InboxDeleteIcon")))
+  rows
 }
 
 ///|
@@ -416,12 +508,4 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
 /// How many notifications are unread (the rail's Inbox dot).
 pub fn inbox_unread_count(m : comma_app_state::AppModel) -> Int {
   m.inbox_unread.get().length()
-}
-
-// (the plural of a count in the locale now, for the pages' "{count} …" words)
-fn counted(key : String, n : Int) -> String {
-  match comma_i18n::key_named(key) {
-    Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}"), ("formattedCount", "\{n}")])
-    None => "\{n}"
-  }
 }

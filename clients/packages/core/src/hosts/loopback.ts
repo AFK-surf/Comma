@@ -21,6 +21,8 @@ function send(response: ServerResponse, status: number, page: string): Promise<v
 
 export type LoopbackPages = Record<LoopbackPage | "notFound", string>;
 
+type OpenLoopback = { loopback: Loopback; close: () => Promise<void> };
+
 export function listenLoopback(input: {
   port: number;
   path: string;
@@ -28,7 +30,7 @@ export function listenLoopback(input: {
   csp: string;
 }): Effect.Effect<Loopback, HostError, Scope.Scope> {
   return Effect.acquireRelease(
-    Effect.callback<{ loopback: Loopback; close: () => void }, HostError>((resume) => {
+    Effect.callback<OpenLoopback, HostError>((resume) => {
       const queue: LoopbackVisit[] = [];
       let waiting: ((visit: LoopbackVisit) => void) | null = null;
       const server = createServer((request, response) => {
@@ -70,10 +72,21 @@ export function listenLoopback(input: {
           take(visit);
         } else queue.push(visit);
       });
-      const close = () => {
-        server.close();
-        server.closeAllConnections();
-      };
+      const close = () =>
+        new Promise<void>((done) => {
+          if (!server.listening) {
+            try {
+              server.close();
+            } catch {
+              // Not listening yet or already closed.
+            }
+            server.closeAllConnections();
+            done();
+            return;
+          }
+          server.close(() => done());
+          server.closeAllConnections();
+        });
       server.once("error", (error: NodeJS.ErrnoException) =>
         resume(
           Effect.fail(
@@ -102,8 +115,8 @@ export function listenLoopback(input: {
           })
         );
       });
-      return Effect.sync(close);
+      return Effect.promise(close);
     }),
-    (open) => Effect.sync(open.close)
+    (open) => Effect.promise(open.close)
   ).pipe(Effect.map((open) => open.loopback));
 }

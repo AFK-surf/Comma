@@ -87,6 +87,22 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
             fputs("The socket path no longer names this daemon: this daemon ends.\n", stderr)
             requestDaemonShutdown()
         }
+        socketServer.onRemoteUserHold = { held in
+            // Flip the lock-protected flag and bump the snapshot invalidation epoch synchronously
+            // on the socket queue so in-flight @MainActor batches abort immediately without waiting
+            // for MainActor drain, then sync the Notch UI asynchronously on MainActor.
+            SessionRegistry.shared.setRemoteUserHold(held)
+            ComputerUseSnapshotStore.invalidateAll()
+            Task { @MainActor in
+                let currentHeld = SessionRegistry.shared.heldByRemoteUser
+                if !currentHeld {
+                    SessionRegistry.shared.touchActiveSessionActivity()
+                }
+                if let runtime = SessionRegistry.shared.active as? BackgroundModeRuntime {
+                    runtime.syncRemoteUserHold(currentHeld)
+                }
+            }
+        }
         socketServer.onRequest = { [weak self] request in
             guard let self else { return .failure("Daemon shutting down") }
             return await self.handle(request)
@@ -211,7 +227,7 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
 
     private func commaResponse(from response: DaemonResponse) -> CommaComputerUseResponse {
         if response.ok {
-            return CommaComputerUseResponse.fromDaemonText(response.text)
+            return CommaComputerUseResponse.fromDaemonResponse(response)
         }
         return .failure(response.error ?? response.text ?? "computer_use failed")
     }
@@ -409,12 +425,34 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
             argv += ["--element-index", index]
         }
     }
+    func appendOutputFlags(_ argv: inout [String]) {
+        if let screenshot = action.bool("screenshot") {
+            argv += ["--screenshot", screenshot ? "true" : "false"]
+        }
+        if let full = action.bool("full") {
+            argv += ["--full", full ? "true" : "false"]
+        }
+    }
     switch action.name {
     case "get_app_state":
         var argv = try ["get-app-state", "--app", action.requiredString("app")]
         if let title = action.optionalString("window_title"), !title.isEmpty {
             argv += ["--window-title", title]
         }
+        appendOutputFlags(&argv)
+        return argv
+    case "actions":
+        guard let snapshotID, !snapshotID.isEmpty else {
+            throw CommaComputerUseRequestError("'snapshot_id' is required; call get_app_state first")
+        }
+        guard let steps = action.args["steps"] as? [Any], !steps.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: steps),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            throw CommaComputerUseRequestError("'steps' must be a non-empty array")
+        }
+        var argv = ["actions", "--snapshot-id", snapshotID, "--steps-json", json]
+        appendOutputFlags(&argv)
         return argv
     case "type_text", "set_value", "press_key", "perform_secondary_action":
         guard let snapshotID, !snapshotID.isEmpty else {
@@ -441,6 +479,7 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
             try element(&argv, required: true)
             argv += try ["--action", action.requiredString("action")]
         }
+        appendOutputFlags(&argv)
         return argv
     case "click":
         guard let snapshotID, !snapshotID.isEmpty else { return nil }
@@ -450,6 +489,7 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
         } else {
             argv += try ["--x", action.requiredString("x"), "--y", action.requiredString("y")]
         }
+        appendOutputFlags(&argv)
         return argv
     case "scroll":
         guard let snapshotID, !snapshotID.isEmpty else { return nil }
@@ -459,16 +499,19 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
         if let pages = action.optionalString("pages") {
             argv += ["--pages", pages]
         }
+        appendOutputFlags(&argv)
         return argv
     case "drag", "left_click_drag":
         guard let snapshotID, !snapshotID.isEmpty else { return nil }
-        return try [
+        var argv = try [
             "drag", "--snapshot-id", snapshotID,
             "--from-x", action.requiredString("from_x"),
             "--from-y", action.requiredString("from_y"),
             "--to-x", action.requiredString("to_x"),
             "--to-y", action.requiredString("to_y"),
         ]
+        appendOutputFlags(&argv)
+        return argv
     default:
         return nil
     }

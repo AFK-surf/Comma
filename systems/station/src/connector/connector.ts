@@ -11,7 +11,7 @@ import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Queue, S
 import { type ConnectorClock, liveClock, testClock } from "./clock.ts";
 import { type ArchiveState, archiveStateDir, makeDurableArchive, signedStorageUrl } from "./durable-archive.ts";
 import { type ComputerUseDaemons, type DaemonResponse, makeComputerUse } from "./computer-use.ts";
-import type { ScreenHelpers } from "../screens/helper.ts";
+import type { DesktopScreenControl, ScreenHelpers } from "../screens/helper.ts";
 import { screenLinksOf } from "../screens/links.ts";
 import { windowsScreenBinary } from "../screens/win-desktop.ts";
 import { hasLinuxDesktop } from "../screens/linux-desktop.ts";
@@ -141,7 +141,7 @@ export type ConnectionIdentity = { runId: string; deviceId: string; connectorId:
  */
 export type StationAndroid = { call(params: Record<string, unknown>, images: ((png: Buffer) => Promise<Record<string, unknown>>) | null): Promise<Record<string, unknown>> };
 
-export type StationParts = { data?: string; android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog">>; computerUseDaemons?: ComputerUseDaemons; accounts?: StationAccounts };
+export type StationParts = { data?: string; android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog" | "held" | "watchHold" | "touchAgent" | "endAgent">>; computerUseDaemons?: ComputerUseDaemons; accounts?: StationAccounts };
 
 /**
  * A desktop Workspace's connection: Salix sets its Workspace's account source of a runtime to this machine's own login
@@ -429,7 +429,16 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
   /** Whose word for the mesh is heard: one that asked, and a Task's sandbox, which Salix tells unasked (`taskScreen`). */
   const meshHears = () => meshAsked() || station.relay?.taskScreen === true;
   const transport = makeRuntimeTransport({ proxySlots: MAX_CONCURRENT_REQUESTS });
-  const computerUse = makeComputerUse(cfg, (effect) => void fork(effect), station.computerUseDaemons);
+  const desktopControl: Pick<DesktopScreenControl, "held" | "watchHold" | "touchAgent" | "endAgent"> | undefined =
+    station.screens?.held && station.screens.watchHold && station.screens.touchAgent && station.screens.endAgent
+      ? {
+          held: () => station.screens!.held!(),
+          watchHold: (listener) => station.screens!.watchHold!(listener),
+          touchAgent: (sessionKey, ttlMs) => station.screens!.touchAgent!(sessionKey, ttlMs),
+          endAgent: (sessionKey) => station.screens!.endAgent!(sessionKey),
+        }
+      : undefined;
+  const computerUse = makeComputerUse(cfg, (effect) => void fork(effect), station.computerUseDaemons, desktopControl);
   // The mesh's views of the screen, on the helper; a device's only.
   const detachScreens = cfg.deviceMode && platform.hasComputerUse ? station.screens?.attach({ ensure: () => Effect.runPromise(provide(computerUse.ensureDaemon)), authToken: computerUse.authToken, socketPath: cfg.computerUseSocketPath }) : undefined;
   const meeting = makeMeeting({ meetUrl: cfg.meetUrl, callbackHost: cfg.meetCallbackHost, callbackPort: cfg.meetCallbackPort, transport, nowMs: clock.nowMs, run: (effect) => Effect.runPromiseExit(provide(effect)) });

@@ -19,8 +19,11 @@ Images plus a service often work together: quick visual review and a working ver
 
 ## Images
 
-- In Comma, attach with `chat_post(files=[…])` and place with `![](after.png)`. Images on one line appear
-  side by side at the same height: `![](before.png) ![](after.png)`.
+- In Comma, attach with `chat_post(files=[…])` and place with `![](shot.png)`. Images on one line appear
+  side by side at the same height.
+- For a visual change, put its two pictures alone on one line, labelled: `![before](old.png) ![after](new.png)`.
+  Comma shows them as one comparison that opens side by side, swipe, onion skin and pixel difference views.
+  Capture both at the same size, data and scroll position: the difference is computed pixel by pixel.
 - Images display at most 360×300, opening full size on click. Crop to the changed area; include a full view when
   context matters. Use device scale 2 for sharpness.
 - Use distinct filenames per post. PNG for UI/text; JPEG for photos or size constraints. Limit: 10 files, 50 MB each.

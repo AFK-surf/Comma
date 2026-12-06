@@ -140,7 +140,7 @@ admits no one and its endpoint closes.
 Such a station also says `capabilities.screen_active` while a Session uses its browser on the display: from a browser
 tool a runtime calls (`agents/browser-mcp.ts` `isBrowserTool`) until it closes the browser (`browser_close`), its turn
 ends, or its process goes (`sessions/hub.ts` `browsing`). It tells Salix again when this changes, on the connection it has. It runs nothing for
-it: no capture starts until a view opens.
+it: no capture starts until a view opens, and in a coding sandbox `comma-display.service` (`Xvfb :99`) starts on demand on the first headed browser launch or screen view.
 
 ## How a view runs
 

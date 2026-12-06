@@ -1,0 +1,53 @@
+// A PDF drawn natively, page by page (Invar's `ui::Pdf`: `hostapi::pdf_open`, `pdf_pages`, `pdf_page_size`,
+// `pdf_page_load`, `pdf_close`; PDFKit on Apple, PDFium-backed WebView2 on Windows, Poppler on Linux, PdfRenderer on
+// Android): each page an image at the size it is shown, decoded off the app's thread, in one scrolling column with the
+// page's own shape. No web view: the bytes the core read never leave the app. A host that draws no PDF says so
+// (`PdfShown::pages` -1) and the caller falls back to the system's viewer in a web view.
+
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+///|
+/// A PDF shown: how many pages it has (-1: this host draws none, or it could not be read) and the document to let go.
+pub struct PdfShown {
+  pub pages : Int
+  pdf : ui::Pdf
+}
+
+///|
+/// The PDF in `data` drawn in `parent`, its pages in a scrolling column on the app's ground. Let go as `parent` goes.
+pub fn pdf_view(parent : view::View, data : Bytes) -> PdfShown {
+  let pdf = ui::Pdf::open(data)
+  let shown = PdfShown::{ pages: pdf.pages, pdf }
+  if pdf.pages <= 0 {
+    pdf.close()
+    return shown
+  }
+  let _ = parent.owns(fn() { pdf.close() })
+  let _ = ui::scroll_box(parent, fn(col : view::View) {
+    let _ = col.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+    for i in 0..<pdf.pages {
+      let (w, h) = pdf.sizes[i]
+      let ratio = if w > 0.0 && h > 0.0 { w / h } else { 0.7071 }
+      let _ = col.box(fn(page : view::View) {
+        // (each page as wide as the column, at most its own size in points; the host draws it on white)
+        let _ = page.max_width(view::Live::Is(if w > 0.0 { Some(w) } else { None }))
+        .aspect(view::Live::Is(ratio))
+        .corners(view::Live::Is(Some((comma_tokens::radius_sm, comma_tokens::radius_sm, comma_tokens::radius_sm, comma_tokens::radius_sm))))
+        .clips(view::Live::Is(true))
+        .image(view::Live::Is(Some((pdf.page_src(i), "", 0))))
+        .image_contains(view::Live::Is(true))
+      })
+    }
+  })
+  let _ = parent.ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+  shown
+}
+
+///|
+/// Let go of now (before its view goes).
+pub fn PdfShown::close(self : PdfShown) -> Unit {
+  self.pdf.close()
+}

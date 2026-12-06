@@ -243,7 +243,14 @@ defmodule SalixAgent.Tools.History do
     end
   rescue
     exception ->
-      Logger.warning("history episodes skipped exception=#{inspect(exception.__struct__)}")
+      code =
+        case exception do
+          %{__struct__: Postgrex.Error, postgres: %{code: pg_code}} -> " code=#{pg_code}"
+          _ -> ""
+        end
+
+      Logger.warning("history episodes skipped exception=#{inspect(exception.__struct__)}#{code}")
+
       nil
   end
 

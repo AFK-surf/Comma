@@ -1127,40 +1127,44 @@ test("a wheel over a widget scrolls the chat and tells the host first", async ({
 // The height budget assumes the macOS system font, as the browser tests run
 // on macOS: Linux fallback fonts wrap the forecast rows taller. In a wide
 // chat the widget is the card width, where its footer takes two lines.
-test("keeps a model-authored seven-day forecast compact at chat widths", async ({
-  page: current,
-}) => {
-  await open(current);
-  const artifact = fixtures["weather-simple-output"]!;
-  await mount(artifact.script, artifact.html, artifact.data);
-  const frame = page.frameLocator("iframe");
-  await expect(frame.locator("#heroHigh")).toHaveText("29°");
-  await expect(frame.locator("#d6")).toHaveText("30° / 22°");
-  for (const width of [760, 320]) {
-    await page.locator("iframe").evaluate((element, value) => {
-      element.style.width = `${value}px`;
-    }, width);
-    await eventually(
-      () =>
-        frame.locator("body").evaluate((node) => node.scrollWidth <= node.clientWidth),
-      (value) => expect(value).toBe(true)
-    );
-    await eventually(
-      async () => {
-        const natural = await frame.locator("body > div").evaluate(naturalHeight);
-        return (
-          (await page.locator("iframe").evaluate((node) => node.clientHeight)) ===
-          natural
-        );
-      },
-      (value) => expect(value).toBe(true)
-    );
-    expect((await page.locator("iframe").boundingBox())!.height).toBeLessThan(
-      width === 760 ? 400 : 500
-    );
+test(
+  "keeps a model-authored seven-day forecast compact at chat widths",
+  { tags: ["macos-host"] },
+  async ({ page: current }) => {
+    await open(current);
+    const artifact = fixtures["weather-simple-output"]!;
+    await mount(artifact.script, artifact.html, artifact.data);
+    const frame = page.frameLocator("iframe");
+    await expect(frame.locator("#heroHigh")).toHaveText("29°");
+    await expect(frame.locator("#d6")).toHaveText("30° / 22°");
+    for (const width of [760, 320]) {
+      await page.locator("iframe").evaluate((element, value) => {
+        element.style.width = `${value}px`;
+      }, width);
+      await eventually(
+        () =>
+          frame
+            .locator("body")
+            .evaluate((node) => node.scrollWidth <= node.clientWidth),
+        (value) => expect(value).toBe(true)
+      );
+      await eventually(
+        async () => {
+          const natural = await frame.locator("body > div").evaluate(naturalHeight);
+          return (
+            (await page.locator("iframe").evaluate((node) => node.clientHeight)) ===
+            natural
+          );
+        },
+        (value) => expect(value).toBe(true)
+      );
+      expect((await page.locator("iframe").boundingBox())!.height).toBeLessThan(
+        width === 760 ? 400 : 500
+      );
+    }
+    expect((await messages()).filter((m) => m.type === "error")).toEqual([]);
   }
-  expect((await messages()).filter((m) => m.type === "error")).toEqual([]);
-});
+);
 
 test("renders a real Task weather widget with readable atmospheric contrast", async ({
   page: current,

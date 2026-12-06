@@ -479,6 +479,251 @@ defmodule SalixIM.SlackRouterStatusTest do
     assert List.last(evicted).params["status"] == ""
   end
 
+  describe "requests for the bot" do
+    test "a top-level mention gets :eyes: that goes once its turn ends silently", context do
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention", %{one_on_one: true})
+
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+      assert eventually(fn -> last_status() == "is thinking..." end)
+
+      # :eyes: goes out before the first status write.
+      assert first_request_index("api/reactions.add") <
+               first_request_index("api/assistant.threads.setStatus")
+
+      put_router_activity(context, "idle", "paused")
+
+      assert eventually(fn -> marks("remove") == [timestamp(1)] and last_status() == "" end)
+      assert requests_of(context, 1) == []
+    end
+
+    test "a DM shows the status only, and :eyes: at once when Slack refuses it", context do
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "direct")
+
+      assert eventually(fn -> last_status() == "is thinking..." end)
+      assert marks("add") == []
+
+      SlackMock.fail_status_permanently()
+      SessionDelivery.put(context.agent_id, context.session_id, working_session(["source-2-2"]))
+      request(actor, context, 2, 2, "direct")
+
+      # The fallback comes with the failed write, not with the next refresh.
+      assert eventually(fn -> marks("add") == [timestamp(2)] end)
+      assert status_requests_for(2) == 1
+    end
+
+    test "a DM waiting for a status retry gets :eyes: at once", context do
+      SlackMock.fail_next_status()
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "direct")
+      assert eventually(fn -> status_requests_for(1) == 1 end)
+
+      # Every write waits for Slack's Retry-After: the new DM cannot show its status now.
+      SessionDelivery.put(context.agent_id, context.session_id, working_session(["source-2-2"]))
+      request(actor, context, 2, 2, "direct")
+
+      assert eventually(fn -> timestamp(2) in marks("add") end)
+    end
+
+    test "a plain reply is a request only in a one-to-one thread", context do
+      SessionDelivery.put(context.agent_id, context.session_id, working_session(["source-1-2"]))
+      actor = start_actor(context)
+
+      # One person with the bot: shown by status, no :eyes:.
+      request(actor, context, 1, 2, "thread", %{one_on_one: true})
+      assert eventually(fn -> last_status() == "is thinking..." end)
+
+      assert [%{"source_message_id" => "source-1-2", "mode" => "status"}] =
+               requests_of(context, 1)
+
+      # A thread of several, or a reply that mentions someone else: thread
+      # talk, delivered to the Router with no request.
+      request(actor, context, 1, 3, "thread", %{one_on_one: false})
+      request(actor, context, 1, 4, "thread", %{one_on_one: true, mentions_others: true})
+      request(actor, context, 2, 5, "none")
+      SystemsClock.settle()
+
+      assert Enum.map(requests_of(context, 1), & &1["source_message_id"]) == ["source-1-2"]
+
+      refute Enum.any?(
+               target_of(context, 1)["source_message_ids"],
+               &(&1 in ["source-1-3", "source-1-4"])
+             )
+
+      assert target_of(context, 2) == nil
+      assert marks("add") == []
+
+      # A mention or a card answer in a thread of several gets :eyes:.
+      request(actor, context, 1, 6, "mention", %{one_on_one: false})
+      request(actor, context, 1, 7, "card", %{one_on_one: false})
+      assert eventually(fn -> marks("add") == [timestamp(6), timestamp(7)] end)
+    end
+
+    test "bystander talk the Router reads shows nothing", context do
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+      put_router_activity(context, "idle", "paused")
+      assert eventually(fn -> marks("remove") == [timestamp(1)] and last_status() == "" end)
+      settled = length(status_requests())
+
+      request(actor, context, 1, 2, "thread")
+      request(actor, context, 1, 3, "thread")
+
+      put_router_activity(context, "active", "thinking", %{
+        "_active_source_message_ids" => ["source-1-2", "source-1-3"]
+      })
+
+      SystemsClock.settle()
+
+      assert marks("add") == [timestamp(1)]
+      assert requests_of(context, 1) == []
+      assert length(status_requests()) == settled
+    end
+
+    test "a request behind other work shows queued, and a reply removes its :eyes:", context do
+      SessionDelivery.put(context.agent_id, context.session_id, working_session(["source-other"]))
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+
+      assert eventually(fn ->
+               last_status() == "is queued..." and marks("add") == [timestamp(1)]
+             end)
+
+      put_router_activity(context, "active", "thinking", %{
+        "_active_source_message_ids" => ["source-1-1"]
+      })
+
+      assert eventually(fn -> last_status() == "is thinking..." end)
+
+      SlackRouterStatusActor.provider_reply_sent(actor, "CSTATUS", timestamp(1))
+      assert eventually(fn -> marks("remove") == [timestamp(1)] end)
+      assert requests_of(context, 1) == []
+    end
+
+    test "an idle Router shows no queued status", context do
+      put_router_activity(context, "idle", "paused")
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+      SystemsClock.sleep(100)
+      assert status_requests() == []
+    end
+
+    test "a reply before any read ends the requests queued before it", context do
+      put_router_activity(context, "idle", "paused")
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+
+      # The Router answered faster than a read could show it working.
+      SlackRouterStatusActor.provider_reply_sent(actor, "CSTATUS", timestamp(1))
+
+      assert eventually(fn -> marks("remove") == [timestamp(1)] end)
+      assert requests_of(context, 1) == []
+      refute Enum.any?(status_requests(), &(&1.params["status"] == "is queued..."))
+    end
+
+    test "two requests of one thread each keep their own :eyes:", context do
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> last_status() == "is thinking..." end)
+
+      # Queued while the Router answers the first one.
+      request(actor, context, 1, 2, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1), timestamp(2)] end)
+
+      SlackRouterStatusActor.provider_reply_sent(actor, "CSTATUS", timestamp(1))
+      assert eventually(fn -> marks("remove") == [timestamp(1)] end)
+      assert Enum.map(requests_of(context, 1), & &1["source_message_id"]) == ["source-1-2"]
+
+      put_router_activity(context, "active", "thinking", %{
+        "_active_source_message_ids" => ["source-1-2"]
+      })
+
+      SystemsClock.settle()
+      assert marks("remove") == [timestamp(1)]
+
+      put_router_activity(context, "idle", "paused")
+      assert eventually(fn -> marks("remove") == [timestamp(1), timestamp(2)] end)
+    end
+
+    test "a turn too short to read still removes :eyes:", context do
+      SystemsRuntime.put_env(:salix_im, :slack_router_status_unseen_ms, 1_000)
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :slack_router_status_unseen_ms) end)
+
+      put_router_activity(context, "idle", "paused")
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+      SystemsClock.sleep(100)
+      assert marks("remove") == []
+
+      # The idle Router never showed it: after the unseen bound it ends.
+      assert eventually(fn -> marks("remove") == [timestamp(1)] end)
+    end
+
+    test "a request waiting behind other work expires after the live bound", context do
+      SystemsRuntime.put_env(:salix_im, :slack_router_status_request_live_ms, 60_000)
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:salix_im, :slack_router_status_request_live_ms)
+      end)
+
+      SessionDelivery.put(context.agent_id, context.session_id, working_session(["source-other"]))
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+
+      # Reads that show the Router busy elsewhere do not keep it alive.
+      SessionDelivery.notify(context.agent_id, context.session_id)
+      assert eventually(fn -> marks("remove") == [timestamp(1)] end)
+    end
+
+    test "a Task thread whose Worker has not started keeps :eyes: until the reply", context do
+      SystemsRuntime.put_env(:salix_im, :slack_router_status_unseen_ms, 1_000)
+      on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :slack_router_status_unseen_ms) end)
+
+      actor = start_actor(context)
+
+      SlackRouterStatusActor.activate_conversation(
+        actor,
+        context.connect,
+        %{
+          channel_id: "CSTATUS",
+          thread_ts: timestamp(1),
+          message_ts: timestamp(2),
+          source_message_id: "source-1-2",
+          assignment: "mention"
+        },
+        context.agent_id,
+        "cnv1_not_started"
+      )
+
+      assert eventually(fn -> marks("add") == [timestamp(2)] end)
+      # Past the unseen bound of a Router request.
+      SystemsClock.sleep(5_000)
+      assert marks("remove") == []
+
+      SlackRouterStatusActor.provider_reply_sent(actor, "CSTATUS", timestamp(1))
+      assert eventually(fn -> marks("remove") == [timestamp(2)] end)
+    end
+
+    test "an error removes :eyes: and adds one warning", context do
+      actor = start_actor(context)
+      request(actor, context, 1, 1, "mention")
+      assert eventually(fn -> marks("add") == [timestamp(1)] end)
+
+      put_router_activity(context, "idle", "failed")
+
+      assert eventually(fn ->
+               marks("remove") == [timestamp(1)] and
+                 Enum.any?(reaction_requests(), &(&1.params["name"] == "warning"))
+             end)
+    end
+  end
+
   defp start_actor(context, owner_agent_id \\ nil) do
     owner_agent_id = owner_agent_id || context.agent_id
     {:ok, pid} = SalixIM.SlackRouterStatus.ensure_actor_local(context.connect_id, owner_agent_id)
@@ -500,6 +745,46 @@ defmodule SalixIM.SlackRouterStatusTest do
       context.agent_id,
       context.session_id
     )
+  end
+
+  defp request(actor, context, thread_index, message_index, assignment, extra \\ %{}) do
+    SlackRouterStatusActor.activate(
+      actor,
+      context.connect,
+      Map.merge(
+        %{
+          channel_id: "CSTATUS",
+          thread_ts: timestamp(thread_index),
+          message_ts: timestamp(message_index),
+          source_message_id: "source-#{thread_index}-#{message_index}",
+          assignment: assignment,
+          one_on_one: false
+        },
+        extra
+      ),
+      context.agent_id,
+      context.session_id
+    )
+  end
+
+  defp first_request_index(method),
+    do: Enum.find_index(SlackMock.requests(), &(&1.method == method))
+
+  defp marks(action) do
+    SlackMock.requests()
+    |> Enum.filter(&(&1.method == "api/reactions.#{action}" and &1.params["name"] == "eyes"))
+    |> Enum.map(& &1.params["timestamp"])
+  end
+
+  defp target_of(context, thread_index) do
+    Enum.find(window(context)["targets"] || [], &(&1["thread_ts"] == timestamp(thread_index)))
+  end
+
+  defp requests_of(context, thread_index),
+    do: (target_of(context, thread_index) || %{})["requests"]
+
+  defp status_requests_for(thread_index) do
+    status_requests() |> Enum.count(&(&1.params["thread_ts"] == timestamp(thread_index)))
   end
 
   defp target_status(targets, thread_index) when is_list(targets) do

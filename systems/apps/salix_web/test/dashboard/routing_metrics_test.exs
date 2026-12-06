@@ -347,42 +347,4 @@ defmodule SalixWeb.Dashboard.RoutingMetricsTest do
     assert sessions[changed] == nil
     assert sessions[pinned] == "initial"
   end
-
-  @tag skip: System.get_env("SALIX_ROUTING_BROWSER") != "1"
-  @tag timeout: 120_000
-  test "routing statistics render at desktop and phone widths", ctx do
-    for {session, status, key} <- [
-          {"report-1", "completed", "research"},
-          {"report-2", "failed", "research"},
-          {"edit-1", "completed", "small-edit"},
-          {"edit-2", "completed", "small-edit"},
-          {"unpriced-1", "completed", "private"},
-          {"unpriced-2", "escalated", "private"}
-        ] do
-      evidence = Map.put(selection(session), "tag_key", key)
-
-      evidence =
-        if key == "private",
-          do: put_in(evidence, ["selected_model", "model"], "unknown-private-model"),
-          else: evidence
-
-      seed(ctx.group, status, 0, evidence)
-    end
-
-    server = start_supervised!({Bandit, plug: SalixWeb.DashboardEndpoint, port: 0})
-    {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    script = Path.expand("../assets/routing_metrics_browser.mjs", __DIR__)
-
-    {output, status} =
-      System.cmd("node", [script],
-        stderr_to_stdout: true,
-        env: [
-          {"ROUTING_BROWSER_URL", "http://127.0.0.1:#{port}"},
-          {"ROUTING_BROWSER_TENANT", ctx.tenant},
-          {"ROUTING_BROWSER_GROUP", ctx.group}
-        ]
-      )
-
-    assert status == 0, output
-  end
 end

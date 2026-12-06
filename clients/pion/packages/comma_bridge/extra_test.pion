@@ -85,6 +85,8 @@ test "bridge settings: the language is the core's and the profile's; a preferenc
 test "bridge people: People reads grants and targets; the menu's mode and a request reach the server" {
   let r = signed_in()
   let m = r.b.model
+  // (People offered on this device: Debug's choice, as a personal workspace needs it)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
   let ps = m.settings_feed.get().people.unwrap_or([])
   debug_assert(ps.length() == 2, "Kai and Mia")

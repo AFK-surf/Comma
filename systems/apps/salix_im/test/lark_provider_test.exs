@@ -1126,25 +1126,29 @@ defmodule SalixIM.LarkProviderTest do
       assert origin["source_text"] == "@Bridge summarize @Carol"
     end
 
-    test "every message for the bot is marked OnIt as it arrives, and group talk is not", ctx do
+    test "a request for the bot gets OnIt and a card; group talk gets neither", ctx do
+      enable_progress_card()
       thread = "omt_om_marked_mention"
-      SystemsRuntime.put_env(:salix_im, :lark_test_threads, %{"om_marked_follow" => thread})
+
+      SystemsRuntime.put_env(:salix_im, :lark_test_threads, %{
+        "om_marked_follow" => thread,
+        "om_marked_other" => thread,
+        "om_marked_again" => thread
+      })
 
       mention =
         message_event("om_marked_mention", @group, "group", "@_user_1 hi",
           mentions: [bot_mention()]
         )
 
-      private = message_event("om_marked_private", @private, "p2p", "hello")
-
       assert {:ok, %{"status" => "queued"}} = deliver(ctx, mention)
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, private)
+
+      assert {:ok, %{"status" => "queued"}} =
+               deliver(ctx, message_event("om_marked_private", @private, "p2p", "hello"))
 
       assert {:ok, _answer} =
                deliver(ctx, message_event("om_marked_chatter", @group, "group", "lunch?"))
 
-      # A reply in a thread the bot answered in is for the bot: it is marked
-      # without a mention. Group talk not for the bot is not.
       assert {:ok, _sent} =
                call(
                  ctx,
@@ -1153,84 +1157,53 @@ defmodule SalixIM.LarkProviderTest do
                  origin(ctx, @group, "om_marked_mention")
                )
 
-      follow_up =
-        "om_marked_follow"
-        |> message_event(@group, "group", "thanks")
+      in_thread = fn message_id, text, sender ->
+        message_id
+        |> message_event(@group, "group", text, sender: sender)
         |> put_in(["event", "message", "thread_id"], thread)
+        |> put_in(["event", "message", "root_id"], "om_marked_mention")
+      end
 
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, follow_up)
+      alice = %{
+        "sender_id" => %{"open_id" => @user, "user_id" => "alice"},
+        "sender_type" => "user"
+      }
 
-      # Another app's message in that thread reaches the Router unmarked.
-      relay =
-        "om_marked_relay"
-        |> message_event(@group, "group", "done",
-          sender: %{"sender_id" => %{"open_id" => "ou_relay"}, "sender_type" => "app"}
-        )
-        |> put_in(["event", "message", "thread_id"], thread)
+      bob = %{
+        "sender_id" => %{"open_id" => "ou_bob", "user_id" => "bob"},
+        "sender_type" => "user"
+      }
 
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, relay)
+      relay = %{"sender_id" => %{"open_id" => "ou_relay"}, "sender_type" => "app"}
+
+      # The thread is one person's with the bot: a plain reply is a request.
+      assert {:ok, %{"status" => "queued"}} =
+               deliver(ctx, in_thread.("om_marked_follow", "thanks", alice))
+
+      # Another app's message reaches the Router as thread talk.
+      assert {:ok, %{"status" => "queued"}} =
+               deliver(ctx, in_thread.("om_marked_relay", "done", relay))
+
+      # A second person writes only to the first one: the bot drops the
+      # message, yet the thread now has two people. From then on plain
+      # replies are thread talk, still delivered to the Router.
+      to_alice =
+        "om_marked_other"
+        |> in_thread.("@_user_2 me too", bob)
+        |> put_in(["event", "message", "mentions"], [
+          %{"key" => "@_user_2", "name" => "Alice", "id" => %{"open_id" => @user}}
+        ])
+
+      assert {:ok, _ignored} = deliver(ctx, to_alice)
+
+      assert {:ok, %{"status" => "queued"}} =
+               deliver(ctx, in_thread.("om_marked_again", "and?", alice))
+
+      assert router_inputs(ctx, "om_marked_other") == []
+      assert [_input] = router_inputs(ctx, "om_marked_again")
 
       # Lark delivers the mention again: it is not marked twice.
       assert {:ok, %{"status" => "duplicate"}} = deliver(ctx, mention)
-
-      wait_for(fn -> if length(reactions()) >= 3, do: reactions(), else: [] end)
-      # Give a wrong mark of the relay or of the duplicate time to arrive.
-      SystemsClock.sleep(100)
-
-      assert Enum.sort(reactions()) == [
-               {"om_marked_follow", "OnIt"},
-               {"om_marked_mention", "OnIt"},
-               {"om_marked_private", "OnIt"}
-             ]
-    end
-
-    test "the progress card answers exactly the messages marked OnIt", ctx do
-      enable_progress_card()
-      thread = "omt_om_card_root"
-      SystemsRuntime.put_env(:salix_im, :lark_test_threads, %{"om_card_follow" => thread})
-
-      # One card per chat turn: each case is in its own chat.
-      mention =
-        message_event("om_card_mention", "oc_card_mention", "group", "@_user_1 hi",
-          mentions: [bot_mention()]
-        )
-
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, mention)
-
-      assert {:ok, %{"status" => "queued"}} =
-               deliver(ctx, message_event("om_card_private", @private, "p2p", "hello"))
-
-      assert {:ok, _answer} =
-               deliver(
-                 ctx,
-                 message_event("om_card_chatter", "oc_card_chatter", "group", "lunch?")
-               )
-
-      assert {:ok, _sent} =
-               call(
-                 ctx,
-                 "lark.send_message",
-                 %{"text" => "Hello.", "reply_to" => "om_card_root"},
-                 origin(ctx, @group, "om_card_root")
-               )
-
-      # A reply without a mention in a thread the bot answered in is for the
-      # bot: OnIt and a card. Another app's message there gets neither.
-      follow_up =
-        "om_card_follow"
-        |> message_event(@group, "group", "thanks")
-        |> put_in(["event", "message", "thread_id"], thread)
-
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, follow_up)
-
-      relay =
-        "om_card_relay"
-        |> message_event(@group, "group", "done",
-          sender: %{"sender_id" => %{"open_id" => "ou_relay"}, "sender_type" => "app"}
-        )
-        |> put_in(["event", "message", "thread_id"], thread)
-
-      assert {:ok, %{"status" => "queued"}} = deliver(ctx, relay)
 
       cards = fn ->
         {:messages, messages} = SystemsRuntime.Proc.info(SystemsRuntime.Proc.self(), :messages)
@@ -1240,12 +1213,23 @@ defmodule SalixIM.LarkProviderTest do
             do: id
       end
 
-      wait_for(fn -> if length(cards.()) >= 3, do: cards.(), else: [] end)
+      wait_for(fn -> if length(reactions()) >= 3, do: reactions(), else: [] end)
+      # Give a wrong mark of thread talk or of the duplicate time to arrive.
       SystemsClock.sleep(100)
 
-      marked = for {id, "OnIt"} <- reactions(), do: id
-      assert Enum.sort(marked) == ["om_card_follow", "om_card_mention", "om_card_private"]
-      assert Enum.sort(cards.()) == Enum.sort(marked)
+      assert Enum.sort(reactions()) == [
+               {"om_marked_follow", "OnIt"},
+               {"om_marked_mention", "OnIt"},
+               {"om_marked_private", "OnIt"}
+             ]
+
+      # Cards answer requests only (one card per chat turn).
+      assert "om_marked_private" in cards.()
+
+      assert Enum.all?(
+               cards.(),
+               &(&1 in ["om_marked_follow", "om_marked_mention", "om_marked_private"])
+             )
     end
 
     test "a control command is answered under its message and never reaches the Router", ctx do
@@ -1474,10 +1458,11 @@ defmodule SalixIM.LarkProviderTest do
         |> put_in(["event", "message", "thread_id"], "omt_joined")
 
       assert {:ok, %{"ok" => true}} = deliver(ctx, command)
-      # It is ordinary input for the Router, marked OnIt like any message for
-      # the bot, and nothing answers it by itself.
+      # It is ordinary input for the Router, and nothing answers it by itself.
+      # A thread whose people are unknown is not one-to-one: no OnIt.
       assert [_input] = router_inputs(ctx, "om_thread_cmd")
-      assert [{"om_thread_cmd", "OnIt"}] = wait_for(&reactions/0)
+      SystemsClock.sleep(100)
+      assert reactions() == []
       refute_received {:lark_api, "POST", ["im", "v1", "messages", _id, "reply"], _body, _params}
       refute_received {:lark_api, "POST", ["im", "v1", "messages"], _body, _params}
     end
@@ -2310,6 +2295,20 @@ defmodule SalixIM.LarkProviderTest do
         for {:lark_api, "PATCH", ["im", "v1", "messages", id], body, _params} <- messages,
             do: {id, body["content"]}
       end
+
+      # Ingress reads whether a message answers an open card before the
+      # delivery closes it: only the card's decider does.
+      refute SalixIM.OpenQuestionCards.answers_open_card?(
+               :lark,
+               ctx.connect,
+               reply.("om_reply_bob", "ou_bob", alice_second)
+             )
+
+      assert SalixIM.OpenQuestionCards.answers_open_card?(
+               :lark,
+               ctx.connect,
+               reply.("om_reply_alice", @user, alice_second)
+             )
 
       # Someone else's reply closes no card that waits for another person.
       assert {:ok, _} = deliver(ctx, reply.("om_reply_bob", "ou_bob", alice_second))

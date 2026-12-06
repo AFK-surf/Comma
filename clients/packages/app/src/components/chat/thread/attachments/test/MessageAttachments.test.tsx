@@ -1,4 +1,4 @@
-import { render, screen } from "@comma/test-utils/render";
+import { render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { describe, expect, it, vi } from "vitest";
@@ -120,6 +120,90 @@ describe("MessageAttachments", () => {
     const group = container.querySelector(".chat-panel-image-group");
     expect(group).toHaveAttribute("data-align", "end");
     expect(screen.getByRole("button", { name: "4 Images" })).toBeInTheDocument();
+  });
+
+  it("shows a before and after pair as one comparison, and the other images as before", async () => {
+    const user = userEvent.setup();
+    const core = createScriptedCore();
+    const preview = vi.fn(async () => ({ url: previewUrl, release: vi.fn() }));
+    // A Worker's file names its size on its blob only.
+    const [first, second, third] = makeImageAttachments(3);
+    const attachments = [
+      first!,
+      second!,
+      {
+        ...third!,
+        blobRef: {
+          hash: "a".repeat(64),
+          kind: "blob" as const,
+          size: 2048,
+          uuid: "1".repeat(32),
+        },
+        size: undefined,
+      },
+    ];
+    const { container } = render(
+      core.wrap(
+        <MessageAttachments
+          attachments={attachments}
+          imagePairs={[{ before: 0, after: 2 }]}
+          messageId="msg_agent_pair"
+          onPreviewLocalFile={preview}
+          section="all"
+        />
+      )
+    );
+
+    const compare = await screen.findByRole("button", {
+      name: "Compare before and after: gen-1.png, gen-3.png",
+    });
+    const card = within(compare.closest<HTMLElement>(".chat-panel-image-compare")!);
+    // The card's picture is decoration, as a preview card's is: its button names the pair.
+    expect(card.getByAltText("gen-1.png")).toBeInTheDocument();
+    expect(card.getByAltText("gen-3.png")).toBeInTheDocument();
+    expect(card.getByText("67B → 2KB")).toBeInTheDocument();
+    const cards = container.querySelectorAll(".chat-panel-image-group-card");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.querySelector("img")).toHaveAttribute("alt", "gen-2.png");
+
+    await user.click(compare);
+    const viewer = within(
+      await screen.findByRole("dialog", { name: "Before and after" })
+    );
+    expect(viewer.getByRole("button", { name: "Difference" })).toBeInTheDocument();
+  });
+
+  it("opens the pairs of one message in one viewer, where the reader goes between them", async () => {
+    const user = userEvent.setup();
+    const core = createScriptedCore();
+    const preview = vi.fn(async () => ({ url: previewUrl, release: vi.fn() }));
+    render(
+      core.wrap(
+        <MessageAttachments
+          attachments={makeImageAttachments(4)}
+          imagePairs={[
+            { before: 0, after: 1 },
+            { before: 2, after: 3 },
+          ]}
+          messageId="msg_agent_pairs"
+          onPreviewLocalFile={preview}
+          section="all"
+        />
+      )
+    );
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Compare before and after: gen-3.png, gen-4.png",
+      })
+    );
+    const viewer = within(await screen.findByRole("dialog"));
+    expect(viewer.getByAltText("gen-4.png")).toBeInTheDocument();
+
+    await user.click(viewer.getByRole("button", { name: "Show previous comparison" }));
+    expect(viewer.getByAltText("gen-1.png")).toBeInTheDocument();
+    expect(viewer.getByAltText("gen-2.png")).toBeInTheDocument();
+    expect(viewer.queryByAltText("gen-4.png")).toBeNull();
   });
 
   it("renders collaborative task uploaded images inline through LocalFilePreviews instead of falling back to a file card", async () => {

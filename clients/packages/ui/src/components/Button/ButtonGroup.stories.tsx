@@ -21,6 +21,18 @@ export const TextOnly: Story = {
   render: () => <ButtonGroup items={teamItems} defaultValue="product" />,
 };
 
+/** A switch between views of one thing: a quiet track, the chosen part raised. */
+export const Segmented: Story = {
+  render: () => (
+    <ButtonGroup
+      items={teamItems}
+      defaultValue="product"
+      size="sm"
+      variant="segmented"
+    />
+  ),
+};
+
 export const WithDotIndicator: Story = {
   render: () => (
     <ButtonGroup

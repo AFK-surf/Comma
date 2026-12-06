@@ -8,10 +8,14 @@ import SwiftUI
 public final class VirtualDesktopViewerModel: ObservableObject {
     @Published public var title: String
     @Published public var subtitle: String
+    @Published public var isPaused: Bool
+    @Published public var canResume: Bool
 
-    public init(title: String, subtitle: String) {
+    public init(title: String, subtitle: String, isPaused: Bool = false, canResume: Bool = false) {
         self.title = title
         self.subtitle = subtitle
+        self.isPaused = isPaused
+        self.canResume = canResume
     }
 }
 
@@ -31,8 +35,10 @@ public final class VirtualDesktopViewerController: NSObject, NSWindowDelegate, N
     private let virtualDisplayID: CGDirectDisplayID?
     private let virtualDisplayBounds: CGRect
     private let model: VirtualDesktopViewerModel
+    private var actionButtonHost: NSHostingView<VirtualDesktopBringWindowsPill>?
 
     public var onBringWindowsBack: (() -> Void)?
+    public var onResumeAgent: (() -> Void)?
     public var onClose: (() -> Void)?
 
     public static let headerHeight: CGFloat = 38
@@ -45,12 +51,19 @@ public final class VirtualDesktopViewerController: NSObject, NSWindowDelegate, N
         virtualDisplayID: CGDirectDisplayID? = nil,
         virtualDisplayBounds: CGRect,
         title: String,
-        subtitle: String
+        subtitle: String,
+        isPaused: Bool = false,
+        canResume: Bool = false
     ) {
         self.stream = stream
         self.virtualDisplayID = virtualDisplayID
         self.virtualDisplayBounds = virtualDisplayBounds
-        self.model = VirtualDesktopViewerModel(title: title, subtitle: subtitle)
+        self.model = VirtualDesktopViewerModel(
+            title: title,
+            subtitle: subtitle,
+            isPaused: isPaused,
+            canResume: canResume
+        )
         super.init()
     }
 
@@ -136,6 +149,19 @@ public final class VirtualDesktopViewerController: NSObject, NSWindowDelegate, N
         window?.title = text
     }
 
+    public func updatePauseState(isPaused: Bool, canResume: Bool) {
+        model.isPaused = isPaused
+        model.canResume = canResume
+        resizeActionToolbarButton()
+    }
+
+    private func resizeActionToolbarButton() {
+        guard let host = actionButtonHost else { return }
+        host.layoutSubtreeIfNeeded()
+        let fit = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: NSSize(width: ceil(fit.width), height: 26))
+    }
+
     public func close() {
         window?.delegate = nil
         window?.orderOut(nil)
@@ -173,13 +199,22 @@ public final class VirtualDesktopViewerController: NSObject, NSWindowDelegate, N
             statusHost.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
             item.view = statusHost
         case Self.bringWindowsItemID:
-            item.label = "Bring Windows Here"
-            item.toolTip = "Move the agent's windows back to this screen"
+            item.label = model.canResume ? "Return to agent" : "Bring Windows Here"
+            item.toolTip = model.canResume
+                ? "Return control and move windows back to the virtual desktop"
+                : "Pause the agent and move its windows back to this screen"
             let btnHost = NSHostingView(
-                rootView: VirtualDesktopBringWindowsPill(action: { [weak self] in
-                    self?.onBringWindowsBack?()
-                })
+                rootView: VirtualDesktopBringWindowsPill(
+                    model: model,
+                    onBringWindows: { [weak self] in
+                        self?.onBringWindowsBack?()
+                    },
+                    onResume: { [weak self] in
+                        self?.onResumeAgent?()
+                    }
+                )
             )
+            actionButtonHost = btnHost
             let fit = btnHost.fittingSize
             btnHost.frame = NSRect(origin: .zero, size: NSSize(width: ceil(fit.width), height: 26))
             item.view = btnHost
@@ -216,11 +251,18 @@ public struct VirtualDesktopViewerStatusBadge: View {
         Group {
             if !text.isEmpty {
                 HStack(alignment: .center, spacing: 6) {
-                    NotchActivityRing()
-                        .frame(width: 11, height: 11)
+                    if model.isPaused {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .frame(width: 11, height: 11)
+                    } else {
+                        NotchActivityRing()
+                            .frame(width: 11, height: 11)
+                    }
                     Text(text)
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.56))
+                        .foregroundStyle(Color.white.opacity(model.isPaused ? 0.80 : 0.56))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -234,34 +276,62 @@ public struct VirtualDesktopViewerStatusBadge: View {
 /// High-contrast native-feeling capsule action button inside the dark compact toolbar.
 @available(macOS 14.0, *)
 public struct VirtualDesktopBringWindowsPill: View {
-    public var action: () -> Void
+    @ObservedObject private var model: VirtualDesktopViewerModel
+    public var onBringWindows: () -> Void
+    public var onResume: () -> Void
     @State private var isHovering = false
     @State private var isPressing = false
 
+    public init(
+        model: VirtualDesktopViewerModel,
+        onBringWindows: @escaping () -> Void,
+        onResume: @escaping () -> Void = {}
+    ) {
+        self.model = model
+        self.onBringWindows = onBringWindows
+        self.onResume = onResume
+    }
+
     public init(action: @escaping () -> Void) {
-        self.action = action
+        self.model = VirtualDesktopViewerModel(title: "", subtitle: "")
+        self.onBringWindows = action
+        self.onResume = {}
     }
 
     public var body: some View {
-        Button(action: action) {
+        let isResume = model.canResume
+        Button(action: {
+            if isResume {
+                onResume()
+            } else {
+                onBringWindows()
+            }
+        }) {
             HStack(alignment: .center, spacing: 5) {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 11, weight: .medium))
-                Text("Bring Windows Here")
+                Image(systemName: isResume ? "play.fill" : "macwindow.on.rectangle")
+                    .font(.system(size: isResume ? 10 : 11, weight: .medium))
+                Text(isResume ? "Return to agent" : "Bring Windows Here")
                     .font(.system(size: 12, weight: .medium))
             }
-            .foregroundStyle(Color.white.opacity(0.94))
+            .foregroundStyle(isResume ? Color.white : Color.white.opacity(0.94))
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 11)
             .frame(height: 24)
             .background(
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isPressing ? 0.24 : (isHovering ? 0.17 : 0.11)))
+                    .fill(
+                        isResume
+                            ? (isHovering ? NotchStyle.accentHover : NotchStyle.accent)
+                            : Color.white.opacity(isPressing ? 0.24 : (isHovering ? 0.17 : 0.11))
+                    )
             )
             .overlay(
                 Capsule(style: .continuous)
-                    .stroke(Color.white.opacity(isHovering ? 0.22 : 0.14), lineWidth: 0.5)
+                    .stroke(
+                        isResume ? Color.clear : Color.white.opacity(isHovering ? 0.22 : 0.14),
+                        lineWidth: 0.5
+                    )
             )
             .contentShape(Capsule(style: .continuous))
         }

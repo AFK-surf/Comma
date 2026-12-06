@@ -124,8 +124,10 @@ pub struct Bridge {
   // The follow-ups: suggestions, Routines, Tasks' paging and facets, a thread's loading, a new Task's devices
   // (followups.pion).
   follow : FollowLink
-  // The core's remaining capabilities and the app's lifecycles (core_more.pion).
+  // The core's remaining capabilities and the app's lifecycles (core_more.pion), and the pages' side of them
+  // (more_wire.pion).
   more : MoreLink
+  wire : MoreWire
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
@@ -195,8 +197,10 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     extra: ExtraBridge::new(),
     follow: FollowLink::new(),
     more: MoreLink::new(),
+    wire: MoreWire::new(),
   }
   m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(b.environment()))))
   b.read_files()
   b.install_apps_host()
   b
@@ -274,6 +278,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::StartTaskAt(_, _, _) | comma_app_state::Effect::ListTaskDevices |
     comma_app_state::Effect::OauthResume(_) | comma_app_state::Effect::RevisitRecommendations |
     comma_app_state::Effect::RefreshChannels => self.followups_effect(e)
+    comma_app_state::Effect::More(c) => self.more_effect(c)
   }
   self.sync()
 }
@@ -421,6 +426,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.extra.forget()
   self.follow.forget()
   self.more.forget()
+  self.wire.forget()
 }
 
 // --- Core → model ------------------------------------------------------------------------------------------------------
@@ -536,6 +542,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       if switched {
         // (the composer's attachments went to the workspace before's files)
         self.more.attachments = comma_app_state::Attachments::new()
+        self.wire.forget()
         if self.open_conv != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(self.open_conv))
           self.open_conv = ""
@@ -590,6 +597,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.extra_from_core()
     self.followups_from_core()
     self.more_from_core()
+    self.wire_from_core()
   }
   // The scheme and the language.
   let st = s.settings.get()

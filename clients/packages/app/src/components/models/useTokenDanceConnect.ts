@@ -26,13 +26,19 @@ export function useTokenDanceConnect(
   const saved = useRef(onSaved);
   saved.current = onSaved;
 
-  const reset = useCallback(() => {
-    active.current?.abort();
+  const clear = useCallback(() => {
     active.current = undefined;
     setState({ status: "idle" });
   }, []);
 
-  useEffect(() => reset, [reset, workspace]);
+  const reset = useCallback(() => {
+    active.current?.abort();
+    clear();
+  }, [clear]);
+
+  // Leaving Model & API or closing Settings clears the form without aborting an in-flight
+  // desktop loopback sign-in, so a browser returning from TokenDance still completes it.
+  useEffect(() => clear, [clear, workspace]);
 
   const start = useCallback(() => {
     if (!workspace || active.current) return;

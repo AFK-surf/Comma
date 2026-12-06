@@ -659,9 +659,26 @@ defmodule SalixAgent.ContextProviders do
     do: InternalSession.query(session, :adopted_llm_context?)
 
   defp adopted_llm_context?(attrs) do
-    adopted_message?(value(attrs, :messages)) or
-      nonempty_map?(value(attrs, :provider_compaction)) or
-      not missing_text?(value(attrs, :summary))
+    if is_map(value(attrs, :handover)) do
+      watermark = value(attrs, :compacted_through) || 0
+
+      attrs
+      |> value(:messages)
+      |> List.wrap()
+      |> Enum.filter(fn
+        %{} = message ->
+          id = value(message, :id)
+          is_integer(id) and id > watermark
+
+        _message ->
+          false
+      end)
+      |> adopted_message?()
+    else
+      adopted_message?(value(attrs, :messages)) or
+        nonempty_map?(value(attrs, :provider_compaction)) or
+        not missing_text?(value(attrs, :summary))
+    end
   end
 
   defp adopted_message?(messages) when is_list(messages) do

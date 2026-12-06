@@ -4,15 +4,40 @@ public struct DaemonResponse: Codable {
     public var ok: Bool
     public var text: String?
     public var error: String?
+    public var screenshotPath: String?
+    public var screenshotWidth: Int?
+    public var screenshotHeight: Int?
 
-    public init(ok: Bool, text: String? = nil, error: String? = nil) {
+    public init(
+        ok: Bool,
+        text: String? = nil,
+        error: String? = nil,
+        screenshotPath: String? = nil,
+        screenshotWidth: Int? = nil,
+        screenshotHeight: Int? = nil
+    ) {
         self.ok = ok
         self.text = text
         self.error = error
+        self.screenshotPath = screenshotPath
+        self.screenshotWidth = screenshotWidth
+        self.screenshotHeight = screenshotHeight
     }
 
-    public static func success(_ text: String) -> DaemonResponse {
-        DaemonResponse(ok: true, text: text, error: nil)
+    public static func success(
+        _ text: String,
+        screenshotPath: String? = nil,
+        screenshotWidth: Int? = nil,
+        screenshotHeight: Int? = nil
+    ) -> DaemonResponse {
+        DaemonResponse(
+            ok: true,
+            text: text,
+            error: nil,
+            screenshotPath: screenshotPath,
+            screenshotWidth: screenshotWidth,
+            screenshotHeight: screenshotHeight
+        )
     }
 
     public static func failure(_ error: String) -> DaemonResponse {

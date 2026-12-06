@@ -35,6 +35,20 @@ fn tab_icon(t : comma_app_state::SettingsTab) -> comma_icons::Icon {
     comma_app_state::SettingsTab::Permissions => ic("ShieldCheckIcon")
     comma_app_state::SettingsTab::ArchivedTasks => ic("ArchiveIcon")
     comma_app_state::SettingsTab::SharedTasks => ic("GlobeIcon")
+    comma_app_state::SettingsTab::TaskRequests => ic("InviteIcon")
+    comma_app_state::SettingsTab::MiniApps => ic("SquareGridCircleIcon")
+    comma_app_state::SettingsTab::InboundApi => ic("ChainLinkIcon")
+    comma_app_state::SettingsTab::Devices => ic("DevicesIcon")
+    // (Central has no Tailscale glyph: its brand mark sits in the glyph slot, settings_icon_node)
+    comma_app_state::SettingsTab::Tailscale => ic("GlobeIcon")
+    comma_app_state::SettingsTab::Debug => ic("BugIcon")
+    comma_app_state::SettingsTab::TeamGeneral => ic("SettingsSliderHorizontalIcon")
+    comma_app_state::SettingsTab::TeamMembers => ic("PeopleGroupIcon")
+    comma_app_state::SettingsTab::TeamPermissions => ic("SignInKeyIcon")
+    comma_app_state::SettingsTab::TeamSecurity => ic("ShieldCheckIcon")
+    comma_app_state::SettingsTab::TeamPlugins => ic("PuzzleIcon")
+    comma_app_state::SettingsTab::TeamMcp => ic("ApiConnectionIcon")
+    comma_app_state::SettingsTab::TeamUsage => ic("GaugeIcon")
   }
 }
 
@@ -57,11 +71,43 @@ fn tab_label(t : comma_app_state::SettingsTab) -> String {
     comma_app_state::SettingsTab::Permissions => msg("settings_permissions")
     comma_app_state::SettingsTab::ArchivedTasks => msg("settings_archived_tasks")
     comma_app_state::SettingsTab::SharedTasks => msg("settings_shared_tasks")
+    comma_app_state::SettingsTab::TaskRequests => msg("task_requests")
+    comma_app_state::SettingsTab::MiniApps => msg("settings_apps")
+    comma_app_state::SettingsTab::InboundApi => msg("settings_inbound_api")
+    comma_app_state::SettingsTab::Devices => msg("settings_devices")
+    comma_app_state::SettingsTab::Tailscale => msg("settings_tailscale")
+    comma_app_state::SettingsTab::Debug => msg("settings_debug")
+    comma_app_state::SettingsTab::TeamGeneral => msg("team_settings_general")
+    comma_app_state::SettingsTab::TeamMembers => msg("team_settings_members")
+    comma_app_state::SettingsTab::TeamPermissions => msg("team_settings_permissions")
+    comma_app_state::SettingsTab::TeamSecurity => msg("team_settings_security")
+    comma_app_state::SettingsTab::TeamPlugins => msg("team_settings_plugins")
+    comma_app_state::SettingsTab::TeamMcp => msg("team_settings_mcp")
+    comma_app_state::SettingsTab::TeamUsage => msg("team_settings_usage")
   }
 }
 
-fn group_label(key : String) -> String {
+// (a category's page title: its label, but where the page names itself more fully (the Inbound API's keys, the
+// Tailscale network))
+fn page_title(t : comma_app_state::SettingsTab) -> String {
+  match t {
+    comma_app_state::SettingsTab::InboundApi => msg("settings_inbound_api_title")
+    comma_app_state::SettingsTab::Tailscale => msg("settings_tailscale_title")
+    comma_app_state::SettingsTab::Labels => msg("settings_labels_title")
+    _ => tab_label(t)
+  }
+}
+
+///|
+/// The Team Workspace's organization as Settings names it: its name as read, else the workspace's.
+pub fn team_name(m : comma_app_state::AppModel) -> String {
+  let t = m.more.team.get()
+  if t.name != "" { t.name } else { m.account.get().workspace }
+}
+
+fn group_label(key : String, org~ : String = "") -> String {
   match key {
+    "settings_group_team_workspace" => msg(key, args=[("name", org)])
     "settings_group_archived" => msg("settings_archived")
     "settings_group_shared" => msg("settings_shared")
     k => msg(k)
@@ -85,7 +131,11 @@ fn sidebar_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app
     // (the chosen category's ground comes and goes over state-change: SidebarItem's `transition-colors`)
     let lit = comma_ui::eased_by(r, on, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = r.ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, lit.shown(r)) }))
-    let _ = comma_ui::icon_node(r, tab_icon(t), comma_ui::tw(4.5), fn() { comma_ui::colors().sidebar_icon_primary })
+    // (Tailscale's own mark in the glyph slot: SettingsCategoryIconView's TailscaleIcon)
+    let drawn = if t == comma_app_state::SettingsTab::Tailscale { comma_ui::brand_logo_node(r, "TailscaleProviderLogo", comma_ui::tw(4.5), ink=fn() { comma_ui::colors().sidebar_icon_primary }) } else { None }
+    if drawn is None {
+      let _ = comma_ui::icon_node(r, tab_icon(t), comma_ui::tw(4.5), fn() { comma_ui::colors().sidebar_icon_primary })
+    }
     let _ = words_node(r, fn() { tab_label(t) }, comma_ui::with_tracking(comma_tokens::type_small, -0.14 / 13.0), fn() { let c = comma_ui::colors(); if on() { c.sidebar_text_highlight } else { c.sidebar_text_secondary } })
   })
 }
@@ -488,7 +538,31 @@ let dialog_from : Double = 0.97
 /// (`m.settings`): the scrim, the card, the sidebar and the category; Escape and the close button close it.
 pub fn settings_modal(f : Frame) -> Unit {
   let m = f.model
+  // (the page trail of this Settings (#6546), Settings' own as its sidebar's search is)
+  let trail : signals::Signal[comma_app_state::SettingsTrail] = signals::signal(comma_app_state::SettingsTrail::new(comma_app_state::SettingsTab::General.id()))
   let studio_open = signals::signal(m.theme.get() == comma_app_state::ThemeChoice::Custom)
+  // (the page trail (#6546): Settings opened starts one at its category; a category chosen after is a step ahead, one
+  // the trail itself showed (a step back or forward) no step)
+  let was_open = [false]
+  f.layer.node().reacts(fn() { m.settings.get() }, fn(t : Option[comma_app_state::SettingsTab]) {
+    match t {
+      Some(tab) => {
+        let tr = signals::untracked(fn() { trail.get() })
+        let next = if was_open[0] { tr.open_category(tab.id(), false) } else { comma_app_state::SettingsTrail::new(tab.id()) }
+        if next != tr {
+          trail.set(next)
+        }
+        was_open[0] = true
+      }
+      None => was_open[0] = false
+    }
+  })
+  // (a Team Workspace's directory read while its Settings show: the organization's group is named after it)
+  f.layer.node().reacts(fn() { m.settings.get() != None && m.settings_feed.get().team }, fn(read : Bool) {
+    if read {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+    }
+  })
   // (its own menus float in the same layer, made after it, so over it)
   let _ = f.layer.node().box(fn(host : view::View) -> Unit {
     let _ = host.over(view::Live::Is(true))
@@ -520,7 +594,24 @@ pub fn settings_modal(f : Frame) -> Unit {
         let words_in = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(card)) })) }
         let _ = card.row(view::Live::Is(true)).width(view::Live::Is(Some(1180.0))).height(view::Live::Is(Some(750.0))).max_width(view::Live::Is(Some(1180.0))).shrink(view::Live::Is(1.0)).clips(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("nav_settings")))))
         comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-        comma_ui::escape_closes(card, fn() { m.settings.get() != None }, fn() { m.act(comma_app_state::AppAction::CloseSettings) })
+        // (Escape closes it; ⌘[ and ⌘] (Ctrl elsewhere) step through the trail while it shows: SettingsHistoryKeys.
+        // One key handler: a node has one)
+        let _ = card.on_key(fn(k : view::Key) -> Bool {
+          // (the platform's own modifier: ⌘ on the Mac (Ctrl+[ left to the system), Ctrl elsewhere)
+          let primary = if m.platform == comma_app_state::Platform::MacOS { (k.mods / ui::mod_cmd) % 2 == 1 && (k.mods / ui::mod_ctrl) % 2 == 0 } else { (k.mods / ui::mod_ctrl) % 2 == 1 }
+          if k.code == ui::key_escape && signals::untracked(fn() { m.settings.get() }) != None {
+            m.act(comma_app_state::AppAction::CloseSettings)
+            true
+          } else if primary && k.code == ui::key_of_char('[') {
+            let _ = settings_step(m, trail, -1)
+            true
+          } else if primary && k.code == ui::key_of_char(']') {
+            let _ = settings_step(m, trail, 1)
+            true
+          } else {
+            false
+          }
+        })
         // (sidebar: `w-[286px] pl-lg pr-lg pt-lg`; the search `mb-xl`, sm; groups `gap-xl`, rows `gap-xxs`)
         let _ = card.box(fn(side : view::View) -> Unit {
           words_in(side)
@@ -541,11 +632,11 @@ pub fn settings_modal(f : Frame) -> Unit {
           let _ = side.box(fn(sc : view::View) -> Unit {
             let _ = sc.fill()
             let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
-              s.switch_by(fn() { (m.settings_query.get(), locale()) }, fn(g : view::View, k : (String, comma_i18n::Locale)) -> Unit {
+              s.switch_by(fn() { (m.settings_query.get(), locale(), m.settings_feed.get().team, team_name(m)) }, fn(g : view::View, k : (String, comma_i18n::Locale, Bool, String)) -> Unit {
                 // (the nav: `gap-xl pb-xl pr-[calc(var(--scroll-area-scrollbar-size)+var(--scroll-area-scrollbar-inset)+var(--spacing-xs))]`,
                 // its rows clear of the scrollbar)
                 let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs, comma_tokens::space_xl)))
-                let groups = comma_app_state::settings_groups_for(k.0, tab_label)
+                let groups = comma_app_state::settings_groups_for(k.0, tab_label, team=k.2)
                 if groups.length() == 0 {
                   let _ = g.box(fn(e : view::View) -> Unit {
                     let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, 0.0)))
@@ -558,7 +649,7 @@ pub fn settings_modal(f : Frame) -> Unit {
                     let _ = gb.gap(view::Live::Is(comma_tokens::space_xxs))
                     let _ = gb.box(fn(h : view::View) -> Unit {
                       let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-                      let _ = words_node(h, fn() { group_label(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+                      let _ = words_node(h, fn() { group_label(key, org=k.3) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
                     })
                     for t in tabs {
                       let _ = sidebar_row(gb, m, t)
@@ -576,10 +667,38 @@ pub fn settings_modal(f : Frame) -> Unit {
           let _ = comma_ui::scroll_area_node(content, fn(s : view::View) {
             let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
             let _ = s.box(fn(col : view::View) -> Unit {
-              let _ = col.width(view::Live::Is(Some(640.0))).max_width(view::Live::Is(Some(640.0))).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_3xl))
+              // (a page that lays out a table takes the content's whole width (`px-5xl`): the Inbound API's keys)
+              let wide = fn() { let t = m.settings.get(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
+              let _ = col.width(view::Live::By(fn() { Some(if wide() { 892.0 - 2.0 * comma_tokens::space_5xl + 2.0 * comma_tokens::space_xl } else { 640.0 }) })).max_width(view::Live::By(fn() { Some(if wide() { 892.0 } else { 640.0 }) })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_3xl))
               let _ = col.box(fn(h : view::View) -> Unit {
                 let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-                let _ = words_node(h, fn() { match m.settings.get() { Some(t) => tab_label(t); None => "" } }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                // (the title, a page's own action beside it (Devices' Add device) and its description under it)
+                h.switch_by(fn() { (m.settings.get(), locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
+                  match k.0 {
+                    Some(t) => {
+                      let (action, about) = category_head(t)
+                      let _ = hv.gap(view::Live::Is(comma_tokens::space_xxs))
+                      let _ = hv.box(fn(r : view::View) -> Unit {
+                        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+                        let _ = r.box(fn(w : view::View) -> Unit {
+                          let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = words_node(w, fn() { page_title(t) }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                        })
+                        if action != "" {
+                          if t == comma_app_state::SettingsTab::Devices {
+                            let _ = comma_ui::button_node(r, fn() { action }, fn() { () }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { true })
+                          } else {
+                            let _ = comma_ui::button_node(r, fn() { action }, fn() { () }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { true })
+                          }
+                        }
+                      })
+                      if about != "" {
+                        let _ = words_node(hv, fn() { about }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                      }
+                    }
+                    None => ()
+                  }
+                })
               })
               let _ = col.box(fn(body : view::View) -> Unit {
                 // (every category has its body: settings_pages.pion `category_body`)
@@ -616,6 +735,20 @@ pub fn settings_modal(f : Frame) -> Unit {
   })
   // (the dialogs over Settings: made after it, so over it)
   settings_dialogs(f)
+}
+
+///|
+/// A step back (-1) or forward (+1) through Settings' page trail: the category it lands on shown; false at the trail's
+/// end.
+pub fn settings_step(m : comma_app_state::AppModel, trail : signals::Signal[comma_app_state::SettingsTrail], by : Int) -> Bool {
+  match signals::untracked(fn() { trail.get() }).step(by) {
+    Some(t) => {
+      trail.set(t)
+      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::settings_tab_of(t.shown().category)))
+      true
+    }
+    None => false
+  }
 }
 
 ///|

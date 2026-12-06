@@ -27,7 +27,7 @@ Free/Pro pooled lines send only to project Users with active assignments who mes
 
 1. A dedicated project takes `transport=photon` at connect: its ten-minute attempt uses an active line, no handle. A shared project returns `imessage_handle_required`; it needs a phone number or Apple Account email as `handle`, registers a User, and assigns a pooled line.
 2. The person sends the code, or `bridgebot connect <code>`, to that line. A named handle must send it; otherwise the first sender binds.
-3. Only then is the binding active. The reply welcomes the person and says what they can send.
+3. Only then is the binding active. A welcome says what they can send; a contact card names the line Comma.
 
 Replies go only to the bound Space. Unbound senders get a daily guide (link replays the last 5), or [IM guest preview](architecture/DOMAIN_CONCEPTS.md#guest-mode) on dedicated lines when `im_enabled`. Bad codes get a reply.
 Settings shows line, code, `sms:` link, QR code and time left, read every 3 s.
@@ -36,7 +36,7 @@ A verified webhook's Message starts a pass at once. A 60-second timer recovers m
 Photon lists are eventually consistent: each pass rereads a two-minute overlap; the text cursor keeps its handled IDs. A Message visible only after the overlap is not received.
 
 `POST /v1/comma/integrations/imessage/photon/webhook` verifies [Standard Webhooks](https://www.standardwebhooks.com/): each `v1,<base64>` in `webhook-signature` is HMAC-SHA256 of `<id>.<timestamp>.<raw body>` under the decoded `whsec_` secret; the timestamp is within five minutes.
-It verifies raw bytes locally (the Elixir reference library re-encodes JSON). A failed check returns 401 and starts no pass. The body grants nothing: the receiver reads Messages from the API.
+It verifies raw bytes locally (the Elixir library re-encodes JSON). A failed check returns 401 and starts no pass. The body grants nothing: the receiver reads Messages from the API.
 
 A send with no answer, 408, 502, 503, 504 or key in progress repeats under its idempotency key: three requests, 20 s. A 4xx returns `imessage_send_rejected`, `delivery_status=not_sent`, with diagnostics; else no Message ID returns `imessage_delivery_unknown`. Unknown text returns `resend_token`: for 24 h a resend sends only if Photon lists no such text.
 An image or file is an upload and one attachment send; an upload failure sends nothing.

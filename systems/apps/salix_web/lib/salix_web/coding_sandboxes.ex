@@ -534,15 +534,17 @@ defmodule SalixWeb.CodingSandboxes do
              lock: true
            ) do
       if Store.shared?(workload) do
+        if found.spec["state"] == "starting", do: maybe_notice_recovery(workload)
         poke()
       else
         if workload.spec["invited"] != true or length(spec_starts(workload.spec)) > 1 do
           reconcile_invites(workload)
         end
 
-        if found.spec["state"] == "starting",
-          do:
-            StationTasks.give(workload.spec["group_id"], workload.spec["conversation_id"], device)
+        if found.spec["state"] == "starting" do
+          maybe_notice_recovery(workload)
+          StationTasks.give(workload.spec["group_id"], workload.spec["conversation_id"], device)
+        end
       end
 
       :ok
@@ -2750,6 +2752,9 @@ defmodule SalixWeb.CodingSandboxes do
                "reopened" => nil,
                "failed_start_retries" => nil,
                "l4es_epoch" => nil,
+               "prev_end_state" =>
+                 if(spec["state"] in ["failed", "lost"], do: spec["state"], else: nil),
+               "recovery_diagnostics" => nil,
                "next_check_at" => iso_in(0)
              }) do
           {:ok, _} ->
@@ -3503,17 +3508,30 @@ defmodule SalixWeb.CodingSandboxes do
 
   def check(%{spec: %{"state" => "ready"} = spec} = workload) do
     case L4ES.get(spec["group_id"], spec["sandbox"]) do
-      {:ok, %{"state" => state}} when state in @gone ->
-        stop(workload, "lost", "the sandbox ended outside Comma (#{state})")
+      {:ok, %{"state" => state} = s} when state in @gone ->
+        stop(workload, "lost", gone_reason(state, s))
 
       {:error, :not_found} ->
         stop(workload, "lost", "the sandbox ended outside Comma")
 
-      _ ->
+      other ->
+        {vm_status, sandbox} =
+          case other do
+            {:ok, %{"state" => state} = s} -> {state, s}
+            {:ok, %{} = s} -> {nil, s}
+            _ -> {nil, %{}}
+          end
+
         case settle(workload) do
-          {:ok, workload} -> workload |> rotate_github() |> station_check()
-          {:refused, written, reason} -> stop(written, "failed", reason)
-          {:stale, _workload} -> :ok
+          {:ok, workload} ->
+            maybe_notice_recovery(workload, sandbox)
+            workload |> rotate_github() |> station_check(vm_status, sandbox)
+
+          {:refused, written, reason} ->
+            stop(written, "failed", reason)
+
+          {:stale, _workload} ->
+            :ok
         end
     end
   end
@@ -3524,7 +3542,7 @@ defmodule SalixWeb.CodingSandboxes do
     more = if spec["lost_keepalive"] == true, do: @keepalive_released, else: ""
 
     with {:ok, "active"} <- StationTasks.current_status(spec["group_id"], spec["conversation_id"]),
-         {:ok, _message} <- notice_lost(workload, workload.generation, more) do
+         {:ok, _message} <- notice_lost(workload, workload.generation, more, spec["reason"]) do
       told_lost(workload)
     else
       # Nobody waits in a Task in review or ended, and there is none to tell
@@ -3819,8 +3837,8 @@ defmodule SalixWeb.CodingSandboxes do
     tasks = Store.due_tasks(workload, @page, ["active"])
 
     case L4ES.get(spec["group_id"], spec["sandbox"]) do
-      {:ok, %{"state" => state}} when state in @gone ->
-        stop_shared(workload, "lost", "the sandbox ended outside Comma (#{state})")
+      {:ok, %{"state" => state} = s} when state in @gone ->
+        stop_shared(workload, "lost", gone_reason(state, s))
 
       {:error, :not_found} ->
         stop_shared(workload, "lost", "the sandbox ended outside Comma")
@@ -3828,6 +3846,7 @@ defmodule SalixWeb.CodingSandboxes do
       {:ok, sandbox} ->
         case settle_shared(workload) do
           {:ok, workload} ->
+            maybe_notice_recovery(workload, sandbox)
             check_shared_station(workload, tasks, sandbox)
 
           {:stopped, result} ->
@@ -3884,28 +3903,38 @@ defmodule SalixWeb.CodingSandboxes do
   end
 
   defp check_shared_station(%{spec: spec} = workload, tasks, sandbox) do
-    connection =
+    {connection, workload, timing} =
       with {:ok, %{} = device} <-
              SalixEnv.Registry.get_device(spec["tenant_id"], spec["group_id"], spec["device_id"]),
-           {:ok, heard, _} <- last_heard(workload, device["heartbeat_at"]) do
+           {:ok, heard, workload} <- last_heard(workload, device["heartbeat_at"]) do
         silent_ms = now_ms() - max(heard, spec["ready_at"] || 0)
+
+        timing = %{
+          ready_at: workload.spec["ready_at"],
+          heartbeat_at: device["heartbeat_at"],
+          unheard_at: workload.spec["unheard_at"],
+          silent_ms: silent_ms,
+          device_status: device["status"],
+          vm_status: sandbox["state"]
+        }
 
         cond do
           silent_ms > @start_budget_ms ->
-            :lost
+            {:lost, workload, timing}
 
           device["status"] == "connected" and is_binary(spec["connector_run_id"]) ->
-            {:connected, spec["connector_run_id"]}
+            {{:connected, spec["connector_run_id"]}, workload, timing}
 
           true ->
-            :offline
+            {:offline, workload, timing}
         end
       else
-        _ -> :offline
+        _ -> {:offline, workload, nil}
       end
 
     if connection == :lost do
-      stop_shared(workload, "failed", "its station stopped answering and did not come back")
+      log_station_timeout(workload, :shared, timing)
+      stop_shared(workload, "failed", station_timeout_reason(spec, sandbox))
     else
       actual = GitHubACL.from_l4es(sandbox["github"])
       desired = Store.task_github_grant(workload)
@@ -4080,6 +4109,9 @@ defmodule SalixWeb.CodingSandboxes do
         workload.id,
         Map.merge(@next_shared_run, %{
           "workspace_fence_generation" => nil,
+          "prev_end_state" =>
+            if(spec["state"] in ["failed", "lost"], do: spec["state"], else: nil),
+          "recovery_diagnostics" => nil,
           "next_check_at" => iso_in(0)
         }),
         workload.generation
@@ -4129,7 +4161,7 @@ defmodule SalixWeb.CodingSandboxes do
       result =
         case StationTasks.current_status(spec["group_id"], spec["conversation_id"]) do
           {:ok, "active"} when state == "lost" ->
-            notice_lost(task, generation, @keepalive_released)
+            notice_lost(task, generation, @keepalive_released, reason)
 
           {:ok, "active"} ->
             StationTasks.notice(
@@ -4222,6 +4254,7 @@ defmodule SalixWeb.CodingSandboxes do
                "meter_cursor_ms" => nil,
                "meter_owner" => nil,
                "auth_checked_at" => nil,
+               "recovery_diagnostics" => nil,
                "lost_run" => lost_run,
                "leftover" => names,
                "next_check_at" => iso_in(0)
@@ -4249,13 +4282,18 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp notice_lost(%{spec: spec}, generation, more) do
+  defp notice_lost(%{spec: spec}, generation, more, reason) do
+    lead =
+      if is_binary(reason) and reason != "",
+        do: "The sandbox stopped unexpectedly: #{reason}. This Task has not completed.",
+        else: "The sandbox stopped unexpectedly, and this Task has not completed."
+
     StationTasks.notice(
       spec["group_id"],
       spec["conversation_id"],
       spec["agent_id"],
       "lost:#{generation}",
-      "The sandbox stopped unexpectedly, and this Task has not completed. Its last work may " <>
+      "#{lead} Its last work may " <>
         "have finished, or not: nothing is run again on its own, so check what is already " <>
         "done before asking for it again. Reply to continue from the sandbox's disk." <> more
     )
@@ -5031,7 +5069,7 @@ defmodule SalixWeb.CodingSandboxes do
   # A station never heard since Salix started writing heartbeats is counted
   # from when a check first saw that (`unheard_at`), and no run is counted
   # from before its station first connected (`ready_at`).
-  defp station_check(%{spec: spec} = workload) do
+  defp station_check(%{spec: spec} = workload, vm_status, sandbox) do
     with {:ok, device} <-
            SalixEnv.Registry.get_device(spec["tenant_id"], spec["group_id"], spec["device_id"]),
          {:ok, heard, workload} <- last_heard(workload, device["heartbeat_at"]) do
@@ -5039,7 +5077,16 @@ defmodule SalixWeb.CodingSandboxes do
 
       cond do
         silent_ms > @start_budget_ms ->
-          stop(workload, "failed", "its station stopped answering and did not come back")
+          log_station_timeout(workload, :isolated, %{
+            ready_at: workload.spec["ready_at"],
+            heartbeat_at: device["heartbeat_at"],
+            unheard_at: workload.spec["unheard_at"],
+            silent_ms: silent_ms,
+            device_status: device["status"],
+            vm_status: vm_status
+          })
+
+          stop(workload, "failed", station_timeout_reason(spec, sandbox))
 
         device["status"] == "connected" and silent_ms < @heartbeat_fresh_ms ->
           case idle_check(workload) do
@@ -5066,6 +5113,27 @@ defmodule SalixWeb.CodingSandboxes do
 
         idle_check(workload)
     end
+  end
+
+  defp log_station_timeout(%{spec: spec} = workload, mode, timing) do
+    Logger.warning(
+      "coding sandbox station liveness timeout; stopping sandbox: " <>
+        "mode=#{mode} workload=#{workload.id} generation=#{workload.generation} " <>
+        "sandbox=#{spec["sandbox"]} device=#{spec["device_id"]} " <>
+        "ready_at=#{inspect(timing.ready_at)} heartbeat_at=#{inspect(timing.heartbeat_at)} " <>
+        "unheard_at=#{inspect(timing.unheard_at)} silent_ms=#{timing.silent_ms} " <>
+        "device_status=#{inspect(timing.device_status)} vm_status=#{inspect(timing.vm_status)}",
+      coding_sandbox_timeout: true,
+      mode: mode,
+      workload_id: workload.id,
+      generation: workload.generation,
+      ready_at: timing.ready_at,
+      heartbeat_at: timing.heartbeat_at,
+      unheard_at: timing.unheard_at,
+      silent_ms: timing.silent_ms,
+      device_status: timing.device_status,
+      vm_status: timing.vm_status
+    )
   end
 
   defp last_heard(workload, at) when is_integer(at), do: {:ok, at, workload}
@@ -5425,6 +5493,7 @@ defmodule SalixWeb.CodingSandboxes do
         "keepalive_reminded_for" => nil,
         "keepalive_authorized_by" => nil,
         "stopping_for_idle" => nil,
+        "recovery_diagnostics" => nil,
         "leftover" => leftover,
         "next_check_at" =>
           cond do
@@ -6314,6 +6383,266 @@ defmodule SalixWeb.CodingSandboxes do
       %{duration: max(elapsed_ms(spec["state_at"]), 0)},
       %{kind: if(workload.generation == 1, do: :create, else: :wake), outcome: outcome}
     )
+  end
+
+  # Exact 8 diagnostic labels emitted by L4ES (`last_stop_diagnostics` string array).
+  @safe_l4es_stop_diagnostics MapSet.new([
+                                "kernel OOM",
+                                "kernel hung task",
+                                "kernel soft lockup",
+                                "kernel call trace",
+                                "kernel panic",
+                                "systemd stopping unit",
+                                "systemd stop timeout",
+                                "systemd unit failure"
+                              ])
+
+  # Exact L4ES failure strings mapped to safe, user-facing labels (no substring matching).
+  @safe_failure_reasons %{
+    "node dead" => "host node unavailable",
+    "node revoked" => "host node revoked",
+    "node rebooted" => "host node rebooted",
+    "compute deadline reached" => "compute deadline reached",
+    "stopped: crash" => "guest crashed",
+    "stopped: poweroff" => "guest powered off",
+    "stopped: halt" => "guest halted",
+    "stopped: reboot" => "guest rebooted",
+    "stopped: oom" => "Linux OOM killer",
+    "oom" => "Linux OOM killer",
+    "oom_kill" => "Linux OOM killer",
+    "oom_killed" => "Linux OOM killer",
+    "guest_oom" => "guest OOM",
+    "kernel panic" => "guest kernel panic",
+    "kernel_panic" => "guest kernel panic",
+    "disk full" => "disk full",
+    "disk_full" => "disk full"
+  }
+
+  # Only terminal L4ES states have fresh `last_stop_diagnostics`; transitional
+  # states (`stopping`/`deleting`) can still carry the previous generation's tags.
+  @terminal_gone_states ~w(stopped failed lost deleted)
+
+  defp gone_reason(state, sandbox) when is_map(sandbox) do
+    diagnostics =
+      if state in @terminal_gone_states,
+        do: sanitize_diagnostics(sandbox["last_stop_diagnostics"]),
+        else: nil
+
+    parts =
+      [
+        sanitize_failure(sandbox["failure"]),
+        diagnostics
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    case parts do
+      [] ->
+        "the sandbox ended outside Comma (#{state})"
+
+      details ->
+        joined = details |> Enum.join("; ") |> String.slice(0, 160)
+        "the sandbox ended outside Comma (#{state}: #{joined})"
+    end
+  end
+
+  defp station_timeout_reason(spec, sandbox) do
+    ram = sandbox_ram_label(spec, sandbox)
+    ram_part = if ram, do: " (#{ram})", else: ""
+
+    "its station stopped answering and did not come back after 5 minutes without a heartbeat#{ram_part}; " <>
+      "common causes include guest memory exhaustion/OOM under heavy load"
+  end
+
+  defp sandbox_ram_label(spec, sandbox) do
+    mb = sandbox["mem_mib"] || sandbox["memory_mb"] || sandbox["ram_mb"]
+
+    cond do
+      is_integer(mb) and mb > 0 ->
+        if mb >= 1024 and rem(mb, 1024) == 0,
+          do: "#{div(mb, 1024)} GiB RAM",
+          else: "#{mb} MiB RAM"
+
+      is_binary(spec["size"] || sandbox["size"]) ->
+        token = sanitize_size_token(spec["size"] || sandbox["size"])
+        if token, do: "size #{token}", else: nil
+
+      true ->
+        nil
+    end
+  end
+
+  defp sanitize_size_token(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if Regex.match?(~r/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/, trimmed) and
+         not String.contains?(trimmed, ".."),
+       do: trimmed,
+       else: nil
+  end
+
+  defp sanitize_size_token(_), do: nil
+
+  defp sanitize_failure(failure) when is_binary(failure) do
+    Map.get(@safe_failure_reasons, failure |> String.trim() |> String.downcase())
+  end
+
+  defp sanitize_failure(_), do: nil
+
+  defp sanitize_diagnostics(list) when is_list(list) do
+    tags =
+      list
+      |> Enum.filter(&(is_binary(&1) and MapSet.member?(@safe_l4es_stop_diagnostics, &1)))
+      |> Enum.uniq()
+
+    case tags do
+      [] -> nil
+      valid -> valid |> Enum.join(", ") |> String.slice(0, 120)
+    end
+  end
+
+  defp sanitize_diagnostics(_), do: nil
+
+  defp extract_recovery_diagnostics(spec, sandbox) when is_map(sandbox) do
+    if spec["prev_end_state"] in ["failed", "lost"] do
+      case sanitize_diagnostics(sandbox["last_stop_diagnostics"]) do
+        nil ->
+          nil
+
+        summary ->
+          disk =
+            cond do
+              sandbox["data_reused"] == true ->
+                "reused"
+
+              sandbox["data_reset"] == true or sandbox["data_reused"] == false ->
+                "fresh"
+
+              true ->
+                "unknown"
+            end
+
+          %{
+            "summary" => summary,
+            "ram" => sandbox_ram_label(spec, sandbox),
+            "disk" => disk
+          }
+      end
+    else
+      nil
+    end
+  end
+
+  defp maybe_notice_recovery(workload, prefetched_sandbox \\ nil)
+
+  defp maybe_notice_recovery(%{spec: spec, generation: generation} = workload, prefetched_sandbox) do
+    prev_state = spec["prev_end_state"]
+
+    if prev_state in ["failed", "lost"] and spec["recovery_noticed_gen"] != generation do
+      lookup =
+        case spec["recovery_diagnostics"] do
+          %{"summary" => summary} = diag when is_binary(summary) and summary != "" ->
+            {:ok, diag}
+
+          _ when is_map(prefetched_sandbox) and map_size(prefetched_sandbox) > 0 ->
+            {:ok, extract_recovery_diagnostics(spec, prefetched_sandbox)}
+
+          _ ->
+            if is_binary(spec["sandbox"]) do
+              case L4ES.get(spec["group_id"], spec["sandbox"]) do
+                {:ok, %{} = sandbox} ->
+                  {:ok, extract_recovery_diagnostics(spec, sandbox)}
+
+                {:error, reason} ->
+                  {:retry, reason}
+              end
+            else
+              {:ok, nil}
+            end
+        end
+
+      case lookup do
+        {:ok, %{} = recovery} ->
+          text = format_recovery_notice(prev_state, recovery)
+          results = deliver_recovery_notice(workload, generation, text)
+
+          if Enum.all?(results, &recovery_notice_settled?/1) do
+            update(
+              workload,
+              &Map.merge(&1, %{
+                "recovery_noticed_gen" => generation,
+                "prev_end_state" => nil,
+                "recovery_diagnostics" => nil
+              })
+            )
+          else
+            # Keep pending recovery diagnostics intact so a later check retries delivery.
+            update(workload, &Map.put(&1, "recovery_diagnostics", recovery))
+          end
+
+        {:ok, nil} ->
+          update(
+            workload,
+            &Map.merge(&1, %{
+              "prev_end_state" => nil,
+              "recovery_diagnostics" => nil
+            })
+          )
+
+        {:retry, _reason} ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp deliver_recovery_notice(%{spec: spec} = workload, generation, text) do
+    if Store.shared?(workload) do
+      workload
+      |> Store.attached_tasks()
+      |> Enum.filter(&(&1.spec["attachment_status"] == "active"))
+      |> Enum.map(fn task ->
+        StationTasks.notice(
+          task.spec["group_id"],
+          task.spec["conversation_id"],
+          task.spec["agent_id"],
+          "recovery:#{generation}",
+          text
+        )
+      end)
+    else
+      [
+        StationTasks.notice(
+          spec["group_id"],
+          spec["conversation_id"],
+          spec["agent_id"],
+          "recovery:#{generation}",
+          text
+        )
+      ]
+    end
+  end
+
+  defp recovery_notice_settled?({:ok, _}), do: true
+  defp recovery_notice_settled?({:error, r}) when r in [:not_found, :not_taking_part], do: true
+  defp recovery_notice_settled?(_), do: false
+
+  defp format_recovery_notice(prev_state, recovery) do
+    ram_part =
+      case recovery["ram"] do
+        ram when is_binary(ram) and ram != "" -> " Sandbox spec: #{ram}."
+        _ -> ""
+      end
+
+    disk_part =
+      case recovery["disk"] do
+        "reused" -> " Disk: reused from previous run."
+        "fresh" -> " Disk: fresh (previous local disk was not retained)."
+        _ -> ""
+      end
+
+    "[Sandbox Recovery] Previous sandbox run ended (#{prev_state}: #{recovery["summary"]}).#{ram_part}#{disk_part}"
   end
 
   defp last_reason(%{"reason" => why}) when is_binary(why) and why != "", do: " (#{why})"

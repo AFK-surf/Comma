@@ -194,10 +194,15 @@ public struct ParticipantStatus: Codable, Equatable, Identifiable, Sendable {
     public let updatedAt: Double
     public let issue: String?
     public let issueDetail: ParticipantIssueDetail?
+    public let waiting: Bool?
+    public let waitTool: String?
+    public let waitStartedAt: Double?
+    public let loopWake: Bool?
     public var id: String { participantID }
     enum CodingKeys: String, CodingKey {
         case conversationID = "conversation_id", participantID = "participant_id", state, status
         case updatedAt = "updated_at", issue, issueDetail = "issue_detail"
+        case waiting, waitTool = "wait_tool", waitStartedAt = "wait_started_at", loopWake = "loop_wake"
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -208,11 +213,17 @@ public struct ParticipantStatus: Codable, Equatable, Identifiable, Sendable {
         updatedAt = try c.decode(Double.self, forKey: .updatedAt)
         issue = try c.decodeIfPresent(String.self, forKey: .issue)
         issueDetail = try? c.decodeIfPresent(ParticipantIssueDetail.self, forKey: .issueDetail)
+        waiting = try c.decodeIfPresent(Bool.self, forKey: .waiting)
+        waitTool = try c.decodeIfPresent(String.self, forKey: .waitTool)
+        waitStartedAt = try c.decodeIfPresent(Double.self, forKey: .waitStartedAt)
+        loopWake = try c.decodeIfPresent(Bool.self, forKey: .loopWake)
     }
     public init(conversationID: String, participantID: String, state: String, status: String,
-                updatedAt: Double, issue: String? = nil, issueDetail: ParticipantIssueDetail? = nil) {
+                updatedAt: Double, issue: String? = nil, issueDetail: ParticipantIssueDetail? = nil,
+                waiting: Bool? = nil, waitTool: String? = nil, waitStartedAt: Double? = nil, loopWake: Bool? = nil) {
         self.conversationID = conversationID; self.participantID = participantID; self.state = state
         self.status = status; self.updatedAt = updatedAt; self.issue = issue; self.issueDetail = issueDetail
+        self.waiting = waiting; self.waitTool = waitTool; self.waitStartedAt = waitStartedAt; self.loopWake = loopWake
     }
 }
 
@@ -238,6 +249,10 @@ public struct ConversationEvent: Decodable, Equatable, Sendable {
     public let state: String?
     public let updatedAt: Double?
     public let reason: String?
+    public let waiting: Bool?
+    public let waitTool: String?
+    public let waitStartedAt: Double?
+    public let loopWake: Bool?
     enum CodingKeys: String, CodingKey {
         case type, conversationID = "conversation_id", groupID = "group_id", title, status, messages
         case participantDraft = "participant_draft", participantStatus = "participant_status", participants
@@ -245,6 +260,7 @@ public struct ConversationEvent: Decodable, Equatable, Sendable {
         case boundWorker = "bound_worker"
         case draftID = "draft_id", responseKey = "response_key", sourceMessageIDs = "source_message_ids"
         case revision, text, delta, participantID = "participant_id", state, updatedAt = "updated_at", reason
+        case waiting, waitTool = "wait_tool", waitStartedAt = "wait_started_at", loopWake = "loop_wake"
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -265,5 +281,9 @@ public struct ConversationEvent: Decodable, Equatable, Sendable {
         delta = try c.decodeIfPresent(String.self, forKey: .delta); participantID = try c.decodeIfPresent(String.self, forKey: .participantID)
         state = try c.decodeIfPresent(String.self, forKey: .state); updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        waiting = try c.decodeIfPresent(Bool.self, forKey: .waiting)
+        waitTool = try c.decodeIfPresent(String.self, forKey: .waitTool)
+        waitStartedAt = try c.decodeIfPresent(Double.self, forKey: .waitStartedAt)
+        loopWake = try c.decodeIfPresent(Bool.self, forKey: .loopWake)
     }
 }

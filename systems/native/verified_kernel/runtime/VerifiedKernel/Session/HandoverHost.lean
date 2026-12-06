@@ -244,9 +244,14 @@ def recentConversations (messages : List Term) : List Term := Id.run do
 
 /-- The seqs of the user messages of the request still in progress at the boundary. A request is
 in progress when the first message after the boundary continues an activation (it is not new user
-input). Its messages are the newest run of user messages at or before the boundary. -/
+input or its paired pre-delivery context). Its messages are the newest run of user messages at or
+before the boundary. -/
 def pendingSources (messages : List Term) (start through : Int) : List Term := Id.run do
-  let next := messages.find? fun message => integerValue (CompactionQuery.compactionMessageId message) > through
+  let next := messages.find? fun message =>
+    let id := integerValue (CompactionQuery.compactionMessageId message)
+    let role := CompactionQuery.both message "role"
+    id > through && role != b "summary" &&
+      !(role == b "user" && CompactionQuery.both message "no_wake" == a "true")
   match next with
   | none => return []
   | some message => if isUser message then return []

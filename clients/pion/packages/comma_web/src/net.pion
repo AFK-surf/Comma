@@ -329,6 +329,8 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
 pub fn start_live(api : String, dark : Option[Bool]) -> comma_bridge::Bridge {
   let app = WebApp::new(api, hostapi::wall_ms().to_int64(), comma_bridge::apply_settings)
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now()))
+  // (sign-in is the browser's here: comma_app's page is LegacyLoginScreen's)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
   app.on_step(fn() { b.sync() })
   app.start()
   match dark {

@@ -36,7 +36,7 @@ fn carousel_words() -> Array[String] {
 
 fn on_phone(ph : Phone, dark : Bool, m : comma_app_state::AppModel, nav : MobileNav) -> ui::Tester {
   set_dark(Some(dark))
-  let t = ui::Tester::tree(fn(root : view::View) { mobile_root(root, m, nav) }, w=ph.w, h=ph.h, dark~, theme=comma_ui::ui_theme)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_root(root, m, nav) }, w=ph.w, h=ph.h, dark~, theme=comma_ui::ui_theme, platform=1)
   // (the time of day the greeting reads: the fixture's morning)
   t.set_wall(comma_app_state::fixture_now_ms.to_double())
   ui::set_system_bars(ph.top, home_indicator, 0.0, 0.0)

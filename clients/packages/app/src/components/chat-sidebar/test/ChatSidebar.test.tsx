@@ -94,6 +94,15 @@ const { nativeBridge, noop, sendMessage } = vi.hoisted(() => ({
       onOpenTabRequested: vi.fn<BrowserSidebarBridge["onOpenTabRequested"]>(
         () => () => {}
       ),
+      setAgentControl: vi.fn<BrowserSidebarBridge["setAgentControl"]>(
+        async ({ action, sessionId }) => ({
+          active: true,
+          agentControl: action === "take" ? "human" : undefined,
+          available: true,
+          sessionId,
+          visible: true,
+        })
+      ),
       update: vi.fn<BrowserSidebarBridge["update"]>(async (_input) => ({
         active: true,
         available: true,
@@ -1097,6 +1106,109 @@ describe("ChatSidebar", () => {
     } finally {
       bounds.mockRestore();
       nativeBridge.browserSidebar.open.mockClear();
+      nativeBridge.platform = "web";
+    }
+  });
+
+  it("shows Take control in the browser toolbar when Main reports agent control and hands control back on click", async () => {
+    resetBrowserSidebarMocks();
+    nativeBridge.browserSidebar.setAgentControl.mockClear();
+    nativeBridge.platform = "electron";
+    let onChanged: ((state: BrowserSidebarState) => void) | undefined;
+    let currentAgentControl: BrowserSidebarState["agentControl"];
+    nativeBridge.browserSidebar.onChanged.mockImplementation((listener) => {
+      onChanged = listener;
+      return () => undefined;
+    });
+    nativeBridge.browserSidebar.update.mockImplementation(async (input) =>
+      browserSidebarState(input.sessionId, {
+        ...(currentAgentControl ? { agentControl: currentAgentControl } : {}),
+        url: "https://example.com/docs",
+      })
+    );
+    nativeBridge.browserSidebar.setAgentControl.mockImplementation(
+      async ({ action, sessionId }) => {
+        currentAgentControl = action === "take" ? "human" : undefined;
+        return browserSidebarState(sessionId, {
+          ...(currentAgentControl ? { agentControl: currentAgentControl } : {}),
+          url: "https://example.com/oauth/callback?code=oauth-secret&state=123#access_token=tok-secret",
+        });
+      }
+    );
+    const bounds = mockBrowserSidebarBounds();
+
+    try {
+      renderSidebarRouter();
+      fireEvent.click(await screen.findByRole("button", { name: "Open browser" }));
+      await waitFor(() =>
+        expect(nativeBridge.browserSidebar.open).toHaveBeenCalledOnce()
+      );
+      const sessionId =
+        nativeBridge.browserSidebar.open.mock.calls[0]?.[0].sessionId ??
+        "missing-session";
+
+      expect(
+        screen.queryByRole("button", { name: "Take control" })
+      ).not.toBeInTheDocument();
+
+      currentAgentControl = "agent";
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControl: "agent",
+            url: "https://example.com/docs",
+          })
+        );
+      });
+
+      const takeButton = await screen.findByRole("button", { name: "Take control" });
+      expect(
+        screen.getByRole("toolbar", { name: "Agent controlling" })
+      ).toBeInTheDocument();
+      fireEvent.click(takeButton);
+
+      await waitFor(() =>
+        expect(nativeBridge.browserSidebar.setAgentControl).toHaveBeenCalledWith({
+          action: "take",
+          sessionId,
+        })
+      );
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      const returnButton = await screen.findByRole("button", {
+        name: "Return to agent",
+      });
+      expect(
+        screen.getByRole("toolbar", { name: "You're in control" })
+      ).toBeInTheDocument();
+      fireEvent.click(returnButton);
+
+      await waitFor(() =>
+        expect(nativeBridge.browserSidebar.setAgentControl).toHaveBeenCalledWith({
+          action: "return",
+          sessionId,
+        })
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Return to agent" })
+        ).not.toBeInTheDocument()
+      );
+      expect(
+        screen.queryByRole("toolbar", { name: "You're in control" })
+      ).not.toBeInTheDocument();
+      // Returning control also wakes the conversation's agent with the tab id &
+      // sanitized URL (query/hash stripped to avoid persisting OAuth tokens).
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.stringContaining("https://example.com/oauth/callback"),
+        { consumeDraft: false }
+      );
+      const sentText = String(sendMessage.mock.calls[0]?.[0] ?? "");
+      expect(sentText).not.toContain("oauth-secret");
+      expect(sentText).not.toContain("tok-secret");
+    } finally {
+      bounds.mockRestore();
+      nativeBridge.browserSidebar.setAgentControl.mockClear();
       nativeBridge.platform = "web";
     }
   });
@@ -3232,6 +3344,13 @@ function resetBrowserSidebarMocks() {
   nativeBridge.browserSidebar.inspect.mockImplementation(async () => ({
     status: "cancelled",
   }));
+  nativeBridge.browserSidebar.setAgentControl.mockReset();
+  nativeBridge.browserSidebar.setAgentControl.mockImplementation(
+    async ({ action, sessionId }) =>
+      browserSidebarState(sessionId, {
+        agentControl: action === "take" ? "human" : undefined,
+      })
+  );
   nativeBridge.browserSidebar.update.mockReset();
   nativeBridge.browserSidebar.update.mockImplementation(async (input) =>
     browserSidebarState(input.sessionId)

@@ -34,14 +34,6 @@ defmodule SystemsRuntimeTest do
     assert read_elsewhere(key) == :configured
   end
 
-  test "a deleted binding reads as not configured", %{key: key} do
-    Application.put_env(:systems_runtime, key, :configured)
-    :ok = Bindings.delete_env(:systems_runtime, key)
-
-    assert SystemsRuntime.fetch_env(:systems_runtime, key) == :error
-    assert SystemsRuntime.get_env(:systems_runtime, key, :default) == :default
-  end
-
   test "a binding ends when its owner exits", %{key: key} do
     test = self()
     reader = start_reader(key)

@@ -782,6 +782,13 @@ export interface BrowserSidebarPasskeyPrompt {
   securityKey: boolean;
 }
 
+export type BrowserSidebarAgentControl = "agent" | "human";
+
+export interface BrowserSidebarSetAgentControlInput {
+  action: "take" | "return";
+  sessionId: string;
+}
+
 export interface BrowserSidebarState {
   available: boolean;
   active: boolean;
@@ -798,6 +805,8 @@ export interface BrowserSidebarState {
   reason?: string | undefined;
   reasonCode?: "capacity" | undefined;
   passkey?: BrowserSidebarPasskeyPrompt | undefined;
+  /** Whether an agent currently holds this tab (`"agent"`) or the user took control (`"human"`). */
+  agentControl?: BrowserSidebarAgentControl | undefined;
 }
 
 export type SurfaceLifecycle = "creating" | "ready" | "destroying" | "destroyed";
@@ -1791,6 +1800,15 @@ export const browserSidebarInspectResultSchema = z.discriminatedUnion("status", 
     .strict(),
 ]) satisfies z.ZodType<BrowserSidebarInspectResult>;
 
+export const browserSidebarAgentControlSchema = z.enum(["agent", "human"]);
+
+export const browserSidebarSetAgentControlInputSchema = z
+  .object({
+    action: z.enum(["take", "return"]),
+    sessionId: browserSidebarSessionIdSchema,
+  })
+  .strict() satisfies z.ZodType<BrowserSidebarSetAgentControlInput>;
+
 export const browserSidebarStateSchema = z
   .object({
     available: z.boolean(),
@@ -1825,6 +1843,7 @@ export const browserSidebarStateSchema = z
       })
       .strict()
       .optional(),
+    agentControl: browserSidebarAgentControlSchema.optional(),
   })
   .strict() satisfies z.ZodType<BrowserSidebarState>;
 
@@ -4486,6 +4505,29 @@ export const browserSidebarDismissPasskeyCapability = defineNativeCapability({
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
     "Cancels the phone passkey request of a sandboxed browser tab owned by the caller window. The page receives the error a browser gives when the user dismisses its passkey dialog.",
+  webFallback: unavailableBrowserSidebarState,
+});
+
+export const browserSidebarSetAgentControlCapability = defineNativeCapability({
+  bridge: {
+    method: "setAgentControl",
+    namespace: "browserSidebar",
+  },
+  channel: "comma:browser-sidebar:set-agent-control",
+  handler: {
+    exportName: "BrowserSidebarProvider",
+    member: "setAgentControl",
+    module: "../../../apps/electron/src/main/modules/browser-sidebar/index",
+    provider: "browserSidebar",
+  },
+  id: "browserSidebar.setAgentControl",
+  input: browserSidebarSetAgentControlInputSchema,
+  mock: unavailableBrowserSidebarState,
+  output: browserSidebarStateSchema,
+  permission: "browser-sidebar.control",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Lets the person take or return manual control of a sandboxed local browser tab owned by the caller window while an agent is operating on it.",
   webFallback: unavailableBrowserSidebarState,
 });
 
@@ -8323,6 +8365,7 @@ export const nativeCapabilityRegistry = [
   browserSidebarCloseCapability,
   browserSidebarInspectCapability,
   browserSidebarDismissPasskeyCapability,
+  browserSidebarSetAgentControlCapability,
   browserSidebarShowPermissionsCapability,
   browserSidebarListImportProfilesCapability,
   browserSidebarImportCookiesCapability,

@@ -231,3 +231,37 @@ fn omo[T, U](o : Option[T], d : U, f : (T) -> U) -> U {
     None => d
   }
 }
+
+test "meeting recorder: a recording whose microphone fails is said failed, never left recording" {
+  let r = meeting_step(MeetingRecorder::Recording(1000L, false), MeetingEvent::UploadError("microphone"))
+  debug_assert(r == MeetingRecorder::UploadFailed("microphone", 0L), "failed")
+  debug_assert(meeting_step(r, MeetingEvent::Discard) == MeetingRecorder::NotRecording, "let go")
+}
+
+test "meeting recorder: a capture that ends under the recording is saved or failed, never left Recording" {
+  let rec = MeetingRecorder::Recording(1000L, false)
+  debug_assert(meeting_step(rec, MeetingEvent::Uploaded("/data/recording-3.wav")) == MeetingRecorder::Saved("/data/recording-3.wav"), "saved where it is kept")
+  debug_assert(meeting_step(rec, MeetingEvent::UploadError("denied")) == MeetingRecorder::UploadFailed("denied", 0L), "failed, said")
+}
+
+test "more: a host without a reset or a recorder says so; Quick Chat never waits; an app link waits for sign-in" {
+  let m = AppModel::new(route=Route::Login)
+  let fx : Array[Effect] = []
+  m.on_effect(fn(e : Effect) { fx.push(e) })
+  m.act(AppAction::More(MoreAct::Reset(ResetEvent::Ask)))
+  m.act(AppAction::More(MoreAct::Reset(ResetEvent::Confirm)))
+  debug_assert(m.more.reset.get() == AppReset::ResetFailed("unavailable") && fx.length() == 0, "no reset here")
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::Abilities(["reset", "meeting"]))))
+  m.act(AppAction::More(MoreAct::Reset(ResetEvent::Ask)))
+  m.act(AppAction::More(MoreAct::Reset(ResetEvent::Confirm)))
+  debug_assert(fx.contains(Effect::More(MoreCmd::ResetStep("stop"))), "the host's reset")
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::Record(5L))))
+  m.act(AppAction::More(MoreAct::MeetingPause(true)))
+  debug_assert(fx.contains(Effect::More(MoreCmd::RecordMeeting)) && fx.contains(Effect::More(MoreCmd::PauseMeeting(true))), "recorded, paused")
+  m.act(AppAction::More(MoreAct::Meeting(MeetingEvent::StopRecording(10L))))
+  debug_assert(!m.more.meeting_paused.get(), "a stopped one is not paused")
+  m.act(AppAction::More(MoreAct::OpenRoute("/im-claim/tok_ABCdef123")))
+  debug_assert(fx.contains(Effect::More(MoreCmd::CheckClaim("tok_ABCdef123"))) && m.more.claim.get() == ClaimState::ClaimLoading, "a claim checked")
+  m.act(AppAction::More(MoreAct::CloseRoute))
+  debug_assert(m.more.route.get() == None, "left")
+}

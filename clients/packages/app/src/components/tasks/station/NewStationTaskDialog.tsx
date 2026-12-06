@@ -9,7 +9,8 @@ import type {
   TaskRequestTarget,
   TaskModelSelection,
 } from "@comma/core/contract";
-import { SANDBOX_TASK_RUNTIMES } from "@comma/core/contract";
+import { CODING_START_TEXT_MAX, SANDBOX_TASK_RUNTIMES } from "@comma/core/contract";
+import { composeMessageWithAttachments } from "@comma/core/chat";
 import { useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Dialog, DialogPanel, dialogComposeShell } from "@comma/ui/components/dialog";
@@ -114,7 +115,7 @@ const SALIX = "salix";
  * (`coding.start`). It runs Codex or Claude Code on one of the workspace's subscriptions, which it is lent alone: the
  * runtime's own default model, or one the catalog says that subscription serves.
  */
-const SANDBOX = "sandbox";
+export const SANDBOX = "sandbox";
 /** A choice remembered from when the picker offered a plain sandbox: it comes back as Comma's cloud. */
 const RETIRED_PLAIN_SANDBOX = "plain_sandbox";
 const defaultSandboxRuns: SandboxTaskRun[] = SANDBOX_TASK_RUNTIMES.map((runtime) => ({
@@ -850,17 +851,31 @@ function truncatePreview(text: string, limit: number): string {
  * and raises a toast with an action to open it. Where the person may send requests, it can make a request to another
  * person's workspace instead (`requestTo`).
  */
+/** The toasts of Tasks being made or failed, which stand for the account that began them. */
+const taskToasts = new Set<string>();
+/** Takes down every such toast: another account is current, and their Retry and Edit would act as it. */
+export function dismissTaskToasts() {
+  for (const id of taskToasts) toast.dismiss(id);
+  taskToasts.clear();
+}
+
 export function NewStationTaskDialog({
+  initialText,
   onAccepted,
   onClose,
   onCreated,
+  onEditFailed,
   request,
   requestTo,
   workspace,
 }: {
   /** With a request: where its Task goes once made, instead of opening it among the Tasks. */
   onAccepted?: ((task: { id: string; group_id: string }) => void) | undefined;
+  /** The words the window opens with: those of a Task that failed, for the person to change. */
+  initialText?: string | undefined;
   onClose: () => void;
+  /** Called with the words of a failed Task when the person chooses Edit on its toast: the window opens again with them. */
+  onEditFailed?: ((text: string) => void) | undefined;
   /** Called once a Task is made (e.g. to refresh Task Feed). */
   onCreated?: ((task: { conversationId: string; groupId: string }) => void) | undefined;
   /**
@@ -903,7 +918,7 @@ export function NewStationTaskDialog({
   const [profiles, setProfiles] = useState<StationProfile[] | null>(null);
   const [profilesFailed, setProfilesFailed] = useState<string>();
   const [run, setRun] = useState<string>();
-  const [text, setText] = useState(request?.content ?? "");
+  const [text, setText] = useState(request?.content ?? initialText ?? "");
   // The message is where the person starts.
   const messageRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -1059,11 +1074,14 @@ export function NewStationTaskDialog({
     stillfailRuns.find((r) => stillfailRunKey(r) === stillfailRun) ?? stillfailRuns[0];
   // A coding session's repository (one page of the account's, recently pushed first), base branch and runtime.
   const [repos, setRepos] = useState<CodingRepo[] | null>(null);
+  const [reposFailure, setReposFailure] = useState<{
+    code: string | undefined;
+    message: string;
+  }>();
   const [reposPage, setReposPage] = useState(1);
   const [moreRepos, setMoreRepos] = useState(false);
   const [loadingMoreRepos, setLoadingMoreRepos] = useState(false);
   const [loadMoreReposFailed, setLoadMoreReposFailed] = useState(false);
-  const [reposFailed, setReposFailed] = useState<string>();
   const [repo, setRepo] = useState<string>();
   const [pickedRepo, setPickedRepo] = useState<CodingRepo>();
   const [branches, setBranches] = useState<string[] | null>(null);
@@ -1081,9 +1099,23 @@ export function NewStationTaskDialog({
     (pickedRepo && repoKey(pickedRepo) === repo ? pickedRepo : undefined) ??
     repos?.find((r) => repoKey(r) === repo) ??
     repos?.[0];
+  // Where the repositories are not known yet, the remembered one's branches are read at once, beside them.
+  const rememberedRepo = repo?.split("/");
+  const branchRepo = chosenRepo
+    ? { owner: chosenRepo.owner, name: chosenRepo.name }
+    : rememberedRepo?.length === 2 && rememberedRepo[0] && rememberedRepo[1]
+      ? { owner: rememberedRepo[0], name: rememberedRepo[1] }
+      : undefined;
+  const branchOwner = branchRepo?.owner;
+  const branchName = branchRepo?.name;
+  // Opened, the window shows the list the core kept and reads it again behind: a failed read leaves what is shown.
   useEffect(() => {
-    if (!inSandbox || repos !== null) return undefined;
+    if (!inSandbox) return undefined;
     let live = true;
+    void call("coding.cachedRepos", { workspaceId: workspace }).then(
+      (kept) => live && kept && setRepos((shown) => shown ?? kept),
+      () => undefined
+    );
     call("coding.repos", { workspaceId: workspace }).then(
       (answer) => {
         if (!live) return;
@@ -1091,21 +1123,25 @@ export function NewStationTaskDialog({
         setRepos(list);
         setReposPage(1);
         setMoreRepos(list !== null && list.length === 100);
+        setReposFailure(undefined);
       },
       (failure: unknown) => {
         if (!live) return;
-        const code = (failure as { code?: string }).code;
-        setReposFailed(
-          code === "github_not_connected"
-            ? messages.coding_github_not_connected()
-            : (failure as Error).message
-        );
+        setReposFailure({
+          code: (failure as { code?: string }).code,
+          message: (failure as Error).message,
+        });
       }
     );
     return () => {
       live = false;
     };
-  }, [call, inSandbox, messages, repos, workspace]);
+  }, [call, inSandbox, workspace]);
+  const reposFailed = reposFailure
+    ? reposFailure.code === "github_not_connected"
+      ? messages.coding_github_not_connected()
+      : reposFailure.message
+    : undefined;
   const loadMoreRepos = useCallback(() => {
     if (!moreRepos || loadingMoreRepos) return;
     const nextPage = reposPage + 1;
@@ -1140,26 +1176,28 @@ export function NewStationTaskDialog({
     );
   }, [call, loadingMoreRepos, moreRepos, reposPage, workspace]);
   useEffect(() => {
-    setBranches(null);
-    if (!inSandbox || !chosenRepo) {
+    if (!inSandbox || !branchOwner || !branchName) {
+      setBranches(null);
       setBase(undefined);
       return undefined;
     }
+    setBranches(null);
     const saved = request ? undefined : readNewTaskChoice(workspace);
-    setBase(saved?.repo === repoKey(chosenRepo) ? saved.base : undefined);
+    setBase(saved?.repo === `${branchOwner}/${branchName}` ? saved.base : undefined);
     let live = true;
-    call("coding.branches", {
-      workspaceId: workspace,
-      owner: chosenRepo.owner,
-      name: chosenRepo.name,
-    }).then(
+    const place = { workspaceId: workspace, owner: branchOwner, name: branchName };
+    void call("coding.cachedBranches", place).then(
+      (kept) => live && kept && setBranches((shown) => shown ?? kept),
+      () => undefined
+    );
+    call("coding.branches", place).then(
       (answer) => live && setBranches(answer),
-      () => live && setBranches([])
+      () => live && setBranches((shown) => shown ?? [])
     );
     return () => {
       live = false;
     };
-  }, [call, chosenRepo, inSandbox, request, workspace]);
+  }, [call, branchName, branchOwner, inSandbox, request, workspace]);
   const cloudModels = shownModels?.cloudTaskModels ?? [];
   const cloudSelection = shownModels?.agents?.task_model.selection;
   const [cloudModel, setCloudModel] = useState<string>();
@@ -1595,8 +1633,11 @@ export function NewStationTaskDialog({
           : !!chosenRun);
   // A file still uploading goes with the Task, which waits for it; a failed one holds it back.
   const hasContent = body !== "" || files.attachments.length > 0;
-  const created = (task: { conversationId: string; groupId: string }) => {
-    onClose();
+  const created = (
+    task: { conversationId: string; groupId: string },
+    closed = false
+  ) => {
+    if (!closed) onClose();
     onCreated?.(task);
     const toastId = `station-task-created:${task.conversationId}`;
     const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
@@ -1660,6 +1701,33 @@ export function NewStationTaskDialog({
     } finally {
       setPending(false);
     }
+  };
+  /** What a failed Task says, and whether another try is another Task. */
+  const createFailure = (failure: unknown) => {
+    const code = (failure as { code?: string }).code;
+    const billingError = request
+      ? taskRequestAcceptBillingFailure(failure, messages)
+      : taskCreateBillingFailure(failure, messages, inSandbox ? "sandbox" : "task");
+    return {
+      // A Task refused is not made: another try is another Task. Any other failure may have made it, so another try
+      // keeps the key and gets that Task.
+      freshKey:
+        !!billingError ||
+        code === "refused" ||
+        code === "machine_offline" ||
+        code === "conflict",
+      message:
+        billingError ??
+        (code === "machine_offline"
+          ? messages.station_task_machine_offline()
+          : code === "github_not_connected"
+            ? messages.coding_github_not_connected()
+            : code === "rate_limited"
+              ? messages.station_task_create_rate_limited()
+              : code === "refused"
+                ? (failure as Error).message || messages.station_task_create_failed()
+                : messages.station_task_create_failed()),
+    };
   };
   const create = async () => {
     if (asking) return send();
@@ -1726,7 +1794,7 @@ export function NewStationTaskDialog({
       const uploads = await files.uploads();
       if (inSandbox) {
         if (!chosenSandboxRun || !chosenRepo) return;
-        const made = await call("coding.start", {
+        const start = {
           workspaceId: workspace,
           key,
           text: body,
@@ -1745,8 +1813,84 @@ export function NewStationTaskDialog({
           ...(chosenSandboxRun.accountId
             ? { accountId: chosenSandboxRun.accountId }
             : {}),
-        });
-        created({ conversationId: made.taskId, groupId: made.groupId });
+        };
+        // A sandbox takes the longest to start: the window closes now and a toast stands for the Task. A failure's
+        // retry makes the same Task again from what it was made from, the files it names included, with its key (so
+        // another try is the same Task) unless the Task was refused.
+        if (
+          composeMessageWithAttachments(body, uploads).length > CODING_START_TEXT_MAX
+        ) {
+          setError(messages.station_task_too_long());
+          return;
+        }
+        // Edit keeps what it was made from: the words, and the place and model as the window remembers them.
+        const edit = () => {
+          updateNewTaskChoice(workspace, {
+            machine: SANDBOX,
+            ...(sandboxRun ? { sandboxRun } : {}),
+            repo: repoKey(chosenRepo),
+            base: chosenBase ?? null,
+          });
+          onEditFailed?.(body);
+        };
+        const previewText = truncatePreview(body, CREATED_TOAST_WORDS);
+        const attempt = async (attemptKey: string): Promise<void> => {
+          const creatingId = `station-task-creating:${attemptKey}`;
+          taskToasts.add(creatingId);
+          toast.info(messages.station_task_creating(), {
+            id: creatingId,
+            duration: Number.POSITIVE_INFINITY,
+            ...(previewText ? { description: previewText } : {}),
+          });
+          try {
+            const made = await call("coding.start", { ...start, key: attemptKey });
+            toast.dismiss(creatingId);
+            taskToasts.delete(creatingId);
+            created({ conversationId: made.taskId, groupId: made.groupId }, true);
+          } catch (failure) {
+            toast.dismiss(creatingId);
+            taskToasts.delete(creatingId);
+            // The account ended or changed under the request: there is no one to tell, and nothing to retry as.
+            if ((failure as { code?: string }).code === "signed_out") return;
+            const { message, freshKey } = createFailure(failure);
+            const failedId = `station-task-failed:${attemptKey}`;
+            taskToasts.add(failedId);
+            let retried = false;
+            toast.error(message, {
+              id: failedId,
+              ...(previewText ? { description: previewText } : {}),
+              actions: [
+                {
+                  label: messages.common_retry(),
+                  onPress: () => {
+                    // A second press while the toast leaves would make a second Task.
+                    if (retried) return;
+                    retried = true;
+                    toast.dismiss(failedId);
+                    taskToasts.delete(failedId);
+                    void attempt(freshKey ? newKey() : attemptKey);
+                  },
+                },
+                ...(onEditFailed
+                  ? [
+                      {
+                        label: messages.station_task_edit(),
+                        onPress: () => {
+                          if (retried) return;
+                          retried = true;
+                          toast.dismiss(failedId);
+                          taskToasts.delete(failedId);
+                          edit();
+                        },
+                      },
+                    ]
+                  : []),
+              ],
+            });
+          }
+        };
+        onClose();
+        void attempt(key);
         return;
       }
       if (inCloud) {
@@ -1805,26 +1949,9 @@ export function NewStationTaskDialog({
       });
       created({ conversationId: made.conversationId, groupId: made.groupId });
     } catch (failure) {
-      const code = (failure as { code?: string }).code;
-      const billingError = request
-        ? taskRequestAcceptBillingFailure(failure, messages)
-        : taskCreateBillingFailure(failure, messages, inSandbox ? "sandbox" : "task");
-      // A Task refused is not made: another try is another Task. Any other failure may have made it, so another try
-      // keeps the key and gets that Task.
-      if (billingError || code === "refused" || code === "machine_offline")
-        setKey(newKey());
-      setError(
-        billingError ??
-          (code === "machine_offline"
-            ? messages.station_task_machine_offline()
-            : code === "github_not_connected"
-              ? messages.coding_github_not_connected()
-              : code === "rate_limited"
-                ? messages.station_task_create_rate_limited()
-                : code === "refused"
-                  ? (failure as Error).message || messages.station_task_create_failed()
-                  : messages.station_task_create_failed())
-      );
+      const { message, freshKey } = createFailure(failure);
+      if (freshKey) setKey(newKey());
+      setError(message);
     } finally {
       setPending(false);
     }
@@ -2062,7 +2189,7 @@ export function NewStationTaskDialog({
                     disabled={pending || branchItems.length === 0}
                     items={branchItems}
                     label={messages.coding_base_branch()}
-                    loading={!!chosenRepo && branches === null}
+                    loading={!!branchRepo && branches === null}
                     onChange={selectBase}
                     raised
                     value={chosenBase}

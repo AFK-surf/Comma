@@ -1,4 +1,5 @@
-// The app's frame (packages/app AppLayout.tsx): the window ground (`bg-window pb-md pr-md`), the window bar on top
+// The app's frame (packages/app AppLayout.tsx): the window ground (`bg-window pb-(--comma-window-gutter)
+// pr-(--comma-window-gutter)`, `--comma-window-gutter: var(--spacing-xs)` = 4px), the window bar on top
 // (WindowBar.tsx: back, forward, the search hint, Recent tasks and the right sidebar's toggle), the left rail beside
 // the content panel (`.comma-content`: main-panel-bg, its inner corner, shadow-sm and a 0.5px border-primary ring over
 // what it holds), and the page the route names in the panel; Settings a modal over all of it.
@@ -15,19 +16,104 @@ import "view"
 // (the rail's places with their glyphs, at rest and filled while selected: packages/app icons.tsx)
 // (`inbox_dot`: the Inbox's dot while a notification is unread)
 // (`home_dot`: Home's dot while a Router chat reply is unread)
-fn rail_items(inbox_dot~ : Bool = true, home_dot~ : Bool = false) -> Array[(comma_app_state::Nav, comma_ui::RailItem)] {
+// (`order`: the places in the order the person left them, `rail_order`)
+fn rail_items(inbox_dot~ : Bool = true, home_dot~ : Bool = false, order~ : Array[comma_app_state::Nav] = rail_default_order()) -> Array[(comma_app_state::Nav, comma_ui::RailItem)] {
   let item = fn(n : comma_app_state::Nav, rest : String, filled : String, badge : Bool) {
     (n, comma_ui::rail_item(msg(n.message_key()), ic(rest), badge=badge, filled=ic(filled)))
   }
-  [
-    item(comma_app_state::Nav::Home, "HomeIcon", "HomeFilledIcon", home_dot),
-    item(comma_app_state::Nav::Inbox, "InboxIcon", "InboxFilledIcon", inbox_dot),
-    item(comma_app_state::Nav::Tasks, "ListChecksIcon", "ListChecksFilledIcon", false),
-    item(comma_app_state::Nav::Drive, "Folder2Icon", "Folder2FilledIcon", false),
-    item(comma_app_state::Nav::Apps, "SquareGridCircleIcon", "SquareGridCircleIcon", false),
-    item(comma_app_state::Nav::Plugins, "PuzzleIcon", "PuzzleFilledIcon", false),
-  ]
+  let out : Array[(comma_app_state::Nav, comma_ui::RailItem)] = []
+  for n in order {
+    out.push(match n {
+      comma_app_state::Nav::Home => item(n, "HomeIcon", "HomeFilledIcon", home_dot)
+      comma_app_state::Nav::Inbox => item(n, "InboxIcon", "InboxFilledIcon", inbox_dot)
+      comma_app_state::Nav::Tasks => item(n, "ListChecksIcon", "ListChecksFilledIcon", false)
+      comma_app_state::Nav::Drive => item(n, "Folder2Icon", "Folder2FilledIcon", false)
+      comma_app_state::Nav::Apps => item(n, "SquareGridCircleIcon", "SquareGridCircleIcon", false)
+      comma_app_state::Nav::Plugins => item(n, "PuzzleIcon", "PuzzleFilledIcon", false)
+      comma_app_state::Nav::People => item(n, "PeopleGroupIcon", "PeopleGroupFilledIcon", false)
+    })
+  }
+  out
 }
+
+///|
+/// The rail's places as SidebarChrome lists them before the person moves any; People after the Inbox where it is
+/// offered (`people`: a Team Workspace, or Debug's choice: AppModel::people_enabled), else left out.
+pub fn rail_default_order(people~ : Bool = false) -> Array[comma_app_state::Nav] {
+  if people {
+    [comma_app_state::Nav::Home, comma_app_state::Nav::Inbox, comma_app_state::Nav::People, comma_app_state::Nav::Tasks, comma_app_state::Nav::Drive, comma_app_state::Nav::Apps, comma_app_state::Nav::Plugins]
+  } else {
+    [comma_app_state::Nav::Home, comma_app_state::Nav::Inbox, comma_app_state::Nav::Tasks, comma_app_state::Nav::Drive, comma_app_state::Nav::Apps, comma_app_state::Nav::Plugins]
+  }
+}
+
+///|
+/// The device preference the rail's order is kept in (its places' message keys, comma-separated).
+pub let rail_order_pref : String = "railOrder"
+
+///|
+/// The rail's order a kept preference says: the places it names that the rail has, in its order, then the rest in
+/// the default order (a place added since, or a word that names none, never lost or doubled); People only where
+/// `people` offers it.
+pub fn rail_order(saved : String, people~ : Bool = false) -> Array[comma_app_state::Nav] {
+  let all = rail_default_order(people~)
+  let out : Array[comma_app_state::Nav] = []
+  for part in saved.split(",") {
+    let k = part.to_string().trim()
+    for n in all {
+      if n.message_key() == k && !out.contains(n) {
+        out.push(n)
+      }
+    }
+  }
+  for n in all {
+    if !out.contains(n) {
+      out.push(n)
+    }
+  }
+  out
+}
+
+///|
+/// `order` with the place at `from` moved to `to` (both clamped to the rail).
+pub fn rail_moved(order : Array[comma_app_state::Nav], from : Int, to : Int) -> Array[comma_app_state::Nav] {
+  let n = order.length()
+  if n == 0 || from < 0 || from >= n {
+    return order
+  }
+  let t = if to < 0 { 0 } else if to >= n { n - 1 } else { to }
+  let rest : Array[comma_app_state::Nav] = []
+  for i, x in order {
+    if i != from {
+      rest.push(x)
+    }
+  }
+  let out : Array[comma_app_state::Nav] = []
+  for i, x in rest {
+    if i == t {
+      out.push(order[from])
+    }
+    out.push(x)
+  }
+  if t >= rest.length() {
+    out.push(order[from])
+  }
+  out
+}
+
+///|
+/// The preference's words for `order`.
+pub fn rail_order_words(order : Array[comma_app_state::Nav]) -> String {
+  let mut s = ""
+  for n in order {
+    s = if s == "" { n.message_key() } else { s + "," + n.message_key() }
+  }
+  s
+}
+
+// (one rail item's room down the rail (comma_ui `rail_item_node`): `py-sm` round its icon slot (`py-xs`, the 20 glyph),
+// `gap-xxs`, its text-xs label, then the rail's `gap-xs`; the rail starts `pt-sm` down)
+let rail_pitch : Double = comma_tokens::space_sm * 2.0 + comma_tokens::space_xs * 2.0 + comma_ui::tw(5.0) + comma_tokens::space_xxs + comma_tokens::type_mini.line + comma_tokens::space_xs
 
 ///|
 /// The parts of the frame the pages float things in.
@@ -41,6 +127,15 @@ pub struct Frame {
 fn workspace_switcher(r : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
+  // (the Create team workspace dialog, made in the layer the first time it is asked for)
+  let creating = signals::signal(false)
+  let made = [false]
+  r.reacts(fn() { creating.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      create_team_dialog(f, creating)
+    }
+  })
   let _ = r.box(fn(sw : view::View) -> Unit {
     let _ = sw.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
     let face = plain_button(sw, fn() { m.account.get().workspace }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
@@ -54,6 +149,10 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
       for w in m.ui.workspaces.get() {
         let id = w.id
         rows.push(comma_ui::menu_item(w.name, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(id))) }, checked=id == now))
+      }
+      // (Create team workspace…, where the account is in a personal workspace: SidebarChrome's `canCreateTeam`)
+      if !m.settings_feed.get().team {
+        rows.push(comma_ui::menu_item(msg("workspace_create_team"), fn() { comma_ui::cause(fn() { creating.set(true) }) }, divided=rows.length() > 0))
       }
       rows.push(comma_ui::menu_item(msg("nav_settings"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }, icon=ic("SettingsIcon"), divided=rows.length() > 0))
       rows.push(comma_ui::menu_item(msg("nav_sign_out"), fn() { m.act(comma_app_state::AppAction::SignOut) }, divided=true))
@@ -84,8 +183,10 @@ pub fn own_layer(root : view::View, given : Option[comma_ui::Layer]) -> comma_ui
 pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view::View, Frame) -> Unit, traffic_lights~ : Bool = false, layer? : comma_ui::Layer) -> Unit {
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
-  let items = rail_items()
   let recent_open = signals::signal(false)
+  // (the rail's order, this device's preference; a drag along the rail moves a place, the drop's slot shown meanwhile)
+  let order = fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }
+  let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
   let _ = root.box(fn(win : view::View) -> Unit {
     let _ = win.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
     let _ = comma_ui::window_bar_node(
@@ -105,16 +206,17 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       },
     )
     let _ = win.box(fn(body : view::View) -> Unit {
-      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
+      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs)))
       body.show(fn() { m.rail_shown() }, fn(rail : view::View) -> Unit {
         let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-        rail.switch_by(fn() { (m.inbox_unread.get().length() > 0, m.router_unread.get() > 0L, locale()) }, fn(rail : view::View, dots : (Bool, Bool, comma_i18n::Locale)) -> Unit {
+        rail.switch_by(fn() { (m.inbox_unread.get().length() > 0, m.router_unread.get() > 0L, locale(), order()) }, fn(rail : view::View, dots : (Bool, Bool, comma_i18n::Locale, Array[comma_app_state::Nav])) -> Unit {
         let _ = rail.row(view::Live::Is(true))
+        let items = rail_items(inbox_dot=dots.0, home_dot=dots.1, order=dots.3)
         let rail_list : Array[comma_ui::RailItem] = []
-        for e in rail_items(inbox_dot=dots.0, home_dot=dots.1) {
+        for e in items {
           rail_list.push(e.1)
         }
-        let _ = comma_ui::left_rail_of(
+        let r = comma_ui::left_rail_of(
           rail,
           rail_list,
           fn(i : Int) { m.route.get().nav() == Some(items[i].0) },
@@ -122,6 +224,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           foot=fn(r : view::View) { workspace_switcher(r, frame) },
           label=msg("nav_primary"),
         )
+        rail_drag(r, m, items.length(), dragging)
         })
       })
       let _ = body.box(fn(panel : view::View) -> Unit {
@@ -153,10 +256,77 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       })
     })
   })
+  // (a route beyond the shell over the frame's body: an IM claim, a document's own window)
+  let _ = root.box(fn(over : view::View) -> Unit {
+    // (the whole window, as the web's routes outside the shell are)
+    let _ = over.over(view::Live::Is(true)).points(view::Live::By(fn() { m.more.route.get() != None }))
+    web_route_page(over, frame)
+  })
   settings_modal(frame)
   palette_node(root, frame)
   new_task_dialog(frame)
+  status_bars(frame)
+  app_reset_dialog(frame)
+  lost_workspace_dialog(frame)
+  onboarding_node(frame)
   notices_node(frame)
+}
+
+// (a drag along the rail, `r`, moves the place it started on to where it is let go (kept in this device's
+// `railOrder`); meanwhile a 2px brand line shows the slot it goes to. A press without a drag is the item's.)
+fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, dragging : signals::Signal[Option[(Int, Int)]]) -> Unit {
+  let slot_at = fn(y : Double) -> Int {
+    let i = ((y - comma_tokens::space_sm) / rail_pitch).floor().to_int()
+    if i < 0 { 0 } else if i >= count { count - 1 } else { i }
+  }
+  // (the rail takes over a press on one of its places once it moves along the rail past the slop (View::claims): a
+  // tap stays the place's; the drag starts where the finger is then, the place it started on found from how far it
+  // had moved)
+  let claimed = [0.0]
+  let _ = r.claims(fn(dx : Double, dy : Double) {
+    if dy.abs() > comma_tokens::space_xs && dy.abs() >= dx.abs() {
+      claimed[0] = dy
+      true
+    } else {
+      false
+    }
+  })
+  let _ = r.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => {
+        let from = slot_at(d.y - claimed[0])
+        dragging.set(if d.y - claimed[0] < comma_tokens::space_sm + rail_pitch * count.to_double() { Some((from, slot_at(d.y))) } else { None })
+      }
+      view::DragIs::Moved =>
+        match signals::untracked(fn() { dragging.get() }) {
+          Some((from, _)) => dragging.set(Some((from, slot_at(d.y))))
+          None => ()
+        }
+      view::DragIs::Up =>
+        match signals::untracked(fn() { dragging.get() }) {
+          Some((from, _)) => {
+            let to = slot_at(d.y)
+            dragging.set(None)
+            if to != from {
+              let next = rail_moved(rail_order(signals::untracked(fn() { m.pref(rail_order_pref, "") }), people=signals::untracked(fn() { m.people_enabled() })), from, to)
+              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(rail_order_pref, rail_order_words(next)))))
+            }
+          }
+          None => ()
+        }
+      view::DragIs::Off => dragging.set(None)
+    }
+  })
+  let _ = r.box(fn(line : view::View) -> Unit {
+    let _ = line
+    .over(view::Live::Is(true), edges=(Some(comma_tokens::space_sm), Some(0.0), Some(comma_tokens::space_sm), None))
+    .height(view::Live::Is(Some(comma_tokens::space_xxs)))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(comma_tokens::space_xxs))
+    .offset(view::Live::By(fn() { match dragging.get() { Some((f, t)) => (0.0, comma_tokens::space_sm + rail_pitch * (if t > f { t + 1 } else { t }).to_double() - comma_tokens::space_xs / 2.0); None => (0.0, 0.0) } }))
+    .alpha(view::Live::By(fn() { match dragging.get() { Some((f, t)) => if f != t { 1.0 } else { 0.0 }; None => 0.0 } }))
+    .ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
+  })
 }
 
 ///|

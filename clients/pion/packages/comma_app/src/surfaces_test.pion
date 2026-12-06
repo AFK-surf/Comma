@@ -119,6 +119,8 @@ test "Drive: the image and the Word document previewed from their bytes; the typ
   // (Download: a transfer row, the save asked of the host)
   let _ = t.drive("tap " + msg("drive_preview_download", args=[("fileName", "Q4-report.docx")]))
   t.run_shown(300.0)
+  let _ = t.drive("tap =" + msg("ui_file_download"))
+  t.run_shown(300.0)
   debug_assert(m.ui.transfers.get().length() == 1 && m.ui.transfers.get()[0].stage == comma_app_state::TransferStage::Moving, "a download under way")
   let mut save = false
   for e in fx {
@@ -193,7 +195,7 @@ test "Chat: attachments go with the message once uploaded; voice asks the host; 
   t2.dispose()
 }
 
-test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfolds, Refresh asks, the dock folds" {
+test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfolds, Refresh asks" {
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   let t = tester(m)
@@ -215,9 +217,6 @@ test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfol
   debug_assert(m.review_tasks().contains(first), "back when its time comes")
   let _ = t.drive("tap " + msg("common_refresh"))
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshHome)), "Refresh asked")
-  let _ = t.drive("tap " + msg("home_workers_dock_collapse"))
-  t.run_shown(300.0)
-  debug_assert(!seen(t, "整理 Q4 季度报告"), "the dock folded: \{all_words(t)}")
   t.dispose()
 }
 
@@ -228,6 +227,8 @@ test "Tasks, shell, Plugins, sidebar: the filter, a link, the outline, recent ta
   t.run_shown(600.0)
   let _ = t.drive("tap " + msg("tasks_filter_by_status"))
   t.run_shown(300.0)
+  let _ = t.drive("tap " + msg("tasks_filter_status"))
+  t.run_shown(400.0)
   // (the menu's row: drawn over the board's column of the same name)
   match t.find_last(status_of(comma_app_state::TaskState::NeedsReview).label(locale())) {
     Some((x, y)) => t.tap(x, y)
@@ -238,11 +239,9 @@ test "Tasks, shell, Plugins, sidebar: the filter, a link, the outline, recent ta
   m.act(comma_app_state::AppAction::SetTaskFilter(None))
   m.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
   t.run_shown(400.0)
-  let _ = t.drive("tap " + msg("chat_copy_link"))
-  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CopyTaskLink("t-smoke"))), "the link copied")
-  let _ = t.drive("tap " + msg("file_preview_document_outline"))
+  let _ = t.drive("tap " + msg("task_panel_toggle"))
   t.run_shown(300.0)
-  debug_assert(m.ui.outline.get() && seen(t, msg("file_preview_document_outline")), "the outline")
+  debug_assert(seen(t, msg("task_panel_properties")) && seen(t, msg("task_panel_add_label")), "the header: Share and Show task details, its details")
   // (recent tasks: the one opened, in the clock's menu)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   t.run_shown(300.0)
@@ -264,9 +263,8 @@ test "Tasks, shell, Plugins, sidebar: the filter, a link, the outline, recent ta
   t.run_shown(300.0)
   debug_assert(m.plugin_query.get() == "linear" && seen(t, "Linear") && !seen(t, "Slack"), "live: \{all_words(t)}")
   m.act(comma_app_state::AppAction::PluginsQuery(""))
-  m.act(surface(comma_app_state::SurfaceAct::TogglePluginsManage))
   t.run_shown(300.0)
-  debug_assert(seen(t, msg("plugins_uninstall")), "managing")
+  debug_assert(seen(t, msg("plugins_view_all")), "the installed strip's View all")
   m.act(comma_app_state::AppAction::OpenPlugin(Some("slack")))
   t.run_shown(400.0)
   t.tap_text(msg("plugins_try_in_chat"))

@@ -1,0 +1,154 @@
+// Comma's hover card (hover-card/HoverCard.tsx, hover-card.css): a rich preview the pointer resting on a trigger (a
+// link, a chip) shows, over Invar's headless `HoverCard` (its delays, the pointer's bridge from trigger to card,
+// keyboard focus, Escape and a press outside). Kept inside a boundary where one is given (#6534: a quote's card inside
+// the route beside it, portal/overlayBoundary.tsx: as wide as the boundary less 24px at most, moved along its side to
+// stay 12px inside it, React Aria's container padding).
+
+import "comma_tokens"
+import "headless"
+import "mbt_compat"
+import "signals"
+import "view"
+
+///|
+/// How far inside its boundary a card stays (React Aria's `containerPadding`), and how much narrower than the boundary
+/// it is at most (overlayBoundary.tsx OVERLAY_BOUNDARY_HORIZONTAL_INSET_PX).
+pub let hover_card_boundary_padding : Double = 12.0
+
+///|
+pub let hover_card_boundary_inset : Double = 24.0
+
+///|
+/// Where a card `cw` wide goes across, beside an anchor at `ax` `aw` wide (its start, or with `end` its end, lined up
+/// with the anchor's), kept inside a boundary at `bx` `bw` wide: moved along to stay `hover_card_boundary_padding`
+/// inside it, at its start where it is wider than that leaves.
+pub fn hover_card_x(ax : Double, aw : Double, cw : Double, bx : Double, bw : Double, end~ : Bool = false) -> Double {
+  let want = if end { ax + aw - cw } else { ax }
+  let lo = bx + hover_card_boundary_padding
+  let hi = bx + bw - hover_card_boundary_padding - cw
+  if hi < lo {
+    lo
+  } else if want < lo {
+    lo
+  } else if want > hi {
+    hi
+  } else {
+    want
+  }
+}
+
+///|
+/// How wide a card that would be `width` wide is in a boundary `bw` wide (useBoundaryMaxWidth).
+pub fn hover_card_width(width : Double, bw : Double) -> Double {
+  let most = bw - hover_card_boundary_inset
+  if most <= 0.0 { width } else if width < most { width } else { most }
+}
+
+// (the card open now, for the handoff: one opening while another is open swaps at once, neither moving)
+let open_card : mbt_compat::Ref[Option[(Int, () -> Unit)]] = mbt_compat::ref_new(None)
+
+let card_ids : mbt_compat::Ref[Int] = mbt_compat::ref_new(0)
+
+///|
+/// Comma's hover card of `anchor` in `layer` (HoverCard.tsx: `w-[320px] rounded-xl border-[0.5px] border-primary
+/// bg-popup-primary p-sm shadow-lg`, `offset spacing.md`, `bottom start` unless `side`/`end` say otherwise), holding
+/// what `body` makes: opening `delay` ms after the pointer came onto the anchor (or at once as the keyboard's focus
+/// shows on it), closing `close_delay` ms after it left both, at once on a press on the anchor, Escape or a press
+/// outside. It enters over hover-card-enter on surface-smooth-out from `--motion-scale-menu-enter`, and fades out over
+/// hover-card-exit on sharp-in; a card taking over from another open one comes and the other goes at once. Inside
+/// `boundary` where one is given (`hover_card_x`, `hover_card_width`). `open` is told and may say whether it is open.
+/// Read out a group named `label`.
+pub fn hover_card_node(
+  layer : Layer,
+  anchor : view::View,
+  body : (view::View) -> Unit,
+  label~ : String = "Preview",
+  side~ : view::Side = view::Side::Bottom,
+  end~ : Bool = false,
+  delay~ : Double = 250.0,
+  close_delay~ : Double = 100.0,
+  width~ : Double = tw(80.0),
+  boundary? : view::View,
+  open? : signals::Signal[Bool],
+) -> Unit {
+  let is_open = match open {
+    Some(s) => s
+    None => signals::signal(false)
+  }
+  card_ids.v = card_ids.v + 1
+  let id = card_ids.v
+  let instant : signals::Signal[Bool] = signals::signal(false)
+  // (let go of as the one open: what hands over to the next card no longer reaches this one)
+  let forget = fn() {
+    match open_card.v {
+      Some((other, _)) if other == id => open_card.v = None
+      _ => ()
+    }
+  }
+  let shut = fn() {
+    forget()
+    instant.set(true)
+    is_open.set(false)
+  }
+  let hc = headless::HoverCard::new(fn() { is_open.get() }, fn(on : Bool) {
+    if on {
+      match open_card.v {
+        Some((other, close)) if other != id => {
+          close()
+          instant.set(true)
+        }
+        _ => instant.set(false)
+      }
+      open_card.v = Some((id, shut))
+    } else {
+      forget()
+    }
+    cause(fn() { is_open.set(on) })
+  }, open_delay_ms=delay, close_delay_ms=close_delay)
+  hc.trigger(anchor)
+  let _ = anchor.owns(forget)
+  // (a press on the trigger dismisses it, at once: HoverCard.tsx's dismissibleTrigger)
+  anchor.reacts(fn() { anchor.pressed() }, fn(p : Bool) {
+    if p && signals::untracked(fn() { is_open.get() }) {
+      shut()
+    }
+  })
+  let room = match boundary {
+    Some(b) => fn() { match b.laid_size_told() { Some((w, _)) => hover_card_width(width, w); None => width } }
+    None => fn() { width }
+  }
+  let h = layer.holder(anchor)
+  h.show(fn() { is_open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(slot : view::View) -> Unit {
+    let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = hc.card(slot, fn() { label }, fn(c : view::View) -> Unit {
+      let e = opening(c, fn() { is_open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
+      let piece = match boundary {
+        Some(b) => Some(fn(aw : Double, ah : Double) -> Option[(Double, Double, Double, Double)] {
+          let (ax, _, _, _) = anchor.rect()
+          let (bx, _, bw, _) = b.rect()
+          if bw <= 0.0 {
+            return None
+          }
+          let cw = signals::untracked(room)
+          Some((hover_card_x(ax, aw, cw, bx, bw, end=end) - ax, 0.0, aw, ah))
+        })
+        None => None
+      }
+      let along = if end && boundary is None { view::Along::End } else { view::Along::Start }
+      let _ = c.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_md, piece?=piece)
+      let _ = c
+      .width(view::Live::By(fn() { Some(room()) }))
+      .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+      // (taking the pointer only while open: from the cause that closes it, what is under it is pressed again)
+      .points(view::Live::By(fn() { is_open.get() }))
+      .on_press(fn() { () })
+      face(c, fn() { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      let from = comma_tokens::motion_scale_menu_enter
+      let shown = fn() { if instant.get() { if is_open.get() { 1.0 } else { 0.0 } } else { e.shown(c) } }
+      let _ = c
+      .scale(view::Live::By(fn() { if is_open.get() { from + (1.0 - from) * shown() } else { 1.0 } }))
+      .alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+      body(c)
+    })
+  })
+}

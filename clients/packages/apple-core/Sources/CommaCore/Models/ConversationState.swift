@@ -77,7 +77,8 @@ public struct ConversationState: Sendable {
         case "participant_status":
             guard snapshotReady, let id = event.participantID, let state = event.state,
                   let status = event.status, let updatedAt = event.updatedAt else { return false }
-            let next = ParticipantStatus(conversationID: target.conversationID, participantID: id, state: state, status: status, updatedAt: updatedAt)
+            let next = ParticipantStatus(conversationID: target.conversationID, participantID: id, state: state, status: status, updatedAt: updatedAt,
+                                         waiting: event.waiting, waitTool: event.waitTool, waitStartedAt: event.waitStartedAt, loopWake: event.loopWake)
             guard validParticipant(next) else { return false }
             if let old = participantStatuses.first(where: { $0.id == id }), old.updatedAt > updatedAt { return false }
             participantStatuses = participantStatuses.filter { $0.id != id } + [next]

@@ -1,0 +1,215 @@
+// The web's routes beyond the shell (comma_app_state `WebRoute`, held in `AppModel::more`): an IM guest claim's page (signed
+// out over the sign-in page, signed in over the frame), a document in a window of its own, and an app link or a Task
+// together's app handed to the Apps page.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (a route beyond the shell over the frame's body: an IM claim's preview, a document in a window of its own; an app
+// link and a Task together's app open the Apps page at once (`follow_routes`))
+fn web_route_page(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let shown = fn() { match m.more.route.get() { Some(comma_app_state::WebRoute::ImClaim(_)) | Some(comma_app_state::WebRoute::DocumentWindow(_, _, _, _)) => true; _ => false } }
+  parent.show(shown, fn(v : view::View) -> Unit {
+    let _ = v.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    v.switch_by(fn() { (m.more.route.get(), locale()) }, fn(p : view::View, k : (Option[comma_app_state::WebRoute], comma_i18n::Locale)) -> Unit {
+      let _ = p.fill()
+      match k.0 {
+        Some(r) =>
+          match r {
+            comma_app_state::WebRoute::ImClaim(token) => claim_page(p, m, token, signed_in=true)
+            comma_app_state::WebRoute::DocumentWindow(_, _, _, _) => document_window_page(p, m, r)
+            _ => ()
+          }
+        None => ()
+      }
+    })
+  })
+}
+
+///|
+/// An IM guest claim's page (im-claim/$token, ImClaimRoute.tsx and imClaim.css): the whole window `bg-primary`, the
+/// card in its middle (`im-claim-card`: at most 26rem, `gap-xl p-3xl rounded-2xl bg-secondary`, a 0.5px border-primary
+/// edge, shadow-sm): the Comma mark (`size-6xl`) over the title (`text-xl font-semibold`) and the line under it
+/// (`text-sm text-tertiary`), centred; the account and the workspace it goes to (`im-claim-details`: `rounded-xl
+/// bg-primary px-xl py-lg gap-md`, each `text-xs text-tertiary` over `text-md font-medium`); the warning (`rounded-lg
+/// bg-warning-primary p-lg text-sm`) or what failed (`bg-error-primary text-error-primary`); the actions down the card
+/// at its full width (`gap-md`). Its states: the link checked; no longer valid (Open Comma), Comma not reached (Try
+/// again); its preview with, signed out, Sign in or create account (the claim kept through sign-in) or, signed in,
+/// Connect and Use a different account (a replace said first where the workspace has another account); connecting;
+/// connected (Open Comma); failed (why, Try again).
+pub fn claim_page(parent : view::View, m : comma_app_state::AppModel, token : String, signed_in~ : Bool = true) -> Unit {
+  let more = fn(a : comma_app_state::MoreAct) { m.act(comma_app_state::AppAction::More(a)) }
+  let _ = parent.box(fn(pg : view::View) -> Unit {
+    let _ = pg.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    let _ = pg.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(comma_ui::tw(104.0)))).max_width(view::Live::Is(Some(comma_ui::tw(104.0))), within=true).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label="im-claim:" + token))))
+      comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+      card.switch_by(fn() { (m.more.claim.get(), m.account.get(), locale()) }, fn(b : view::View, k : (comma_app_state::ClaimState, comma_app_state::Account, comma_i18n::Locale)) -> Unit {
+        let _ = b.gap(view::Live::Is(comma_tokens::space_xl))
+        let header = fn(title : String, sub : String) {
+          let _ = b.box(fn(h : view::View) -> Unit {
+            let _ = h.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = comma_mark_node(h, comma_tokens::space_6xl, fn() { comma_ui::colors().text_primary })
+            if title != "" {
+              let _ = h.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(title), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              })
+            }
+            if sub != "" {
+              let _ = h.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(sub), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+            }
+          })
+        }
+        let status = fn(w : String) { let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=w)))) }
+        let note = fn(w : String, error : Bool) {
+          let _ = b.box(fn(n : view::View) -> Unit {
+            let _ = n.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+            comma_ui::face(n, fn() { comma_tokens::radius_lg }, fn() { let c = comma_ui::colors(); if error { c.bg_error_primary } else { c.bg_warning_primary } }, edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_0_5, if error { c.border_error } else { c.border_primary }) })
+            let _ = words_node(n, fn() { w }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if error { c.text_error_primary } else { c.text_primary } }, wrap=true)
+          })
+        }
+        let actions = fn(f : (view::View) -> Unit) {
+          let _ = b.box(fn(a : view::View) -> Unit {
+            let _ = a.gap(view::Live::Is(comma_tokens::space_md))
+            f(a)
+          })
+        }
+        let action = fn(a : view::View, label : String, press : () -> Unit, h : comma_ui::Hierarchy) {
+          let _ = comma_ui::button_node(a, fn() { label }, press, hierarchy=h, size=comma_ui::Size::Md).fills_across(view::Live::Is(true))
+        }
+        let open_comma = fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute)) }
+        let retry = fn() { more(comma_app_state::MoreAct::OpenRoute("/im-claim/" + token)) }
+        match k.0 {
+          comma_app_state::ClaimState::ClaimLoading => {
+            status(msg("im_claim_loading"))
+            header("", msg("im_claim_loading"))
+          }
+          comma_app_state::ClaimState::ClaimInvalid => {
+            header(msg("im_claim_invalid_title"), msg("im_claim_invalid_body"))
+            actions(fn(a : view::View) { action(a, msg("im_claim_open_comma"), open_comma, comma_ui::Hierarchy::SecondaryGray) })
+          }
+          comma_app_state::ClaimState::ClaimUnavailable => {
+            header(msg("im_claim_unavailable_title"), msg("im_claim_unavailable_body"))
+            actions(fn(a : view::View) { action(a, msg("im_claim_retry"), retry, comma_ui::Hierarchy::Primary) })
+          }
+          comma_app_state::ClaimState::ClaimConnecting(p) => {
+            let name = claim_provider(p.provider)
+            status(msg("im_claim_connecting", args=[("provider", name)]))
+            header(msg("im_claim_confirm_title", args=[("provider", name)]), msg("im_claim_connecting", args=[("provider", name)]))
+          }
+          comma_app_state::ClaimState::ClaimDone(p, already) => {
+            let pv = [("provider", claim_provider(p.provider))]
+            header(msg(if already { "im_claim_success_already_title" } else { "im_claim_success_title" }, args=pv), msg("im_claim_success_body", args=pv))
+            actions(fn(a : view::View) { action(a, msg("im_claim_open_comma"), open_comma, comma_ui::Hierarchy::Primary) })
+          }
+          comma_app_state::ClaimState::ClaimReady(p) | comma_app_state::ClaimState::ClaimFailed(p, _) => {
+            let name = claim_provider(p.provider)
+            let pv = [("provider", name)]
+            if p.replaces && signed_in {
+              header(msg("im_claim_replace_title", args=pv), msg("im_claim_replace_body", args=[("provider", name), ("peerHint", p.peer)]))
+            } else if signed_in {
+              header(msg("im_claim_confirm_title", args=pv), if k.1.email == "" { "" } else { msg("im_claim_signed_in_as", args=[("email", k.1.email)]) })
+            } else {
+              header(msg("im_claim_preview_title", args=pv), msg("im_claim_preview_subtitle", args=pv))
+            }
+            // (the account and the workspace it goes to)
+            let _ = b.box(fn(rows : view::View) -> Unit {
+              let _ = rows.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+              comma_ui::face(rows, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+              let workspace = if k.1.workspace == "" { msg("im_claim_workspace_default") } else { k.1.workspace }
+              let lines = if signed_in { [(msg("im_claim_account_label", args=pv), p.peer), (msg("im_claim_workspace_label"), workspace)] } else { [(msg("im_claim_account_label", args=pv), p.peer)] }
+              for r in lines {
+                let _ = rows.box(fn(line : view::View) -> Unit {
+                  let _ = line.gap(view::Live::Is(comma_tokens::space_xxs))
+                  let _ = words_node(line, fn() { r.0 }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+                  let _ = words_node(line, fn() { r.1 }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+                })
+              }
+            })
+            if signed_in && !p.replaces {
+              note(msg("im_claim_confirm_warning", args=[("provider", name), ("peerHint", p.peer)]), false)
+            }
+            match k.0 {
+              comma_app_state::ClaimState::ClaimFailed(_, why) => {
+                status(msg(why, args=pv))
+                note(msg(why, args=pv), true)
+              }
+              _ => ()
+            }
+            let failed = match k.0 { comma_app_state::ClaimState::ClaimFailed(_, _) => true; _ => false }
+            actions(fn(a : view::View) {
+              if signed_in {
+                action(a, if failed { msg("im_claim_retry") } else { msg(if p.replaces { "im_claim_replace_action" } else { "im_claim_confirm_action" }, args=pv) }, fn() { more(comma_app_state::MoreAct::ClaimConfirm) }, comma_ui::Hierarchy::Primary)
+                if p.replaces {
+                  action(a, msg("im_claim_cancel"), open_comma, comma_ui::Hierarchy::SecondaryGray)
+                } else {
+                  action(a, msg("im_claim_switch_account"), fn() { m.act(comma_app_state::AppAction::SignOut) }, comma_ui::Hierarchy::TertiaryGray)
+                }
+              } else {
+                action(a, msg("im_claim_continue_sign_in"), fn() { more(comma_app_state::MoreAct::ClaimSignIn) }, comma_ui::Hierarchy::Primary)
+              }
+            })
+          }
+        }
+      })
+    })
+  })
+}
+
+// (a provider's name as the page says it: ImClaimRoute.tsx providerDisplayName)
+fn claim_provider(p : String) -> String {
+  if p == "imessage" { msg("im_claim_provider_imessage") } else if p == "telegram" { msg("im_claim_provider_telegram") } else { p }
+}
+
+///|
+/// A document in a window of its own (`/documents/window?w=&g=&c=&n=`): the Drive file of that name in that workspace's
+/// space (`w`, `g` or `c`) under its preview, or said not found, never a wait with no end; Close in its header.
+pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, route : comma_app_state::WebRoute) -> Unit {
+  let (w, g, c, name) = match route {
+    comma_app_state::WebRoute::DocumentWindow(w, g, c, n) => (w, g, c, n)
+    _ => ("", "", "", "")
+  }
+  let _ = parent.box(fn(pg : view::View) -> Unit {
+    let _ = pg.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="document-window:" + name))))
+    let _ = content_header(pg, fn(h : view::View) {
+      let _ = comma_ui::icon_node(h, ic("FileTextIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+      let _ = header_title(h, fn() { name })
+      let _ = spring_node(h)
+      let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute)) }, size=comma_ui::Size::Xs)
+    })
+    let _ = pg.box(fn(body : view::View) -> Unit {
+      let _ = body.fill()
+      body.switch_by(fn() {
+        let mut found : Option[comma_app_state::DriveFile] = None
+        for fl in m.files.get() {
+          // (the file of that name in the conversation's space: its group's, its workspace's, or the conversation's own)
+          if found is None && !fl.folder && fl.name == name && (fl.space == g || fl.space == w || fl.space == c) {
+            found = Some(fl)
+          }
+        }
+        found
+      }, fn(v : view::View, fl : Option[comma_app_state::DriveFile]) -> Unit {
+        let _ = v.fill()
+        match fl {
+          Some(x) => file_preview_body(v, x, model=m)
+          None => {
+            let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm))
+            let gone = en_zh("This document isn't available here.", "这里找不到这个文档。")
+            let _ = v.says(view::Live::Is(Some(view::said(view::Role::Status, label=gone))))
+            // (the header's close leaves it)
+            let _ = words_node(v, fn() { gone }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          }
+        }
+      })
+    })
+  })
+}

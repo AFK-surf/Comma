@@ -5465,18 +5465,22 @@ defmodule SalixWeb.StationTasks do
     metadata = message["metadata"] || %{}
 
     author =
-      case message do
-        %{"actor_type" => "agent", "agent_id" => agent_id} ->
+      cond do
+        metadata["kind"] in ["sandbox_notice", "cloud_vm_notice"] ->
+          %{"kind" => "ember", "id" => "salix"}
+
+        match?(%{"actor_type" => "agent", "agent_id" => _}, message) ->
+          agent_id = message["agent_id"]
           own = metadata["device_id"] == device and is_binary(metadata["session"])
 
           if own,
             do: %{"kind" => "agent", "id" => agent_id, "session" => metadata["session"]},
             else: %{"kind" => "agent", "id" => agent_id}
 
-        %{"actor_type" => "user", "user_id" => user_id} when is_binary(user_id) ->
-          %{"kind" => "person", "id" => user_id}
+        match?(%{"actor_type" => "user", "user_id" => user_id} when is_binary(user_id), message) ->
+          %{"kind" => "person", "id" => message["user_id"]}
 
-        _ ->
+        true ->
           %{"kind" => "ember", "id" => message["actor_type"] || "salix"}
       end
 
@@ -5492,6 +5496,16 @@ defmodule SalixWeb.StationTasks do
     |> put_milestones(message["content"])
     |> put_deliver_to_slots(metadata, routing)
     |> put_visible_to_slots(message, routing)
+  end
+
+  defp put_deliver_to_slots(
+         given,
+         %{"kind" => kind},
+         %{multi?: true, pid_to_slot: pid_to_slot}
+       )
+       when kind in ["sandbox_notice", "cloud_vm_notice"] do
+    slots = pid_to_slot |> Map.values() |> Enum.uniq()
+    Map.put(given, "deliver_to_slots", slots)
   end
 
   defp put_deliver_to_slots(

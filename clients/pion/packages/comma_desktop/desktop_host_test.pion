@@ -1,0 +1,451 @@
+// The desktop host's own parts, each against the Electron app's contract it takes (named in each test).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_app"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+import "hostapi"
+
+// (the demo, signed in at Home)
+fn signed_in_bridge() -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b
+}
+
+fn script_book(opened : Array[String], closed : Array[Int]) -> comma_host::WindowBook {
+  let live : Array[Int] = []
+  comma_host::WindowBook::new(comma_host::WindowPorts::{
+    open: fn(what : String, _t : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int {
+      opened.push(what)
+      live.push(opened.length())
+      opened.length()
+    },
+    front: fn(wid : Int) -> Bool { live.contains(wid) },
+    close: fn(wid : Int) { closed.push(wid) },
+    title: fn(_wid : Int, _t : String) { () },
+  })
+}
+
+// (each completed tap with its time, as the Swift tests feed them)
+fn taps(events : Array[(TapEvent, Double, Double)]) -> Array[(Tap, Double)] {
+  let t = ModifierTap::new()
+  let out : Array[(Tap, Double)] = []
+  for e in events {
+    match t.handle(e.0, e.1, e.2) {
+      Some(tap) => out.push((tap, e.1))
+      None => ()
+    }
+  }
+  out
+}
+
+fn kinds(r : Array[(Tap, Double)]) -> Array[Tap] {
+  let out : Array[Tap] = []
+  for x in r {
+    out.push(x.0)
+  }
+  out
+}
+
+let quiet : Double = -5.0
+
+fn pair(gap : Double, second_sees? : Double) -> Array[(TapEvent, Double, Double)] {
+  let second = match second_sees { Some(v) => v; None => quiet }
+  [(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 0.1, quiet), (TapEvent::TapDown, 0.1 + gap, second), (TapEvent::TapUp, 0.2 + gap, second)]
+}
+
+test "quick chat: a quick press and release is a tap, a long one is not (ModifierTapTests)" {
+  debug_assert(kinds(taps([(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 0.15, quiet)])) == [Tap::Single], "a tap")
+  debug_assert(kinds(taps([(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 0.15, quiet), (TapEvent::TapUp, 0.15, quiet)])) == [Tap::Single], "a repeated release: still one")
+  debug_assert(kinds(taps([(TapEvent::TapDown, 0.0, -0.01), (TapEvent::TapUp, 0.15, -0.01)])) == [Tap::Single], "a key typed just before the press")
+  debug_assert(taps([(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 1.8, quiet)]).length() == 0, "a long press is not a tap")
+}
+
+test "quick chat: two quick taps are a double tap; far apart, two singles; a third starts a new pair" {
+  let r = taps(pair(0.2))
+  debug_assert(kinds(r) == [Tap::Single, Tap::Double] && r[1].1 == 0.4, "a double tap at the second release")
+  let with_repeat = pair(0.2)
+  let events = [with_repeat[0], with_repeat[1], (TapEvent::TapUp, 0.1, quiet), with_repeat[2], with_repeat[3]]
+  debug_assert(kinds(taps(events)) == [Tap::Single, Tap::Double], "a repeated release between the taps changes nothing")
+  debug_assert(kinds(taps(pair(0.6))) == [Tap::Single, Tap::Single], "too far apart")
+  let three = pair(0.1)
+  three.push((TapEvent::TapDown, 0.4, quiet))
+  three.push((TapEvent::TapUp, 0.5, quiet))
+  three.push((TapEvent::TapDown, 0.6, quiet))
+  three.push((TapEvent::TapUp, 0.7, quiet))
+  debug_assert(kinds(taps(three)) == [Tap::Single, Tap::Double, Tap::Single, Tap::Double], "a third tap starts a new pair")
+}
+
+test "quick chat: anything between the taps, a chord, or a chord seen late breaks it" {
+  debug_assert(kinds(taps(pair(0.2, second_sees=0.2))) == [Tap::Single, Tap::Single], "a key, click or scroll between them")
+  let p = pair(0.2)
+  debug_assert(kinds(taps([p[0], p[1], (TapEvent::OtherModifier, 0.15, quiet), p[2], p[3]])) == [Tap::Single, Tap::Single], "Shift between them")
+  debug_assert(taps([(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 0.15, 0.08)]).length() == 0, "⌘C: input after the press")
+  debug_assert(kinds(taps([(TapEvent::TapDown, 0.0, quiet), (TapEvent::TapUp, 0.1, quiet), (TapEvent::TapDown, 0.2, quiet), (TapEvent::TapUp, 0.3, 0.25)])) == [Tap::Single], "a chord does not complete a double tap")
+  for ev in [TapEvent::OtherModifier, TapEvent::TapDown] {
+    debug_assert(taps([(TapEvent::TapDown, 0.0, quiet), (ev, 0.05, quiet), (TapEvent::TapUp, 0.15, quiet)]).length() == 0, "⌘ with Shift, both ⌘ keys")
+  }
+  debug_assert(taps([(TapEvent::TapDown, 0.0, 0.005), (TapEvent::TapUp, 0.1, 0.005), (TapEvent::TapDown, 0.2, 0.205), (TapEvent::TapUp, 0.3, 0.205)]).length() == 0, "⌘V twice, each V seen late: only the timestamps tell")
+}
+
+test "quick chat: the window's modifiers open it on a double tap, a chord does not; its words go to Home's Router chat" {
+  let b = signed_in_bridge()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let q = install_quick_chat(b, book, Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  let cmd = ui::mod_cmd
+  // (⌘C: a key between the press and the release; then a real double tap)
+  q.modifiers_now(cmd, 0.0, cmd)
+  q.input_at(0.05)
+  q.modifiers_now(0, 0.1, cmd)
+  q.modifiers_now(cmd, 1.0, cmd)
+  q.modifiers_now(0, 1.1, cmd)
+  debug_assert(q.opened == 0, "a chord and a single tap open nothing")
+  q.modifiers_now(cmd, 1.2, cmd)
+  q.modifiers_now(0, 1.3, cmd)
+  debug_assert(q.opened == 1 && opened == ["quick-chat:main"], "a double tap of ⌘ opens its window")
+  q.open()
+  debug_assert(opened.length() == 1, "open again: the same window to the front")
+  // (Shift held across a double tap: not one)
+  let shift = ui::mod_shift_key
+  q.modifiers_now(cmd + shift, 2.0, cmd)
+  q.modifiers_now(shift, 2.1, cmd)
+  q.modifiers_now(cmd + shift, 2.2, cmd)
+  q.modifiers_now(shift, 2.3, cmd)
+  debug_assert(q.opened == 2, "another modifier held makes it a chord")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  q.send("  plan my week  ")
+  q.send("   ")
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Home, "sent: Home in front")
+  debug_assert(q.sent == 1 && closed == [1], "the words sent once, the floating window closed; blank words send nothing")
+  debug_assert(tap_event_of(0, cmd, cmd) == Some(TapEvent::TapDown) && tap_event_of(cmd, 0, cmd) == Some(TapEvent::TapUp) && tap_event_of(cmd, cmd + shift, cmd) == Some(TapEvent::OtherModifier) && tap_event_of(0, 0, cmd) is None, "the modifiers' changes as tap events")
+}
+
+test "quick chat: the shortcut is the platform's double tap, a chosen modifier, a chord, or off" {
+  debug_assert(parse_quick_chat_shortcut("", true) == Some(QuickChatShortcut::TapOf(ui::mod_cmd)) && parse_quick_chat_shortcut("", false) == Some(QuickChatShortcut::TapOf(ui::mod_ctrl)), "⌘ on the Mac, Ctrl elsewhere (defaultQuickChatShortcut)")
+  debug_assert(parse_quick_chat_shortcut("tap:alt", true) == Some(QuickChatShortcut::TapOf(ui::mod_alt)), "a modifier the person chose")
+  debug_assert(parse_quick_chat_shortcut("Alt+Space", false) == Some(QuickChatShortcut::Chord("Alt+Space")) && parse_quick_chat_shortcut("off", true) is None, "a chord, or none")
+}
+
+fn task(id : String, title : String, state : comma_app_state::TaskState, at : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 0, updated_ms: at, report: "" }
+}
+
+test "tray: the five most recently updated In progress Tasks, titles cut where the menu keeps them (status-tray)" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<7 {
+    tasks.push(task("t" + i.to_string(), "Task " + i.to_string(), comma_app_state::TaskState::InProgress, (100 + i).to_int64()))
+  }
+  tasks.push(task("done", "Done one", comma_app_state::TaskState::Done, 999L))
+  let rows = tray_tasks(tasks)
+  let ids : Array[String] = []
+  for r in rows {
+    ids.push(r.id)
+  }
+  debug_assert(ids == ["t6", "t5", "t4", "t3", "t2"], "newest first, five, In progress only: " + ids.join(","))
+  debug_assert(task_label("Summarize every customer interview from last week into themes") == "Summarize every customer…", "a Latin title cut at the column: " + task_label("Summarize every customer interview from last week into themes"))
+  debug_assert(task_label("整理上周所有客户访谈并按主题归纳成一份可以直接分享的报告") == "整理上周所有客户访谈并按…", "a CJK title cut at the column: " + task_label("整理上周所有客户访谈并按主题归纳成一份可以直接分享的报告"))
+  debug_assert(task_label("  ") == "Untitled Task" && task_label("short   title") == "short title", "an empty title named; spaces collapsed")
+  let menu = menus_json(false, true, tasks=rows, extras=[("Reset Comma…", "reset_app")], quick_chat=true)
+  match json::parse(menu) {
+    Ok(v) => {
+      let tray = v.at(0).unwrap_or(json::Json::Null)
+      let actions : Array[String] = []
+      for it in tray.get_array("items").unwrap_or([]) {
+        actions.push(it.get_str("action").unwrap_or(it.get_str("role").unwrap_or("-")))
+      }
+      debug_assert(actions == ["show", "quick_chat", "-", "task:t6", "task:t5", "task:t4", "task:t3", "task:t2", "-", "settings", "check_updates", "-", "reset_app", "-", "quit"], "the tray's rows: " + actions.join(","))
+    }
+    Err(_) => abort("the menu is not JSON")
+  }
+  debug_assert(task_of_action("task:t6") == "t6" && task_of_action("settings") == "", "a row opens its Task")
+}
+
+test "keep awake: held while any reason is, let go when none is and on reset (lid-sleep-guard)" {
+  let said : Array[Bool] = []
+  let g = AwakeGuard::new(set=fn(on : Bool) { said.push(on) })
+  g.hold("tasks", true)
+  g.hold("recording", true)
+  g.hold("tasks", false)
+  debug_assert(said == [true] && g.on, "one reason still holds it")
+  g.hold("recording", false)
+  debug_assert(said == [true, false] && !g.on, "let go once none holds")
+  g.hold("tasks", true)
+  g.release()
+  debug_assert(said == [true, false, true, false], "released at once")
+  let p = DeskPrefs::{ awake_while_working: true }
+  debug_assert(desk_prefs_of(p.to_json()) == p && desk_prefs_of("not json") == default_desk_prefs(), "the preference kept and read back")
+}
+
+test "app reset: what runs and what this device kept goes, back to a fresh launch's state (app-reset)" {
+  let b = signed_in_bridge()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let said : Array[Bool] = []
+  let (w, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let mut wiped = 0
+  let desk = DeskHost::new(b, w, "", book, wipe=fn() { wiped = wiped + 1 }, awake=AwakeGuard::new(set=fn(on : Bool) { said.push(on) }))
+  let _ = book.show("document:f-plan", "plan.pdf")
+  let _ = book.show("quick-chat:main", "Quick Chat")
+  desk.sites.change("https://meet.google.com", "microphone", comma_host::SiteChoice::Allow)
+  desk.set_awake_while_working(true)
+  desk.follow_work(true, false)
+  desk.saved_download("/home/lin/Downloads", "plan.pdf")
+  let mut others_closed = 0
+  desk.on_reset_close(fn() { others_closed = others_closed + 1 })
+  let mut done = false
+  debug_assert(desk.reset(done=fn() { done = true }), "a reset starts")
+  debug_assert(done && desk.resets == 1, "finished")
+  debug_assert(closed.length() == 2 && book.open_list().length() == 0 && others_closed == 1, "every window beside the main one closed, the Mini Apps' own too")
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login, "signed out, at sign-in")
+  debug_assert(wiped == 1, "the cache let go")
+  debug_assert(desk.sites.to_json() == "{}" && signals::untracked(fn() { desk.prefs.get() }) == default_desk_prefs(), "the choices back to a fresh launch's")
+  debug_assert(said == [true, false] && signals::untracked(fn() { desk.last_download.get() }) == "", "the computer let sleep, the last download forgotten")
+}
+
+test "system open: files the system opened the app with attach within bounds" {
+  let b = signed_in_bridge()
+  let said = "{\"files\":[{\"name\":\"a.txt\",\"type\":\"text/plain\",\"size\":2},{\"name\":\"b.txt\",\"type\":\"text/plain\",\"size\":2}]}"
+  let n = take_shared_in(b, said, fn(i : Int) { ("x" + i.to_string()).to_bytes() })
+  let m = b.model
+  let names : Array[String] = []
+  for a in signals::untracked(fn() { m.attachments_for(m.thread_now()) }) {
+    names.push(a.name)
+  }
+  debug_assert(n == 2 && names == ["a.txt", "b.txt"], "both attached: " + names.join(","))
+  debug_assert(take_shared_in(b, "", fn(_i : Int) { Bytes::new(0) }) == 0 && take_shared_in(b, "{\"text\":\"hi\"}", fn(_i : Int) { Bytes::new(0) }) == 0, "words alone, or nothing, attach nothing")
+}
+
+fn floats(n : Int, v : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for _i in 0..<n {
+    out.push(v)
+  }
+  out
+}
+
+fn le16(b : Bytes, at : Int) -> Int {
+  let u = b[at].to_int() + b[at + 1].to_int() * 256
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+fn le32(b : Bytes, at : Int) -> Int {
+  b[at].to_int() + b[at + 1].to_int() * 256 + b[at + 2].to_int() * 65536 + b[at + 3].to_int() * 16777216
+}
+
+test "audio: 48 kHz stereo kept as mono 16 kHz PCM without attenuation, another rate kept, past full scale clamped (audio-capture WavSink)" {
+  let s = WavSink::new(48000, 2)
+  s.write(floats(96, 0.5))
+  let (wav, sum) = s.finalize()
+  debug_assert(sum == WavSummary::{ byte_length: 32, channels: 1, duration_ms: 1L, sample_rate: 16000 }, "48 stereo frames decimate 3:1 into 16 samples")
+  debug_assert(wav.length() == 44 + 32 && wav.slice(0, 4).to_string() == "RIFF" && wav.slice(8, 12).to_string() == "WAVE", "a RIFF WAVE file")
+  debug_assert(le16(wav, 22) == 1 && le32(wav, 24) == 16000 && le32(wav, 40) == 32 && le32(wav, 4) == 36 + 32, "its header")
+  debug_assert(le16(wav, 44) == 16384, "0.5 stays 0.5")
+  let odd = WavSink::new(44100, 1)
+  odd.write(floats(441, 0.0))
+  let (_w2, s2) = odd.finalize()
+  debug_assert(s2.sample_rate == 44100 && s2.byte_length == 882, "44.1 kHz is not a multiple: kept")
+  let clip = WavSink::new(16000, 1)
+  clip.write([4.0, -4.0])
+  let (w3, _s3) = clip.finalize()
+  debug_assert(le16(w3, 44) == 32767 && le16(w3, 46) == -32768, "clamped, not wrapped")
+  debug_assert(frame_level([]) == 0.0 && frame_level([1.0, -1.0]) == 1.0 && frame_level([0.0, 0.0]) == 0.0, "the chunk's RMS")
+  let half = frame_level([0.5, -0.5])
+  debug_assert(half > 0.49999 && half < 0.50001, "0.5's RMS")
+}
+
+test "audio: one recording at a time, pause and resume only in their phases, a dictation's file attached once kept" {
+  let b = signed_in_bridge()
+  let (w, _ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let a = AudioHost::new(b, w, "/tmp/comma-audio-test", scripted=4800)
+  a.pause()
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle, "pause outside a recording does nothing")
+  debug_assert(a.start(), "starts")
+  debug_assert(!a.start(), "a second recording is refused while one runs")
+  a.heard(AudioEv::Started(48000, 2))
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecRecording, "recording")
+  a.resume()
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecRecording, "resume outside a pause does nothing")
+  a.pause()
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecPaused, "paused")
+  a.stop()
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecStopping, "a paused one stops too")
+  let wav : Array[Byte] = []
+  let raw = "RIFF....WAVE".to_bytes()
+  for i in 0..<raw.length() {
+    wav.push(raw[i])
+  }
+  a.heard(AudioEv::Saved("/tmp/comma-audio-test/recordings/recording-1.wav", 100L, wav.to_imm()))
+  let m = b.model
+  let names : Array[String] = []
+  for x in signals::untracked(fn() { m.attachments_for(m.thread_now()) }) {
+    names.push(x.name)
+  }
+  debug_assert(signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle && names == ["Recording 1.wav"], "the dictation's file on the message: " + names.join(","))
+  debug_assert(a.start(), "another may start")
+  a.heard(AudioEv::NoAudio)
+  debug_assert(a.last_said == "no audio" && a.last_path == "", "a recording with no sound keeps no file")
+  debug_assert(a.start(), "and another")
+  a.heard(AudioEv::Denied)
+  debug_assert(a.last_said == "denied" && signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle, "the system's refusal said, never faked")
+}
+
+test "helpers: found in the package, on PATH or where installed, else unavailable with how to get it" {
+  let os = DesktopOs::Linux
+  let c = helper_candidates(Helper::Synch, os, "", "/opt/comma/resources", "x64", "/usr/bin:/home/lin/bin")
+  debug_assert(c == ["/opt/comma/resources/native/linux/x64/synch", "/opt/comma/resources/native/synch", "/usr/bin/synch", "/home/lin/bin/synch"], "in order: " + c.join(","))
+  debug_assert(helper_candidates(Helper::Blender, os, "/x/blender", "", "", "").contains("/x/blender") && helper_candidates(Helper::Blender, os, "", "", "", "").contains("/usr/bin/blender"), "its variable and its installer's place")
+  let there = ["/home/lin/bin/synch"]
+  debug_assert(probe_helper(Helper::Synch, os, c, fn(p : String) { there.contains(p) }) == HelperState::Found("/home/lin/bin/synch"), "found where it is")
+  match probe_helper(Helper::Blender, os, ["/nope"], fn(_p : String) { false }) {
+    HelperState::Missing(_, guide) => debug_assert(guide.contains("blender.org"), "missing: how to get it")
+    _ => abort("found a helper that is not there")
+  }
+  debug_assert(probe_helper(Helper::NotchHost, os, ["/x"], fn(_p : String) { true }) is HelperState::Missing(_, _), "a Mac-only helper is not looked for elsewhere")
+  let j = helper_json(Helper::Blender, HelperState::Missing("Not installed", "get it"))
+  debug_assert(j.get_str("status") == Some("unavailable") && j.get_str("guide") == Some("get it"), "said structured, never as success")
+}
+
+test "helpers: MCP's JSON-RPC lines out, the call's answer read back (mac-apps engine)" {
+  let s = mcp_session("tools/list", comma_protocol::jobj([]))
+  let lines = s.split("\n")
+  debug_assert(lines.length() == 4 && lines[0].contains("\"method\":\"initialize\"") && lines[0].contains("2025-06-18") && lines[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" && lines[2].contains("\"id\":2"), "initialize, initialized, the call")
+  let out = "log line\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n"
+  match rpc_answer(out, 2) {
+    Some(Ok(v)) => debug_assert(v.get_array("tools").unwrap_or([json::Json::Null]).length() == 0, "the call's result")
+    _ => abort("no answer read")
+  }
+  let refused = match rpc_answer("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"no\"}}", 2) {
+    Some(Err(e)) => e
+    _ => ""
+  }
+  debug_assert(refused == "no" && rpc_answer("", 2) is None, "an error, or none")
+  debug_assert(sh_quote("it's") == "'it'\\''s'", "a shell word")
+}
+
+test "nearby: Comma receivers read from avahi and dns-sd, one per id, this computer's left out (lan-nearby)" {
+  let avahi = "+;eth0;IPv4;Lin\\039s\\032Mac;_comma-nearby._tcp;local\n=;eth0;IPv6;Lin\\039s\\032Mac;_comma-nearby._tcp;local;lin.local;fe80::1;48123;\"id=r-1\" \"airDrop=ad-9\"\n=;eth0;IPv4;Lin\\039s\\032Mac;_comma-nearby._tcp;local;lin.local;192.168.1.20;48123;\"id=r-1\" \"airDrop=ad-9\"\n=;eth0;IPv4;Me;_comma-nearby._tcp;local;me.local;192.168.1.5;40000;\"id=self\"\n"
+  let found = parse_avahi(avahi, "self")
+  debug_assert(found.length() == 1 && found[0].name == "Lin's Mac" && found[0].id == "r-1" && found[0].air_drop == "ad-9" && found[0].addresses == ["192.168.1.20", "fe80::1"] && found[0].port == 48123, "one receiver, IPv4 first")
+  let browse = "Browsing for _comma-nearby._tcp\nDATE: ---Sat 05 Dec 2026---\n10:00:00.000  ...STARTING...\nTimestamp     A/R    Flags  if Domain               Service Type         Instance Name\n10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin's Mac\n"
+  debug_assert(parse_dns_sd_browse(browse) == ["Lin's Mac"], "the instance names")
+  let lookup = "Lookup Lin's Mac._comma-nearby._tcp.local\n10:00:00.200  Lin\\039s\\032Mac._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\n id=r-1 airDrop=ad-9\n"
+  match parse_dns_sd_lookup("Lin's Mac", lookup, "self") {
+    Some(s) => debug_assert(s.addresses == ["lin.local."] && s.port == 48123 && s.id == "r-1" && s.air_drop == "ad-9", "resolved")
+    None => abort("not resolved")
+  }
+  debug_assert(parse_dns_sd_lookup("Me", "x can be reached at me.local.:1 (interface 4)\n id=self\n", "self") is None, "this computer's own left out")
+}
+
+test "synchronicity: the daemon's status read from its CLI's answer" {
+  debug_assert(synch_status_of(true, "daemon running pid 42\n") == SynchStatus::SynchRunning("daemon running pid 42"), "running")
+  debug_assert(synch_status_of(false, "exit 1: synch: no daemon is running for /x") is SynchStatus::SynchStopped(_), "not running")
+  debug_assert(synch_status_of(false, "spawn failed") is SynchStatus::SynchUnavailable(_), "could not be asked")
+}
+
+test "browser: the frame may use what the person allowed its origin, nothing else" {
+  debug_assert(framed_page("https://meet.google.com/x", allow="microphone").contains("allow=\"microphone\" sandbox="), "allowed kinds in the frame's allow")
+  debug_assert(!framed_page("https://example.com/").contains("allow="), "none by default")
+}
+
+test "shortcuts: the one listener of the host's shortcuts brings the window forward or opens Quick Chat by its chord" {
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_worker, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let registered : Array[(String, String)] = []
+  let quicks : Array[QuickChat] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let native = hostapi::host()
+    let prior_hotkey = native.hotkey_set
+    native.hotkey_set = fn(id : String, keys : String) {
+      registered.push((id, keys))
+      true
+    }
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+    let q = install_quick_chat(b, book, Some(QuickChatShortcut::Chord("Alt+Space")))
+    native.hotkey_set = prior_hotkey
+    sh.attach(desk=DeskHost::new(b, desk_worker, "", book), quick=q)
+    sh.follow(root)
+    quicks.push(q)
+  })
+  t.frame(ms=16.0)
+  let native = hostapi::host()
+  let prior_front = native.window_front_id
+  let fronted : Array[Int] = []
+  native.window_front_id = fn(id : Int) {
+    fronted.push(id)
+    true
+  }
+  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.frame(ms=16.0)
+  let after_quick = fronted.length()
+  t.post("mbui.hotkey", "{\"id\":\"open-comma\"}")
+  t.frame(ms=16.0)
+  native.window_front_id = prior_front
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  desk_worker.close()
+  t.dispose()
+  debug_assert(registered.contains(("open-comma", "Alt+,")) && registered.contains(("quick-chat", "Alt+Space")), "both shortcuts given to the system")
+  debug_assert(quicks[0].opened == 1 && opened == ["quick-chat:main"] && after_quick == 0, "Quick Chat's chord opens its window, not the main one")
+  debug_assert(fronted == [0], "the open-comma shortcut still brings the main window forward")
+}
+
+test "quick chat: ⌘C then ⌘V, each with ⌘ let go before the letter, is no double tap; a key down is input" {
+  let b = signed_in_bridge()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened, closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  let cmd = ui::mod_cmd
+  q.modifiers_now(cmd, 0.0, cmd)
+  q.input_at(0.05)
+  q.modifiers_now(0, 0.1, cmd)
+  q.modifiers_now(cmd, 0.2, cmd)
+  q.input_at(0.25)
+  q.modifiers_now(0, 0.3, cmd)
+  debug_assert(q.opened == 0, "two chords, not a double tap")
+  let before = q.last_input
+  desktop_key_down(b, 1000 + 99, cmd, cmd, quick=q)
+  debug_assert(q.last_input != before, "a key down is told as input")
+}
+
+test "paste: ⌘V alone where a message is written reads the clipboard; elsewhere, or with Shift, it does not" {
+  let b = signed_in_bridge()
+  let held : Array[comma_host::ClipSaid] = []
+  for _i in 0..<4 {
+    held.push(comma_host::ClipSaid::{ text: "", png: Bytes::new(0), files: [("a.txt", "a".to_bytes())], picture_problem: "" })
+  }
+  let clip = comma_host::install_clipboard(b, port=comma_host::fake_clip_port(held, []))
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  desktop_key_down(b, v, cmd, cmd, clip=clip)
+  clip.pump()
+  debug_assert(clip.attached == 0, "Drive: no message is written there")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  desktop_key_down(b, v, cmd + ui::mod_shift_key, cmd, clip=clip)
+  clip.pump()
+  debug_assert(clip.attached == 0, "⌘⇧V is not a paste of a picture")
+  desktop_key_down(b, v, cmd, cmd, clip=clip)
+  clip.pump()
+  debug_assert(clip.attached == 1, "⌘V at Home attaches what the clipboard holds")
+  debug_assert(composes_at(comma_app_state::Route::Chat("c"), false) && !composes_at(comma_app_state::Route::Home, true) && !composes_at(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), false), "where a message is written")
+}

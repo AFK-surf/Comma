@@ -81,3 +81,13 @@ test "product mark and chat message tail geometry contracts" {
   let (tw, th, td) = chat_message_tail
   debug_assert(tw > 0.0 && th > 0.0 && td.length() > 10, "chat message tail has non-empty SVG geometry")
 }
+
+test "app icon PNG resolves distinct channel icons and caches per channel" {
+  let prod = comma_app_icon_png()
+  let staging = comma_app_icon_png(channel="staging")
+  let dev = comma_app_icon_png(channel="dev")
+  debug_assert(prod.length() > 0 && staging.length() > 0 && dev.length() > 0, "all three channel icons decode")
+  debug_assert(prod != dev && prod != staging && staging != dev, "prod, staging, and dev icons are distinct")
+  debug_assert(comma_app_icon_png(channel="unknown") == prod, "unknown channel falls back to prod")
+  debug_assert(physical_equal(comma_app_icon_png(channel="dev"), dev), "channel icon is cached after first decode")
+}

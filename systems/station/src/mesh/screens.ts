@@ -201,7 +201,7 @@ export type ScreenViewsOptions = {
 
 /// What a screen is, as a client draws and drives it: a computer's says little.
 function listed(source: ScreenSource): ScreenListed {
-  const base = { id: source.id, kind: source.kind, ...(source.peek ? { peek: true } : {}) };
+  const base = { id: source.id, kind: source.kind, ...(source.peek ? { peek: true } : {}), ...(source.agent ? { agent: true } : {}) };
   // The clipboard's types a view that drives it carries both ways (still.fail hub.ts's list `clipboard`); none said where
   // it has none.
   const clipboard = source.clipboard?.() ?? [];
@@ -643,10 +643,10 @@ export function makeScreenViews(o: ScreenViewsOptions): ScreenViews {
       return null;
     };
     // A person driving a device holds an agent's input off it until they let go of it, or the view ends.
-    let release: (() => void) | null = null;
-    const drive = (on: boolean): string | null => {
+    let release: ((immediate?: boolean) => void) | null = null;
+    const drive = (on: boolean, immediate = true): string | null => {
       if (!on) {
-        release?.();
+        release?.(immediate);
         release = null;
         return null;
       }
@@ -654,8 +654,8 @@ export function makeScreenViews(o: ScreenViewsOptions): ScreenViews {
       if (refused === null && release === null) {
         const held = source.hold?.();
         const marked = startDriving(source, client);
-        release = () => {
-          held?.();
+        release = (isImmediate = true) => {
+          held?.(isImmediate);
           marked();
         };
       }
@@ -724,7 +724,7 @@ export function makeScreenViews(o: ScreenViewsOptions): ScreenViews {
     let unwatchAgent: (() => void) | undefined;
     void session.run(body).finally(() => {
       freed();
-      drive(false);
+      drive(false, false);
       unwatchAgent?.();
       unlisten();
       stopExpiry();
@@ -897,7 +897,7 @@ class ViewSession {
   /// Control (input goes) or Watch, as the client last switched it and the station let it.
   #control: boolean;
   /// Asks to drive (null: it may) or lets go.
-  readonly #drive: (on: boolean) => string | null;
+  readonly #drive: (on: boolean, immediate?: boolean) => string | null;
   readonly #inputOf: (event: unknown) => ScreenInput | null;
   readonly #denied: () => { error: string } | null;
   readonly #after: (ms: number, f: () => void) => () => void;
@@ -956,7 +956,7 @@ class ViewSession {
   #done!: () => void;
   readonly #over = new Promise<void>((resolve) => (this.#done = resolve));
 
-  constructor(view: ScreenView, control: boolean, drive: (on: boolean) => string | null, inputOf: (event: unknown) => ScreenInput | null, signal: AbortSignal, denied: () => { error: string } | null, after: (ms: number, f: () => void) => () => void, o: { peek?: boolean; via?: () => string | null; bounds?: { maxWidth: number; maxHeight: number }; quality?: Quality; clipboard?: readonly ClipType[]; audio?: boolean; link?: () => LinkStats | null; now?: () => number; timing?: ConstructorParameters<typeof FrameTiming>[0] } = {}) {
+  constructor(view: ScreenView, control: boolean, drive: (on: boolean, immediate?: boolean) => string | null, inputOf: (event: unknown) => ScreenInput | null, signal: AbortSignal, denied: () => { error: string } | null, after: (ms: number, f: () => void) => () => void, o: { peek?: boolean; via?: () => string | null; bounds?: { maxWidth: number; maxHeight: number }; quality?: Quality; clipboard?: readonly ClipType[]; audio?: boolean; link?: () => LinkStats | null; now?: () => number; timing?: ConstructorParameters<typeof FrameTiming>[0] } = {}) {
     this.#after = after;
     this.#now = o.now ?? hostNow;
     this.#timing = o.timing ? new FrameTiming({ ...o.timing, pace: () => ({ rate: this.#pacer.rate(), rtt: this.#pacer.rtt(), through: this.#pacer.through(), unacked: this.#pacer.unacked, stalled: this.#stall.stalled() }) }) : null;
@@ -1308,7 +1308,7 @@ class ViewSession {
     const asked = parseScreenControl(payload);
     if (asked === null) return;
     const refused = asked ? this.#drive(true) : null;
-    if (refused !== null || !asked) this.#drive(false);
+    if (refused !== null || !asked) this.#drive(false, true);
     this.#control = asked && refused === null;
     this.#clip(this.#control);
     void this.#send(encodeScreenJson(ScreenKind.state, { control: this.#control, ...(refused !== null ? { refused } : {}) }));

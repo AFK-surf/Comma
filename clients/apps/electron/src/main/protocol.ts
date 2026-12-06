@@ -585,9 +585,12 @@ function rebuildRendererResponse(
     }
   }
 
-  const body = response.body
-    ? settledRendererResponseBody(response.body, lease, authority, upstream)
-    : null;
+  if (nullBodyStatuses.has(response.status))
+    void response.body?.cancel().catch(() => undefined);
+  const body =
+    response.body && !nullBodyStatuses.has(response.status)
+      ? settledRendererResponseBody(response.body, lease, authority, upstream)
+      : null;
 
   return new Response(body, {
     headers,
@@ -943,9 +946,13 @@ function devRendererResponseBody(
   );
 }
 
+// 304 Not Modified answers a conditional read (`If-None-Match`): it is no redirect.
 function isRedirectStatus(status: number) {
-  return status >= 300 && status < 400;
+  return status >= 300 && status < 400 && status !== 304;
 }
+
+// Statuses whose answer has no body (Fetch "null body status").
+const nullBodyStatuses = new Set([101, 103, 204, 205, 304]);
 
 function isPathInside(root: string, target: string) {
   // By whole components, as this machine separates them (`\` on Windows).

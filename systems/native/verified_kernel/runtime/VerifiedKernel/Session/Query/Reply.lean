@@ -249,13 +249,18 @@ private def deriveScope (state sources : Term) (current userMessages : List Term
     (compactedScope compactedIds : Term) : KernelM (Option Term) := do
   if (← phase state) != a "clean" then return none
   if userMessages.isEmpty then return none
-  if (← append compactedIds (list (sourceIds userMessages))) != sources then return none
+  let compactedIdsList := wrap compactedIds
+  let mergedIds := uniq (compactedIdsList ++ sourceIds userMessages)
+  if list mergedIds != sources then return none
   if sources == list [] then return none
   let some (entries, common) := trustedSourceEntries userMessages | return none
-  if !(compactedIds == list [] || trustedOriginMatches compactedScope common) then return none
+  if !(compactedIdsList.isEmpty || trustedOriginMatches compactedScope common) then return none
   if !onlyTrustedAsyncContinuations current sources common then return none
   if ← sourceSendOwnsReply state current common sources then return none
   let inherited ← asList (sv compactedScope "source_messages" (list []))
+  let (reusedEntries, freshEntries) :=
+    entries.partition (fun entry => compactedIdsList.contains (sv entry "source_message_id"))
+  if !reusedEntries.all (fun entry => inherited.contains entry) then return none
   return some (.tuple [a "ok", .map [
     (b "version", i 1),
     (b "provider", b "internal"),
@@ -265,7 +270,7 @@ private def deriveScope (state sources : Term) (current userMessages : List Term
     (b "participant_id", common.get (a "participant_id")),
     (b "source_actor_type", b "user"),
     (b "source_message_ids", sources),
-    (b "source_messages", list (inherited ++ entries))]])
+    (b "source_messages", list (inherited ++ freshEntries))]])
 
 /-- `VisibleReplyScope.derive/2`. -/
 def derive (state sources : Term) : KernelM Term := do
@@ -291,7 +296,7 @@ def derive (state sources : Term) : KernelM Term := do
       (sv message "no_wake" != a "true" || presentBinary (sv message "source_message_id")))
   let stored := sv state "visible_reply_activation_scope" empty
   let past ← greater (sv state "compacted_through" (i 0)) lastAck
-  let compactedScope := if past then stored else empty
+  let compactedScope := if past && validScope stored then stored else empty
   let compactedIds := sv compactedScope "source_message_ids" (list [])
   match ← deriveScope state sources current userMessages compactedScope compactedIds with
   | some result => return result

@@ -113,6 +113,38 @@ final class SocketOwnershipTests: XCTestCase {
         shutdownCalled.wait()
     }
 
+    func testUserHoldControlRunsOffMainActorAndFlipsRemoteHoldImmediately() throws {
+        XCTAssertTrue(Thread.isMainThread, "XCTest holds the main thread for the whole test")
+        let directory = "/tmp/cu-own-\(getpid())-\(#line)"
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = "\(directory)/cu.sock"
+
+        let server = CommaComputerUseSocketServer(socketPath: path, authToken: "secret", ownershipInterval: .seconds(3600))
+        let lock = NSLock()
+        var recorded: [(held: Bool, onMain: Bool)] = []
+        server.onRemoteUserHold = { held in
+            lock.lock()
+            recorded.append((held, Thread.isMainThread))
+            lock.unlock()
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let holdOn = try Self.sendLine("{\"control\":\"user-hold\",\"held\":true,\"auth_token\":\"secret\"}\n", to: path)
+        XCTAssertTrue(holdOn.contains("\"ok\":true"), holdOn)
+
+        let holdOff = try Self.sendLine("{\"control\":\"user-hold\",\"held\":false,\"auth_token\":\"secret\"}\n", to: path)
+        XCTAssertTrue(holdOff.contains("\"ok\":true"), holdOff)
+
+        lock.lock()
+        XCTAssertEqual(recorded.count, 2)
+        XCTAssertEqual(recorded[0].held, true)
+        XCTAssertFalse(recorded[0].onMain, "user-hold must run synchronously on socket queue without waiting on @MainActor")
+        XCTAssertEqual(recorded[1].held, false)
+        XCTAssertFalse(recorded[1].onMain)
+        lock.unlock()
+    }
+
     private static func sendLine(_ line: String, to socketPath: String) throws -> String {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }

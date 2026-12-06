@@ -158,6 +158,7 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
     windows: fn() { true },
     open_window: fn(id : String) { opened_win.push(id) },
     elsewhere: fn(_id : String) { false },
+    move_back: fn(_id : String) { () },
   }))
   let two_apps = m.apps.get().copy()
   if two_apps.length() >= 2 {

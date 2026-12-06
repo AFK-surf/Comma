@@ -1,0 +1,183 @@
+// The gallery's second page: the parts past the parity baseline's (an image group and its lightbox, the audio and video
+// player, a Mermaid flowchart and sequence, a context menu, a hover card kept in its boundary, the drop overlay, the
+// model picker, a choice list, the selection bar, the in-window notice and the mascot), each open as a picture asks.
+
+import "comma_tokens"
+import "pixels"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the second gallery page shows open.
+#derive(Eq, Debug)
+pub enum PartsOpen {
+  Nothing
+  ContextMenu
+  HoverCard
+  ModelPicker
+  Lightbox
+  Pip
+}
+
+// (a made-up picture `w` × `h`: a soft diagonal between two colours, premultiplied RGBA; kept by `key`)
+fn sample_picture(key : String, w : Int, h : Int, a : (Int, Int, Int), b : (Int, Int, Int)) -> Unit {
+  if ui::has_image(key) {
+    return
+  }
+  let px = FixedArray::make(w * h * 4, 0.to_byte())
+  for y in 0..<h {
+    for x in 0..<w {
+      let t = (x + y).to_double() / (w + h - 2).to_double()
+      let o = (y * w + x) * 4
+      let mixc = fn(p : Int, q : Int) { (p.to_double() + (q - p).to_double() * t).round().to_int().to_byte() }
+      px[o] = mixc(a.0, b.0)
+      px[o + 1] = mixc(a.1, b.1)
+      px[o + 2] = mixc(a.2, b.2)
+      px[o + 3] = (255).to_byte()
+    }
+  }
+  ui::add_image(key, pixels::png(w, h, px))
+}
+
+fn sample_pictures() -> Array[GroupImage] {
+  sample_picture("mem:comma-gallery/sky", 160, 120, (120, 170, 235), (250, 210, 170))
+  sample_picture("mem:comma-gallery/sea", 120, 160, (40, 110, 150), (170, 225, 220))
+  sample_picture("mem:comma-gallery/dusk", 120, 160, (90, 70, 140), (240, 150, 120))
+  sample_picture("mem:comma-gallery/moss", 120, 160, (60, 110, 70), (210, 220, 150))
+  sample_picture("mem:comma-gallery/sand", 120, 160, (200, 170, 120), (250, 240, 220))
+  [
+    group_image("mem:comma-gallery/sky", "Sky", width=160.0, height=120.0),
+    group_image("mem:comma-gallery/sea", "Sea", width=120.0, height=160.0),
+    group_image("mem:comma-gallery/dusk", "Dusk", width=120.0, height=160.0),
+    group_image("mem:comma-gallery/moss", "Moss", width=120.0, height=160.0),
+    group_image("mem:comma-gallery/sand", "Sand", width=120.0, height=160.0, uploading=true),
+  ]
+}
+
+///|
+/// The second gallery page in `root` (the window's root), `open` the part shown open.
+pub fn parts_page(root : view::View, open~ : PartsOpen = PartsOpen::Nothing) -> Unit {
+  let layer = Layer::new()
+  layer_node(root, layer)
+  let pics = sample_pictures()
+  let lb_open = signals::signal(open == PartsOpen::Lightbox)
+  let lb_index = signals::signal(1)
+  let cm = ContextMenu::new()
+  let hover = signals::signal(open == PartsOpen::HoverCard)
+  let pip = signals::signal(open == PartsOpen::Pip)
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Start))).ground(view::Live::By(fn() { colors().bg_primary }))
+    // (the first column: media)
+    let _ = page.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(440.0))).gap(view::Live::Is(comma_tokens::space_2xl))
+      section(col, "Image group · one, three, a deck", fn(r : view::View) {
+        let _ = r.lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = image_group_node(r, [pics[0]], open=fn(i : Int) { cause(fn() { lb_index.set(i); lb_open.set(true) }) }, start=true)
+        let _ = image_group_node(r, [pics[1], pics[2], pics[4]], start=true)
+      })
+      section(col, "", fn(r : view::View) {
+        let _ = image_group_node(r, pics, start=true)
+      })
+    })
+    // (the second column: diagrams)
+    let _ = page.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(440.0))).gap(view::Live::Is(comma_tokens::space_2xl))
+      section(col, "Mermaid · flowchart", fn(r : view::View) {
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(440.0)))
+          let _ = mermaid_node(w, "flowchart TD\n  A[Request] --> B{Signed in?}\n  B -->|yes| C(Open the chat)\n  B -->|no| D[Sign in]\n  D --> C")
+        })
+      })
+      section(col, "Mermaid · sequence", fn(r : view::View) {
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(440.0)))
+          let _ = mermaid_node(w, "sequenceDiagram\n  participant A as App\n  participant R as Router\n  A->>R: Send message\n  R-->>A: Stream reply\n  Note over A,R: Kept in step")
+        })
+      })
+      section(col, "Player · audio and video", fn(r : view::View) {
+        let audio = player::Media::new(key="gallery-audio")
+        audio.pin(media_status_at(42000.0, 185000.0))
+        let video = player::Media::new(key="gallery-video")
+        video.pin(media_status_at(8000.0, 64000.0, playing=true))
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(440.0))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = media_player_node(w, layer, audio, kind=MediaKind::Audio, label="Voice note")
+          let _ = media_player_node(w, layer, video, label="Screen recording", pip=pip)
+        })
+      })
+    })
+    // (the third column: floating and composite parts)
+    let _ = page.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(368.0))).gap(view::Live::Is(comma_tokens::space_2xl))
+      section(col, "Context menu · hover card · model picker", fn(r : view::View) {
+        let target = r.box(fn(a : view::View) -> Unit {
+          let _ = a.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_md)).edge(view::Live::By(fn() { (comma_tokens::border_width_default, colors().border_primary) })).edge_dashed(view::Live::Is(true))
+          let _ = a.box(fn(w : view::View) -> Unit {
+            let _ = w.words(view::Live::Is("Right-click here"), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_tertiary }))
+          })
+        })
+        let _ = context_menu_on(target, cm)
+        context_menu_node(layer, target, cm, fn() {
+          let all = copy_menu_entries(fn(_id : String) { () }, reply="Reply", forward="Forward")
+          all.push(context_submenu("Open in", [menu_item("Preview", fn() { () }), menu_item("Finder", fn() { () })], divided=true))
+          all
+        }, label="Message actions")
+        if open == PartsOpen::ContextMenu {
+          cm.open_at(60.0, 20.0)
+        }
+        let quote = button_node(r, fn() { "Quote" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+        hover_card_node(layer, quote, fn(c : view::View) {
+          let _ = c.gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = text_node(c, fn() { "Release notes" }, role=comma_tokens::type_small, weight=comma_tokens::weight_semibold)
+          let _ = text_node(c, fn() { "Three things changed: a faster start, search over titles and comments, and one Settings panel." }, role=comma_tokens::type_small, ink=fn() { colors().text_tertiary })
+        }, label="Quote preview", open=hover)
+        let pk = ModelPicker::new([
+          picker_model("opus", "Opus 5", family="Opus", efforts=["low", "medium", "high"]),
+          picker_model("sonnet", "Sonnet 5", family="Sonnet", efforts=["low", "high"]),
+          picker_model("haiku", "Haiku 5", family="Haiku"),
+        ], accounts_for=fn(_m : String) { [picker_account("p1", "Work"), picker_account("p2", "Personal", note="12% left this week", warning=true)] })
+        let chosen = signals::signal(model_choice(Some("opus"), effort=Some("high"), profile=Some("p1")))
+        let _ = model_picker_node(r, layer, pk, fn() { chosen.get() }, label="Agent model")
+        if open == PartsOpen::ModelPicker {
+          pk.open_on(signals::untracked(fn() { chosen.get() }))
+        }
+      })
+      section(col, "Choice list · drop overlay", fn(r : view::View) {
+        let _ = r.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let picked : signals::Signal[Array[String]] = signals::signal(["b"])
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(300.0)))
+          let _ = choice_list_node(w, [choice_option("a", "Keep the draft", description="Nothing is sent yet"), choice_option("b", "Send now", badge="Recommended"), choice_option("c", "Schedule", disabled=true)], picked, label="What next", shortcuts=fn() { true })
+        })
+        let _ = r.box(fn(shell : view::View) -> Unit {
+          let _ = shell.width(view::Live::Is(Some(300.0))).height(view::Live::Is(Some(170.0)))
+          face(shell, fn() { comma_tokens::radius_3xl }, fn() { colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          let _ = drop_overlay_node(shell, fn() { true }, fn() { "Drop anything here" }, fn() { "Files, images and videos" })
+        })
+      })
+      section(col, "Notice · selection bar · mascot", fn(r : view::View) {
+        let _ = r.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = r.box(fn(panel : view::View) -> Unit {
+          let _ = panel.width(view::Live::Is(Some(300.0))).height(view::Live::Is(Some(200.0))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { colors().main_panel_bg }))
+          let _ = in_window_notice_node(panel, fn() { "Opened in a window" }, fn() { "This app runs in a window of its own." }, fn() { () }, fn() { () })
+        })
+        let _ = r.box(fn(list : view::View) -> Unit {
+          let _ = list.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(200.0))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { colors().main_panel_bg }))
+          selection_bar_node(list, fn() { true }, fn() { "3 selected" }, fn() { () }, actions=fn(b : view::View) {
+            let _ = selection_bar_button_node(b, fn() { "Archive" }, fn() { () })
+            let _ = selection_bar_button_node(b, fn() { "Move" }, fn() { () })
+          })
+        })
+        let _ = r.box(fn(m : view::View) -> Unit {
+          let _ = m.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+          for e in [Mascot::Neutral, Mascot::Happy, Mascot::Curious] {
+            let _ = mascot_node(m, fn() { e }, side=56.0, label="Comma \{e == Mascot::Neutral}")
+          }
+        })
+      })
+    })
+  })
+  lightbox_node(layer, fn() { pics }, lb_open, lb_index, title="Photos", copy=fn(_i : Int) { () }, download=fn(_i : Int) { () })
+}

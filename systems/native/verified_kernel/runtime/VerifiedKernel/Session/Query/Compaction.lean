@@ -168,6 +168,36 @@ def contextPrefix (state : Term) : KernelM Term := do
 The argument is the already-projected message list; the state supplies the
 acknowledgement watermark, the human-source rule, and the continuation gate. -/
 
+/-- Whether `message` is a pre-delivery context record (such as `:source-context`,
+`:multi-session-context`, or Slack channel/thread history) paired with the user
+input whose `source_message_id` is `userSourceId`. -/
+def isPairedPreDelivery (message userSourceId : Term) : KernelM Bool := do
+  let role ← messageRole message
+  if role != b "summary" && !(role == b "user" && (← pick message "no_wake") == a "true") then
+    return false
+  let .binary userBytes := userSourceId | return false
+  if userBytes.isEmpty then return false
+  let .binary msgBytes := both message "source_message_id" | return false
+  let prefixBytes := userBytes ++ ":".toUTF8
+  return msgBytes.size > prefixBytes.size &&
+    msgBytes.extract 0 prefixBytes.size == prefixBytes
+
+/-- Walk back from `found` across any immediately contiguous paired pre-delivery
+messages with `id > watermark`, returning the earliest id that must stay verbatim
+with `found`. -/
+private def pairedPreDeliveryStartId (messages : List Term) (found watermark : Term) : KernelM Term := do
+  let foundId := compactionMessageId found
+  let userSourceId := both found "source_message_id"
+  let before := messages.takeWhile (fun message =>
+    !Term.numericEq (compactionMessageId message) foundId)
+  let mut startId := foundId
+  for message in before.reverse do
+    let msgId := compactionMessageId message
+    if !(← greater msgId watermark) then break
+    if !(← isPairedPreDelivery message userSourceId) then break
+    startId := msgId
+  return startId
+
 /-- `Compaction.fresh_user_input_start_id/2`. -/
 def freshUserInputStartId (state : Term) (messages : List Term) : KernelM Term := do
   let assistants ← messages.filterM (fun message => do
@@ -181,7 +211,7 @@ def freshUserInputStartId (state : Term) (messages : List Term) : KernelM Term :
     if !(← greater (compactionMessageId message) observed) then return false
     return (← pick message "no_wake") != a "true") messages
   if found == nil then return nil
-  return compactionMessageId found
+  pairedPreDeliveryStartId messages found observed
 
 /-- `Compaction.human_source_activation_start_id/2`. -/
 def humanSourceActivationStartId (state : Term) (messages : List Term) : KernelM Term := do
@@ -192,7 +222,7 @@ def humanSourceActivationStartId (state : Term) (messages : List Term) : KernelM
     if both message "no_wake" == a "true" then return false
     humanSourceOrigin (both message "trusted_origin")) messages
   if found == nil then return nil
-  return compactionMessageId found
+  pairedPreDeliveryStartId messages found lastAck
 
 /-- `Compaction.assistant_tool_call_ids/1`: native call ids plus `responses_items`
 function calls, with blanks dropped. -/
@@ -252,8 +282,16 @@ def adoptedMessage (messages : Term) : KernelM Bool := do
         role == b "assistant" || role == b "tool"))
   | _ => return false
 
-/-- `ContextProviders.adopted_llm_context?/1` over a session state. -/
+/-- `ContextProviders.adopted_llm_context?/1` over a session state.
+A handover generation starts with no prior model context, so only live
+messages after `compacted_through` count as adopted in that generation. -/
 def adoptedLlmContext (state : Term) : KernelM Bool := do
+  if (state.get (a "handover")).isMap then
+    let watermark := (← field state "compacted_through").default (i 0)
+    let stored ← asList ((← field state "messages").default (list []))
+    let live ← stored.filterM (fun message => do
+      greater ((message.get (a "id")).default (i 0)) watermark)
+    return ← adoptedMessage (list live)
   if ← adoptedMessage ((← field state "messages").default (list [])) then return true
   let compaction ← field state "provider_compaction"
   if compaction.isMap then
@@ -392,8 +430,9 @@ def messageInputCallIds (message : Term) : KernelM (List String) := do
 
 /-- Partition `live` into contiguous tool-closed groups using stackless loops.
 A boundary between message `i` and `i+1` is valid iff no tool call from `<= i`
-has a matching tool result or `function_call_output` at `> i`, AND message
-`i+1` has `role == "user"` or `role == "assistant"`. -/
+has a matching tool result or `function_call_output` at `> i`, message `i` is
+not a paired pre-delivery attached to the following user input, AND message
+`i+1` has `role == "user"`, `role == "assistant"`, or `role == "summary"`. -/
 def toolClosedGroups (live : List Term) : KernelM (List (List Term)) := do
   let arr := live.toArray
   if arr.isEmpty then return []
@@ -401,6 +440,19 @@ def toolClosedGroups (live : List Term) : KernelM (List (List Term)) := do
   for idx in [:arr.size] do
     for cid in ← messageOutputCallIds arr[idx]! do
       latestOutput := latestOutput.insert cid idx
+  let mut pairedWithNext : Array Bool := Array.replicate arr.size false
+  let mut currentUserSource : Term := nil
+  for revIdx in [:arr.size] do
+    let idx := arr.size - 1 - revIdx
+    let msg := arr[idx]!
+    if currentUserSource != nil && (← isPairedPreDelivery msg currentUserSource) then
+      pairedWithNext := pairedWithNext.set! idx true
+    else
+      let role ← messageRole msg
+      if role == b "user" && (← pick msg "no_wake") != a "true" then
+        currentUserSource := both msg "source_message_id"
+      else
+        currentUserSource := nil
   let mut groups : Array (List Term) := #[]
   let mut current : Array Term := #[]
   let mut maxNeeded : Nat := 0
@@ -413,9 +465,9 @@ def toolClosedGroups (live : List Term) : KernelM (List (List Term)) := do
     current := current.push msg
     let isBoundary ←
       if idx + 1 == arr.size then pure true
-      else if maxNeeded <= idx then do
+      else if maxNeeded <= idx && !pairedWithNext[idx]! then do
         let nextRole ← messageRole arr[idx + 1]!
-        pure (nextRole == b "user" || nextRole == b "assistant")
+        pure (nextRole == b "user" || nextRole == b "assistant" || nextRole == b "summary")
       else pure false
     if isBoundary then
       groups := groups.push current.toList

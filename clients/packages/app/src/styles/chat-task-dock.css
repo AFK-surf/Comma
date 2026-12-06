@@ -430,15 +430,23 @@
   inline-size: var(--spacing-3xl);
   block-size: var(--spacing-3xl);
   border: 0;
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-quaternary);
   cursor: pointer;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
 }
 
 .comma-chat-dock-popover-close:hover {
-  background: var(--color-bg-secondary-hover);
+  background: var(--color-bg-quaternary);
   color: var(--color-text-primary);
+}
+
+.comma-chat-dock-popover-close[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
 }
 
 .comma-chat-dock-popover-close svg {

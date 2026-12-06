@@ -83,3 +83,26 @@ pub fn icon_node(parent : view::View, icon : comma_icons::Icon, side : Double, i
 pub fn product_mark_node(parent : view::View, side~ : Double = comma_tokens::space_2xl, ink~ : () -> Int64 = fn() { colors().text_primary }, label~ : String = "Comma") -> view::View {
   icon_node(parent, comma_icons::comma_product_mark, side, ink, label=label)
 }
+
+///|
+/// A provider's brand logo (provider-brand-logos: comma_icons `brand_logo`, by its React export name, e.g.
+/// "TelegramProviderLogo", or a provider's name as providerBrandLogoResolver.ts resolves it) in `parent`, `side` across, in its own colours; a one-colour mark drawn in currentColor takes
+/// `ink`. None where comma_icons has no such logo. Decorative, as the React logos are (`aria-hidden`).
+pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ : () -> Int64 = fn() { colors().text_primary }) -> Option[view::View] {
+  let found = match comma_icons::brand_logo(name) {
+    Some(svg) => Some(svg)
+    None => comma_icons::brand_logo_for(name)
+  }
+  match found {
+    Some(svg) => {
+      let b = if svg.contains("currentColor") {
+        ui_svg::svg_node(parent, view::Live::Is(svg), size=side, tint=view::Live::By(ink))
+      } else {
+        ui_svg::svg_node(parent, view::Live::Is(svg), size=side)
+      }
+      let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      Some(b)
+    }
+    None => None
+  }
+}

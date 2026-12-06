@@ -1,6 +1,6 @@
 // comma_app's containers in motion (W10): the Chat Sidebar and Drive's preview slide in from the panel's edge and out
 // over the route, Apps' details and a running app's question open their way down the column (the Tester holds every
-// frame steady: no step of a height, no words over words), the Running dock folds, Settings and the palette come and go
+// frame steady: no step of a height, no words over words), Settings and the palette come and go
 // as dialogs, a route's page comes in; with Reduce motion each is at its end at once.
 
 import "comma_app_state"
@@ -33,7 +33,9 @@ test "Chat Sidebar: slides in from the panel's edge over panel-enter and back ou
   let m = comma_app_state::AppModel::new()
   let t = moving(m)
   t.run_shown(600.0)
-  let label = tab_label_of(comma_app_state::SidebarTab::Context)
+  // (a page open in it: its tab in the sidebar's strip)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
+  let label = "example.com"
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_shown(50.0)
   let (mid, _) = drawn_of(t, label)
@@ -83,6 +85,7 @@ test "Apps: a running app's details open and close their way down the column; th
     windows: fn() { false },
     open_window: fn(_id : String) { () },
     elsewhere: fn(_id : String) { false },
+    move_back: fn(_id : String) { () },
   }))
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Apps))
   let t = moving(m)
@@ -98,19 +101,6 @@ test "Apps: a running app's details open and close their way down the column; th
   debug_assert(drawn_of(t, "Everyone").1 == 0.0, "closed")
   t.dispose()
   set_apps_host(None)
-}
-
-test "Home: the Running dock folds and unfolds steadily, its chevron turning" {
-  let m = comma_app_state::AppModel::new()
-  let t = moving(m)
-  t.run_shown(800.0)
-  let _ = t.drive("tap " + msg("home_workers_dock_collapse") + "\nwait 600")
-  debug_assert(drawn_of(t, "整理 Q4 季度报告").1 == 0.0, "folded")
-  let _ = t.drive("tap Expand\nwait 40")
-  let (_, mid) = drawn_of(t, "整理 Q4 季度报告")
-  t.run_shown(600.0)
-  debug_assert(mid < 1.0 && drawn_of(t, "整理 Q4 季度报告").1 > 0.99, "the rows fading in: \{mid}")
-  t.dispose()
 }
 
 test "Settings and the palette come and go as dialogs: on their way at 40 ms, there after, gone after closing" {

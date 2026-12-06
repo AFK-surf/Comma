@@ -1177,6 +1177,39 @@ public final class VirtualDesktopManager {
         )
     }
 
+    /// Snapshot of currently migrated windows so a local pause ("Take control" /
+    /// "Bring Windows Here") can re-isolate surviving windows upon local Resume.
+    public func currentMigratedTargets() -> [MigratedWindowRecord] {
+        migratedRecords
+    }
+
+    /// Re-migrates surviving windows from a prior local pause back onto the
+    /// active virtual desktop without stealing the user's current foreground focus.
+    @discardableResult
+    public func remigrateWindows(_ records: [MigratedWindowRecord]) -> Int {
+        guard isActive, !displayBounds.isEmpty, !records.isEmpty else { return 0 }
+        let previousPID = currentExternalFrontmostPID()
+        var moved = 0
+        for record in records {
+            let outcome = ensureWindowIDOnVirtualDesktop(
+                pid: record.pid,
+                windowID: record.windowID,
+                windowTitle: record.windowTitle
+            )
+            if case .geometryChanged(insideVirtualDesktop: true) = outcome {
+                moved += 1
+            }
+        }
+        let migratedPIDs = Set(records.map(\.pid))
+        if let previousPID,
+           let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           migratedPIDs.contains(frontPID)
+        {
+            restoreFocusIfStolen(previousPID: previousPID, targetPID: frontPID)
+        }
+        return moved
+    }
+
     @discardableResult
     public func restoreAllWindows() -> Int {
         // Explicit "Bring Windows Here" advances `migrationEpoch` AND cancels all

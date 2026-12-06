@@ -87,10 +87,51 @@ pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, che
   MenuRow::{ label, press, danger, checked, divided, disabled, icon }
 }
 
+///|
+/// A menu row's look in `r` (menuItemClasses: `rounded-sm px-md py-sm gap-lg font-medium text-sm text-secondary`, the
+/// active row `bg-quaternary` (`bg-menu-hover-error` destroying), its icon `size-xl`, a tick at its end where chosen;
+/// `chevron`: a submenu's `chevron-right-small` at its end instead).
+pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, chevron~ : Bool = false) -> Unit {
+  // (lit under the pointer, or focused from the keys: a menu opened by the pointer takes focus on its first row
+  // without lighting it, as React Aria's `data-focus-visible` does)
+  let on = fn() { !it.disabled() && (it.focus_shown() || lit(r, fn() { !it.disabled() })) }
+  let hand = eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+  .radius(view::Live::Is(comma_tokens::radius_sm))
+  .ground(view::Live::By(fn() {
+    let c = colors()
+    alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
+  }))
+  .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
+  match item.icon {
+    Some(i) => { let _ = icon_node(r, i, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else if on() { c.fg_secondary } else { c.fg_quaternary } }) }
+    None => ()
+  }
+  let _ = r.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .grow(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+    .ink(view::Live::By(fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }))
+  })
+  if item.checked {
+    let _ = icon_node(r, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
+  }
+  if chevron {
+    let _ = icon_node(r, comma_icons::outlined_chevron_right_small, comma_tokens::space_xl, fn() { colors().fg_quaternary })
+  }
+}
+
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`)
-fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : () -> Unit, radios~ : Bool = false, first~ : Bool = false) -> Unit {
+fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : () -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false) -> Unit {
+  let first_row : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+  let checked_row : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
   let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
     let all = signals::untracked(items)
     for it0 in all {
@@ -104,44 +145,24 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
           if item.disabled {
             return
           }
-          (item.press)()
+          // (closed first: the keys go back to its trigger before the row's act, so what the act opens (a dialog)
+          // or moves the focus to keeps it)
           close()
+          (item.press)()
         }
-        let look = fn(r : view::View, it : headless::MenuItem) -> Unit {
-          let on = fn() { !it.disabled() && (it.focused() || lit(r, fn() { !it.disabled() })) }
-          let hand = eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
-          let _ = r
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(comma_tokens::space_lg))
-          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-          .radius(view::Live::Is(comma_tokens::radius_sm))
-          .ground(view::Live::By(fn() {
-            let c = colors()
-            alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
-          }))
-          .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
-          match item.icon {
-            Some(i) => { let _ = icon_node(r, i, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else if on() { c.fg_secondary } else { c.fg_quaternary } }) }
-            None => ()
-          }
-          let _ = r.box(fn(w : view::View) -> Unit {
-            let _ = w
-            .grow(view::Live::Is(1.0))
-            .min_width(view::Live::Is(Some(0.0)))
-            .words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
-            .ink(view::Live::By(fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }))
-          })
-          if item.checked {
-            let _ = icon_node(r, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
-          }
-        }
-        if radios {
-          let _ = menu.radio_item(g, fn() { item.label }, fn() { item.checked }, act, look, disabled=fn() { item.disabled })
+        let look = fn(r : view::View, it : headless::MenuItem) -> Unit { menu_row_look(r, it, item) }
+        let row = if radios {
+          menu.radio_item(g, fn() { item.label }, fn() { item.checked }, act, look, disabled=fn() { item.disabled })
         } else if item.checked {
-          let _ = menu.check_item(g, fn() { item.label }, fn() { true }, act, look, disabled=fn() { item.disabled })
+          menu.check_item(g, fn() { item.label }, fn() { true }, act, look, disabled=fn() { item.disabled })
         } else {
-          let _ = menu.item(g, fn() { item.label }, act, look, disabled=fn() { item.disabled })
+          menu.item(g, fn() { item.label }, act, look, disabled=fn() { item.disabled })
+        }
+        if first_row.v is None && !item.disabled {
+          first_row.v = Some(row)
+        }
+        if checked_row.v is None && item.checked && !item.disabled {
+          checked_row.v = Some(row)
         }
       })
     }
@@ -151,6 +172,14 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
   } else {
     let _ = m.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
   }
+  // (opened from the keys (React Aria's `autoFocus="first"` for a keyboard-opened menu): the first row that can act
+  // has them, so the arrows and Enter go on in the menu)
+  if keys_first {
+    match (if first && checked_row.v is Some(_) { checked_row.v } else { first_row.v }) {
+      Some(r) => { let _ = r.ask_focus(visible=true) }
+      None => ()
+    }
+  }
 }
 
 ///|
@@ -159,7 +188,15 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
 /// `--motion-scale-menu-enter`, `--motion-distance-menu-enter` along its side; leaving over menu-exit on sharp-in to
 /// `--motion-scale-menu-exit`. Gone at a press outside, Escape, or a row done. Read out a menu named `label`.
 pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom) -> Unit {
-  let close = fn() { cause(fn() { open.set(false) }) }
+  // (opened from the keys, the keys go back to its trigger as it closes: MenuKeyboard.test.tsx)
+  let keyed : mbt_compat::Ref[Bool] = mbt_compat::ref_new(false)
+  let close = fn() {
+    cause(fn() { open.set(false) })
+    if keyed.v {
+      keyed.v = false
+      let _ = anchor.ask_focus(visible=true)
+    }
+  }
   let h = layer.holder(anchor)
   escape_closes(h, fn() { open.get() }, close)
   h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
@@ -168,7 +205,8 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     let _ = m.beside(anchor.id(), side=side, along=view::Along::Start, offset=comma_tokens::space_xs)
     let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter)
-    menu_rows(m, items, label, close)
+    keyed.v = signals::untracked(fn() { anchor.focus_shown() })
+    menu_rows(m, items, label, close, keys_first=keyed.v)
   })
 }
 
@@ -214,7 +252,15 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(t) }))
     ring_node(t)
   })
-  let close = fn() { cause(fn() { open.set(false) }) }
+  // (opened from the keys, its chosen option has them, and they go back to the trigger as it closes)
+  let keyed : mbt_compat::Ref[Bool] = mbt_compat::ref_new(false)
+  let close = fn() {
+    cause(fn() { open.set(false) })
+    if keyed.v {
+      keyed.v = false
+      let _ = trigger.ask_focus(visible=true)
+    }
+  }
   let h = layer.holder(trigger)
   escape_closes(h, fn() { open.get() }, close)
   h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
@@ -234,7 +280,8 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
       }
       out
     }
-    menu_rows(m, items, label, close, radios=true, first=true)
+    keyed.v = signals::untracked(fn() { trigger.focus_shown() })
+    menu_rows(m, items, label, close, radios=true, first=true, keys_first=keyed.v)
   })
   trigger
 }
@@ -281,13 +328,37 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
 /// `rounded-xl border-[0.5px] border-primary bg-popup-primary p-xl shadow-md gap-2xl`): its header (`gap-xxs`; title
 /// `text-md font-semibold text-primary`, description `text-xs text-quaternary`) with what `body` makes (`gap-lg`), then
 /// its actions row (`justify-end gap-md`). Entering over dialog-enter (surface-smooth-out, the panel from 0.97),
-/// leaving over dialog-exit (sharp-in). Modal; gone at a press on the scrim or Escape. Read out a dialog named `title`.
-pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default) -> Unit {
-  let close = fn() { cause(fn() { open.set(false) }) }
+/// leaving over dialog-exit (sharp-in). Modal; gone at a press on the scrim or Escape, unless not `dismissable`
+/// (`isDismissable={false}`: only its own actions close it, the scrim taking presses and closing nothing). Read out a
+/// dialog named `title`.
+pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, dismissable~ : Bool = true) -> Unit {
+  let close = fn() { if dismissable { cause(fn() { open.set(false) }) } }
   let _ = layer.node().box(fn(h : view::View) -> Unit {
     let _ = h.over(view::Live::Is(true))
     h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
-      escape_closes(s, fn() { open.get() }, close)
+      // (Escape closes it; Enter runs the action wearing the return keycap (Dialog.tsx useDialogEnterShortcut), unless
+      // what has the focus took the key first, or that action is disabled)
+      let enter : mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]] = mbt_compat::ref_new(None)
+      let _ = s.on_key(fn(k : view::Key) -> Bool {
+        if !signals::untracked(fn() { open.get() }) {
+          false
+        } else if k.code == ui::key_escape {
+          close()
+          true
+        } else if k.code == ui::key_enter && k.mods == 0 {
+          match enter.v {
+            Some((press, disabled)) => {
+              if !signals::untracked(disabled) {
+                press()
+              }
+              true
+            }
+            None => false
+          }
+        } else {
+          false
+        }
+      })
       let e = opening(s, fn() { open.get() }, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
       let _ = s
       .over(view::Live::Is(true))
@@ -295,12 +366,25 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       .lies_along(view::Live::Is(view::Lies::Middle))
       .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       .modal(view::Live::Is(true))
-      let _ = headless::button(s, fn() { "Close dialog" }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
-        let _ = c
-        .over(view::Live::Is(true))
-        .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-        .alpha(view::Live::By(fn() { e.shown(c) }))
-      })
+      // (the focus comes into the dialog as it opens, and goes back to what had it as it closes: React Aria's modal)
+      let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+      if dismissable {
+        let _ = headless::button(s, fn() { "Close dialog" }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+          let _ = c
+          .over(view::Live::Is(true))
+          .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+          .alpha(view::Live::By(fn() { e.shown(c) }))
+        })
+      } else {
+        // (the modal layer holds the presses: the scrim is only drawn)
+        let _ = s.box(fn(c : view::View) -> Unit {
+          let _ = c
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+          .alpha(view::Live::By(fn() { e.shown(c) }))
+        })
+      }
       let _ = s.box(fn(p : view::View) -> Unit {
         let _ = p
         .width(view::Live::Is(Some(width)))
@@ -320,16 +404,29 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
               let _ = d.words(view::Live::By(description), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_quaternary }))
             })
           })
+          let body_before = dialog_body_making.v
+          dialog_body_making.v = Some(enter)
           body(group)
+          dialog_body_making.v = body_before
         })
         let _ = p.box(fn(f : view::View) -> Unit {
           let _ = f.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let before = dialog_making.v
+          dialog_making.v = Some(enter)
           actions(f)
+          dialog_making.v = before
         })
       })
     })
   })
 }
+
+// The footer of the dialog being made: the first action wearing the return keycap is the one its Enter runs.
+let dialog_making : mbt_compat::Ref[Option[mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]]]] = mbt_compat::ref_new(None)
+
+// The body of the dialog being made: a single-line input in it with no Enter of its own runs that action
+// (Dialog.test.tsx "retains ordinary Enter" in a dialog's input).
+let dialog_body_making : mbt_compat::Ref[Option[mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]]]] = mbt_compat::ref_new(None)
 
 ///|
 /// A dialog footer shortcut (types.ts DialogShortcut): Escape or Enter.
@@ -385,14 +482,23 @@ pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_p
 
 ///|
 /// A dialog's footer button (DialogActions.tsx: an md button of `hierarchy` held to dialogActionButton `h-8 px-3`),
-/// wearing its shortcut keycap (`shortcut`, by default the one its hierarchy resolves to; None none).
-pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut]) -> view::View {
+/// wearing its shortcut keycap (`shortcut`, by default the one its hierarchy resolves to; None none). In a
+/// `dialog_node`'s actions, the first wearing the return keycap is what Enter runs in the dialog; `disabled` it is
+/// pressed neither by the pointer nor by Enter. It is bound as the actions are made, in the same build as the dialog
+/// (an action made later, in a `show` of its own, is not bound: give such a dialog's Enter its own handler).
+pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut], disabled~ : () -> Bool = fn() { false }) -> view::View {
   let key = match shortcut {
     Some(s) => s
     None => dialog_shortcut_of(hierarchy)
   }
+  if key == Some(DialogShortcut::Enter) {
+    match dialog_making.v {
+      Some(r) => if r.v is None { r.v = Some((press, disabled)) }
+      None => ()
+    }
+  }
   let on_primary = hierarchy == Hierarchy::Primary || hierarchy == Hierarchy::Destructive
-  let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Md, adornment=fn(v : view::View) {
+  let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Md, disabled=disabled, adornment=fn(v : view::View) {
     match key {
       Some(k) => { let _ = dialog_shortcut_node(v, k, on_primary) }
       None => ()

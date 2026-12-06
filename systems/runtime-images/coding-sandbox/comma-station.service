@@ -1,18 +1,21 @@
 [Unit]
 Description=Comma station of a coding sandbox
-After=sbx-firstboot.service network-online.target comma-display.service
-# The station starts without the display: a browser run headless needs none.
-Wants=network-online.target comma-display.service
+After=sbx-firstboot.service network-online.target
+# The station starts without the display: comma-display.service starts on demand.
+Wants=network-online.target
 ConditionPathExists=/run/sbx/secrets/SALIX_WORKLOAD_CREDENTIAL
 
 [Service]
 User=comma
 Group=comma
-Environment=DISPLAY=:99 CHROMIUM_BIN=/usr/bin/chromium
+Environment=DISPLAY=:99 CHROMIUM_BIN=/usr/local/bin/comma-chromium
 # The browser tools the station gives its agents (systems/station/src/agents/browser-mcp.ts).
 Environment=COMMA_BROWSER_MCP_CONFIG=/etc/comma/browser-mcp.json
 EnvironmentFile=-/etc/sbx/env
 ExecStart=/usr/local/bin/comma-station-start
+TimeoutStopSec=5s
+KillMode=control-group
+OOMScoreAdjust=-500
 Restart=always
 RestartSec=5
 

@@ -2,13 +2,20 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from "react";
+import { useCall } from "@comma/core-client";
 import { useActiveWorkspaceId } from "../../activeWorkspace";
-import { useIsGuestSession } from "../../auth-context";
-import { NewStationTaskDialog } from "./NewStationTaskDialog";
+import { useCommaAuth, useIsGuestSession } from "../../auth-context";
+import { readNewTaskChoice } from "./newTaskChoice";
+import {
+  dismissTaskToasts,
+  NewStationTaskDialog,
+  SANDBOX,
+} from "./NewStationTaskDialog";
 
 type NewTaskCreated = { conversationId: string; groupId: string };
 
@@ -42,8 +49,21 @@ export function NewTaskDialogProvider({ children }: { children: ReactNode }) {
     workspace: string;
     onCreated?: (task: NewTaskCreated) => void;
     requestTo?: string;
+    initialText?: string;
   }>();
+  const { userId } = useCommaAuth();
+  // Another account is current: the toasts of the last one's Tasks go.
+  useEffect(() => dismissTaskToasts, [userId]);
   const available = !guest && !!workspace;
+  const call = useCall();
+  // Where the person last made a Code Task here, its repositories are read once the app works in the workspace, not
+  // when the panel opens. Anyone else costs GitHub no request.
+  useEffect(() => {
+    if (available && workspace && readNewTaskChoice(workspace)?.machine === SANDBOX)
+      void call("coding.prefetchRepos", { workspaceId: workspace }).catch(
+        () => undefined
+      );
+  }, [available, call, workspace]);
   const open = useCallback(
     (shown?: string, options?: NewTaskOpenOptions) => {
       const target = guest ? undefined : (shown ?? workspace);
@@ -58,9 +78,13 @@ export function NewTaskDialogProvider({ children }: { children: ReactNode }) {
       {openIn ? (
         <NewStationTaskDialog
           // Opened again for another target, it starts over.
-          key={`${openIn.workspace}\t${openIn.requestTo ?? ""}`}
+          key={`${openIn.workspace}\t${openIn.requestTo ?? ""}\t${openIn.initialText ?? ""}`}
           onClose={() => setOpenIn(undefined)}
+          initialText={openIn.initialText}
           onCreated={openIn.onCreated}
+          onEditFailed={(text) =>
+            setOpenIn({ workspace: openIn.workspace, initialText: text })
+          }
           requestTo={openIn.requestTo}
           workspace={openIn.workspace}
         />

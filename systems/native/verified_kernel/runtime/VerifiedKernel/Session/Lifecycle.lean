@@ -335,12 +335,15 @@ def compactedProviderStates (state : Term) : KernelM Term := do
   | some (_, states) => return states
   | none => return (← field state "compacted_provider_states").default empty
 
-/-- The latest retained assistant boundary owns the provider state. Without a
-live boundary, use the states compacted history adopted; a session compacted
-before they were kept uses the existing migration seed. -/
+/-- The latest retained assistant boundary owns the provider state. A handover
+generation with no live assistant boundary yet starts fresh with empty provider
+states (never inheriting the legacy migration seed from pre-handover history).
+Without a live boundary outside a handover, use the states compacted history
+adopted; a session compacted before they were kept uses the existing migration seed. -/
 def retainedProviderStates (state migration : Term) : KernelM Term := do
   let boundaries ← boundaryProviderStates state
   if let .map (_ :: _) := boundaries then return boundaries
+  if (state.get (a "handover")).isMap then return empty
   let compacted ← providerStates (← compactedProviderStates state)
   return match compacted with | .map (_ :: _) => compacted | _ => migration
 

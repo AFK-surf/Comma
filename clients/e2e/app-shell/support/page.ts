@@ -2203,7 +2203,7 @@ function wrap(title: string, body: TestBody) {
 
 type TestFn = {
   (title: string, body: TestBody): void;
-  (title: string, details: { tag?: string | string[] }, body: TestBody): void;
+  (title: string, details: { tags?: string | string[] }, body: TestBody): void;
   describe: typeof describeCompat;
   beforeAll: (fn: (args: TestArgs) => unknown) => void;
   afterAll: (fn: (args: TestArgs) => unknown) => void;
@@ -2253,9 +2253,16 @@ function describeCompat(title: string, ...rest: unknown[]) {
 }
 
 export const test = Object.assign(
-  (title: string, ...rest: unknown[]) => {
-    const body = rest.at(-1) as TestBody;
-    it(title, wrap(title, body));
+  (
+    title: string,
+    details: TestBody | { tags?: string | string[] },
+    body?: TestBody
+  ) => {
+    if (typeof details === "function") {
+      it(title, wrap(title, details));
+    } else {
+      it(title, details, wrap(title, body!));
+    }
   },
   {
     describe: describeCompat,

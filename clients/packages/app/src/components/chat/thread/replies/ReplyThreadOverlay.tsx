@@ -1,6 +1,12 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
-import { motionDistance, motionDuration, motionEasing } from "@comma/ui/tokens";
+import {
+  isReducedMotionEnabled,
+  motionDistance,
+  motionDuration,
+  motionEasing,
+  motionScale,
+} from "@comma/ui/tokens";
 import {
   useCallback,
   useEffect,
@@ -9,7 +15,11 @@ import {
   useRef,
   useState,
 } from "react";
-import type { ChatAssistantDraft, ChatMessage } from "@comma/core/chat";
+import {
+  conversationMessageTurnKey,
+  type ChatAssistantDraft,
+  type ChatMessage,
+} from "@comma/core/chat";
 import { MessageRow } from "../rows/MessageRow";
 import {
   messageRelationships,
@@ -52,12 +62,19 @@ export function ReplyThreadOverlay({ selection, ...props }: ReplyThreadOverlayPr
   if (selection && selection.rootId !== presented?.rootId) {
     if (presented && selection.advance) setLeaving(presented.rootId);
     setPresented(selection);
+  } else if (
+    selection &&
+    presented &&
+    selection.rootId === presented.rootId &&
+    (selection.progress?.index !== presented.progress?.index ||
+      selection.progress?.total !== presented.progress?.total)
+  ) {
+    setPresented(selection);
   }
   const closed = useCallback(() => setPresented(undefined), []);
   const left = useCallback(() => setLeaving(undefined), []);
-  // Layers mounted now. The transcript stays inert while any is up; a count
-  // shared here, because two layers can unmount in one commit and each would
-  // still find the other in the DOM.
+  // Layers actively open now. Closing layers release the transcript immediately
+  // on frame zero so their exit tail never swallows clicks or scrolls below.
   const inertHolds = useRef(0);
   const layers = [];
   if (presented) {
@@ -71,7 +88,7 @@ export function ReplyThreadOverlay({ selection, ...props }: ReplyThreadOverlayPr
         inertHolds={inertHolds}
         leaving={false}
         onClosed={closed}
-        progress={open ? selection.progress : undefined}
+        progress={presented.progress}
         rootId={presented.rootId}
       />
     );
@@ -97,6 +114,17 @@ export function ReplyThreadOverlay({ selection, ...props }: ReplyThreadOverlayPr
 
 const TRANSCRIPT_COLUMN = ".comma-chat-scroll-viewport .comma-chat-column";
 const OVERLAY_VIEWPORT = ".comma-chat-reply-thread-viewport";
+const PRIMARY_FLIGHT_SURFACES = [
+  ".comma-chat-user-bubble",
+  ".markdown-stream-bubble",
+  ".markdown-stream",
+  ".comma-question-card",
+  ".comma-agent-card",
+  ".comma-chat-widget",
+  ".comma-chat-task-cards",
+  ".comma-chat-block-extras",
+  ".comma-chat-assistant-response-body",
+] as const;
 
 function ReplyThreadLayer({
   advance,
@@ -125,14 +153,30 @@ function ReplyThreadLayer({
   const messagesApi = useCommaMessages();
   const layerRef = useRef<HTMLElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
-  const { draftId, thread } = useMemo(() => {
+  const computedSnapshot = useMemo(() => {
     const members = replyThreadMessages(messages, rootId);
     const draft = replyThreadDraft(assistantDraft, members);
+    const all = draft ? [...members, draft] : members;
+    const keys = new Map<string, string>();
+    for (const message of all) {
+      keys.set(message.messageId, conversationMessageTurnKey(message));
+    }
     return {
       draftId: draft?.messageId,
-      thread: draft ? [...members, draft] : members,
+      rowKeyByMessageId: keys,
+      thread: all,
     };
   }, [assistantDraft, messages, rootId]);
+  // Freeze the rendered thread snapshot once exit starts so incoming messages or
+  // streaming tokens neither mount un-animated rows nor restart exit flights.
+  const snapshotRef = useRef(computedSnapshot);
+  if (!closing && !leaving) {
+    snapshotRef.current = computedSnapshot;
+  }
+  const { draftId, rowKeyByMessageId, thread } =
+    closing || leaving ? snapshotRef.current : computedSnapshot;
+  const rowKeyByMessageIdRef = useRef(computedSnapshot.rowKeyByMessageId);
+  rowKeyByMessageIdRef.current = computedSnapshot.rowKeyByMessageId;
   const relationships = useMemo(() => {
     const { positions } = messageRelationships(thread);
     const tails = new Set(
@@ -159,19 +203,79 @@ function ReplyThreadLayer({
     };
   };
 
-  // Transcript rows this layer stands in for, hidden while their copies are
-  // up here and shown again once the copies have flown back.
+  // Transcript rows and connector paths this layer stands in for, hidden while
+  // their copies are up here and shown again once the copies have flown back.
   const hidden = useRef(new Map<string, HTMLElement>());
+  const hiddenLines = useRef(new Set<SVGPathElement>());
   const placed = useRef(new Set<string>());
+  const lastRowTops = useRef(new Map<string, number>());
+  const interruptedExits = useRef(
+    new Map<string, { opacity: number; rect: DOMRect }>()
+  );
   // The streaming answer shown last pass. The committed message that replaces
   // it has a new id, but it is the same answer and must not enter again.
   const shownDraftId = useRef<string | undefined>(undefined);
-  const restoreSources = useCallback(() => {
-    for (const source of hidden.current.values()) source.style.visibility = "";
-    hidden.current.clear();
+
+  const syncHiddenLines = useCallback((layer: HTMLElement) => {
+    const svg = layer.parentElement?.querySelector<SVGSVGElement>(
+      `${TRANSCRIPT_COLUMN} .comma-chat-reply-lines`
+    );
+    if (!svg || hidden.current.size === 0) return;
+    for (const line of svg.querySelectorAll<SVGPathElement>("path")) {
+      const src = line.dataset.replySource;
+      const dst = line.dataset.replyTarget;
+      if ((src && hidden.current.has(src)) || (dst && hidden.current.has(dst))) {
+        hiddenLines.current.add(line);
+        line.style.visibility = "hidden";
+      }
+    }
   }, []);
 
+  const hideSource = useCallback(
+    (layer: HTMLElement, messageId: string) => {
+      const source = transcriptRow(layer, messageId);
+      if (source && !hidden.current.has(messageId)) {
+        hidden.current.set(messageId, source);
+      }
+      if (source) source.style.visibility = "hidden";
+      syncHiddenLines(layer);
+      return source;
+    },
+    [syncHiddenLines]
+  );
+
+  const restoreSources = useCallback((animateChrome: boolean) => {
+    const revealChrome = animateChrome && !isReducedMotionEnabled();
+    for (const source of new Set(hidden.current.values())) {
+      source.style.visibility = "";
+      if (revealChrome) {
+        const preview = source.querySelector<HTMLElement>(
+          ":scope > .comma-chat-reply-preview"
+        );
+        if (preview && typeof preview.animate === "function") {
+          preview.animate([{ opacity: 0 }, {}], {
+            duration: motionDuration.stateChange,
+            easing: motionEasing.smoothOut,
+          });
+        }
+      }
+    }
+    hidden.current.clear();
+    for (const line of hiddenLines.current) {
+      line.style.visibility = "";
+      if (revealChrome && typeof line.animate === "function") {
+        line.animate([{ opacity: 0 }, {}], {
+          duration: motionDuration.stateChange,
+          easing: motionEasing.smoothOut,
+        });
+      }
+    }
+    hiddenLines.current.clear();
+  }, []);
+
+  const active = !closing && !leaving;
   useLayoutEffect(() => {
+    if (!active) return;
     const layer = layerRef.current;
     const transcript = layer?.parentElement?.querySelector<HTMLElement>(
       ".comma-chat-scroll-viewport"
@@ -180,16 +284,29 @@ function ReplyThreadLayer({
     inertHolds.current += 1;
     transcript.inert = true;
     return () => {
-      // A thread taking over keeps the transcript inert.
       inertHolds.current -= 1;
       if (inertHolds.current === 0) transcript.inert = false;
-      restoreSources();
     };
-  }, [inertHolds, restoreSources]);
+  }, [active, inertHolds]);
 
-  // Each copy enters once: from its transcript row when that row is in view,
+  useLayoutEffect(() => {
+    const layer = layerRef.current;
+    const svg = layer?.parentElement?.querySelector<SVGSVGElement>(
+      `${TRANSCRIPT_COLUMN} .comma-chat-reply-lines`
+    );
+    if (!layer || !svg || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => syncHiddenLines(layer));
+    observer.observe(svg, { childList: true });
+    return () => observer.disconnect();
+  }, [syncHiddenLines]);
+
+  useLayoutEffect(() => () => restoreSources(false), [restoreSources]);
+
+  // Each copy enters once: from its transcript bubble when that row is in view,
   // otherwise rising into place. Later arrivals (the reader's reply, the
-  // Agent's answer) only rise in.
+  // Agent's answer) glide existing copies up (FLIP) while rising crisply into
+  // the bottom slot; pending->server user commits keep their turn key and stay
+  // completely steady.
   useLayoutEffect(() => {
     const layer = layerRef.current;
     const column = columnRef.current;
@@ -202,44 +319,126 @@ function ReplyThreadLayer({
     shownDraftId.current = draftId;
     const viewport = layer.querySelector<HTMLElement>(OVERLAY_VIEWPORT);
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
-    const reduced = prefersReducedMotion();
+    const reduced = isReducedMotionEnabled();
     const bounds = layer.getBoundingClientRect();
-    for (const row of column.querySelectorAll<HTMLElement>(
-      "article[data-message-id]"
-    )) {
+    const articles = [
+      ...column.querySelectorAll<HTMLElement>("article[data-message-id]"),
+    ];
+
+    const existingRows: { element: HTMLElement; key: string }[] = [];
+    const enteringRows: {
+      element: HTMLElement;
+      interruptedFrom: { opacity: number; rect: DOMRect } | undefined;
+      key: string;
+      source: HTMLElement | null;
+    }[] = [];
+
+    for (const row of articles) {
       const id = row.dataset.messageId!;
-      if (placed.current.has(id)) continue;
-      placed.current.add(id);
-      const source = transcriptRow(layer, id);
-      if (source && !hidden.current.has(id)) {
-        hidden.current.set(id, source);
+      const key = rowKeyByMessageId.get(id) ?? id;
+      const source = hideSource(layer, id);
+      if (placed.current.has(key)) {
+        existingRows.push({ element: row, key });
+        continue;
       }
-      if (source) source.style.visibility = "hidden";
+      placed.current.add(key);
       if (
         handoff &&
         thread.find((message) => message.messageId === id)?.role === "assistant"
       ) {
         handoff = false;
+        existingRows.push({ element: row, key });
         continue;
       }
-      const from = source?.getBoundingClientRect();
-      const to = row.getBoundingClientRect();
+      const interruptedFrom = interruptedExits.current.get(key);
+      interruptedExits.current.delete(key);
+      enteringRows.push({ element: row, interruptedFrom, key, source });
+    }
+    interruptedExits.current.clear();
+
+    // When a new reply or response arrives inside an already-open thread,
+    // glide existing gathered bubbles upward into their new slots instead of
+    // snapping them up in one frame.
+    if (!firstPass && enteringRows.length > 0 && !reduced) {
+      for (const { element, key } of existingRows) {
+        const hadAnimation = hasRunningAnimations(element);
+        const liveTop = hadAnimation
+          ? flightAnchorRect(element).top - bounds.top
+          : undefined;
+        const parsedOpacity = hadAnimation
+          ? Number.parseFloat(getComputedStyle(element).opacity)
+          : 1;
+        const liveOpacity = Number.isFinite(parsedOpacity) ? parsedOpacity : 1;
+        cancelRowAnimations(element);
+        const restTop = flightAnchorRect(element).top - bounds.top;
+        const prevTop = liveTop ?? lastRowTops.current.get(key);
+        lastRowTops.current.set(key, restTop);
+        if (
+          (prevTop !== undefined && Math.abs(prevTop - restTop) >= 1) ||
+          liveOpacity < 0.99
+        ) {
+          const deltaY = prevTop !== undefined ? prevTop - restTop : 0;
+          startAnimation(
+            element,
+            [
+              {
+                opacity: liveOpacity,
+                transform: Math.abs(deltaY) < 0.5 ? "none" : `translateY(${deltaY}px)`,
+              },
+              { opacity: 1, transform: "none" },
+            ],
+            {
+              duration: motionDuration.spatialMove,
+              easing: motionEasing.surfaceSmoothOut,
+            }
+          );
+        }
+      }
+    }
+
+    for (const { element: row, interruptedFrom, key, source } of enteringRows) {
+      cancelRowAnimations(row);
+      const to = flightAnchorRect(row);
+      lastRowTops.current.set(key, to.top - bounds.top);
+      if (interruptedFrom && !reduced) {
+        startAnimation(
+          row,
+          [
+            {
+              opacity: interruptedFrom.opacity,
+              transform: `translate(${interruptedFrom.rect.left - to.left}px, ${interruptedFrom.rect.top - to.top}px)`,
+            },
+            { opacity: 1, transform: "none" },
+          ],
+          {
+            duration: motionDuration.replyThreadExit,
+            easing: motionEasing.drawer,
+          }
+        );
+        continue;
+      }
+      const from = source ? flightAnchorRect(source) : undefined;
       if (firstPass && advance) {
-        animate(
+        startAnimation(
           row,
           [
             {
               opacity: 0,
               transform: reduced
                 ? "none"
-                : `translateX(${motionDistance.replyThreadAdvance}px)`,
+                : `translateX(${motionDistance.replyThreadAdvance}px) scale(${motionScale.menuEnter})`,
             },
             { opacity: 1, transform: "none" },
           ],
-          { duration: motionDuration.replyThreadEnter, easing: motionEasing.drawer }
+          {
+            duration: reduced
+              ? motionDuration.stateChange
+              : motionDuration.replyThreadEnter,
+            easing: motionEasing.drawer,
+          }
         );
       } else if (firstPass && !reduced && from && intersects(from, bounds)) {
-        animate(
+        startAnimation(
           row,
           [
             {
@@ -250,25 +449,59 @@ function ReplyThreadLayer({
           { duration: motionDuration.replyThreadEnter, easing: motionEasing.drawer }
         );
       } else {
-        animate(
+        startAnimation(
           row,
           [
             {
               opacity: 0,
               transform: reduced
                 ? "none"
-                : `translateY(${motionDistance.revealItem}px)`,
+                : `translateY(${motionDistance.revealItem}px) scale(${motionScale.menuEnter})`,
             },
             { opacity: 1, transform: "none" },
           ],
           {
-            duration: motionDuration.replyThreadEnter,
-            easing: motionEasing.smoothOut,
+            duration: reduced
+              ? motionDuration.stateChange
+              : firstPass
+                ? motionDuration.replyThreadEnter
+                : motionDuration.feedbackOut,
+            easing: motionEasing.surfaceSmoothOut,
           }
         );
       }
     }
-  }, [advance, closing, draftId, leaving, thread]);
+
+    const recordTops = () => {
+      const currentLayer = layerRef.current;
+      const currentColumn = columnRef.current;
+      if (!currentLayer || !currentColumn) return;
+      const topEdge = currentLayer.getBoundingClientRect().top;
+      const nextTops = new Map<string, number>();
+      for (const row of currentColumn.querySelectorAll<HTMLElement>(
+        "article[data-message-id]"
+      )) {
+        if (hasRunningAnimations(row)) continue;
+        const id = row.dataset.messageId!;
+        const key = rowKeyByMessageId.get(id) ?? id;
+        nextTops.set(key, flightAnchorRect(row).top - topEdge);
+      }
+      for (const [key, value] of nextTops) {
+        lastRowTops.current.set(key, value);
+      }
+    };
+    for (const row of articles) {
+      const id = row.dataset.messageId!;
+      const key = rowKeyByMessageId.get(id) ?? id;
+      if (!hasRunningAnimations(row)) {
+        lastRowTops.current.set(key, flightAnchorRect(row).top - bounds.top);
+      }
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(recordTops);
+    observer.observe(column);
+    return () => observer.disconnect();
+  }, [advance, closing, draftId, hideSource, leaving, rowKeyByMessageId, thread]);
 
   // Handing over slides every copy out sideways; the rows behind the backdrop
   // show again once it is gone.
@@ -279,11 +512,13 @@ function ReplyThreadLayer({
       onClosed();
       return;
     }
-    const reduced = prefersReducedMotion();
-    const animations = [
+    const reduced = isReducedMotionEnabled();
+    const articles = [
       ...column.querySelectorAll<HTMLElement>("article[data-message-id]"),
-    ].map((row) =>
-      animate(
+    ];
+    const animations = articles.map((row) => {
+      cancelRowAnimations(row);
+      return startAnimation(
         row,
         [
           { opacity: 1, transform: "none" },
@@ -291,26 +526,30 @@ function ReplyThreadLayer({
             opacity: 0,
             transform: reduced
               ? "none"
-              : `translateX(${-motionDistance.replyThreadAdvance}px)`,
+              : `translateX(${-motionDistance.replyThreadAdvance}px) scale(${motionScale.menuEnter})`,
           },
         ],
         {
-          duration: motionDuration.replyThreadExit,
-          easing: motionEasing.drawer,
+          duration: reduced
+            ? motionDuration.stateChange
+            : motionDuration.replyThreadExit,
+          easing: motionEasing.surfaceSmoothOut,
           fill: "forwards",
         }
-      )
-    );
+      );
+    });
     let cancelled = false;
-    void Promise.allSettled(animations).then(() => {
+    void Promise.allSettled(animations.map((anim) => anim?.finished)).then(() => {
       if (!cancelled) onClosed();
     });
     return () => {
       cancelled = true;
+      for (const anim of animations) anim?.cancel();
     };
   }, [leaving, onClosed]);
 
-  // Closing sends each copy back to its row, then shows the rows again.
+  // Closing sends each copy back to its bubble in the transcript, then restores
+  // the hidden rows without an opacity dip or vertical jump.
   useLayoutEffect(() => {
     if (!closing) return;
     const layer = layerRef.current;
@@ -319,37 +558,122 @@ function ReplyThreadLayer({
       onClosed();
       return;
     }
-    const reduced = prefersReducedMotion();
-    const bounds = layer.getBoundingClientRect();
-    const animations = [
+    const exitStates = interruptedExits.current;
+    const keysAtClose = snapshotRef.current.rowKeyByMessageId;
+    const placedKeys = placed.current;
+    const reduced = isReducedMotionEnabled();
+    const articles = [
       ...column.querySelectorAll<HTMLElement>("article[data-message-id]"),
-    ].map((row) => {
-      const source = transcriptRow(layer, row.dataset.messageId!);
-      const to = source?.getBoundingClientRect();
-      const from = row.getBoundingClientRect();
-      const keyframes =
-        !reduced && to && intersects(to, bounds)
-          ? [
-              { transform: "none" },
-              {
-                transform: `translate(${to.left - from.left}px, ${to.top - from.top}px)`,
-              },
-            ]
-          : [{ opacity: 1 }, { opacity: 0 }];
-      return animate(row, keyframes, {
-        duration: motionDuration.replyThreadExit,
-        easing: motionEasing.drawer,
-        fill: "forwards",
+    ];
+    if (reduced) {
+      restoreSources(true);
+      const animations = articles.map((row) => {
+        cancelRowAnimations(row);
+        return startAnimation(row, [{ opacity: 1 }, { opacity: 0 }], {
+          duration: motionDuration.stateChange,
+          easing: motionEasing.surfaceSmoothOut,
+          fill: "forwards",
+        });
       });
+      let cancelled = false;
+      void Promise.allSettled(animations.map((anim) => anim?.finished)).then(() => {
+        if (!cancelled) onClosed();
+      });
+      return () => {
+        cancelled = true;
+        for (const anim of animations) anim?.cancel();
+      };
+    }
+
+    const bounds = layer.getBoundingClientRect();
+    // Capture live on-screen rects before cancelling any running enter/FLIP
+    // animations so interrupting mid-flight reverses from the exact pixel.
+    const liveFrom = new Map<HTMLElement, { opacity: number; rect: DOMRect }>();
+    for (const row of articles) {
+      const opacity = Number.parseFloat(getComputedStyle(row).opacity);
+      liveFrom.set(row, {
+        opacity: Number.isFinite(opacity) ? opacity : 1,
+        rect: flightAnchorRect(row),
+      });
+      cancelRowAnimations(row);
+    }
+
+    const animations = articles.map((row) => {
+      const live = liveFrom.get(row)!;
+      const rest = flightAnchorRect(row);
+      const startX = live.rect.left - rest.left;
+      const startY = live.rect.top - rest.top;
+      const startTransform =
+        Math.abs(startX) < 0.5 && Math.abs(startY) < 0.5
+          ? "none"
+          : `translate(${startX}px, ${startY}px)`;
+
+      const messageId = row.dataset.messageId;
+      const source = messageId ? transcriptRow(layer, messageId) : null;
+      const to = source ? flightAnchorRect(source) : undefined;
+      if (to && intersects(to, bounds)) {
+        return startAnimation(
+          row,
+          [
+            { opacity: live.opacity, transform: startTransform },
+            {
+              opacity: 1,
+              transform: `translate(${to.left - rest.left}px, ${to.top - rest.top}px)`,
+            },
+          ],
+          {
+            duration: motionDuration.replyThreadExit,
+            easing: motionEasing.drawer,
+            fill: "forwards",
+          }
+        );
+      }
+
+      // Off-viewport target (e.g. a reply sent into an older thread whose
+      // canonical position sits down at the tail of the transcript): settle
+      // toward its direction in the timeline with subtle scale rather than a
+      // flat opacity-only fade.
+      const travelY =
+        to && to.bottom <= bounds.top
+          ? -motionDistance.revealItem
+          : motionDistance.revealItem;
+      return startAnimation(
+        row,
+        [
+          { opacity: live.opacity, transform: startTransform },
+          {
+            opacity: 0,
+            transform: `translate(${startX}px, ${startY + travelY}px) scale(${motionScale.replyThreadExit})`,
+          },
+        ],
+        {
+          duration: motionDuration.replyThreadExit,
+          easing: motionEasing.surfaceSmoothOut,
+          fill: "forwards",
+        }
+      );
     });
+
     let cancelled = false;
-    void Promise.allSettled(animations).then(() => {
+    void Promise.allSettled(animations.map((anim) => anim?.finished)).then(() => {
       if (cancelled) return;
-      restoreSources();
+      restoreSources(true);
       onClosed();
     });
     return () => {
       cancelled = true;
+      for (const row of articles) {
+        const id = row.dataset.messageId;
+        if (!id) continue;
+        const key = rowKeyByMessageIdRef.current.get(id) ?? keysAtClose.get(id) ?? id;
+        const opacity = Number.parseFloat(getComputedStyle(row).opacity);
+        exitStates.set(key, {
+          opacity: Number.isFinite(opacity) ? opacity : 1,
+          rect: flightAnchorRect(row),
+        });
+        placedKeys.delete(key);
+      }
+      for (const anim of animations) anim?.cancel();
     };
   }, [closing, onClosed, restoreSources]);
 
@@ -380,8 +704,9 @@ function ReplyThreadLayer({
       data-testid="chat-reply-thread"
       ref={layerRef}
     >
+      <div aria-hidden className="comma-chat-reply-thread-backdrop" />
       <ScrollArea
-        className="min-h-0 flex-1"
+        className="relative z-[1] min-h-0 flex-1"
         contentClassName="comma-chat-reply-thread-content"
         edgeEffect="mask"
         viewportClassName="comma-chat-reply-thread-viewport"
@@ -404,7 +729,7 @@ function ReplyThreadLayer({
           {/* Gathered together the messages are visibly one thread: no connectors. */}
           {thread.map((message) => (
             <MessageRow
-              key={message.messageId}
+              key={rowKeyByMessageId.get(message.messageId) ?? message.messageId}
               {...rowRelationship(message.messageId)}
               {...rows}
               chainState={undefined}
@@ -429,24 +754,41 @@ function transcriptRow(layer: HTMLElement, messageId: string) {
   );
 }
 
+function hasRunningAnimations(row: HTMLElement) {
+  return (
+    typeof row.getAnimations === "function" &&
+    row.getAnimations().some((animation) => animation.playState === "running")
+  );
+}
+
+function cancelRowAnimations(row: HTMLElement) {
+  if (typeof row.getAnimations !== "function") return;
+  for (const animation of row.getAnimations()) {
+    animation.cancel();
+  }
+}
+
 // Hosts without the Web Animations API (tests, older engines) skip the motion.
-function animate(
+function startAnimation(
   row: HTMLElement,
   keyframes: Keyframe[],
   options: KeyframeAnimationOptions
-) {
+): Animation | undefined {
   return typeof row.animate === "function"
-    ? row.animate(keyframes, options).finished
-    : Promise.resolve();
+    ? row.animate(keyframes, options)
+    : undefined;
+}
+
+function flightAnchorRect(article: HTMLElement): DOMRect {
+  for (const selector of PRIMARY_FLIGHT_SURFACES) {
+    const surface = article.querySelector<HTMLElement>(selector);
+    if (!surface) continue;
+    const rect = surface.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return rect;
+  }
+  return article.getBoundingClientRect();
 }
 
 function intersects(rect: DOMRect, bounds: DOMRect) {
   return rect.bottom > bounds.top && rect.top < bounds.bottom && rect.height > 0;
-}
-
-function prefersReducedMotion() {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
-  );
 }

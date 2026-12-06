@@ -1379,3 +1379,88 @@ test("a client that reads none of its app logs has at most one word of being ali
   assert.ok(alive <= 5, `alive words: ${alive}`);
   assert.equal(states.at(-1)!.ended, "finished");
 });
+
+test("desktop screens report agent presence and hold desktop computer use across app-display swaps with immediate release on Watch", async (t) => {
+  const graceTimers: Array<{ ms: number; fire: () => void; cancelled: boolean }> = [];
+  const helper = fakeHelper(t);
+  await helper.ready;
+  const helpers = new ScreenHelpers({
+    releaseGraceMs: 400,
+    after: (ms, f) => {
+      const item = { ms, fire: f, cancelled: false };
+      graceTimers.push(item);
+      return () => {
+        item.cancelled = true;
+      };
+    },
+  });
+  helpers.attach({ ensure: async () => {}, authToken: () => "token", socketPath: helper.path });
+  const admissions = new DeviceMeshAdmissions();
+  admissions.set({}, deviceMeshFacts({ workspace: WS, grant_keys: { keys: [GRANT.jwk] }, revocations: [], owner: "user_1", relay_urls: [] }));
+  const sources = helperSources(() => helpers.current(), helpers);
+  const screens = makeScreenViews({
+    sources: () => sources,
+    access: () => "full",
+    up: () => true,
+    mayView: (member) => admissions.mayView(member),
+    mayControl: (member) => admissions.mayControl(member),
+    listen: (f) => admissions.listen(f),
+    after: () => () => {},
+  });
+  const mesh = new MemoryMesh();
+  const station = mesh.endpoint("station", [MESH_ALPN]);
+  const app = mesh.endpoint("device");
+  void (async () => {
+    for (;;) {
+      const connection = await station.accept();
+      if (connection === null) return;
+      void serveMeshConnection(connection, deviceServing({ admin: { handle: async () => ({ status: 200, headers: {}, body: Buffer.from("{}") }) }, up: () => true, screens } as any, admissions));
+    }
+  })();
+  const client = new MeshClient({
+    endpoint: app,
+    credential: async () => GRANT.credential({ typ: COMMA.credential.types[0] }, { iss: COMMA.credential.issuers[0], ws: WS, device: "device", sub: "user_1", email: "m@example.com", name: "M", role: "member", sid: "sess_1", iat: ISSUED, exp: EXPIRES }),
+  });
+  t.after(async () => {
+    helpers.dispose();
+    client.close();
+    await Promise.all([app.close(), station.close()]);
+  });
+  const peer = { id: "station" };
+
+  // Start an agent lease: GET /screens emits `agent: true` on desktop sources (`app` & `display`).
+  helpers.touchAgent("sess-cu", 60_000);
+  const listed = await answer(await client.request(peer, { method: "GET", path: "/screens" }));
+  assert.equal(listed.screens.find((s: any) => s.id === "app")?.agent, true);
+  assert.equal(listed.screens.find((s: any) => s.id === "display")?.agent, true);
+
+  // Open desktop view in Watch: receives `agent: true`, does NOT hold Computer Use.
+  const appView = await openView(client, peer, { codecs: ["h264"], control: false, apps: ["Notes"] }, "app");
+  await until(() => appView.states().some((s) => s.agent === true));
+  assert.equal(helpers.held(), false);
+
+  // Take Control on `app`: immediately holds desktop Computer Use.
+  appView.send(encodeScreenControl(true));
+  await until(() => helpers.held() === true);
+
+  // Swap `app` -> `display` while in Control: closing `app` arms the 400ms grace timer so hold stays unbroken.
+  appView.finish();
+  await appView.read;
+  assert.equal(helpers.held(), true, "closing app view during swap must hold through grace window");
+  const displayView = await openView(client, peer, { codecs: ["h264"], control: true }, "display");
+  await until(() => displayView.states().some((s) => s.control === true));
+  assert.equal(helpers.held(), true);
+
+  // Explicit Control -> Watch switch releases hold IMMEDIATELY (zero 400ms delay).
+  displayView.send(encodeScreenControl(false));
+  await until(() => helpers.held() === false);
+
+  // Ending agent lease clears `agent` on open stream (`agent: false`) and GET /screens.
+  helpers.endAgent("sess-cu");
+  await until(() => displayView.states().some((s) => s.agent === false));
+  const listedAfter = await answer(await client.request(peer, { method: "GET", path: "/screens" }));
+  assert.equal(listedAfter.screens.find((s: any) => s.id === "display")?.agent, undefined);
+
+  displayView.finish();
+  await displayView.read;
+});

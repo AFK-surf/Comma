@@ -22,7 +22,11 @@ public enum NotchActivityText {
         }
 
         func element(_ index: Int?) -> CachedNodeSignature? {
-            guard let index, elements.indices.contains(index) else { return nil }
+            guard let index else { return nil }
+            if let matched = elements.first(where: { $0.index == index }) {
+                return matched
+            }
+            guard elements.indices.contains(index), elements[index].index == nil else { return nil }
             return elements[index]
         }
     }
@@ -77,6 +81,8 @@ public enum NotchActivityText {
             return "\(verb)\(suffix)"
         case .drag:
             return "Dragging\(suffix)"
+        case let .actions(_, steps):
+            return "Running \(steps.count) \(steps.count == 1 ? "action" : "actions")\(suffix)"
         case .permissions:
             return nil
         }

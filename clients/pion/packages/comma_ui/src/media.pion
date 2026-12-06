@@ -1,0 +1,666 @@
+// A chat's pictures and media (chat-panel/ChatPanelImageGroup.tsx, chat-panel-image-group.css; the preview
+// ChatPanelMediaPreview.tsx with its filmstrip; the player ChatPanelMediaPlayer.tsx, chat-panel-media.css): an image
+// group (one picture at its own ratio, two or three side by side as 3:4 cards, four or more a fanned deck that opens
+// into a row), the lightbox over the whole window, and the audio and video player over Invar's `player::Media`.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A picture of a group: its source (the key the host keeps its bytes by: `mem:…` for bytes given to `ui::add_image`), its words, its natural size (0: not known
+/// yet), whether it is still uploading, whether it failed to load.
+#derive(Eq, Debug)
+pub struct GroupImage {
+  src : String
+  alt : String
+  width : Double
+  height : Double
+  uploading : Bool
+  failed : Bool
+}
+
+///|
+/// A picture of a group.
+pub fn group_image(src : String, alt : String, width~ : Double = 0.0, height~ : Double = 0.0, uploading~ : Bool = false, failed~ : Bool = false) -> GroupImage {
+  GroupImage::{ src, alt, width, height, uploading, failed }
+}
+
+///|
+/// chat-panel-image-group.css's geometry: a card 165 wide at 3:4; a lone picture within 320 × 320; the fan's steps
+/// (3.5° a depth, 3px across, 3% smaller) and the room kept round it (26 across, 8 down).
+pub let image_card_width : Double = 165.0
+
+///|
+pub let image_single_most : Double = 320.0
+
+///|
+pub let image_fan_turn : Double = 3.5
+
+///|
+pub let image_fan_shift : Double = 3.0
+
+///|
+pub let image_fan_scale : Double = 0.03
+
+///|
+pub let image_fan_room_x : Double = 26.0
+
+///|
+pub let image_fan_room_y : Double = 8.0
+
+///|
+/// More pictures than this fan into a deck (STACK_THRESHOLD).
+pub let image_stack_threshold : Int = 3
+
+///|
+/// Where a card of the deck lies (ChatPanelImageGroupStackSlot): in front (0), fanned 1 or 2 deep to its right (a
+/// positive depth) or left (negative), or parked hidden beyond them (±3).
+pub fn stack_slot(index : Int, front : Int, count : Int, left_count~ : Int = 0) -> Int {
+  if count <= 0 {
+    return 3
+  }
+  let distance = ((index - front) % count + count) % count
+  if distance == 0 {
+    return 0
+  }
+  let lc = if left_count < 0 { 0 } else if left_count > count - 1 { count - 1 } else { left_count }
+  let right_span = count - 1 - lc
+  if distance <= right_span {
+    if distance <= 2 { distance } else { 3 }
+  } else {
+    let left_depth = count - distance
+    if left_depth <= 2 { -left_depth } else { -3 }
+  }
+}
+
+///|
+/// A lone picture's size (`max-width 320`, `max-height 320`, its own ratio; 4:3 and 320 wide while its size is not
+/// known), no wider than `room`.
+pub fn single_image_size(w : Double, h : Double, room : Double) -> (Double, Double) {
+  let most_w = if room < image_single_most { room } else { image_single_most }
+  if w <= 0.0 || h <= 0.0 {
+    return (most_w, most_w * 3.0 / 4.0)
+  }
+  let s0 = most_w / w
+  let s1 = image_single_most / h
+  let s = if s0 < s1 { s0 } else { s1 }
+  let k = if s > 1.0 { 1.0 } else { s }
+  (w * k, h * k)
+}
+
+// (a card's picture: the ground `bg-quaternary` while it loads (a bone), the picture over it as it comes, an image
+// glyph in its middle where it failed, the dimmed spinner while it uploads (`bg-overlay` at 40%, `fg-white`))
+fn card_picture(c : view::View, im : GroupImage, cover : Bool) -> Unit {
+  let _ = c.clips(view::Live::Is(true))
+  let _ = c.box(fn(p : view::View) -> Unit {
+    let _ = p.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().bg_quaternary })).alpha(view::Live::By(fn() { if !im.failed && ui::image_any_ready(im.src) { 0.0 } else { 1.0 } }))
+  })
+  if im.failed {
+    let _ = c.box(fn(f : view::View) -> Unit {
+      let _ = f.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = icon_node(f, comma_icons::outlined_images_1, comma_tokens::space_2xl, fn() { colors().fg_quaternary })
+      let _ = f.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::Is("Image unavailable"), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    })
+  } else {
+    let _ = c.box(fn(p : view::View) -> Unit {
+      let _ = p.over(view::Live::Is(true)).points(view::Live::Is(false)).image(view::Live::Is(Some((im.src, "", 0)))).image_fades(view::Live::Is(false))
+      if cover {
+        let _ = p.image_covers(view::Live::Is(true))
+      } else {
+        let _ = p.image_contains(view::Live::Is(true))
+      }
+    })
+  }
+  if im.uploading {
+    let _ = c.box(fn(u : view::View) -> Unit {
+      let _ = u.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { alpha(colors().bg_overlay, 0.4) })).says(view::Live::Is(Some(view::said(view::Role::Status, label="Uploading " + im.alt))))
+      let spin = icon_node(u, comma_icons::outlined_loading_circle, tw(5.0), fn() { colors().fg_white })
+      let _ = spin.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) }))
+    })
+  }
+}
+
+///|
+/// Comma's image group in `parent` (ChatPanelImageGroup.tsx): one picture at its own ratio within 320 × 320, a
+/// hairline round it; two or three side by side as 165-wide 3:4 cards (`gap-md`, `rounded-xl border-0-5
+/// border-primary bg-quaternary`, wrapping); four or more a deck fanned behind the front card (each depth 3.5° more
+/// turned, 3px further and 3% smaller, darkened 8% and 16%) with chevrons on its edges that turn it (the start one
+/// sends the front card to the left fan, the end one brings it back) and an "N images" pill that lays it out as a row
+/// ("Hide" gathers it again). A press on a card (Enter, Space) calls `open` with its index (the lightbox); a right
+/// press calls `menu` with its index and where. Lined up at the end (a person's message) unless `start`. Read out a
+/// figure (a group) named "N images"; no pictures, nothing read out (ChatPanelImageGroup renders nothing). The node.
+pub fn image_group_node(
+  parent : view::View,
+  images : Array[GroupImage],
+  open~ : (Int) -> Unit = fn(_i : Int) { () },
+  menu~ : (Int, view::Menu) -> Unit = fn(_i : Int, _m : view::Menu) { () },
+  start~ : Bool = false,
+  expanded? : signals::Signal[Bool],
+) -> view::View {
+  let count = images.length()
+  let stackable = count > image_stack_threshold
+  let shown_all = match expanded {
+    Some(s) => s
+    None => signals::signal(false)
+  }
+  let front = signals::signal(0)
+  let left_count = signals::signal(0)
+  let along = if start { view::Along::Start } else { view::Along::End }
+  parent.box(fn(fig : view::View) -> Unit {
+    let _ = fig.lines_up(view::Live::Is(Some(along))).gap(view::Live::Is(comma_tokens::space_xs)).max_width(view::Live::Is(Some(10000.0)), within=true).says(view::Live::Is(if count > 0 { Some(view::said(view::Role::Group, label="\{count} images")) } else { None }))
+    if stackable {
+      // (the pill: `px-lg py-xs rounded-full bg-quaternary text-xs font-medium text-primary`, `hover:bg-toggle`)
+      let _ = headless::disclosure(fig, fn() { if shown_all.get() { "Hide" } else { "\{count} images" } }, fn() { shown_all.get() }, fn(_v : view::View) { cause(fn() { shown_all.set(!signals::untracked(fn() { shown_all.get() })) }) }, fn(b : view::View, _d : headless::Disclosure) -> Unit {
+        let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = b.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { let c = colors(); mix(c.bg_toggle, hand.shown(b), c.bg_quaternary) })).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        press_scale(b, comma_tokens::motion_scale_pressed)
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { if shown_all.get() { "Hide" } else { "\{count} images" } }), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_primary }))
+        })
+        ring_node(b, ink=focus_ink_gray())
+      })
+    }
+    let card = fn(row : view::View, i : Int, slot : () -> Int) -> view::View {
+      let im = images[i]
+      headless::button(row, fn() { im.alt }, fn(_v : view::View) { open(i) }, fn(c : view::View, _b : headless::Button) -> Unit {
+        let single = count == 1
+        if single {
+          let _ = c.by_room(fn(r : view::View, room : view::Room) {
+            let (w, h) = single_image_size(im.width, im.height, room.width())
+            let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h)))
+          })
+        } else {
+          let _ = c.width(view::Live::Is(Some(image_card_width))).height(view::Live::Is(Some(image_card_width * 4.0 / 3.0)))
+        }
+        let _ = c.shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xl))
+        card_picture(c, im, !single)
+        // (its hairline, and in the deck its depth's darkening, over the picture)
+        let _ = c.box(fn(e : view::View) -> Unit {
+          let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
+          .ground(view::Live::By(fn() { let d = slot().abs(); alpha(colors().bg_overlay, if d == 1 { 0.08 } else if d >= 2 { 0.16 } else { 0.0 }) }))
+        })
+        let _ = c.on_menu(fn(m : view::Menu) { menu(i, m) })
+        press_scale(c, comma_tokens::motion_scale_pressed)
+        ring_node(c, ink=focus_ink_gray())
+      })
+    }
+    let _ = fig.box(fn(cards : view::View) -> Unit {
+      cards.pick(fn() { stackable && !shown_all.get() }, fn(body : view::View, deck : Bool) {
+        if !deck {
+          let _ = body.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(if start { view::Lies::Start } else { view::Lies::End }))
+          if stackable {
+            let _ = body.padding(view::Live::Is((image_fan_room_x, image_fan_room_y, image_fan_room_x, image_fan_room_y)))
+          }
+          for i in 0..<count {
+            let _ = card(body, i, fn() { 0 })
+          }
+          return
+        }
+        // (the deck: every card in one cell, the front one over the rest)
+        let _ = body.padding(view::Live::Is((image_fan_room_x, image_fan_room_y, image_fan_room_x, image_fan_room_y)))
+        let _ = body.box(fn(cell : view::View) -> Unit {
+          let _ = cell.width(view::Live::Is(Some(image_card_width))).height(view::Live::Is(Some(image_card_width * 4.0 / 3.0)))
+          // (drawn deepest first: two deep, then one, the front last; a card further back is not made at all, so a
+          // deck of dozens decodes three pictures, not all of them)
+          cell.pick(fn() { (front.get(), left_count.get()) }, fn(stack : view::View, _k : (Int, Int)) {
+            let _ = stack.fill()
+            let fr = signals::untracked(fn() { front.get() })
+            let lc = signals::untracked(fn() { left_count.get() })
+            let by_depth : Array[Int] = []
+            for depth in [2, 1, 0] {
+              for i in 0..<count {
+                if stack_slot(i, fr, count, left_count=lc).abs() == depth {
+                  by_depth.push(i)
+                }
+              }
+            }
+            for i in by_depth {
+              let slot = stack_slot(i, fr, count, left_count=lc)
+              let _ = stack.box(fn(holder : view::View) -> Unit {
+                let _ = holder.over(view::Live::Is(true)).points(view::Live::Is(slot == 0))
+                if slot == 0 {
+                  // (the front card: the whole card, pressed as a button, its press scale its own)
+                  let _ = card(holder, i, fn() { 0 })
+                  return
+                }
+                // (a card behind: drawn by one node, so its turn turns all of it (View::turn turns what a node draws
+                // itself, not what it holds): its picture over its ground, its hairline, its depth's darkening and
+                // `shadow-sm`; taking no press, read out by nothing)
+                let im = images[i]
+                let depth = slot.abs().to_double()
+                let sign = if slot < 0 { -1.0 } else { 1.0 }
+                let _ = holder.box(fn(c : view::View) -> Unit {
+                  let _ = c
+                  .width(view::Live::Is(Some(image_card_width)))
+                  .height(view::Live::Is(Some(image_card_width * 4.0 / 3.0)))
+                  .points(view::Live::Is(false))
+                  .radius(view::Live::Is(comma_tokens::radius_xl))
+                  .ground(view::Live::By(fn() { colors().bg_quaternary }))
+                  .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
+                  .ground_over(view::Live::By(fn() { alpha(colors().bg_overlay, if depth >= 2.0 { 0.16 } else { 0.08 }) }))
+                  .shadow(view::Live::By(fn() { let l = elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm); if l.length() > 0 { (l[0].blur / 2.0, l[0].y, l[0].color) } else { (0.0, 0.0, 0L) } }))
+                  .turn(view::Live::Is(sign * depth * image_fan_turn * 3.141592653589793 / 180.0))
+                  .offset(view::Live::Is((sign * depth * image_fan_shift, 0.0)))
+                  .scale(view::Live::Is(1.0 - depth * image_fan_scale))
+                  if !im.failed {
+                    let _ = c.image(view::Live::Is(Some((im.src, "", 0)))).image_covers(view::Live::Is(true)).image_fades(view::Live::Is(false))
+                  }
+                })
+              })
+            }
+          })
+          // (the chevrons on the deck's edges: `size-4xl rounded-full bg-popup-primary`, a hairline and `shadow-sm`,
+          // `text-secondary`; seen under the pointer or with the keys in the deck)
+          for side in [-1, 1] {
+            let _ = cell.box(fn(slot : view::View) -> Unit {
+              let x = if side < 0 { -comma_tokens::space_4xl / 2.0 } else { image_card_width - comma_tokens::space_4xl / 2.0 }
+              let _ = slot.over(view::Live::Is(true), edges=(Some(x), Some((image_card_width * 4.0 / 3.0 - comma_tokens::space_4xl) / 2.0), None, None))
+              let seen = eased_by(slot, fn() { ui::pointing() == ui::Pointing::Finger || (ui::pointing() == ui::Pointing::Mouse && cell.pointed_in()) || cell.focus_within() }, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
+              let _ = icon_button_node(slot, if side < 0 { comma_icons::outlined_chevron_left_small } else { comma_icons::outlined_chevron_right_small }, fn() { if side < 0 { "Next image" } else { "Previous image" } }, fn() {
+                cause(fn() {
+                  let step = if side < 0 { 1 } else { -1 }
+                  let f0 = front.get()
+                  let lc0 = left_count.get()
+                  let lc = if lc0 < 0 { 0 } else if lc0 > count - 1 { count - 1 } else { lc0 }
+                  front.set(((f0 + step) % count + count) % count)
+                  left_count.set(if step == 1 { if lc + 1 < count - 1 { lc + 1 } else { count - 1 } } else if lc - 1 > 0 { lc - 1 } else { 0 })
+                })
+              })
+              let _ = slot.alpha(view::Live::By(fn() { seen.shown(slot) })).scale(view::Live::By(fn() { 0.9 + 0.1 * seen.shown(slot) })).presses(view::Live::By(fn() { seen.shown(slot) > 0.5 }))
+            })
+          }
+        })
+      })
+    })
+  })
+}
+
+///|
+/// Where a lightbox goes `step` from `index` among `count` pictures (navigate-preview: it stops at the ends).
+pub fn lightbox_step(index : Int, step : Int, count : Int) -> Int {
+  let i = index + step
+  if i < 0 { 0 } else if i > count - 1 { count - 1 } else { i }
+}
+
+///|
+/// How far a lightbox's picture is zoomed (1, 1.5, 2, 3, 4) one step in (`dir` 1) or out (-1) from `z`.
+pub fn lightbox_zoom_step(z : Double, dir : Int) -> Double {
+  let steps = [1.0, 1.5, 2.0, 3.0, 4.0]
+  if dir > 0 {
+    for s in steps {
+      if s > z + 0.001 {
+        return s
+      }
+    }
+    4.0
+  } else {
+    let mut out = 1.0
+    for s in steps {
+      if s < z - 0.001 {
+        out = s
+      }
+    }
+    out
+  }
+}
+
+// (a round button of the preview: `size-4xl rounded-full p-sm bg-markdown-sound-video-bg-player-bar`, its glyph
+// `size-2xl` in `markdown-sound-video-icon-primary`)
+fn preview_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { let c = colors(); mix(c.markdown_sound_video_bg_hover, hand.shown(b), c.markdown_sound_video_bg_player_bar) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+    let _ = icon_node(b, icon, comma_tokens::space_2xl, fn() { colors().markdown_sound_video_icon_primary })
+    ring_node(b, ink=focus_ink_gray())
+  })
+}
+
+///|
+/// Comma's lightbox in `layer` while `open` (ChatPanelMediaPreview.tsx's filmstrip): over the whole window on the
+/// overlay (`bg-overlay` at 80%, `p-3xl`), the picture at `index` whole in its middle, zoomed by a press on it (1× ↔ 2×),
+/// + and − (1×–4×) and 0; its title and "n / N" at its top's start, its actions at its top's end (Copy where `copy`
+/// is given, Download where `download` is, Close), ← and → (and the side buttons) move between the pictures; Escape or
+/// a press on the overlay closes it. Entering over icon-swap on surface-smooth-out from 0.96, leaving over its exit.
+/// Read out a dialog named `title`. Modal.
+pub fn lightbox_node(
+  layer : Layer,
+  images : () -> Array[GroupImage],
+  open : signals::Signal[Bool],
+  index : signals::Signal[Int],
+  title~ : String = "Image preview",
+  copy? : (Int) -> Unit,
+  download? : (Int) -> Unit,
+  owner? : view::View,
+) -> Unit {
+  let count = fn() { images().length() }
+  let zoom = signals::signal(1.0)
+  let zoom_by = fn(z : Double) { cause(fn() { zoom.set(z) }) }
+  let close = fn() { cause(fn() { open.set(false); zoom.set(1.0) }) }
+  let go = fn(step : Int) { cause(fn() { index.set(lightbox_step(signals::untracked(fn() { index.get() }), step, signals::untracked(count))); zoom.set(1.0) }) }
+  // (with an owner, in a holder that lives with it; else in the layer itself, as long as the window)
+  let made = fn(f : (view::View) -> Unit) {
+    match owner {
+      Some(o) => f(layer.holder(o))
+      None => { let _ = layer.node().box(f) }
+    }
+  }
+  made(fn(h : view::View) {
+    let _ = h.over(view::Live::Is(true))
+    // (the pictures fewer than the place shown: the last one shown, never a place past the end)
+    h.reacts(count, fn(n : Int) {
+      let at = signals::untracked(fn() { index.get() })
+      let last = if n > 0 { n - 1 } else { 0 }
+      if at > last || at < 0 {
+        index.set(if at < 0 { 0 } else { last })
+      }
+    })
+    h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      let e = opening(s, fn() { open.get() }, comma_tokens::ms_icon_swap, comma_tokens::ms_dialog_exit)
+      // (modal while open: from the cause that closes it, what is under it takes the pointer again)
+      let _ = s.over(view::Live::Is(true)).modal(view::Live::By(fn() { open.get() })).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=title))))
+      let _ = s.on_key(fn(k : view::Key) -> Bool {
+        if !signals::untracked(fn() { open.get() }) {
+          return false
+        }
+        if k.code == ui::key_escape {
+          close()
+          true
+        } else if k.code == ui::key_code_left {
+          go(-1)
+          true
+        } else if k.code == ui::key_code_right {
+          go(1)
+          true
+        } else if k.code == ui::key_of_char('+') || k.code == ui::key_of_char('=') {
+          zoom_by(lightbox_zoom_step(signals::untracked(fn() { zoom.get() }), 1))
+          true
+        } else if k.code == ui::key_of_char('-') {
+          zoom_by(lightbox_zoom_step(signals::untracked(fn() { zoom.get() }), -1))
+          true
+        } else if k.code == ui::key_of_char('0') {
+          zoom_by(1.0)
+          true
+        } else {
+          false
+        }
+      })
+      let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+      let _ = headless::button(s, fn() { "Close preview" }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+        let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { alpha(colors().bg_overlay, 0.8) })).alpha(view::Live::By(fn() { e.shown(c) }))
+      })
+      let _ = s.box(fn(stage : view::View) -> Unit {
+        let _ = stage.over(view::Live::Is(true), edges=(Some(comma_tokens::space_3xl), Some(comma_tokens::space_3xl), Some(comma_tokens::space_3xl), Some(comma_tokens::space_3xl))).points(view::Live::Is(false)).alpha(view::Live::By(fn() { e.shown(stage) })).scale(view::Live::By(fn() { 0.96 + 0.04 * e.shown(stage) }))
+        let _ = stage.box(fn(pic : view::View) -> Unit {
+          let _ = pic.over(view::Live::Is(true), edges=(Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl)))
+          pic.pick(fn() { (index.get(), images().length()) }, fn(one : view::View, k : (Int, Int)) {
+            let (i, _) = k
+            let _ = one.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let all = signals::untracked(images)
+            if i >= 0 && i < all.length() {
+              let im = all[i]
+              // (whole within the stage and never past its own pixels, so a small picture is not blown up blurred;
+              // the zoom scales that)
+              let _ = one.by_room(fn(r : view::View, room : view::Room) {
+                let rw = room.width()
+                let rh = match room.height() { Some(h) => h; None => rw }
+                let (w, h) = if im.width > 0.0 && im.height > 0.0 {
+                  let s0 = if rw / im.width < rh / im.height { rw / im.width } else { rh / im.height }
+                  let k0 = if s0 > 1.0 { 1.0 } else { s0 }
+                  (im.width * k0, im.height * k0)
+                } else {
+                  (rw, rh)
+                }
+                let _ = r.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let _ = headless::button(r, fn() { "Zoom " + im.alt }, fn(_v : view::View) { zoom_by(if signals::untracked(fn() { zoom.get() }) > 1.0 { 1.0 } else { 2.0 }) }, fn(b : view::View, _h : headless::Button) -> Unit {
+                  let _ = b.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).shrink(view::Live::Is(0.0)).scale(view::Live::By(fn() { zoom.get() }))
+                  card_picture(b, im, false)
+                })
+              })
+            }
+          })
+        })
+        // (the top: title and place, then the actions)
+        let _ = stage.box(fn(top : view::View) -> Unit {
+          let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = top.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::By(fn() { let n = count(); if n > 1 { "\{title}  \{index.get() + 1} / \{n}" } else { title } }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().fg_white }))
+          })
+          match copy {
+            Some(f) => { let _ = preview_button(top, comma_icons::outlined_square_behind_square_6, fn() { "Copy image" }, fn() { f(signals::untracked(fn() { index.get() })) }) }
+            None => ()
+          }
+          match download {
+            Some(f) => { let _ = preview_button(top, comma_icons::outlined_arrow_inbox, fn() { "Download image" }, fn() { f(signals::untracked(fn() { index.get() })) }) }
+            None => ()
+          }
+          let _ = preview_button(top, comma_icons::outlined_cross_small, fn() { "Close" }, close)
+        })
+        // (the side buttons while there is more than one picture, as the pictures come and go)
+        for side in [-1, 1] {
+          stage.show(fn() { count() > 1 }, fn(slot : view::View) -> Unit {
+            let _ = slot.over(view::Live::Is(true), edges=(if side < 0 { Some(0.0) } else { None }, Some(0.0), if side > 0 { Some(0.0) } else { None }, Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = preview_button(slot, if side < 0 { comma_icons::outlined_chevron_left_small } else { comma_icons::outlined_chevron_right_small }, fn() { if side < 0 { "Previous image" } else { "Next image" } }, fn() { go(side) }, disabled=fn() { if side < 0 { index.get() <= 0 } else { index.get() >= count() - 1 } })
+          })
+        }
+      })
+    })
+  })
+}
+
+///|
+/// A time of a player as it says it (`m:ss`, `h:mm:ss` from an hour on; `--:--` where it is not known).
+pub fn media_time(ms : Double) -> String {
+  if ms < 0.0 {
+    return "--:--"
+  }
+  let total = (ms / 1000.0).floor().to_int()
+  let h = total / 3600
+  let m = total % 3600 / 60
+  let s = total % 60
+  let two = fn(n : Int) { if n < 10 { "0\{n}" } else { "\{n}" } }
+  if h > 0 { "\{h}:\{two(m)}:\{two(s)}" } else { "\{m}:\{two(s)}" }
+}
+
+///|
+/// A speed as its button says it (`1×`, `1.25×`).
+pub fn media_speed_label(speed : Double) -> String {
+  let r = (speed * 100.0).round() / 100.0
+  let whole = r == r.floor()
+  (if whole { r.floor().to_int().to_string() } else { r.to_string() }) + "×"
+}
+
+// (a control of the bar: `size-2xl` glyph in a `rounded-sm` square, `hover:bg-markdown-image-hover`)
+fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : () -> Int, label : () -> String, press : () -> Unit, video~ : Bool = false) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { let c = colors(); alpha(if video { c.markdown_sound_video_bg_hover } else { c.markdown_image_hover }, hand.shown(b)) }))
+    b.pick(which, fn(g : view::View, i : Int) {
+      let _ = icon_node(g, icons[i], comma_tokens::space_2xl, fn() { let c = colors(); if video { c.markdown_sound_video_icon_primary } else { c.markdown_audio_control_primary } })
+    })
+    press_scale(b, comma_tokens::motion_scale_pressed)
+    ring_node(b, ink=focus_ink_gray())
+  })
+}
+
+///|
+/// Whether a player plays video (its picture over the bar) or audio (the bar alone).
+#derive(Eq, Debug)
+pub enum MediaKind {
+  Video
+  Audio
+}
+
+///|
+/// Comma's player in `parent` over `media` (ChatPanelMediaPlayer.tsx, chat-panel-media.css): for video its picture
+/// (Invar's native view, 16:9 until it says its size) with the bar over its foot (`rounded-xl`
+/// `bg-markdown-sound-video-bg-player-bar`, a `border-0-5` `markdown-sound-video-bar-border` inside it), for audio the
+/// bar alone (`min-h-[44px]`); the bar `gap-lg`: play/pause, where it is (`text-xs` mono tabular, `w-[4xl+xs]`), the
+/// timeline (a slider: its track `markdown-sound-video-bg-progress`, played `markdown-text-primary`, a thumb under the
+/// pointer), its length, the speed (each press the next of the player's speeds), the sound (mute; ↑ ↓ its volume),
+/// the subtitle's words where one is there, and for video picture-in-picture: the picture moved to a floating window at
+/// the window's foot end (`pip`), a notice in its place. Space plays or pauses, ← → seek 5 s. Read out a group named
+/// `label`. The node.
+pub fn media_player_node(parent : view::View, layer : Layer, media : player::Media, kind~ : MediaKind = MediaKind::Video, label~ : String = "Media player", pip? : signals::Signal[Bool]) -> view::View {
+  let in_pip = match pip {
+    Some(p) => p
+    None => signals::signal(false)
+  }
+  let status = fn() { media.status() }
+  let video = kind == MediaKind::Video
+  // (the bar's colours: chat-panel-media.css's player variables, the video's over its picture)
+  let fg = fn() { let c = colors(); if video { c.markdown_sound_video_icon_primary } else { c.markdown_audio_control_primary } }
+  let text_fg = fn() { let c = colors(); if video { c.markdown_sound_video_text_primary } else { c.markdown_text_primary } }
+  let active = fn() { let c = colors(); if video { c.markdown_sound_video_bg_tracker } else { c.markdown_text_primary } }
+  let bar = fn(at : view::View) -> Unit {
+    let _ = at.box(fn(b : view::View) -> Unit {
+      let _ = b.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(if kind == MediaKind::Audio { 44.0 } else { 40.0 })))
+      .padding(view::Live::Is(if kind == MediaKind::Audio { (comma_tokens::space_lg - comma_tokens::space_xxs, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_lg - comma_tokens::space_xxs, comma_tokens::space_md + comma_tokens::space_xxs) } else { (comma_tokens::space_lg - comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_lg - comma_tokens::space_xxs, comma_tokens::space_md) }))
+      if video {
+        face(b, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_sound_video_bg_player_bar }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_sound_video_bar_border) })
+      }
+      let _ = media_control(b, [comma_icons::filled_play, comma_icons::filled_pause], fn() { if status().playing { 1 } else { 0 } }, fn() { if status().playing { "Pause" } else { "Play" } }, fn() { media.play_pause() }, video~)
+      let time = fn(f : () -> String) {
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.width(view::Live::Is(Some(comma_tokens::space_4xl + comma_tokens::space_xs))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = w.box(fn(t : view::View) -> Unit {
+            let _ = t.words(view::Live::By(f), look=words_in(comma_tokens::type_mini)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(text_fg))
+          })
+        })
+      }
+      time(fn() { media_time(match media.scrubbing() { Some(x) => x; None => status().position }) })
+      let _ = b.box(fn(track : view::View) -> Unit {
+        let _ = track.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_tokens::space_3xl)))
+        // (the share played, 0 to 1: a press, a drag or a key goes to that share of its length)
+        let played = fn() { let st = status(); if st.duration > 0.0 { let p = st.position / st.duration; if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p } } else { 0.0 } }
+        let length = fn() { signals::untracked(fn() { status().duration }) }
+        let _ = headless::slider(track, fn() { "Seek" }, played, min=0.0, max=1.0, step=0.0, fn(f : Double) { let d = length(); if d > 0.0 { media.seek(f * d) } }, value_text=fn(f : Double) { media_time(f * length()) }, disabled=fn() { status().duration <= 0.0 }, fn(s : view::View, sl : headless::Slider) -> Unit {
+          let _ = s.height(view::Live::Is(Some(comma_tokens::space_xl)))
+          let part = fn() { sl.part() }
+          let _ = s.box(fn(r : view::View) -> Unit {
+            let _ = r.over(view::Live::Is(true), edges=(Some(0.0), Some((comma_tokens::space_xl - comma_tokens::space_xs) / 2.0), Some(0.0), Some((comma_tokens::space_xl - comma_tokens::space_xs) / 2.0))).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_progress })).row(view::Live::Is(true))
+            let _ = r.box(fn(f : view::View) -> Unit {
+              let _ = f.width_share(view::Live::By(part)).ground(view::Live::By(active))
+            })
+          })
+          let thumb = eased_by(s, fn() { sl.hovered() || sl.in_hand() || sl.focus_shown() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = s.box(fn(t : view::View) -> Unit {
+            let _ = t.over(view::Live::Is(true)).points(view::Live::Is(false)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = t.box(fn(gap : view::View) -> Unit { let _ = gap.width_share(view::Live::By(part)) })
+            let _ = t.box(fn(k : view::View) -> Unit {
+              let _ = k.width(view::Live::Is(Some(comma_tokens::space_xs))).height(view::Live::Is(Some(comma_tokens::space_2xl + comma_tokens::space_xxs))).margin(view::Live::Is((-comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs, 0.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(active)).alpha(view::Live::By(fn() { thumb.shown(s) }))
+            })
+          })
+        })
+      })
+      time(fn() { media_time(status().duration) })
+      let _ = headless::button(b, fn() { "Speed " + media_speed_label(media.speed()) }, fn(_v : view::View) { media.step_speed() }, fn(sp : view::View, _h : headless::Button) -> Unit {
+        let _ = sp.min_width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = sp.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { let _ = status(); media_speed_label(media.speed()) }), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(fg))
+        })
+        ring_node(sp, ink=focus_ink_gray())
+      })
+      let sound = media_control(b, [comma_icons::filled_volume_off, comma_icons::filled_volume_half, comma_icons::filled_volume_full], fn() { let _ = status(); let (v, muted) = media.volume(); if muted || v <= 0.0 { 0 } else if v < 0.5 { 1 } else { 2 } }, fn() { let _ = status(); if media.volume().1 { "Unmute" } else { "Mute" } }, fn() { media.toggle_mute() }, video~)
+      let _ = sound.on_key(fn(k : view::Key) -> Bool {
+        let (v, _) = media.volume()
+        if k.code == ui::key_code_up {
+          media.set_volume(if v + 0.1 > 1.0 { 1.0 } else { v + 0.1 })
+          true
+        } else if k.code == ui::key_code_down {
+          media.set_volume(if v - 0.1 < 0.0 { 0.0 } else { v - 0.1 })
+          true
+        } else {
+          false
+        }
+      })
+      b.show(fn() { let _ = status(); media.subtitle().0 }, fn(cc : view::View) -> Unit {
+        let _ = media_control(cc, [comma_icons::outlined_file_text, comma_icons::outlined_checklist], fn() { let _ = status(); if media.subtitle().1 { 1 } else { 0 } }, fn() { "Subtitles" }, fn() { media.toggle_subtitle() }, video~)
+      })
+      if kind == MediaKind::Video {
+        let _ = media_control(b, [comma_icons::outlined_picture_in_picture], fn() { 0 }, fn() { if in_pip.get() { "Exit picture in picture" } else { "Picture in picture" } }, fn() { cause(fn() { in_pip.set(!signals::untracked(fn() { in_pip.get() })) }) }, video~)
+      }
+    })
+  }
+  // (the picture: the player's native view, 16:9 till it says its size; the subtitle's words over its foot)
+  let picture = fn(at : view::View, w : Double) -> Unit {
+    let _ = at.box(fn(stage : view::View) -> Unit {
+      let _ = stage.width(view::Live::Is(Some(w))).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
+      .height(view::Live::By(fn() { let s = status(); Some(if s.width > 0.0 && s.height > 0.0 { w * s.height / s.width } else { w * 9.0 / 16.0 }) }))
+      stage.pick(fn() { let _ = status(); media.native() is Some(_) }, fn(slot : view::View, there : Bool) {
+        let _ = slot.over(view::Live::Is(true))
+        if there {
+          match signals::untracked(fn() { media.native() }) {
+            Some(nv) => { let _ = ui::native(slot, nv, kept=true).fill() }
+            None => ()
+          }
+        }
+      })
+      let _ = stage.box(fn(foot : view::View) -> Unit {
+        let _ = foot.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), None, Some(comma_tokens::space_md), Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        foot.show(fn() { let _ = status(); media.cue_now() != "" }, fn(cue : view::View) -> Unit {
+          let _ = cue.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::Is(comma_tokens::palette_alpha_black60))
+          .words(view::Live::By(fn() { let _ = status(); media.cue_now() }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::Is(comma_tokens::palette_base_white))
+        })
+        bar(foot)
+      })
+    })
+  }
+  parent.box(fn(root : view::View) -> Unit {
+    let _ = root.says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    let _ = root.on_key(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_space && k.mods == 0 {
+        media.play_pause()
+        true
+      } else if k.code == ui::key_code_left && k.mods == 0 {
+        media.seek_by(-5000.0)
+        true
+      } else if k.code == ui::key_code_right && k.mods == 0 {
+        media.seek_by(5000.0)
+        true
+      } else {
+        false
+      }
+    })
+    match kind {
+      MediaKind::Audio => bar(root)
+      MediaKind::Video => {
+        root.pick(fn() { in_pip.get() }, fn(slot : view::View, floating : Bool) {
+          if !floating {
+            let _ = slot.by_room(fn(r : view::View, room : view::Room) { picture(r, room.width()) })
+          } else {
+            let _ = slot.height(view::Live::Is(Some(tw(40.0))))
+            let _ = in_window_notice_node(slot, fn() { "Playing in picture in picture" }, fn() { "The video plays in a window of its own." }, fn() { () }, fn() { cause(fn() { in_pip.set(false) }) }, show_label=fn() { "Show" }, back_label=fn() { "Move back" })
+            // (the floating window: at the window's foot end, `motion-scale-picture-in-picture` to whole over its enter)
+            // (in a holder of the layer's that lives with the notice: let go with it)
+            let h = layer.holder(slot)
+            let _ = h.points(view::Live::Is(false))
+            let _ = h.box(fn(win : view::View) -> Unit {
+                let e = opening(win, fn() { true }, comma_tokens::ms_picture_in_picture_enter, comma_tokens::ms_picture_in_picture_exit)
+                let _ = win.over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_3xl), Some(comma_tokens::space_3xl))).width(view::Live::Is(Some(tw(80.0)))).points(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Region, label="Picture in picture"))))
+                .alpha(view::Live::By(fn() { seen_at(comma_tokens::motion_scale_picture_in_picture + (1.0 - comma_tokens::motion_scale_picture_in_picture) * e.shown(win)) }))
+                .scale(view::Live::By(fn() { comma_tokens::motion_scale_picture_in_picture + (1.0 - comma_tokens::motion_scale_picture_in_picture) * e.shown(win) }))
+                face(win, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_sound_video_bg_preview }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+                picture(win, tw(80.0))
+              })
+          }
+        })
+      }
+    }
+  })
+}
+
+///|
+/// The player's ways for a picture in a shot (its status pinned: `player::Media::pin`).
+pub fn media_status_at(position : Double, duration : Double, playing~ : Bool = false, width~ : Double = 1920.0, height~ : Double = 1080.0) -> player::MediaStatus {
+  player::MediaStatus::{ state: 2, duration, position, buffered: duration, playing, buffering: false, ended: false, width, height }
+}

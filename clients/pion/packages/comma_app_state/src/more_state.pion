@@ -1,0 +1,1189 @@
+// The pages' side of the core's remaining capabilities (comma_core connectors.pion, chat_more.pion, team.pion) and of
+// the app's lifecycles (lifecycle.pion), as the model holds them (`AppModel::more`):
+// - what the core reads comes in through `AppAction::More(MoreAct::Fed(..))`, each value UI-shaped (no protocol type);
+// - what a page asks is `MoreAct::Do(MoreCmd)`, handed on as `Effect::More(MoreCmd)` (the bridge turns it into the
+//   core's command, the desktop shell carries out the host's own: Reveal, a window, the browser's picture);
+// - a change asked is marked busy at once (`MoreState::busy`) until the core's next read of it;
+// - the conversation search, the preview tabs, dictation, the reset, the meeting recorder, Quick Chat and the call are
+//   their lifecycle.pion machines stepped here; each step's work for the host is an `Effect::More`.
+// Signed out, everything here goes; a workspace switched, all but this device's own (the reset, the recorder).
+
+///|
+/// A channel as Plugins shows it: not set up on the server, off, waiting for the person (a code, a sign-in), or linked.
+#derive(Eq, Debug)
+pub enum ChannelState {
+  ChannelUnavailable
+  ChannelOff
+  ChannelPending
+  ChannelLinked
+}
+
+///|
+/// One channel (imessage, line, telegram, linear, tailscale, signal, wechat): its state, who it is linked as, the code
+/// to send while it waits, the page it opens (add friend, bot, sign-in), and a line of detail.
+#derive(Eq, Debug)
+pub struct ChannelRow {
+  pub id : String
+  pub state : ChannelState
+  pub who : String
+  pub code : String
+  pub url : String
+  pub detail : String
+}
+
+///|
+/// An Inbound API key: id, name, prefix, on, where a service posts with it.
+#derive(Eq, Debug)
+pub struct InboundKey {
+  pub id : String
+  pub name : String
+  pub prefix : String
+  pub active : Bool
+  pub url : String
+}
+
+///|
+/// A key just made: its secret shown once.
+#derive(Eq, Debug)
+pub struct CreatedKey {
+  pub id : String
+  pub name : String
+  pub secret : String
+  pub url : String
+}
+
+///|
+/// An organization's MCP server definition (Plugins' MCPs tab): bound to this workspace's Group or not.
+#derive(Eq, Debug)
+pub struct McpDefinition {
+  pub id : String
+  pub name : String
+  pub url : String
+  pub transport : String
+  pub bound : Bool
+  pub groups : Int
+}
+
+///|
+/// The channels, the Inbound API's keys and the MCP definitions as the core read them.
+#derive(Eq, Debug)
+pub struct ChannelsFeed {
+  pub workspace : String
+  pub channels : Array[ChannelRow]
+  // None: not read yet.
+  pub keys : Option[Array[InboundKey]]
+  pub created : Option[CreatedKey]
+  pub definitions : Array[McpDefinition]
+  // The channels whose change is under way, and the last refused (channel, the server's code).
+  pub busy : Array[String]
+  pub failed : Option[(String, String)]
+  // Tailscale's peers (name · address).
+  pub peers : Array[String]
+}
+
+pub let channels_none : ChannelsFeed = ChannelsFeed::{ workspace: "", channels: [], keys: None, created: None, definitions: [], busy: [], failed: None, peers: [] }
+
+///|
+/// A Task's or a document's public link.
+#derive(Eq, Debug)
+pub enum LinkState {
+  LinkReading
+  LinkNone
+  // the URL, how many messages it shows, the Task went on after it
+  LinkShared(String, Int, Bool)
+  LinkRefused(String)
+}
+
+///|
+/// A link by its key: the task (`task`) or a document of it (`task` + `file`).
+#derive(Eq, Debug)
+pub struct ShareRow {
+  pub task : String
+  pub file : String
+  pub state : LinkState
+  pub busy : Bool
+}
+
+///|
+/// A Task's always-on sandbox: on until (ISO), can be on, the workspace's quota.
+#derive(Eq, Debug)
+pub struct Keepalive {
+  pub task : String
+  pub active : Bool
+  pub until : String
+  pub eligible : Bool
+  pub limit : Int
+  pub occupied : Int
+  pub busy : Bool
+}
+
+///|
+/// A Team Workspace member (or someone invited).
+#derive(Eq, Debug)
+pub struct TeamMemberRow {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub role : String
+  pub is_self : Bool
+  pub pending : Bool
+}
+
+///|
+/// The Team Workspace's directory and governance as read: name, slug, the person's role, whether they may manage it,
+/// its members and seats; the changes under way; a slug checked (slug, free, why not); a Team Workspace just made.
+#derive(Eq, Debug)
+pub struct TeamFeed {
+  pub workspace : String
+  pub name : String
+  pub slug : String
+  pub role : String
+  pub can_manage : Bool
+  pub member_count : Int
+  pub seat_limit : Int
+  pub members : Array[TeamMemberRow]
+  pub busy : Array[String]
+  pub slug_check : Option[(String, Bool, String)]
+  pub created : Option[(String, String)]
+  pub failed : String
+}
+
+pub let team_none : TeamFeed = TeamFeed::{ workspace: "", name: "", slug: "", role: "", can_manage: false, member_count: 0, seat_limit: 0, members: [], busy: [], slug_check: None, created: None, failed: "" }
+
+///|
+/// A System File (the workspace's Group's own files: memory, skills).
+#derive(Eq, Debug)
+pub struct SystemFileRow {
+  pub path : String
+  pub size : Int64
+  pub hash : String
+}
+
+///|
+/// System Files listed and the one open (path, its text, the hash it was read under); a write refused because the file
+/// changed since (`conflict`); a write or delete under way.
+#derive(Eq, Debug)
+pub struct SystemFilesFeed {
+  pub files : Array[SystemFileRow]
+  pub open : Option[(String, String, String)]
+  pub saving : Bool
+  pub conflict : Bool
+  pub failed : String
+}
+
+pub let system_files_none : SystemFilesFeed = SystemFilesFeed::{ files: [], open: None, saving: false, conflict: false, failed: "" }
+
+///|
+/// A skill the composer's `/` offers.
+#derive(Eq, Debug)
+pub struct SkillRow {
+  pub id : String
+  pub name : String
+  pub description : String
+}
+
+///|
+/// What the composer's `@` offers: a Task or a hosted Drive file.
+#derive(Eq, Debug)
+pub enum MentionKind {
+  MentionTask
+  MentionFile
+}
+
+#derive(Eq, Debug)
+pub struct MentionRow {
+  pub kind : MentionKind
+  pub id : String
+  pub label : String
+  pub detail : String
+}
+
+///|
+/// The open Task's search: its query, the matching messages, the one shown (-1 none), and searching | ready | invalid |
+/// error.
+#derive(Eq, Debug)
+pub struct SearchFeed {
+  pub thread : String
+  pub query : String
+  pub hits : Array[String]
+  pub at : Int
+  pub status : String
+}
+
+///|
+/// A file's bytes the chat asked for (an image, a video, audio): asked, here (bytes, media type), refused.
+#derive(Eq, Debug)
+pub enum MediaState {
+  MediaAsked
+  MediaHere(Bytes, String)
+  MediaRefused(String)
+}
+
+///|
+/// A file a message of the open thread carries: the message, its index, name, media type, and image | video | audio |
+/// file.
+#derive(Eq, Debug)
+pub struct ChatFile {
+  pub message : String
+  pub index : Int
+  pub name : String
+  pub mime : String
+  pub kind : String
+}
+
+///|
+/// The media key of a message's file (the key `MoreCmd::LoadMedia` and `MediaState` go by).
+pub fn chat_file_key(f : ChatFile) -> String {
+  "att:" + f.message + ":" + f.index.to_string()
+}
+
+///|
+/// The media key of a file a message names by its path in the workspace's files (`/uploads/…`, `/task/…`).
+pub fn path_media_key(path : String) -> String {
+  "file:" + path
+}
+
+///|
+/// Whether the send `id` failed (its key `send:<id>` says so), and why.
+pub fn AppModel::send_failed(self : AppModel, id : String) -> Option[String] {
+  let st = self.change_of("send:" + id)
+  if st.starts_with("failed:") { Some(st.slice(7, st.length())) } else { None }
+}
+
+///|
+/// A Task a message can be sent to (Send to collaboration): group, task, workspace, title, the people in it (names),
+/// how many.
+#derive(Eq, Debug)
+pub struct CollabTarget {
+  pub group : String
+  pub task : String
+  pub workspace : String
+  pub title : String
+  pub people : Array[String]
+  pub members : Int
+}
+
+///|
+/// A Task together's person: id, name, email, invited and not yet in.
+#derive(Eq, Debug)
+pub struct CollabMember {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub pending : Bool
+}
+
+///|
+/// An IM guest claim's preview as the server reads it: the provider (Telegram, iMessage), the account's hint, and
+/// whether the workspace already has another account of that provider.
+#derive(Eq, Debug)
+pub struct ClaimPreview {
+  pub provider : String
+  pub peer : String
+  pub replaces : Bool
+}
+
+///|
+/// Where an IM guest claim's page is (ImClaimRoute.tsx's phases): its link being checked; no longer valid; Comma not
+/// reached (or this client cannot check claims); its preview; connecting; connected (or it already was); failed (the
+/// message's key: `im_claim_busy_error`, `im_claim_forbidden_error`, `im_claim_failed_error`).
+#derive(Eq, Debug)
+pub enum ClaimState {
+  ClaimLoading
+  ClaimInvalid
+  ClaimUnavailable
+  ClaimReady(ClaimPreview)
+  ClaimConnecting(ClaimPreview)
+  ClaimDone(ClaimPreview, Bool)
+  ClaimFailed(ClaimPreview, String)
+}
+
+///|
+/// A desktop helper as the host found it: its name (synch, nearby, notch-host, mac-apps, opendropkit, computer-use,
+/// blender), whether it is there, and why not.
+#derive(Eq, Debug)
+pub struct HelperRow {
+  pub name : String
+  pub found : Bool
+  pub reason : String
+}
+
+///|
+/// The ability a browser host tells the model (`MoreFeed::Abilities`): sign-in is the browser's (LoginScreen.tsx: no
+/// `requestGoogleLogin`, Google drawing its own control), so the sign-in page is LegacyLoginScreen's.
+pub let web_sign_in : String = "web_sign_in"
+
+///|
+/// The app's release channel ("dev", "staging", or "prod"), fed from `CommaChannel` via `MoreFeed::Channel`.
+pub fn AppModel::app_channel(self : AppModel) -> String {
+  self.more.channel.get()
+}
+
+///|
+/// What the core read, each value whole.
+#derive(Eq, Debug)
+pub enum MoreFeed {
+  Channels(ChannelsFeed)
+  Share(ShareRow)
+  KeepaliveRead(Option[Keepalive])
+  Team(TeamFeed)
+  SystemFiles(SystemFilesFeed)
+  // the skills, being read
+  Skills(Array[SkillRow], Bool)
+  Mentions(Array[MentionRow])
+  Search(Option[SearchFeed])
+  Media(String, MediaState)
+  ChatFiles(Array[ChatFile])
+  Targets(Array[CollabTarget])
+  Roster(Array[CollabMember])
+  // a send or change by its key: sending | sent | failed:<why>
+  Change(String, String)
+  Lost(LostWorkspace)
+  Attachments(Attachments)
+  // What this host can do (`reset`, `meeting`): what it cannot is not offered.
+  Abilities(Array[String])
+  // The app's release channel ("dev", "staging", "prod"), from `CommaChannel::name()`.
+  Channel(String)
+  // The desktop's helpers as probed.
+  Helpers(Array[HelperRow])
+  // An IM guest claim's page as the host knows it.
+  Claim(ClaimState)
+}
+
+///|
+/// What a page asks the core (or the host) for.
+#derive(Eq, Debug)
+pub enum MoreCmd {
+  // --- Channels and MCP servers (ConnectorCmd) ---
+  OpenChannel(String)
+  CloseChannel(String)
+  // (url, name)
+  AddMcp(String, String)
+  ConnectMcp(String)
+  RemoveMcp(String)
+  BindMcp(String)
+  // (definition, name, url, transport)
+  EditMcp(String, String, String, String)
+  RemoveMcpDefinition(String)
+  StartIMessage(String)
+  CancelIMessage
+  DisconnectIMessage
+  StartLine
+  CancelLine
+  DisconnectLine
+  ConnectTelegram
+  CancelTelegram
+  DisconnectTelegram
+  ConnectLinear
+  CancelLinear
+  // (the whole Linear organization)
+  DisconnectLinear(Bool)
+  SetLinearPolicy(String)
+  // (tags, accept routes, the expected tailnet)
+  ConnectTailnet(Array[String], Bool, String)
+  DisconnectTailnet
+  DisconnectSignal(String)
+  DisconnectWeChat
+  CreateKey(String)
+  RenameKey(String, String)
+  SetKeyActive(String, Bool)
+  DeleteKey(String)
+  ForgetCreatedKey
+  // --- Links, Team Workspaces, sandboxes, System Files (TeamCmd) ---
+  ReadShare(String, String)
+  PublishShare(String, String)
+  ResetShare(String, String)
+  RevokeShare(String, String)
+  ReadKeepalive(String)
+  // (task, days: 0 the server's default)
+  SetKeepalive(String, Int)
+  EndKeepalive(String)
+  CheckSlug(String)
+  CreateTeam(String, String)
+  OpenTeam(String)
+  // (email, role)
+  Invite(String, String)
+  SetRole(String, String)
+  RemoveTeamMember(String)
+  ListSystemFiles(String)
+  ReadSystemFile(String)
+  // (path, text, the hash it was read under; "" a new file)
+  WriteSystemFile(String, String, String)
+  DeleteSystemFile(String, String)
+  // --- The chat (ChatMoreCmd) ---
+  LoadMedia(String)
+  // (thread, query)
+  Search(String, String)
+  SearchStep(String, Int)
+  ClearSearch(String)
+  OpenSkills
+  // (thread, words after `@`)
+  Mentions(String, String)
+  ForwardTargets
+  // (target group, target task, the message, key)
+  Forward(String, String, String, String)
+  ReadMembers(String)
+  AddPeople(String, Array[String])
+  RemoveCollabMember(String, String)
+  ResendInvite(String, String)
+  // A send that failed sent again (thread, its client request id).
+  RetrySend(String, String)
+  // --- The composer's files from a paste or a drop: (key, name, bytes) each; pasted ---
+  Attach(Array[(String, String, Bytes)], Bool)
+  RemoveAttachment(String)
+  // --- The host's own ---
+  // a Drive file shown in the system's file manager; a document or a preview in a window of its own
+  Reveal(String)
+  OpenWindow(String)
+  // the Chat Sidebar's browser tab: its page as a picture attached to the chat; a site's permission (origin, kind, on)
+  CaptureBrowser(Int)
+  SitePermission(String, String, Bool)
+  // dictation's microphone, the reset's steps (stop | clear | restart), the Lost Workspace notice's action
+  StartDictation
+  StopDictation
+  ResetStep(String)
+  LostAct
+  // the meeting recorder: start, stop, paused (true) or going on
+  RecordMeeting
+  StopMeeting
+  PauseMeeting(Bool)
+  // a recording kept on this device shown in the system's file manager (its path)
+  RevealPath(String)
+  // an IM guest claim: its link checked, the account connected (its token)
+  CheckClaim(String)
+  ConfirmClaim(String)
+}
+
+///|
+/// What changes the model's `more`.
+#derive(Eq, Debug)
+pub enum MoreAct {
+  Fed(MoreFeed)
+  Do(MoreCmd)
+  // The open Task's search bar: opened (Cmd/Ctrl+F or `?q=`), typed in, stepped, closed.
+  SearchOpen(String)
+  SearchType(String)
+  SearchMove(Int)
+  SearchClose
+  // A preview's tab opened (its key), closed.
+  PreviewOpen(String)
+  PreviewClose(String)
+  // Dictation's, the reset's, the recorder's, the call's events (the person's or the host's).
+  Dictate(DictationEvent)
+  Reset(ResetEvent)
+  // The host's reset ended where the app starts again without a new run (a fresh launch's state, at sign-in).
+  ResetFinished
+  Meeting(MeetingEvent)
+  Call(CallEvent)
+  // Quick Chat: opened, closed, typed in, sent, what came of the send.
+  QuickOpen
+  QuickClose
+  QuickEdit(String)
+  QuickSend
+  QuickSent(Option[String])
+  // Onboarding begun (permissions asked, the shortcut known), an item answered, finished.
+  OnboardingBegin(Bool, Bool)
+  OnboardingAnswer(OnboardingResult)
+  // The Open Comma shortcut pressed (or skipped) on its page.
+  OnboardingShortcut
+  OnboardingFinish
+  // The intro card closed (its ×, or Got it on its last tip): it ends wherever it was.
+  OnboardingClose
+  // The meeting recorder paused (true) or going on.
+  MeetingPause(Bool)
+  // A page opened at a hash path beyond the shell's places (`parse_web_route`), or left.
+  OpenRoute(String)
+  CloseRoute
+  // A signed-out person chose to sign in from a claim's preview; the claim connected (its token).
+  ClaimSignIn
+  ClaimConfirm
+}
+
+///|
+/// The model's `more`, as signals the pages read.
+pub struct MoreState {
+  channels : signals::Signal[ChannelsFeed]
+  shares : signals::Signal[Array[ShareRow]]
+  keepalive : signals::Signal[Option[Keepalive]]
+  team : signals::Signal[TeamFeed]
+  system_files : signals::Signal[SystemFilesFeed]
+  skills : signals::Signal[Array[SkillRow]]
+  skills_loading : signals::Signal[Bool]
+  mentions : signals::Signal[Array[MentionRow]]
+  // The search bar open (its thread; "" closed), what the core found.
+  search_for : signals::Signal[String]
+  search_query : signals::Signal[String]
+  search : signals::Signal[Option[SearchFeed]]
+  media : signals::Signal[Array[(String, MediaState)]]
+  chat_files : signals::Signal[Array[ChatFile]]
+  targets : signals::Signal[Array[CollabTarget]]
+  roster : signals::Signal[Array[CollabMember]]
+  changes : signals::Signal[Array[(String, String)]]
+  // Commands asked whose read has not come back (their keys).
+  busy : signals::Signal[Array[String]]
+  lost : signals::Signal[LostWorkspace]
+  attachments : signals::Signal[Attachments]
+  preview_tabs : signals::Signal[PreviewTabs]
+  dictation : signals::Signal[Dictation]
+  // Words dictation gave the composer (one more serial each time), taken once.
+  dictated : signals::Signal[(Int, String)]
+  reset : signals::Signal[AppReset]
+  meeting : signals::Signal[MeetingRecorder]
+  call : signals::Signal[VoiceCall]
+  quick : signals::Signal[QuickChat]
+  onboarding : signals::Signal[Option[Onboarding]]
+  meeting_paused : signals::Signal[Bool]
+  abilities : signals::Signal[Array[String]]
+  channel : signals::Signal[String]
+  helpers : signals::Signal[Array[HelperRow]]
+  // The route beyond the shell the page shows (None: the shell's own), an IM claim's state on it, and whether a
+  // signed-out person chose to sign in from its preview.
+  route : signals::Signal[Option[WebRoute]]
+  claim : signals::Signal[ClaimState]
+  claim_signing : signals::Signal[Bool]
+  mut serial : Int
+}
+
+pub fn MoreState::new() -> MoreState {
+  MoreState::{
+    channels: signals::signal(channels_none),
+    shares: signals::signal([]),
+    keepalive: signals::signal(None),
+    team: signals::signal(team_none),
+    system_files: signals::signal(system_files_none),
+    skills: signals::signal([]),
+    skills_loading: signals::signal(false),
+    mentions: signals::signal([]),
+    search_for: signals::signal(""),
+    search_query: signals::signal(""),
+    search: signals::signal(None),
+    media: signals::signal([]),
+    chat_files: signals::signal([]),
+    targets: signals::signal([]),
+    roster: signals::signal([]),
+    changes: signals::signal([]),
+    busy: signals::signal([]),
+    lost: signals::signal(LostWorkspace::Clear),
+    attachments: signals::signal(Attachments::new()),
+    preview_tabs: signals::signal(PreviewTabs::new()),
+    dictation: signals::signal(Dictation::DictationIdle),
+    dictated: signals::signal((0, "")),
+    reset: signals::signal(AppReset::Idle),
+    meeting: signals::signal(MeetingRecorder::NotRecording),
+    call: signals::signal(VoiceCall::NoCall),
+    quick: signals::signal(QuickChat::new()),
+    onboarding: signals::signal(None),
+    meeting_paused: signals::signal(false),
+    abilities: signals::signal([]),
+    channel: signals::signal("prod"),
+    helpers: signals::signal([]),
+    route: signals::signal(None),
+    claim: signals::signal(ClaimState::ClaimLoading),
+    claim_signing: signals::signal(false),
+    serial: 0,
+  }
+}
+
+// (the workspace's and the session's values let go; `all` this device's own too)
+fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
+  self.channels.set(channels_none)
+  self.shares.set([])
+  self.keepalive.set(None)
+  self.team.set(team_none)
+  self.system_files.set(system_files_none)
+  self.skills.set([])
+  self.skills_loading.set(false)
+  self.mentions.set([])
+  self.search_for.set("")
+  self.search_query.set("")
+  self.search.set(None)
+  self.media.set([])
+  self.chat_files.set([])
+  self.targets.set([])
+  self.roster.set([])
+  self.changes.set([])
+  self.busy.set([])
+  self.lost.set(LostWorkspace::Clear)
+  self.attachments.set(Attachments::new())
+  self.preview_tabs.set(PreviewTabs::new())
+  self.dictation.set(Dictation::DictationIdle)
+  self.quick.set(QuickChat::new())
+  self.call.set(VoiceCall::NoCall)
+  if all {
+    self.reset.set(AppReset::Idle)
+    self.meeting.set(MeetingRecorder::NotRecording)
+    self.meeting_paused.set(false)
+    self.onboarding.set(None)
+  }
+}
+
+///|
+/// The key a command is busy under while its answer has not been read (None: it shows nothing of its own).
+pub fn more_busy_key(c : MoreCmd) -> Option[String] {
+  match c {
+    MoreCmd::AddMcp(_, _) => Some("mcp:add")
+    MoreCmd::ConnectMcp(id) | MoreCmd::RemoveMcp(id) | MoreCmd::BindMcp(id) | MoreCmd::EditMcp(id, _, _, _) | MoreCmd::RemoveMcpDefinition(id) => Some("mcp:" + id)
+    MoreCmd::StartIMessage(_) | MoreCmd::CancelIMessage | MoreCmd::DisconnectIMessage => Some("channel:imessage")
+    MoreCmd::StartLine | MoreCmd::CancelLine | MoreCmd::DisconnectLine => Some("channel:line")
+    MoreCmd::ConnectTelegram | MoreCmd::CancelTelegram | MoreCmd::DisconnectTelegram => Some("channel:telegram")
+    MoreCmd::ConnectLinear | MoreCmd::CancelLinear | MoreCmd::DisconnectLinear(_) | MoreCmd::SetLinearPolicy(_) => Some("channel:linear")
+    MoreCmd::ConnectTailnet(_, _, _) | MoreCmd::DisconnectTailnet => Some("channel:tailnet")
+    MoreCmd::DisconnectSignal(_) => Some("channel:signal")
+    MoreCmd::DisconnectWeChat => Some("channel:wechat")
+    MoreCmd::CreateKey(_) => Some("key:new")
+    MoreCmd::RenameKey(id, _) | MoreCmd::SetKeyActive(id, _) | MoreCmd::DeleteKey(id) => Some("key:" + id)
+    MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => Some("share:" + t + ":" + f)
+    MoreCmd::SetKeepalive(t, _) | MoreCmd::EndKeepalive(t) => Some("keepalive:" + t)
+    MoreCmd::CreateTeam(_, _) => Some("team:create")
+    MoreCmd::Invite(e, _) => Some("team:invite:" + e)
+    MoreCmd::SetRole(id, _) | MoreCmd::RemoveTeamMember(id) => Some("team:" + id)
+    MoreCmd::WriteSystemFile(p, _, _) | MoreCmd::DeleteSystemFile(p, _) => Some("sysfile:" + p)
+    MoreCmd::AddPeople(t, _) => Some("collab:add:" + t)
+    MoreCmd::RemoveCollabMember(t, id) | MoreCmd::ResendInvite(t, id) => Some("collab:" + t + ":" + id)
+    _ => None
+  }
+}
+
+///|
+/// Whether the change under `key` waits for its answer.
+pub fn AppModel::more_busy(self : AppModel, key : String) -> Bool {
+  self.more.busy.get().contains(key)
+}
+
+///|
+/// The link of `task` (a document of it: `file`), as read.
+pub fn AppModel::share_of(self : AppModel, task : String, file~ : String = "") -> Option[ShareRow] {
+  for r in self.more.shares.get() {
+    if r.task == task && r.file == file {
+      return Some(r)
+    }
+  }
+  None
+}
+
+///|
+/// A media file's bytes as read (None: never asked).
+pub fn AppModel::media_of(self : AppModel, key : String) -> Option[MediaState] {
+  for m in self.more.media.get() {
+    if m.0 == key {
+      return Some(m.1)
+    }
+  }
+  None
+}
+
+///|
+/// The files the message `id` of the open thread carries.
+pub fn AppModel::files_of(self : AppModel, id : String) -> Array[ChatFile] {
+  let out : Array[ChatFile] = []
+  for f in self.more.chat_files.get() {
+    if f.message == id {
+      out.push(f)
+    }
+  }
+  out
+}
+
+///|
+/// A channel's row as read (None: not read yet).
+pub fn AppModel::channel(self : AppModel, id : String) -> Option[ChannelRow] {
+  for c in self.more.channels.get().channels {
+    if c.id == id {
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
+/// The state of a send or change by its key ("" none known).
+pub fn AppModel::change_of(self : AppModel, key : String) -> String {
+  for c in self.more.changes.get() {
+    if c.0 == key {
+      return c.1
+    }
+  }
+  ""
+}
+
+///|
+/// Whether a search bar is open on `thread`, and the message the search shows now (None: none).
+pub fn AppModel::search_hit(self : AppModel) -> Option[String] {
+  match self.more.search.get() {
+    Some(s) => if s.at >= 0 && s.at < s.hits.length() { Some(s.hits[s.at]) } else { None }
+    None => None
+  }
+}
+
+fn without_busy(busy : Array[String], prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for b in busy {
+    if !b.starts_with(prefix) {
+      out.push(b)
+    }
+  }
+  out
+}
+
+fn with_pair[T](xs : Array[(String, T)], key : String, v : T) -> Array[(String, T)] {
+  let out : Array[(String, T)] = []
+  for x in xs {
+    if x.0 != key {
+      out.push(x)
+    }
+  }
+  out.push((key, v))
+  out
+}
+
+// (the media kept for the views: at most this many files' bytes (the core keeps its own cache besides))
+let media_kept : Int = 48
+
+fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
+  let s = self.more
+  let busy = signals::untracked(fn() { s.busy.get() })
+  match f {
+    MoreFeed::Channels(c) => {
+      s.channels.set(c)
+      let mut b = without_busy(busy, "channel:")
+      b = without_busy(b, "mcp:")
+      b = without_busy(b, "key:")
+      s.busy.set(b)
+    }
+    MoreFeed::Share(r) => {
+      let out : Array[ShareRow] = []
+      for x in signals::untracked(fn() { s.shares.get() }) {
+        if !(x.task == r.task && x.file == r.file) {
+          out.push(x)
+        }
+      }
+      out.push(r)
+      s.shares.set(out)
+      if !r.busy {
+        s.busy.set(without_busy(busy, "share:" + r.task + ":" + r.file))
+      }
+    }
+    MoreFeed::KeepaliveRead(k) => {
+      s.keepalive.set(k)
+      match k {
+        Some(x) => if !x.busy { s.busy.set(without_busy(busy, "keepalive:" + x.task)) }
+        None => s.busy.set(without_busy(busy, "keepalive:"))
+      }
+    }
+    MoreFeed::Team(t) => {
+      s.team.set(t)
+      let kept : Array[String] = []
+      for b in busy {
+        if !b.starts_with("team:") || t.busy.contains(b) {
+          kept.push(b)
+        }
+      }
+      s.busy.set(kept)
+    }
+    MoreFeed::SystemFiles(x) => {
+      s.system_files.set(x)
+      if !x.saving {
+        s.busy.set(without_busy(busy, "sysfile:"))
+      }
+    }
+    MoreFeed::Skills(xs, loading) => {
+      s.skills.set(xs)
+      s.skills_loading.set(loading)
+    }
+    MoreFeed::Mentions(xs) => s.mentions.set(xs)
+    MoreFeed::Search(x) =>
+      // (a search the bar no longer shows is not taken up)
+      match x {
+        Some(r) => if r.thread == signals::untracked(fn() { s.search_for.get() }) { s.search.set(x) }
+        None => s.search.set(None)
+      }
+    MoreFeed::Media(key, st) => {
+      let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
+      let drop = if now.length() > media_kept { now.length() - media_kept } else { 0 }
+      let kept : Array[(String, MediaState)] = []
+      for i, m in now {
+        if i >= drop {
+          kept.push(m)
+        }
+      }
+      s.media.set(kept)
+    }
+    MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
+    MoreFeed::Targets(xs) => s.targets.set(xs)
+    MoreFeed::Roster(xs) => {
+      s.roster.set(xs)
+      s.busy.set(without_busy(busy, "collab:"))
+    }
+    MoreFeed::Change(key, st) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, st))
+    MoreFeed::Lost(l) => s.lost.set(l)
+    MoreFeed::Attachments(a) => s.attachments.set(a)
+    MoreFeed::Abilities(xs) => if signals::untracked(fn() { s.abilities.get() }) != xs { s.abilities.set(xs) }
+    MoreFeed::Channel(ch) => if signals::untracked(fn() { s.channel.get() }) != ch { s.channel.set(ch) }
+    MoreFeed::Helpers(xs) => if signals::untracked(fn() { s.helpers.get() }) != xs { s.helpers.set(xs) }
+    MoreFeed::Claim(c) => s.claim.set(c)
+  }
+  []
+}
+
+///|
+/// Whether this host can do `what` (`reset`, `meeting`): what it cannot is not offered.
+pub fn AppModel::can(self : AppModel, what : String) -> Bool {
+  self.more.abilities.get().contains(what)
+}
+
+fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
+  let s = self.more
+  match more_busy_key(c) {
+    Some(k) => {
+      let busy = signals::untracked(fn() { s.busy.get() })
+      if busy.contains(k) {
+        // (one change of a thing at a time: a second press while the first waits does nothing)
+        return []
+      }
+      let next = busy.copy()
+      next.push(k)
+      s.busy.set(next)
+    }
+    None => ()
+  }
+  match c {
+    MoreCmd::LoadMedia(key) =>
+      match signals::untracked(fn() { self.media_of(key) }) {
+        // (asked once: a refusal stays until the thread is read again)
+        Some(_) => return []
+        None => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
+      }
+    // (read again: what is known stays shown while it reads)
+    MoreCmd::ReadShare(t, f) =>
+      if signals::untracked(fn() { self.share_of(t, file=f) }) == None {
+        let _ = self.more_fed(MoreFeed::Share(ShareRow::{ task: t, file: f, state: LinkState::LinkReading, busy: false }))
+      }
+    MoreCmd::PublishShare(t, f) | MoreCmd::ResetShare(t, f) | MoreCmd::RevokeShare(t, f) => {
+      let now = match signals::untracked(fn() { self.share_of(t, file=f) }) {
+        Some(r) => r.state
+        None => LinkState::LinkReading
+      }
+      let rows : Array[ShareRow] = []
+      for x in signals::untracked(fn() { s.shares.get() }) {
+        if !(x.task == t && x.file == f) {
+          rows.push(x)
+        }
+      }
+      rows.push(ShareRow::{ task: t, file: f, state: now, busy: true })
+      s.shares.set(rows)
+    }
+    MoreCmd::ForgetCreatedKey => s.channels.set(ChannelsFeed::{ ..signals::untracked(fn() { s.channels.get() }), created: None })
+    MoreCmd::RemoveAttachment(key) => s.attachments.set(signals::untracked(fn() { s.attachments.get() }).remove(key))
+    MoreCmd::Forward(_, _, _, key) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
+    _ => ()
+  }
+  [Effect::More(c)]
+}
+
+fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
+  let s = self.more
+  let thread = signals::untracked(fn() { s.search_for.get() })
+  match a {
+    MoreAct::SearchOpen(t) => {
+      let before = thread
+      s.search_for.set(t)
+      if before != t {
+        s.search_query.set("")
+        s.search.set(None)
+      }
+      if before != "" && before != t {
+        return [Effect::More(MoreCmd::ClearSearch(before))]
+      }
+      []
+    }
+    MoreAct::SearchType(q) => {
+      if thread == "" {
+        return []
+      }
+      s.search_query.set(q)
+      let words = q.trim(" ").to_string()
+      if words == "" {
+        s.search.set(None)
+        return [Effect::More(MoreCmd::ClearSearch(thread))]
+      }
+      s.search.set(Some(SearchFeed::{ thread, query: words, hits: [], at: -1, status: "searching" }))
+      [Effect::More(MoreCmd::Search(thread, words))]
+    }
+    MoreAct::SearchMove(d) =>
+      match signals::untracked(fn() { s.search.get() }) {
+        Some(r) =>
+          if r.hits.length() > 0 {
+            // (round the ends, as SearchNavigator does)
+            let n = r.hits.length()
+            let at = ((if r.at < 0 { if d > 0 { -1 } else { 0 } } else { r.at }) + d + n) % n
+            s.search.set(Some(SearchFeed::{ ..r, at }))
+            [Effect::More(MoreCmd::SearchStep(thread, d))]
+          } else {
+            []
+          }
+        None => []
+      }
+    MoreAct::SearchClose => {
+      s.search_for.set("")
+      s.search_query.set("")
+      s.search.set(None)
+      if thread == "" { [] } else { [Effect::More(MoreCmd::ClearSearch(thread))] }
+    }
+    _ => []
+  }
+}
+
+fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
+  let s = self.more
+  match a {
+    MoreAct::PreviewOpen(k) => {
+      s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).open(k))
+      []
+    }
+    MoreAct::PreviewClose(k) => {
+      s.preview_tabs.set(signals::untracked(fn() { s.preview_tabs.get() }).close(k))
+      []
+    }
+    MoreAct::Dictate(e) => {
+      let before = signals::untracked(fn() { s.dictation.get() })
+      let (next, text) = dictation_step(before, e)
+      s.dictation.set(next)
+      match text {
+        Some(t) => {
+          s.serial = s.serial + 1
+          s.dictated.set((s.serial, t))
+        }
+        None => ()
+      }
+      match (before, next) {
+        (Dictation::DictationIdle, Dictation::Requesting) | (Dictation::DictationFailed(_), Dictation::Requesting) => [Effect::More(MoreCmd::StartDictation)]
+        (Dictation::Listening(_, _), Dictation::Finishing(_)) | (Dictation::Requesting, Dictation::DictationIdle) => [Effect::More(MoreCmd::StopDictation)]
+        _ => []
+      }
+    }
+    MoreAct::Reset(e) => {
+      // (a host with no reset of its own (the browser, the phone) says it cannot: never a step nobody carries out)
+      let (next, step) = app_reset_step(signals::untracked(fn() { s.reset.get() }), e, signals::untracked(fn() { s.abilities.get() }).contains("reset"))
+      s.reset.set(next)
+      if step == "" { [] } else { [Effect::More(MoreCmd::ResetStep(step))] }
+    }
+    MoreAct::ResetFinished => {
+      if signals::untracked(fn() { s.reset.get() }) == AppReset::Restarting {
+        s.reset.set(AppReset::Idle)
+      }
+      []
+    }
+    MoreAct::Meeting(e) => {
+      let before = signals::untracked(fn() { s.meeting.get() })
+      let next = meeting_step(before, e)
+      s.meeting.set(next)
+      match next {
+        MeetingRecorder::Recording(_, _) => ()
+        _ => if signals::untracked(fn() { s.meeting_paused.get() }) { s.meeting_paused.set(false) }
+      }
+      // (no recorder here: nothing starts that nobody would carry out)
+      if !signals::untracked(fn() { s.abilities.get() }).contains("meeting") {
+        match next {
+          MeetingRecorder::Recording(_, _) => {
+            s.meeting.set(before)
+            return []
+          }
+          _ => ()
+        }
+      }
+      match (before, next) {
+        (MeetingRecorder::Recording(_, _), MeetingRecorder::Recording(_, _)) => []
+        (_, MeetingRecorder::Recording(_, _)) => [Effect::More(MoreCmd::RecordMeeting)]
+        (MeetingRecorder::Recording(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::StopMeeting)]
+        _ => []
+      }
+    }
+    MoreAct::Call(e) => {
+      s.call.set(voice_call_step(signals::untracked(fn() { s.call.get() }), e))
+      []
+    }
+    MoreAct::QuickOpen => { s.quick.set(signals::untracked(fn() { s.quick.get() }).open()); [] }
+    MoreAct::QuickClose => { s.quick.set(signals::untracked(fn() { s.quick.get() }).close()); [] }
+    MoreAct::QuickEdit(t) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).edit(t)); [] }
+    MoreAct::QuickSend => {
+      let (next, words) = signals::untracked(fn() { s.quick.get() }).send()
+      match words {
+        // (handed to the Router chat as words sent at Home are: that send's own state says what came of it, so
+        // Quick Chat never waits on an answer nobody gives)
+        Some(w) => {
+          s.quick.set(next.sent(None))
+          [Effect::SendMessage("home", w)]
+        }
+        None => {
+          s.quick.set(next)
+          []
+        }
+      }
+    }
+    MoreAct::QuickSent(failed) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).sent(failed)); [] }
+    MoreAct::OnboardingBegin(permissions, shortcut) => {
+      let name = signals::untracked(fn() { self.account.get() }).name
+      s.onboarding.set(Some(Onboarding::new(permissions, shortcut, name).begin()))
+      []
+    }
+    MoreAct::OnboardingAnswer(r) => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.answer(r)))
+        None => ()
+      }
+      []
+    }
+    MoreAct::OnboardingShortcut => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.shortcut_pressed()))
+        None => ()
+      }
+      []
+    }
+    MoreAct::OnboardingClose => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(Onboarding::{ ..o, phase: OnboardingPhase::Exit }))
+        None => ()
+      }
+      []
+    }
+    MoreAct::OnboardingFinish => {
+      match signals::untracked(fn() { s.onboarding.get() }) {
+        Some(o) => s.onboarding.set(Some(o.finish()))
+        None => ()
+      }
+      []
+    }
+    MoreAct::MeetingPause(on) =>
+      match signals::untracked(fn() { s.meeting.get() }) {
+        MeetingRecorder::Recording(_, _) =>
+          if signals::untracked(fn() { s.meeting_paused.get() }) != on {
+            s.meeting_paused.set(on)
+            [Effect::More(MoreCmd::PauseMeeting(on))]
+          } else {
+            []
+          }
+        _ => []
+      }
+    MoreAct::OpenRoute(path) =>
+      match parse_web_route(path) {
+        Some(r) => {
+          s.route.set(Some(r))
+          s.claim_signing.set(false)
+          match r {
+            WebRoute::ImClaim(t) => {
+              s.claim.set(ClaimState::ClaimLoading)
+              [Effect::More(MoreCmd::CheckClaim(t))]
+            }
+            _ => self.follow_route()
+          }
+        }
+        None => []
+      }
+    MoreAct::CloseRoute => {
+      s.route.set(None)
+      s.claim.set(ClaimState::ClaimLoading)
+      s.claim_signing.set(false)
+      []
+    }
+    MoreAct::ClaimSignIn => {
+      s.claim_signing.set(true)
+      []
+    }
+    MoreAct::ClaimConfirm =>
+      match (signals::untracked(fn() { s.route.get() }), signals::untracked(fn() { s.claim.get() })) {
+        (Some(WebRoute::ImClaim(t)), ClaimState::ClaimReady(p)) | (Some(WebRoute::ImClaim(t)), ClaimState::ClaimFailed(p, _)) => {
+          s.claim.set(ClaimState::ClaimConnecting(p))
+          [Effect::More(MoreCmd::ConfirmClaim(t))]
+        }
+        _ => []
+      }
+    _ => []
+  }
+}
+
+///|
+/// An app link or a Task together's app on the route, once signed in: the Apps page opens it and the route is done
+/// (signed out, it is kept through sign-in). Each app calls it after sign-in too.
+pub fn AppModel::follow_route(self : AppModel) -> Array[Effect] {
+  if signals::untracked(fn() { self.route.get() }) == Route::Login {
+    return []
+  }
+  let s = self.more
+  match signals::untracked(fn() { s.route.get() }) {
+    Some(WebRoute::AppLink(token)) => {
+      s.route.set(None)
+      self.dispatch(AppAction::OpenLink(AppLink::LinkMiniApp(token)))
+    }
+    Some(WebRoute::CollaborationApp(_, _, app)) => {
+      s.route.set(None)
+      let fx = self.dispatch(AppAction::Navigate(Route::Place(Nav::Apps)))
+      for e in self.dispatch(AppAction::RunApp(Some(app))) {
+        fx.push(e)
+      }
+      fx
+    }
+    _ => []
+  }
+}
+
+fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
+  match a {
+    MoreAct::Fed(f) => self.more_fed(f)
+    MoreAct::Do(c) => self.more_do(c)
+    MoreAct::SearchOpen(_) | MoreAct::SearchType(_) | MoreAct::SearchMove(_) | MoreAct::SearchClose => self.more_search(a)
+    _ => self.more_life(a)
+  }
+}
+
+// (the open thread changed: its search, files and media let go)
+fn AppModel::more_thread_left(self : AppModel) -> Unit {
+  let s = self.more
+  if signals::untracked(fn() { s.search_for.get() }) != "" {
+    s.search_for.set("")
+    s.search_query.set("")
+    s.search.set(None)
+  }
+  s.chat_files.set([])
+  s.roster.set([])
+  s.keepalive.set(None)
+}
+
+// (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its status
+// filter, its facets), while no field or modal has the keys; Cmd or Ctrl+F its find bar)
+fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : Bool) -> Option[Array[Effect]] {
+  let route = signals::untracked(fn() { self.route.get() })
+  let (view, filter, open) = match route {
+    Route::Tasks(v, f, Some(id)) => (v, f, id)
+    _ => return None
+  }
+  if modal {
+    return None
+  }
+  if press.code == "KeyF" && (press.meta || press.control) && !press.alt && !press.shift {
+    return Some(self.apply_more(MoreAct::SearchOpen(open)))
+  }
+  let plain = !press.meta && !press.control && !press.alt && !press.shift
+  if !plain || typing || (press.code != "KeyM" && press.code != "KeyK") {
+    return None
+  }
+  let hits = signals::untracked(fn() { self.task_facet_hits.get() })
+  let listed : Array[TaskItem] = []
+  for t in filter_tasks(signals::untracked(fn() { self.tasks.get() }), filter) {
+    match hits {
+      Some(h) => if h.contains(t.id) { listed.push(t) }
+      None => listed.push(t)
+    }
+  }
+  let mut at = -1
+  for i, t in listed {
+    if t.id == open {
+      at = i
+    }
+  }
+  let next = at + (if press.code == "KeyM" { 1 } else { -1 })
+  if at < 0 || next < 0 || next >= listed.length() {
+    return Some([])
+  }
+  Some(self.dispatch(AppAction::Navigate(Route::Tasks(view, filter, Some(listed[next].id)))))
+}

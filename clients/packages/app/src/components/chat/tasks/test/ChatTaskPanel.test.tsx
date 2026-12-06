@@ -951,7 +951,12 @@ describe("chat task panel", () => {
 
     const { rerender } = render(
       <ChatTaskPanel
-        items={[loop, running]}
+        items={[
+          loop,
+          running,
+          { ...loop, conversationId: "cnv_loop_2", title: "A later loop" },
+          { ...running, conversationId: "cnv_run_2", title: "A later running task" },
+        ]}
         onArchive={vi.fn()}
         onDismiss={vi.fn()}
         onOpen={vi.fn()}
@@ -988,6 +993,17 @@ describe("chat task panel", () => {
     ).toBeVisible();
     expect(within(loopsSection).getByTestId("chat-task-item-cnv_loop")).toBeVisible();
 
+    for (const [section, expectedIds] of [
+      [inProgressSection, ["cnv_run", "cnv_run_2"]],
+      [loopsSection, ["cnv_loop", "cnv_loop_2"]],
+    ] as const) {
+      expect(
+        Array.from(section.querySelectorAll("[data-chat-task-id]"), (row) =>
+          row.getAttribute("data-chat-task-id")
+        )
+      ).toEqual(expectedIds);
+    }
+
     // With only Loops remaining, the redundant section header is omitted.
     rerender(
       <ChatTaskPanel
@@ -1023,6 +1039,20 @@ describe("chat task panel", () => {
     expect(
       within(inProgressOnlySection).getByTestId("chat-task-item-cnv_run")
     ).toBeVisible();
+
+    rerender(
+      <ChatTaskPanel
+        items={[]}
+        onArchive={vi.fn()}
+        onDismiss={vi.fn()}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-active-popover")).toBeNull();
+    expect(screen.queryByTestId("chat-task-panel-toggle")).toBeNull();
+    expect(screen.queryByText("In progress")).toBeNull();
+    expect(screen.queryByText("Loops")).toBeNull();
   });
 
   it("dismisses a settled task without revealing its turn", async () => {

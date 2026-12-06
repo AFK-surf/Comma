@@ -1,0 +1,311 @@
+// The desktop's part of the pages' asks for the core's remaining capabilities (comma_app_state more_state.pion's host
+// commands, handed on by the bridge through `Bridge::on_shell`): a Drive file in a window of its own or shown in the
+// system's file manager (saved to Downloads first, shown once its transfer lands; a refused one shows nothing), the
+// Chat Sidebar browser's page as a picture attached to the message it was asked for (given up after `GRAB_FRAMES_MAX`
+// frames, or where the person moved to another Task or workspace meanwhile), a site's microphone or camera answered
+// where the page asked, the app reset to its end, and the meeting recorder on the desktop's microphone (the recording
+// kept or why not, told back to the model's recorder).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "hostapi"
+import "signals"
+import "ui"
+
+///|
+/// How many frames the browser's picture is waited for before it is given up.
+pub let GRAB_FRAMES_MAX : Int = 120
+
+///|
+/// How many frames a Drive file's save is waited for before showing it in its folder is given up (about 10 s).
+pub let REVEAL_FRAMES_MAX : Int = 600
+
+///|
+/// The host's side of the pages' asks: what it waits on.
+pub struct MoreHost {
+  bridge : comma_bridge::Bridge
+  mut desk : Option[DeskHost]
+  mut audio : Option[AudioHost]
+  open_window : (String) -> Bool
+  grab : () -> Option[Bytes]
+  reveal : (String) -> Bool
+  // The Drive files to show once saved: the file, the transfers there were when it was asked, the frames waited.
+  reveals : Array[(String, Int, Int)]
+  // The browser's picture asked: the thread and workspace it is for, the frames waited.
+  mut grab_for : Option[(String, String, Int)]
+  mut grabs : Int
+  // A meeting recorded on the microphone (its end told by the audio host as it comes, never looked for each frame),
+  // and whether it was stopped and its file is waited for.
+  mut meeting : Bool
+  mut stopping : Bool
+  mut hooked : Bool
+  mut idle_hooked : Bool
+}
+
+///|
+/// The host's side for `bridge` (`grab` the browser's picture, `reveal` a path in the file manager, `open_window` a
+/// Drive file in a window of its own).
+pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file) -> MoreHost {
+  MoreHost::{ bridge, desk, audio, open_window, grab, reveal, reveals: [], grab_for: None, grabs: 0, meeting: false, stopping: false, hooked: false, idle_hooked: false }
+}
+
+fn MoreHost::say(self : MoreHost, en : String, zh : String) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh(en, zh), "", comma_app_state::NoticeTone::NoticeFailed)))
+}
+
+fn MoreHost::act(self : MoreHost, a : comma_app_state::MoreAct) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::More(a))
+}
+
+// (where the person is: the open thread and the workspace)
+fn MoreHost::where_now(self : MoreHost) -> (String, String) {
+  let m = self.bridge.model
+  (m.thread_now(), signals::untracked(fn() { m.ui.workspace_id.get() }))
+}
+
+// (the highest transfer id now)
+fn MoreHost::last_transfer(self : MoreHost) -> Int {
+  let mut n = -1
+  for t in signals::untracked(fn() { self.bridge.model.ui.transfers.get() }) {
+    if t.id > n {
+      n = t.id
+    }
+  }
+  n
+}
+
+///|
+/// A page's ask of the desktop host carried out.
+pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
+  match c {
+    comma_app_state::MoreCmd::OpenWindow(id) =>
+      if !(self.open_window)(id) {
+        self.say("This file can't open in a window of its own", "此文件无法在单独窗口中打开")
+      }
+    comma_app_state::MoreCmd::Reveal(id) => {
+      // (saved to Downloads first; shown once its transfer lands)
+      self.reveals.push((id, self.last_transfer(), 0))
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(id)))
+      self.follow()
+    }
+    comma_app_state::MoreCmd::CaptureBrowser(_) => {
+      let (thread, ws) = self.where_now()
+      self.grab_for = Some((thread, ws, 0))
+      self.tick()
+      if self.grab_for != None {
+        self.follow()
+        hostapi::request_frame()
+      }
+    }
+    comma_app_state::MoreCmd::SitePermission(url, kind, on) =>
+      match self.desk {
+        Some(d) =>
+          match d.sites.shown() {
+            Some(ask) =>
+              if comma_host::https_origin(url) == Some(ask.origin) && ask.media.contains(kind) {
+                let _ = d.sites.answer(ask.ticket, if on { comma_host::SiteChoice::Allow } else { comma_host::SiteChoice::Block })
+              }
+            None => ()
+          }
+        None => ()
+      }
+    comma_app_state::MoreCmd::ResetStep(step) =>
+      if step == "stop" {
+        match self.desk {
+          Some(d) => {
+            let started = d.reset(done=fn() {
+              self.act(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Stopped))
+              self.act(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Cleared))
+            })
+            if !started {
+              self.act(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Failed("busy")))
+            }
+          }
+          None => self.act(comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Failed("unavailable")))
+        }
+      } else if step == "restart" {
+        // (the desk's reset leaves the app as a fresh launch's, at sign-in: no new run; the reset ends here)
+        self.act(comma_app_state::MoreAct::ResetFinished)
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
+      }
+    comma_app_state::MoreCmd::RecordMeeting =>
+      match self.audio {
+        Some(a) =>
+          if a.start(dictation=false) {
+            self.meeting = true
+            self.stopping = false
+            if !self.idle_hooked {
+              self.idle_hooked = true
+              a.on_idle(fn() { self.tick() })
+            }
+          } else {
+            self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
+          }
+        None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
+      }
+    comma_app_state::MoreCmd::StopMeeting =>
+      match self.audio {
+        Some(a) => {
+          // (its file kept, or why not, looked for from now on: not every frame of the meeting)
+          a.stop()
+          self.stopping = self.meeting
+          self.tick()
+          if self.stopping {
+            self.follow()
+          }
+        }
+        None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
+      }
+    comma_app_state::MoreCmd::PauseMeeting(on) =>
+      match self.audio {
+        Some(a) => if on { a.pause() } else { a.resume() }
+        None => ()
+      }
+    comma_app_state::MoreCmd::RevealPath(path) =>
+      if !(self.reveal)(path) {
+        self.say("The recording could not be shown in its folder", "无法在文件夹中显示该录音")
+      }
+    _ => ()
+  }
+}
+
+// (checked before each frame while something waits)
+fn MoreHost::follow(self : MoreHost) -> Unit {
+  if self.hooked {
+    return
+  }
+  self.hooked = true
+  let _ = ui::on_before_frame(fn() {
+    if self.waits() {
+      self.tick()
+    }
+  })
+}
+
+///|
+/// Whether the host looks each frame (a picture, a reveal, a stopped meeting's file); a meeting under way does not count.
+pub fn MoreHost::waits(self : MoreHost) -> Bool {
+  self.grab_for != None || self.reveals.length() > 0 || self.stopping
+}
+
+///|
+/// One look at what the host waits on.
+pub fn MoreHost::tick(self : MoreHost) -> Unit {
+  self.tick_grab()
+  self.tick_reveals()
+  self.tick_meeting()
+  if self.waits() {
+    hostapi::request_frame()
+  }
+}
+
+fn MoreHost::tick_grab(self : MoreHost) -> Unit {
+  match self.grab_for {
+    None => ()
+    Some((thread, ws, frames)) => {
+      if self.where_now() != (thread, ws) {
+        // (the person moved on: a late picture goes nowhere)
+        self.grab_for = None
+        return
+      }
+      match (self.grab)() {
+        None =>
+          if frames + 1 >= GRAB_FRAMES_MAX {
+            self.grab_for = None
+            self.say("The page's picture could not be taken", "无法截取页面")
+          } else {
+            self.grab_for = Some((thread, ws, frames + 1))
+          }
+        Some(png) => {
+          self.grab_for = None
+          if png.length() == 0 {
+            self.say("There is no page to capture", "没有可截取的页面")
+          } else {
+            self.grabs = self.grabs + 1
+            self.bridge.attach([("browser-" + self.grabs.to_string(), "page-" + self.grabs.to_string() + ".png", png)], true)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn MoreHost::tick_reveals(self : MoreHost) -> Unit {
+  if self.reveals.length() == 0 {
+    return
+  }
+  let ts = signals::untracked(fn() { self.bridge.model.ui.transfers.get() })
+  let left : Array[(String, Int, Int)] = []
+  for r in self.reveals {
+    let (file, before, frames) = r
+    let mut done = false
+    for t in ts {
+      if t.id > before && t.file == file && t.way == comma_app_state::TransferWay::Download {
+        match t.stage {
+          comma_app_state::TransferStage::Moved(path) => {
+            done = true
+            let shown = if path != "" { (self.reveal)(path) } else { match self.desk { Some(d) => d.reveal_download(); None => false } }
+            if !shown {
+              self.say("The file could not be shown in its folder", "无法在文件夹中显示该文件")
+            }
+          }
+          // (refused: nothing saved, nothing shown; a later save of the same file shows nothing either)
+          comma_app_state::TransferStage::Refused(_) => done = true
+          comma_app_state::TransferStage::Moving => ()
+        }
+      }
+    }
+    if !done {
+      // (a save that never lands is given up: the frames stop being asked for)
+      if frames + 1 >= REVEAL_FRAMES_MAX {
+        self.say("The file could not be shown in its folder", "无法在文件夹中显示该文件")
+      } else {
+        left.push((file, before, frames + 1))
+      }
+    }
+  }
+  self.reveals.clear()
+  for r in left {
+    self.reveals.push(r)
+  }
+}
+
+// (the meeting's recording stopped and now ended: kept, or why not, told to the model's recorder)
+fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
+  if !self.meeting {
+    return
+  }
+  match self.audio {
+    Some(a) =>
+      if signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle {
+        self.meeting = false
+        self.stopping = false
+        if a.last_said.starts_with("saved") {
+          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(a.last_path)))
+        } else {
+          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(if a.last_said == "" { "microphone" } else { a.last_said })))
+        }
+      }
+    None => {
+      self.meeting = false
+      self.stopping = false
+    }
+  }
+}
+
+let more_hosts : Array[MoreHost] = []
+
+///|
+/// A page's ask of the desktop host, through this shell's host side (made once, its desk and microphone the shell's).
+pub fn Shell::more_effect(self : Shell, c : comma_app_state::MoreCmd) -> Unit {
+  if more_hosts.length() == 0 {
+    let sh = self
+    more_hosts.push(MoreHost::new(self.bridge, open_window=fn(id : String) { sh.open_document_window(id) }))
+  }
+  let h = more_hosts[0]
+  h.desk = self.desk
+  h.audio = self.audio
+  h.effect(c)
+}

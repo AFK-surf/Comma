@@ -13,7 +13,12 @@ interface Point {
 }
 
 interface Cursor {
-  activate(holdMs?: number, at?: Point | null): Point;
+  activate(
+    holdMs?: number,
+    at?: Point | null,
+    options?: { mode?: "enter" | "steady" }
+  ): Point | null;
+  deactivate(): boolean;
   moveTo(
     x: number,
     y: number,
@@ -152,5 +157,148 @@ describe("in-app browser agent cursor", () => {
     delete pageGlobal[CURSOR];
     ({ cursor } = load());
     expect(cursor.activate(undefined, { x: 120, y: 80 })).toEqual({ x: 120, y: 80 });
+  });
+
+  it("stays visible past 5s thinking gaps, keeps steady mode without replaying bloom arrival, and fades cleanly on deactivate", () => {
+    vi.useFakeTimers();
+    lessMotion(false);
+    const root = keepShadowRoot();
+    const { cursor } = load();
+    const edge = () => root().firstElementChild as HTMLElement;
+    const pointer = () => root().querySelector("svg")!.parentElement!;
+    const finiteEdgeAnimations = () =>
+      edge()
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation.effect?.getTiming().iterations !== Infinity);
+    const turns = () =>
+      edge()
+        .getAnimations({ subtree: true })
+        .filter((animation) => animation.effect?.getTiming().iterations === Infinity);
+
+    cursor.activate();
+    expect(edge().style.opacity).toBe("1");
+    expect(pointer().style.opacity).toBe("1");
+    expect(finiteEdgeAnimations()).toHaveLength(1);
+
+    // Must survive typical LLM thinking gaps (e.g. 5s) without fading out.
+    vi.advanceTimersByTime(5_000);
+    expect(edge().style.opacity).toBe("1");
+    expect(pointer().style.opacity).toBe("1");
+    for (const turn of turns()) expect(turn.playState).toBe("running");
+
+    // Safety fallback expires at 30s when nothing renews or deactivates it.
+    vi.advanceTimersByTime(24_999);
+    expect(edge().style.opacity).toBe("1");
+    vi.advanceTimersByTime(1);
+    expect(edge().style.opacity).toBe("0");
+    expect(pointer().style.opacity).toBe("0");
+
+    // Cross-document steady continuation must appear immediately without bloom surge.
+    for (const el of document.querySelectorAll("comma-agent-cursor")) el.remove();
+    delete pageGlobal[CURSOR];
+    const next = load().cursor;
+    expect(next.activate(30_000, { x: 120, y: 80 }, { mode: "steady" })).toEqual({
+      x: 120,
+      y: 80,
+    });
+    expect(edge().style.opacity).toBe("1");
+    expect(pointer().style.opacity).toBe("1");
+    expect(finiteEdgeAnimations()).toHaveLength(0);
+    for (const turn of turns()) expect(turn.playState).toBe("running");
+
+    // Explicit deactivation fades immediately and pauses wheels after 400ms.
+    expect(next.deactivate()).toBe(true);
+    expect(edge().style.opacity).toBe("0");
+    expect(pointer().style.opacity).toBe("0");
+    vi.advanceTimersByTime(400);
+    for (const turn of turns()) expect(turn.playState).toBe("paused");
+  });
+
+  it("reveals the edge and cursor in steady mode when moveTo runs on a fresh document without prior activate", async () => {
+    lessMotion(false);
+    const root = keepShadowRoot();
+    const { cursor } = load();
+
+    await cursor.moveTo(100, 80, { animate: false });
+
+    const edge = root().firstElementChild as HTMLElement;
+    const pointer = root().querySelector("svg")!.parentElement!;
+    expect(edge.style.opacity).toBe("1");
+    expect(pointer.style.opacity).toBe("1");
+    const animations = edge.getAnimations({ subtree: true });
+    const finite = animations.filter(
+      (animation) => animation.effect?.getTiming().iterations !== Infinity
+    );
+    const turns = animations.filter(
+      (animation) => animation.effect?.getTiming().iterations === Infinity
+    );
+    expect(finite).toHaveLength(0);
+    expect(turns).toHaveLength(2);
+    for (const turn of turns) expect(turn.playState).toBe("running");
+  });
+
+  it("defers mounting safely when activate runs before documentElement exists at document_start", async () => {
+    lessMotion(false);
+    const root = keepShadowRoot();
+    const { cursor } = load();
+    const realRoot = document.documentElement;
+    let available = false;
+    const spy = vi
+      .spyOn(document, "documentElement", "get")
+      .mockImplementation(() =>
+        available ? realRoot : (null as unknown as HTMLElement)
+      );
+
+    expect(() =>
+      cursor.activate(30_000, { x: 90, y: 70 }, { mode: "steady" })
+    ).not.toThrow();
+    expect(document.querySelector("comma-agent-cursor")).toBeNull();
+
+    available = true;
+    // Simulate parser attaching a child to document so the root observer wakes.
+    const marker = document.createComment("root-ready");
+    document.append(marker);
+    await Promise.resolve();
+    marker.remove();
+    spy.mockRestore();
+
+    expect(document.querySelector("comma-agent-cursor")).not.toBeNull();
+    const edge = root().firstElementChild as HTMLElement;
+    const pointer = root().querySelector("svg")!.parentElement!;
+    expect(edge.style.opacity).toBe("1");
+    expect(pointer.style.opacity).toBe("1");
+  });
+
+  it("self-heals in steady mode when a page removes the overlay host without blocking clicks or entering snapshots", async () => {
+    document.body.innerHTML = `<button style="position: fixed; left: 20px; top: 20px; width: 80px; height: 40px">Save</button>`;
+    lessMotion(false);
+    const root = keepShadowRoot();
+    const { cursor, snapshot } = load();
+    const before = snapshot();
+
+    cursor.activate(30_000, { x: 50, y: 40 }, { mode: "enter" });
+    document.querySelector("comma-agent-cursor")!.remove();
+    await Promise.resolve();
+
+    const healed = document.querySelector("comma-agent-cursor");
+    expect(healed).not.toBeNull();
+    expect(healed!.getAttribute("aria-hidden")).toBe("true");
+    expect(healed!.shadowRoot).toBeNull();
+    const edge = root().firstElementChild as HTMLElement;
+    const pointer = root().querySelector("svg")!.parentElement!;
+    expect(edge.style.opacity).toBe("1");
+    expect(pointer.style.opacity).toBe("1");
+    const finite = edge
+      .getAnimations({ subtree: true })
+      .filter((animation) => animation.effect?.getTiming().iterations !== Infinity);
+    expect(finite).toHaveLength(0);
+    expect(document.elementFromPoint(50, 40)?.textContent).toBe("Save");
+    expect(snapshot()).toBe(before);
+
+    // Once deactivated, removing the host must NOT re-mount it.
+    expect(cursor.deactivate()).toBe(true);
+    healed!.remove();
+    await Promise.resolve();
+    expect(document.querySelector("comma-agent-cursor")).toBeNull();
   });
 });

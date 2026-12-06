@@ -15591,6 +15591,7 @@ defmodule SalixIM.ProviderTest do
       SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
     end)
 
+    enable_slack_router_status()
     secret = "slack-directed-agent-context-secret"
     channel_id = "C0DIRECTEDCONTEXT"
     root_ts = "1788148287.418099"
@@ -15825,6 +15826,7 @@ defmodule SalixIM.ProviderTest do
     SystemsRuntime.put_env(:salix_im, :fake_agent_delivery_test_pid, SystemsRuntime.Proc.self())
     on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid) end)
 
+    enable_slack_router_status()
     secret = "slack-app-home-secret"
 
     connects = [
@@ -15865,16 +15867,70 @@ defmodule SalixIM.ProviderTest do
                "im_provider:slack:#{connect["connect_id"]}:#{event_id}"
     end
 
-    # A person's DM is for the bot, so it is marked :eyes: without a mention.
-    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 2 end)
-    SystemsClock.settle()
+    # A person's DM is a request the status window shows by thread status,
+    # not by :eyes:.
+    for {_label, connect} <- connects do
+      assert eventually(fn ->
+               case SalixStore.CasRecord.get(
+                      Keys.ctl_im_slack_router_status_window(connect["connect_id"])
+                    ) do
+                 {:ok, %{"targets" => [%{"requests" => [%{"mode" => "status"}]}]}} -> true
+                 _ -> false
+               end
+             end)
+    end
 
-    assert MockSlack.requests("reactions.add")
-           |> Enum.map(&Map.take(&1.params, ["channel", "name"]))
-           |> Enum.sort_by(& &1["channel"]) == [
-             %{"channel" => "D-app-home-legacy", "name" => "eyes"},
-             %{"channel" => "D-app-home-triage", "name" => "eyes"}
-           ]
+    assert MockSlack.requests("reactions.add") == []
+  end
+
+  # The Slack status window owns `:eyes:` (`SalixIM.SlackRouterStatusActor`);
+  # the test config leaves its processes out of the application.
+  defp enable_slack_router_status do
+    previous = SystemsRuntime.get_env(:salix_im, :slack_router_status_placement)
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :slack_router_status_placement,
+      SalixIM.SlackRouterStatusPlacement.LocalFleet
+    )
+
+    on_exit(fn -> restore(:salix_im, :slack_router_status_placement, previous) end)
+
+    for {name, child} <- [
+          {SalixIM.SlackRouterStatusRegistry,
+           {Registry, keys: :unique, name: SalixIM.SlackRouterStatusRegistry}},
+          {SalixIM.SlackRouterStatusFleetSup,
+           {DynamicSupervisor, name: SalixIM.SlackRouterStatusFleetSup, strategy: :one_for_one}},
+          {SalixIM.SlackRouterStatusTaskSupervisor,
+           {SystemsRuntime.TaskSupervisor, name: SalixIM.SlackRouterStatusTaskSupervisor}}
+        ],
+        is_nil(Process.whereis(name)),
+        do: start_supervised!(Supervisor.child_spec(child, id: name))
+  end
+
+  # The Feishu and Lark progress card owns `OnIt` (`SalixIM.LarkSuiteProgressCardActor`);
+  # the test config leaves its processes out of the application.
+  defp enable_lark_suite_progress_card do
+    for {key, value} <- [
+          lark_suite_progress_card: true,
+          lark_suite_progress_card_placement: SalixIM.LarkSuiteProgressCardPlacement.Local
+        ] do
+      previous = SystemsRuntime.get_env(:salix_im, key)
+      SystemsRuntime.put_env(:salix_im, key, value)
+      on_exit(fn -> restore(:salix_im, key, previous) end)
+    end
+
+    for {name, child} <- [
+          {SalixIM.LarkSuiteProgressCardRegistry,
+           {SystemsRuntime.Registry, keys: :unique, name: SalixIM.LarkSuiteProgressCardRegistry}},
+          {SalixIM.LarkSuiteProgressCardFleetSup,
+           {SystemsRuntime.DynamicSupervisor,
+            name: SalixIM.LarkSuiteProgressCardFleetSup, strategy: :one_for_one}},
+          {SalixIM.LarkSuiteProgressCardTaskSupervisor,
+           {SystemsRuntime.TaskSupervisor, name: SalixIM.LarkSuiteProgressCardTaskSupervisor}}
+        ],
+        is_nil(Process.whereis(name)),
+        do: start_supervised!(Supervisor.child_spec(child, id: name))
   end
 
   defp seed_slack_inbound_connect(group_id, tenant, _label, secret) do
@@ -17583,6 +17639,7 @@ defmodule SalixIM.ProviderTest do
       SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
     end)
 
+    enable_slack_router_status()
     secret = "slack-secret"
     connect = seed_slack_inbound_connect(group_id, tenant, "sl-thread-mention-cache", secret)
 
@@ -17800,16 +17857,17 @@ defmodule SalixIM.ProviderTest do
 
     assert length(MockSlack.requests("conversations.replies")) == 1
 
-    # Each message for the bot gets :eyes: at ingress, before any Router
-    # turn: both @-mentions and the unmentioned reply in the thread it joined.
-    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 3 end)
+    # Both @-mentions in the thread of several people are requests and get
+    # :eyes: as they are queued. The unmentioned reply of a second person is
+    # thread talk: the Router reads it, with no mark.
+    assert eventually(fn -> length(MockSlack.requests("reactions.add")) >= 2 end)
     SystemsClock.settle()
 
     assert MockSlack.requests("reactions.add")
            |> Enum.map(&Map.take(&1.params, ["channel", "timestamp", "name"]))
            |> Enum.sort_by(& &1["timestamp"]) ==
              for(
-               ts <- ["105.000013", "105.000014", "105.000015"],
+               ts <- ["105.000013", "105.000015"],
                do: %{"channel" => "C-thread-mention-cache", "timestamp" => ts, "name" => "eyes"}
              )
   end
@@ -18731,19 +18789,21 @@ defmodule SalixIM.ProviderTest do
                })
     end
 
-    reply = fn user, ts ->
-      envelope =
-        slack_envelope("Ev-question-reply-" <> ts, %{
-          "type" => "app_mention",
-          "user" => user,
-          "text" => "<@Ubot> Friday works",
-          "channel" => "C1",
-          "channel_type" => "channel",
-          "ts" => ts,
-          "event_ts" => ts,
-          "thread_ts" => "500.0"
-        })
+    reply_envelope = fn user, ts ->
+      slack_envelope("Ev-question-reply-" <> ts, %{
+        "type" => "app_mention",
+        "user" => user,
+        "text" => "<@Ubot> Friday works",
+        "channel" => "C1",
+        "channel_type" => "channel",
+        "ts" => ts,
+        "event_ts" => ts,
+        "thread_ts" => "500.0"
+      })
+    end
 
+    reply = fn user, ts ->
+      envelope = reply_envelope.(user, ts)
       raw = Jason.encode!(envelope)
 
       SalixIM.ProviderHTTP.handle_slack_event(
@@ -18755,6 +18815,20 @@ defmodule SalixIM.ProviderTest do
     end
 
     SalixAgent.LLM.Mock.script([{:final, "ack"}, {:final, "ack"}])
+
+    # Ingress reads whether a message answers an open card before the
+    # delivery closes it: only a card's decider does.
+    refute SalixIM.OpenQuestionCards.answers_open_card?(
+             :slack,
+             connect,
+             reply_envelope.("U7", "500.7")
+           )
+
+    assert SalixIM.OpenQuestionCards.answers_open_card?(
+             :slack,
+             connect,
+             reply_envelope.("U9", "500.8")
+           )
 
     # A reply of someone the cards do not wait for closes none of them.
     assert {:ok, :accepted} = reply.("U7", "500.7")
@@ -19293,6 +19367,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
+    enable_lark_suite_progress_card()
     base_url = BanditServer.serve!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
@@ -19375,7 +19450,7 @@ defmodule SalixIM.ProviderTest do
       "im_api.feishu.reply_text"
     ])
 
-    # The mention is marked OnIt at ingress, before any Router turn.
+    # The mention is a request: OnIt as the Router accepts it, before any turn.
     assert eventually(fn -> MockProviderRuntime.requests(:feishu_add_reaction) != [] end)
 
     assert [%{message_id: "om_gm", params: %{"reaction_type" => %{"emoji_type" => "OnIt"}}}] =
@@ -20192,15 +20267,10 @@ defmodule SalixIM.ProviderTest do
       "continue without mention"
     )
 
-    # The reply is for the bot without a mention, so it is marked OnIt too.
-    assert eventually(fn -> MockProviderRuntime.requests(:feishu_add_reaction) != [] end)
-
-    assert [
-             %{
-               message_id: "om_thread_followup",
-               params: %{"reaction_type" => %{"emoji_type" => "OnIt"}}
-             }
-           ] = MockProviderRuntime.requests(:feishu_add_reaction)
+    # A plain reply in a thread whose people are unknown reaches the Router
+    # as thread talk: no OnIt.
+    SystemsClock.settle()
+    assert MockProviderRuntime.requests(:feishu_add_reaction) == []
   end
 
   test "Feishu inbound ignores a group message that does not mention the bot", %{
@@ -20253,6 +20323,7 @@ defmodule SalixIM.ProviderTest do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
 
     start_supervised!(MockProviderRuntime)
+    enable_lark_suite_progress_card()
     base_url = BanditServer.serve!(MockProviderRuntime)
     previous_base = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
@@ -20305,7 +20376,7 @@ defmodule SalixIM.ProviderTest do
       "signed direct message"
     )
 
-    # A private message is for the bot, so it is marked too.
+    # A private message is a request, so it gets OnIt too.
     assert eventually(fn -> MockProviderRuntime.requests(:feishu_add_reaction) != [] end)
     assert [%{message_id: "om_signed"}] = MockProviderRuntime.requests(:feishu_add_reaction)
 

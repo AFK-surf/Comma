@@ -1,0 +1,548 @@
+// Comma's model picker (model-picker/ModelPicker.tsx): one way to choose what an Agent runs, the model, how hard it
+// thinks and which account runs it, side by side in one panel, each choice taking effect as it is made. Its rules
+// (`ModelPicker`: a new model waits for its effort; an account the new model cannot use is dropped; a model only a
+// pay-per-use key serves turns pay-per-use on and says so) are kept apart from its look so they are tested alone.
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A model the picker offers: its id, its name, the line it belongs to ("" its name), its maker's mark, its efforts.
+pub struct PickerModel {
+  id : String
+  name : String
+  family : String
+  icon : Option[comma_icons::Icon]
+  efforts : Array[String]
+}
+
+///|
+/// A model the picker offers.
+pub fn picker_model(id : String, name : String, family~ : String = "", icon? : comma_icons::Icon, efforts~ : Array[String] = []) -> PickerModel {
+  PickerModel::{ id, name, family, icon, efforts }
+}
+
+///|
+/// An account (a profile) that can run a model: its id, its name, a short state ("" none), whether that state warns.
+pub struct PickerAccount {
+  id : String
+  name : String
+  note : String
+  warning : Bool
+}
+
+///|
+/// An account the picker offers.
+pub fn picker_account(id : String, name : String, note~ : String = "", warning~ : Bool = false) -> PickerAccount {
+  PickerAccount::{ id, name, note, warning }
+}
+
+///|
+/// What is chosen (ModelPickerValue): the model (None the built-in), its effort (None its default), the account (None
+/// the system's choice) and, with that, whether it may use pay-per-use keys.
+#derive(Eq, Debug)
+pub struct ModelChoice {
+  model : Option[String]
+  effort : Option[String]
+  profile : Option[String]
+  allow_paid : Bool
+}
+
+///|
+/// A choice.
+pub fn model_choice(model : Option[String], effort~ : Option[String] = None, profile~ : Option[String] = None, allow_paid~ : Bool = false) -> ModelChoice {
+  ModelChoice::{ model, effort, profile, allow_paid }
+}
+
+///|
+/// The picker's rules over what is chosen in its panel (its draft) as ModelPicker.tsx keeps them.
+pub struct ModelPicker {
+  models : Array[PickerModel]
+  accounts_for : (String) -> Array[PickerAccount]
+  paid_only : (String) -> Bool
+  choose_account : Bool
+  on_change : (ModelChoice) -> Unit
+  draft : signals::Signal[ModelChoice]
+  awaiting_effort : signals::Signal[Bool]
+  auto_paid : signals::Signal[Bool]
+  open : signals::Signal[Bool]
+}
+
+///|
+/// The rules for `models`, the accounts `accounts_for` a model, whether only pay-per-use keys serve one (`paid_only`),
+/// whether an account is chosen at all (`choose_account`), `on_change` told each choice that takes effect.
+pub fn ModelPicker::new(models : Array[PickerModel], accounts_for~ : (String) -> Array[PickerAccount] = fn(_m : String) { [] }, paid_only~ : (String) -> Bool = fn(_m : String) { false }, choose_account~ : Bool = true, on_change~ : (ModelChoice) -> Unit = fn(_c : ModelChoice) { () }) -> ModelPicker {
+  ModelPicker::{
+    models,
+    accounts_for,
+    paid_only,
+    choose_account,
+    on_change,
+    draft: signals::signal(model_choice(None)),
+    awaiting_effort: signals::signal(false),
+    auto_paid: signals::signal(false),
+    open: signals::signal(false),
+  }
+}
+
+///|
+/// The model of `id`, if offered.
+pub fn ModelPicker::model(self : ModelPicker, id : Option[String]) -> Option[PickerModel] {
+  match id {
+    Some(i) => {
+      for m in self.models {
+        if m.id == i {
+          return Some(m)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+/// Opened on `value`: the draft is it, nothing awaited, pay-per-use not turned on by the panel.
+pub fn ModelPicker::open_on(self : ModelPicker, value : ModelChoice) -> Unit {
+  self.auto_paid.set(false)
+  self.draft.set(value)
+  self.awaiting_effort.set(false)
+  self.open.set(true)
+}
+
+///|
+/// Closed: a new model still waiting for its effort is saved at its default effort, so what the panel showed holds.
+pub fn ModelPicker::close(self : ModelPicker) -> Unit {
+  self.open.set(false)
+  if signals::untracked(fn() { self.awaiting_effort.get() }) {
+    self.awaiting_effort.set(false)
+    (self.on_change)(signals::untracked(fn() { self.draft.get() }))
+  }
+}
+
+// (a patch of the draft: an effort, or an account for the model in effect, is saved at once; a new model waits)
+fn ModelPicker::choose(self : ModelPicker, next : ModelChoice, effort : Bool, clears_auto : Bool) -> Unit {
+  if clears_auto {
+    self.auto_paid.set(false)
+  }
+  self.draft.set(next)
+  if !signals::untracked(fn() { self.awaiting_effort.get() }) || effort {
+    self.awaiting_effort.set(false)
+    (self.on_change)(next)
+  }
+}
+
+///|
+/// Its effort chosen (None its default).
+pub fn ModelPicker::choose_effort(self : ModelPicker, effort : Option[String]) -> Unit {
+  let d = signals::untracked(fn() { self.draft.get() })
+  self.choose(ModelChoice::{ ..d, effort }, true, false)
+}
+
+///|
+/// Its account chosen (None the system's choice).
+pub fn ModelPicker::choose_profile(self : ModelPicker, profile : Option[String]) -> Unit {
+  let d = signals::untracked(fn() { self.draft.get() })
+  self.choose(ModelChoice::{ ..d, profile }, false, profile is Some(_))
+}
+
+///|
+/// Whether the system's choice may use pay-per-use keys.
+pub fn ModelPicker::set_allow_paid(self : ModelPicker, on : Bool) -> Unit {
+  let d = signals::untracked(fn() { self.draft.get() })
+  self.choose(ModelChoice::{ ..d, allow_paid: on }, false, true)
+}
+
+///|
+/// Model `id` picked (None the built-in): its effort reset to its default and awaited where it has efforts, an
+/// account it cannot use dropped, pay-per-use turned on where only that serves it with the system's choice of account
+/// (and off again where the panel turned it on); saved at once where nothing is awaited. Whether the panel closes
+/// (nothing left to choose: a model with no efforts and no account to choose).
+pub fn ModelPicker::pick_model(self : ModelPicker, id : Option[String]) -> Bool {
+  let d = signals::untracked(fn() { self.draft.get() })
+  if id == d.model {
+    return false
+  }
+  let profile = match (id, d.profile) {
+    (Some(m), Some(p)) => {
+      let mut keeps = false
+      for a in (self.accounts_for)(m) {
+        if a.id == p {
+          keeps = true
+        }
+      }
+      if keeps { Some(p) } else { None }
+    }
+    _ => None
+  }
+  let allowed = d.allow_paid && !signals::untracked(fn() { self.auto_paid.get() })
+  let auto = !allowed && profile is None && (match id { Some(m) => (self.paid_only)(m); None => false })
+  self.auto_paid.set(auto)
+  let picked = ModelChoice::{ model: id, effort: None, profile, allow_paid: allowed || auto }
+  self.draft.set(picked)
+  match self.model(id) {
+    Some(m) if m.efforts.length() > 0 => {
+      self.awaiting_effort.set(true)
+      false
+    }
+    _ => {
+      self.awaiting_effort.set(false)
+      (self.on_change)(picked)
+      !self.choose_account
+    }
+  }
+}
+
+///|
+/// `s` in lower case (the filter's words, a model's name and id compared so).
+pub fn picker_lower(s : String) -> String {
+  let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let low = "abcdefghijklmnopqrstuvwxyz"
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.view(i, i + 1).to_string()
+    let k = up.index_of(c)
+    b.write_string(if k >= 0 { low.view(k, k + 1).to_string() } else { c })
+  }
+  b.to_string()
+}
+
+///|
+/// The models `words` finds, trimmed and in any case: each whose name or id holds them; all for none.
+pub fn picker_listed(models : Array[PickerModel], words : String) -> Array[PickerModel] {
+  let w = picker_lower(words.trim())
+  if w == "" {
+    return models
+  }
+  let out : Array[PickerModel] = []
+  for m in models {
+    if picker_lower(m.name).contains(w) || picker_lower(m.id).contains(w) {
+      out.push(m)
+    }
+  }
+  out
+}
+
+///|
+/// The words a picker's labels say (ModelPickerLabels).
+pub struct PickerLabels {
+  models : String
+  effort : String
+  default_effort : String
+  account : String
+  auto : String
+  auto_note : String
+  allow_paid : String
+  allow_paid_auto : String
+  builtin : String
+  search : String
+  no_match : String
+}
+
+///|
+/// The picker's words in English.
+pub fn picker_labels() -> PickerLabels {
+  PickerLabels::{
+    models: "Models",
+    effort: "Effort",
+    default_effort: "Default",
+    account: "Account",
+    auto: "Automatic",
+    auto_note: "Comma picks an account that can run it",
+    allow_paid: "Allow pay-per-use keys",
+    allow_paid_auto: "Pay-per-use is on: only API keys serve this model.",
+    builtin: "Comma",
+    search: "Search models",
+    no_match: "No model matches",
+  }
+}
+
+// (an option of a column, optionClass: `flex w-full items-center gap-sm rounded-md px-md py-xs text-left text-sm
+// text-primary`, `hover:bg-secondary`, chosen `bg-secondary font-medium`)
+fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press : () -> Unit, icon? : comma_icons::Icon, note~ : String = "", warning~ : Bool = false) -> view::View {
+  headless::button(parent, fn() { label }, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { true }) || b.focus_shown() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { alpha(colors().bg_secondary, if chosen() { 1.0 } else { hand.shown(b) }) }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label, pressed=chosen())) }))
+    match icon {
+      Some(i) => { let _ = icon_node(b, i, tw(4.0), fn() { colors().fg_secondary }) }
+      None => ()
+    }
+    let _ = b.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = col.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::Is(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_regular)).words_look(view::Live::By(fn() { words_in(comma_tokens::type_small, weight=if chosen() { comma_tokens::weight_medium } else { comma_tokens::weight_regular }) })).allow_ellipsis(view::Live::Is(true)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      if note != "" {
+        let _ = col.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::Is(note), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { let c = colors(); if warning { c.text_warning_primary } else { c.text_tertiary } }))
+        })
+      }
+    })
+  })
+}
+
+// (a column's heading: `px-md pt-xs pb-xxs text-xs font-medium text-tertiary`)
+fn picker_heading(parent : view::View, words : String, weight~ : Int = comma_tokens::weight_medium, ink~ : () -> Int64 = fn() { colors().text_tertiary }) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xxs))).words(view::Live::Is(words), look=words_in(comma_tokens::type_mini, weight=weight)).ink(view::Live::By(ink))
+  })
+}
+
+///|
+/// Comma's model picker in `parent`, `value` what is in effect, its panel in `layer`: a trigger (`h-9 rounded-lg
+/// bg-primary px-md text-sm shadow-xs ring-1 ring-primary`, `gap-sm`; the model's mark, its name `font-medium`, its
+/// effort and account `text-tertiary`, a `chevron-down` `size-4 text-quaternary`; `fixed` width `w-64`), opening under
+/// its end (`bottom end`, `offset spacing.xs`) a panel (`rounded-xl bg-popup-secondary p-sm shadow-xs ring-1
+/// ring-primary`): the models (`w-64`; the built-in first; each family a group named where there are two or more),
+/// the chosen model's efforts beside them (`w-36`, its default first), then the account row under a
+/// `border-secondary` line (`mt-sm pt-sm`) opening the accounts (`w-72`): the system's choice with its note and the
+/// pay-per-use switch, then each account with its note; a note under them where the panel turned pay-per-use on.
+/// Read out a button named `label`, its panel a dialog.
+pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicker, value : () -> ModelChoice, label~ : String = "Model", labels~ : PickerLabels = picker_labels(), builtin_icon? : comma_icons::Icon, fixed~ : Bool = false, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  let accounts_open : signals::Signal[Bool] = signals::signal(false)
+  let close = fn() { cause(fn() { accounts_open.set(false); picker.close() }) }
+  let trigger = headless::disclosure(parent, fn() { label }, fn() { picker.open.get() }, fn(_v : view::View) {
+    if signals::untracked(fn() { picker.open.get() }) {
+      close()
+    } else {
+      cause(fn() { picker.open_on(signals::untracked(value)) })
+    }
+  }, disabled=disabled, fn(t : view::View, _d : headless::Disclosure) -> Unit {
+    let hand = eased_by(t, fn() { lit(t, fn() { !disabled() }) }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let _ = t
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(tw(9.0))))
+    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    if fixed {
+      let _ = t.width(view::Live::Is(Some(tw(64.0))))
+    }
+    // (`hover:bg-primary_hover`)
+    face(t, fn() { comma_tokens::radius_lg }, fn() { let c = colors(); mix(c.bg_secondary_hover, hand.shown(t), c.bg_primary) }, edge=fn() { let c = colors(); if picker.open.get() { (2.0, c.border_primary) } else { (comma_tokens::border_width_default, c.border_primary) } }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let mark = fn() -> Option[comma_icons::Icon] {
+      match picker.model(value().model) {
+        Some(m) => m.icon
+        None => builtin_icon
+      }
+    }
+    let _ = t.box(fn(slot : view::View) -> Unit {
+      slot.pick(fn() { mark() is Some(_) }, fn(s : view::View, there : Bool) {
+        if there {
+          match signals::untracked(mark) {
+            Some(i) => { let _ = icon_node(s, i, tw(4.0), fn() { colors().fg_secondary }) }
+            None => ()
+          }
+        }
+      })
+    })
+    let _ = t.box(fn(words : view::View) -> Unit {
+      let _ = words.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      if fixed {
+        let _ = words.grow(view::Live::Is(1.0))
+      }
+      let _ = words.box(fn(w : view::View) -> Unit {
+        let _ = w.min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::By(fn() {
+          match picker.model(value().model) {
+            Some(m) => m.name
+            None => match value().model { Some(id) => id; None => labels.builtin }
+          }
+        }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      let _ = words.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() {
+          let v = value()
+          match picker.model(v.model) {
+            Some(m) if m.efforts.length() > 0 || v.effort is Some(_) => v.effort.unwrap_or(labels.default_effort)
+            _ => ""
+          }
+        }), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+      if picker.choose_account {
+        let _ = words.box(fn(w : view::View) -> Unit {
+          let _ = w.min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::By(fn() {
+            let v = value()
+            match (picker.model(v.model), v.model) {
+              (Some(_), Some(m)) => {
+                let mut name = labels.auto
+                for a in (picker.accounts_for)(m) {
+                  if Some(a.id) == v.profile {
+                    name = a.name
+                  }
+                }
+                name
+              }
+              _ => ""
+            }
+          }), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_tertiary }))
+        })
+      }
+    })
+    let _ = icon_node(t, comma_icons::outlined_chevron_down_small, tw(4.0), fn() { colors().fg_quaternary })
+    ring_node(t, ink=focus_ink_gray())
+  })
+  let h = layer.holder(trigger)
+  escape_closes(h, fn() { picker.open.get() }, close)
+  h.show(fn() { picker.open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  h.show(fn() { picker.open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+    let e = opening(p, fn() { picker.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
+    let _ = p.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=label))))
+    panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { picker.open.get() })
+    let _ = p.box(fn(cols : view::View) -> Unit {
+      let _ = cols.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = cols.box(fn(list : view::View) -> Unit {
+        let _ = list.width(view::Live::Is(Some(tw(64.0)))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=labels.models))))
+        picker_heading(list, labels.models)
+        // (more than eight models: a search field over them (`mx-xs`), the list held to `max-h-80` and scrolled)
+        let many = picker.models.length() > 8
+        let filter : signals::Signal[String] = signals::signal("")
+        if many {
+          let _ = list.box(fn(f : view::View) -> Unit {
+            let _ = f.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+            let _ = input_node(f, ui::Field::new(), placeholder=labels.search, label=labels.search, size=ControlSize::ControlSm, edited=fn(t : String) { filter.set(t) })
+          })
+        }
+        let options = fn(opts : view::View) -> Unit {
+          let _ = opts.gap(view::Live::Is(comma_tokens::space_xxs))
+          opts.pick(fn() { picker_lower(filter.get()) }, fn(body : view::View, words : String) {
+            let _ = body.gap(view::Live::Is(comma_tokens::space_xxs))
+            let draft_model = fn() { picker.draft.get().model }
+            let _ = picker_option(body, labels.builtin, fn() { draft_model() is None }, fn() { if picker.pick_model(None) { close() } }, icon?=builtin_icon)
+            let listed = picker_listed(picker.models, words)
+            // (the families in the order their first model comes)
+            let families : Array[String] = []
+            for m in listed {
+              let f = if m.family == "" { m.name } else { m.family }
+              if !families.contains(f) {
+                families.push(f)
+              }
+            }
+            for f in families {
+              if families.length() >= 2 {
+                // (legend: `px-md pt-sm pb-xxs text-xs text-quaternary`)
+                let _ = body.box(fn(w : view::View) -> Unit {
+                  let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_xxs))).words(view::Live::Is(f), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_quaternary }))
+                })
+              }
+              for m in listed {
+                let fam = if m.family == "" { m.name } else { m.family }
+                if fam == f {
+                  let id = m.id
+                  let _ = picker_option(body, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, icon?=m.icon)
+                }
+              }
+            }
+            if words != "" && listed.length() == 0 {
+              // (`px-md py-xs text-xs text-tertiary`)
+              let _ = body.box(fn(w : view::View) -> Unit {
+                let _ = w.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).words(view::Live::Is(labels.no_match), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=labels.no_match))))
+              })
+            }
+          })
+        }
+        if many {
+          let _ = list.box(fn(held : view::View) -> Unit {
+            let _ = held.height(view::Live::Is(Some(tw(80.0))))
+            let _ = scroll_area_node(held, options, label=labels.models)
+          })
+        } else {
+          let _ = list.box(options)
+        }
+      })
+      cols.show(fn() { match picker.model(picker.draft.get().model) { Some(m) => m.efforts.length() > 0; None => false } }, fn(col : view::View) -> Unit {
+        let _ = col.width(view::Live::Is(Some(tw(36.0)))).gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=labels.effort))))
+        picker_heading(col, labels.effort)
+        col.pick(fn() { picker.draft.get().model }, fn(list : view::View, _id : Option[String]) {
+          let _ = list.gap(view::Live::Is(comma_tokens::space_xxs))
+          let efforts : Array[Option[String]] = [None]
+          match picker.model(signals::untracked(fn() { picker.draft.get().model })) {
+            Some(m) => { for x in m.efforts { efforts.push(Some(x)) } }
+            None => ()
+          }
+          for ef in efforts {
+            let which = ef
+            let _ = picker_option(list, which.unwrap_or(labels.default_effort), fn() { !picker.awaiting_effort.get() && picker.draft.get().effort == which }, fn() { picker.choose_effort(which) })
+          }
+        })
+      })
+    })
+    if picker.choose_account {
+      p.show(fn() { picker.model(picker.draft.get().model) is Some(_) }, fn(row : view::View) -> Unit {
+        let _ = row.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+        let _ = row.box(fn(line : view::View) -> Unit {
+          let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().border_secondary }))
+        })
+        let acct = headless::disclosure(row, fn() { labels.account }, fn() { accounts_open.get() }, fn(_v : view::View) { cause(fn() { accounts_open.set(!signals::untracked(fn() { accounts_open.get() })) }) }, fn(b : view::View, _d : headless::Disclosure) -> Unit {
+          let hand = eased_by(b, fn() { lit(b, fn() { true }) || b.focus_shown() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { alpha(colors().bg_secondary, hand.shown(b)) }))
+          let _ = b.box(fn(w : view::View) -> Unit {
+            let _ = w.words(view::Live::Is(labels.account), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_tertiary }))
+          })
+          let _ = b.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::By(fn() {
+              let d = picker.draft.get()
+              let mut name = labels.auto
+              match d.model {
+                Some(m) => { for a in (picker.accounts_for)(m) { if Some(a.id) == d.profile { name = a.name } } }
+                None => ()
+              }
+              name
+            }), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_primary }))
+          })
+          let _ = icon_node(b, comma_icons::outlined_chevron_right_small, tw(4.0), fn() { colors().fg_quaternary })
+        })
+        let ah = layer.holder(acct)
+        let close_accounts = fn() { cause(fn() { accounts_open.set(false) }) }
+        escape_closes(ah, fn() { accounts_open.get() }, close_accounts)
+        ah.show(fn() { accounts_open.get() }, fn(c : view::View) { closes_outside(c, close_accounts, "Close " + labels.account) })
+        ah.show(fn() { accounts_open.get() }, leave=comma_tokens::ms_menu_exit, fn(ap : view::View) -> Unit {
+          let ae = opening(ap, fn() { accounts_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+          // (MenuPopover `placement="right bottom"`, `offset spacing.md`)
+          let _ = ap.beside(acct.id(), side=view::Side::Right, along=view::Along::End, offset=comma_tokens::space_md)
+          let _ = ap.width(view::Live::Is(Some(tw(72.0)))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=labels.account))))
+          panel_look(ap, ae, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, open=fn() { accounts_open.get() })
+          picker_heading(ap, labels.account)
+          let _ = picker_option(ap, labels.auto, fn() { picker.draft.get().profile is None }, fn() { picker.choose_profile(None) }, note=labels.auto_note)
+          ap.show(fn() { picker.draft.get().profile is None }, fn(sw : view::View) -> Unit {
+            let _ = sw.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+            let _ = toggle_node(sw, fn() { picker.draft.get().allow_paid }, fn(v : Bool) { picker.set_allow_paid(v) }, fn() { labels.allow_paid }, show_label=true)
+          })
+          // (the accounts of the model chosen now, made again as it changes)
+          ap.pick(fn() { picker.draft.get().model }, fn(rows : view::View, model : Option[String]) {
+          let _ = rows.gap(view::Live::Is(comma_tokens::space_xxs))
+          match model {
+            Some(m) => {
+              for a in (picker.accounts_for)(m) {
+                let id = a.id
+                let _ = picker_option(rows, a.name, fn() { picker.draft.get().profile == Some(id) }, fn() {
+                  picker.choose_profile(Some(id))
+                  cause(fn() { accounts_open.set(false) })
+                  let _ = acct.ask_focus()
+                }, note=a.note, warning=a.warning)
+              }
+            }
+            None => ()
+          }
+          })
+        })
+      })
+    }
+    p.show(fn() { picker.auto_paid.get() }, fn(n : view::View) -> Unit {
+      let _ = n.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, 0.0))).max_width(view::Live::Is(Some(tw(64.0) + tw(36.0) + comma_tokens::space_sm))).words(view::Live::Is(labels.allow_paid_auto), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=labels.allow_paid_auto))))
+    })
+  })
+  trigger
+}

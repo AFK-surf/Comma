@@ -91,7 +91,7 @@ export const motionDuration = {
    */
   replyThreadEnter: 380,
   /** The thread settling back into the transcript; quicker, the eye already knows the way. */
-  replyThreadExit: 280,
+  replyThreadExit: 220,
   menuEnter: 120,
   menuExit: 80,
   /** Settling time before a pointer-driven preview handoff. */
@@ -365,6 +365,8 @@ export const motionScale = {
   menuEnter: 0.98,
   menuExit: 0.99,
   commandPaletteExit: 0.96,
+  /** An off-screen reply thread bubble settling away toward its place in the timeline. */
+  replyThreadExit: 0.96,
   revealItem: 0.97,
   loginStage: 0.9,
   /** Active verification cell; Figma 52px over the 47px rest size. */

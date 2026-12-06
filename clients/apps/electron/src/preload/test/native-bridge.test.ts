@@ -1004,6 +1004,11 @@ function sampleCommandInput(id: string) {
     case "browserSidebar.close":
     case "browserSidebar.dismissPasskey":
       return { sessionId: "workspace-1:conversation-1" };
+    case "browserSidebar.setAgentControl":
+      return {
+        action: "take",
+        sessionId: "workspace-1:conversation-1",
+      };
     case "browserSidebar.inspect":
       return {
         action: "start",

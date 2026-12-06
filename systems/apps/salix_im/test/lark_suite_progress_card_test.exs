@@ -70,6 +70,18 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
       :ok
     end
 
+    @impl true
+    def react(_target, message_id) do
+      SystemsRuntime.Proc.send(test_pid(), {:react, message_id})
+      {:ok, "re_" <> message_id}
+    end
+
+    @impl true
+    def unreact(_target, message_id, reaction_id) do
+      SystemsRuntime.Proc.send(test_pid(), {:unreact, message_id, reaction_id})
+      :ok
+    end
+
     defp test_pid, do: SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card_test_pid)
   end
 
@@ -316,6 +328,96 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     assert body(card) =~ "- 执行命令"
     assert body(card) =~ "- 读Slack线程"
     refute body(card) =~ ~r/im_api|env\.exec|toolu_|http-tool/
+  end
+
+  describe "OnIt" do
+    test "comes with the request and goes when its turn ends, answered or not", c do
+      LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+      settle_receive({:react, "om_source"})
+
+      Activity.put(working([@source], tool("web.search", "call-1", "q")))
+      SystemsClock.settle()
+      refute_received {:unreact, _, _}
+
+      Activity.put(%{"state" => "stopped"})
+      settle_receive({:unreact, "om_source", "re_om_source"})
+    end
+
+    test "a request the Router has not reached keeps it while an earlier turn ends", c do
+      Activity.put(working([@source], tool("web.search", "call-1", "q")))
+      LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+      settle_receive({:react, "om_source"})
+
+      later = %{c.source | "source_id" => @source <> "-later", "message_id" => "om_later"}
+      LarkSuiteProgressCardActor.activate(c.pid, later, @session_id)
+      settle_receive({:react, "om_later"})
+
+      # The first turn ends while the Router works on another chat.
+      Activity.put(working([@other_chat_source], tool("web.search", "call-2", "q")))
+      settle_receive({:unreact, "om_source", _})
+      SystemsClock.settle()
+      refute_received {:unreact, "om_later", _}
+
+      Activity.put(working([@source <> "-later"], tool("web.search", "call-3", "q")))
+      SystemsClock.settle()
+      Activity.put(%{"state" => "stopped"})
+      settle_receive({:unreact, "om_later", "re_om_later"})
+    end
+
+    test "goes after a turn too short to read", c do
+      LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+      settle_receive({:react, "om_source"})
+
+      # The idle Router never showed the request held: after 10 seconds its
+      # turn is over.
+      Activity.put(%{"state" => "stopped"})
+      settle_receive({:unreact, "om_source", _})
+    end
+
+    test "stays on a Task thread request until its Worker's turn ends or the live bound", c do
+      source = %{
+        "source_id" => @source <> "-task",
+        "message_id" => "om_task",
+        "conversation_id" => "cnv1_not_started"
+      }
+
+      LarkSuiteProgressCardActor.activate_conversation(c.pid, source)
+      settle_receive({:react, "om_task"})
+
+      # The Worker has not started: no 10-second bound, and no card.
+      advance_and_settle(60_000)
+      refute_received {:unreact, "om_task", _}
+      refute_received {:post, _, _, _, _}
+
+      advance_and_settle(30 * 60_000)
+      assert_received {:unreact, "om_task", "re_om_task"}
+    end
+
+    test "goes when the Router fails on the request", c do
+      Activity.put(working([@source], tool("web.search", "call-1", "q")))
+      LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+      settle_receive({:react, "om_source"})
+
+      Activity.put(%{
+        "state" => "error",
+        "status" => "error: failed",
+        "_active_source_message_ids" => [@source]
+      })
+
+      settle_receive({:unreact, "om_source", _})
+    end
+
+    test "still comes and goes with the card turned off", c do
+      SystemsRuntime.put_env(:salix_im, :lark_suite_progress_card, false)
+      LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+      settle_receive({:react, "om_source"})
+
+      Activity.put(working([@source], tool("web.search", "call-1", "q")))
+      SystemsClock.settle()
+      Activity.put(%{"state" => "stopped"})
+      settle_receive({:unreact, "om_source", _})
+      refute_received {:post, _, _, _, _}
+    end
   end
 
   test "the card speaks the language of the message" do

@@ -12,6 +12,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { log } from "../ops/log.ts";
+import { formatMemSummary, getOomReader, isOomExitCodeOrSignal, oomKillDelta, type MemInfo } from "../ops/oom.ts";
 import { RunnerConnection, findRunner, leave, listening, runnersDir, startRunner, type Exit, type RunnerInfo } from "./runner.ts";
 import { wall } from "../ops/fibers.ts";
 
@@ -37,6 +38,16 @@ export function describeExit(exit: Exit): string {
   const named = ["TERM", "KILL", "INT", "HUP"];
   if (exit.signal && named.includes(exit.signal)) return `SIG${exit.signal}`;
   return exit.signal ? `signal ${exit.signal}` : "unknown";
+}
+
+/// Annotates a SIGKILL / 137 exit with Linux OOM killer correlation when `oom_kill` increased.
+export function describeExitWithOom(exit: Exit, oomDelta: number, memInfo: MemInfo | null): string {
+  const base = describeExit(exit);
+  if (oomDelta <= 0 || !isOomExitCodeOrSignal(base)) return base;
+  const mem = formatMemSummary(memInfo);
+  return mem === ""
+    ? `${base} - likely killed by the sandbox Linux OOM killer; reduce concurrency or memory usage and retry`
+    : `${base} - likely killed by the sandbox Linux OOM killer, ${mem}; reduce concurrency or memory usage and retry`;
 }
 
 export function groupAlive(pgid: number): boolean {
@@ -89,6 +100,7 @@ export class AgentProcess {
   private gone = false;
   private killing = false;
   private said: string | null = null;
+  private oomKillsAtStart: number | null;
   /// Its last lines of stderr, for its exit.
   private stderr: string[] = [];
   /// Its exit, described; resolved once its last line has been handled.
@@ -96,6 +108,7 @@ export class AgentProcess {
 
   private constructor(info: RunnerInfo, options: ProcessOptions) {
     this.info = info;
+    this.oomKillsAtStart = getOomReader().readOomKillCount();
     let resolveExit!: (said: string) => void;
     this.exited = new Promise((resolve) => (resolveExit = resolve));
     this.conn = new RunnerConnection(info, (stream, text) => {
@@ -127,7 +140,9 @@ export class AgentProcess {
     });
     this.conn.exited.then((exit) => {
       if (this.said !== null) return;
-      this.said = describeExit(exit);
+      const reader = getOomReader();
+      const delta = this.killing ? 0 : oomKillDelta(this.oomKillsAtStart, reader.readOomKillCount());
+      this.said = describeExitWithOom(exit, delta, delta > 0 ? reader.readMemInfo() : null);
       resolveExit(this.said);
       if (this.frozen) return;
       options.exit(this.said, this.stderr.join("\n"));

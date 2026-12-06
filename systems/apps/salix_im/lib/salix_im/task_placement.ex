@@ -291,7 +291,8 @@ defmodule SalixIM.TaskPlacement do
              group_id: group_id,
              task_request_identity: attrs["client_request_id"]
            })
-           |> put_present(:account_id, account_id(attrs["account_id"])),
+           |> put_present(:account_id, account_id(attrs["account_id"]))
+           |> reserved_scope(group_id),
          {:ok, worker} <- task_worker(scope),
          placement_params =
            attrs
@@ -331,6 +332,22 @@ defmodule SalixIM.TaskPlacement do
       {:error, _} = error -> error
     end
   end
+
+  # A create asked again with its `client_request_id` finds its reservation: the sandbox that Task made
+  # is its own, not another under the Group's limit or another to pay for (`sandbox/4`). Placement
+  # still resolves as before, so the replay is the same command.
+  defp reserved_scope(%{task_request_identity: identity} = scope, group_id)
+       when is_binary(identity) and identity != "" do
+    case SalixIM.ConversationCreateRequests.read(group_id, identity) do
+      {:ok, %{"group_id" => ^group_id, "conversation_id" => id}} when is_binary(id) ->
+        Map.put(scope, :reserved_conversation_id, id)
+
+      _none ->
+        scope
+    end
+  end
+
+  defp reserved_scope(scope, _group_id), do: scope
 
   # Triage investigation Tasks always run inside Salix: never inherit a Group's
   # default sandbox, Cloud VM, or station place.

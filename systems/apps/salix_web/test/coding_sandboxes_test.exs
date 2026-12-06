@@ -6126,11 +6126,63 @@ defmodule SalixWeb.CodingSandboxesTest do
     {:ok, _device} = Registry.mark_disconnected(run)
 
     assert ready_after?(r, 299_000)
-    refute ready_after?(r, 2_000)
+
+    log =
+      capture_log(fn ->
+        refute ready_after?(r, 2_000)
+      end)
+
     assert_received {:l4es, "STOP", _, _, _}
+    assert log =~ "coding sandbox station liveness timeout; stopping sandbox:"
+    assert log =~ "mode=isolated"
+    assert log =~ "ready_at="
+    assert log =~ "heartbeat_at="
+    assert log =~ "unheard_at=nil"
+    assert log =~ "silent_ms="
+    assert log =~ "vm_status=\"running\""
 
     assert [%{"content" => "The sandbox could not run: its station stopped answering" <> _}] =
              Task.messages()
+  end
+
+  test "a shared sandbox whose station stops answering logs structured timing before stopping",
+       %{reservation: r} do
+    Station.distinct_sessions()
+
+    a =
+      shared_member!(%{
+        r
+        | conversation_id: SalixStore.Ids.new_conversation_id(),
+          repo: nil,
+          start: Map.delete(r.start, "repo")
+      })
+
+    assert :ok = CodingSandboxes.reserve(a)
+    due!(a)
+    connect!(a)
+    due!(a)
+
+    run = workload(a).spec["connector_run_id"]
+    {:ok, _} = Registry.heartbeat(run)
+    {:ok, _} = Registry.mark_disconnected(run)
+
+    SystemsClock.advance(301_000)
+    Answers.push({"GET", sandbox_path(a)}, 200, %{"state" => "running"})
+
+    log =
+      capture_log(fn ->
+        assert due!(a).spec["state"] == "failed"
+      end)
+
+    assert_received {:l4es, "STOP", _, _, _}
+    assert log =~ "coding sandbox station liveness timeout; stopping sandbox:"
+    assert log =~ "mode=shared"
+    assert log =~ "ready_at="
+    assert log =~ "heartbeat_at="
+    assert log =~ "unheard_at="
+    assert log =~ "silent_ms=301000"
+    assert log =~ "device_status=\"disconnected\""
+    assert log =~ "vm_status=\"running\""
   end
 
   test "a ready sandbox whose station keeps reconnecting but never answers a heartbeat fails",
@@ -8232,5 +8284,237 @@ defmodule SalixWeb.CodingSandboxesTest do
                      }}
 
     refute_received {:metered, %{interval_start_ms: ^second}}
+  end
+
+  test "running sandbox going @gone sanitizes failure and L4ES last_stop_diagnostics array without leaking unknown text",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "failed",
+      "failure" => "internal host alpha crashed",
+      "last_stop_diagnostics" => ["kernel OOM", "secret node trace"]
+    })
+
+    w = due!(r)
+    assert w.spec["state"] == "lost"
+    assert w.spec["reason"] =~ "kernel OOM"
+    refute w.spec["reason"] =~ "internal host alpha crashed"
+    refute w.spec["reason"] =~ "secret node trace"
+
+    # Lost notice is written on the next check with the sanitized reason.
+    due!(r)
+
+    assert [notice] =
+             Enum.filter(
+               Task.messages(),
+               &String.contains?(&1["content"], "stopped unexpectedly")
+             )
+
+    assert notice["content"] =~ "kernel OOM"
+    refute notice["content"] =~ "internal host alpha crashed"
+    refute notice["content"] =~ "secret node trace"
+  end
+
+  test "running sandbox going @gone maps exact L4ES failure values and never substring-matches 'no room left' as OOM",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "failed",
+      "failure" => "no room left",
+      "last_stop_diagnostics" => []
+    })
+
+    w = due!(r)
+    assert w.spec["state"] == "lost"
+    assert w.spec["reason"] == "the sandbox ended outside Comma (failed)"
+    refute w.spec["reason"] =~ "OOM"
+    refute w.spec["reason"] =~ "no room left"
+    due!(r)
+
+    # Wake Gen 2 and verify exact L4ES fixed failure values map cleanly.
+    reply!(r)
+    assert :ok = CodingSandboxes.wake(r.group_id, workload(r).spec["device_id"])
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "lost",
+      "failure" => "node dead",
+      "last_stop_diagnostics" => []
+    })
+
+    w2 = due!(r)
+    assert w2.spec["state"] == "lost"
+    assert w2.spec["reason"] == "the sandbox ended outside Comma (lost: host node unavailable)"
+  end
+
+  test "running sandbox entering transitional stopping state ignores stale last_stop_diagnostics",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "stopping",
+      "last_stop_diagnostics" => ["kernel OOM"]
+    })
+
+    w = due!(r)
+    assert w.spec["state"] == "lost"
+    assert w.spec["reason"] == "the sandbox ended outside Comma (stopping)"
+    refute w.spec["reason"] =~ "kernel OOM"
+
+    due!(r)
+
+    assert [notice] =
+             Enum.filter(
+               Task.messages(),
+               &String.contains?(&1["content"], "stopped unexpectedly")
+             )
+
+    assert notice["content"] =~ "the sandbox ended outside Comma (stopping)"
+    refute notice["content"] =~ "kernel OOM"
+  end
+
+  test "heartbeat timeout reason includes 5-minute silence, mem_mib RAM spec, and OOM cause", %{
+    reservation: r
+  } do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+    run = workload(r).spec["connector_run_id"]
+    {:ok, _} = Registry.heartbeat(run)
+    {:ok, _device} = Registry.mark_disconnected(run)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "running", "mem_mib" => 4096})
+
+    capture_log(fn ->
+      refute ready_after?(r, 301_000)
+    end)
+
+    assert [%{"content" => content}] = Task.messages()
+    assert content =~ "its station stopped answering and did not come back"
+    assert content =~ "5 minutes without a heartbeat"
+    assert content =~ "4 GiB RAM"
+    assert content =~ "OOM"
+  end
+
+  test "cross-generation restart after failed/lost emits one [Sandbox Recovery] notice with real L4ES array, mem_mib, and data_reused/data_reset",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    # Gen 1 dies as lost.
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "failed", "failure" => "oom_killed"})
+    assert due!(r).spec["state"] == "lost"
+    due!(r)
+
+    # User replies -> wakes Gen 2.
+    reply!(r)
+    assert :ok = CodingSandboxes.wake(r.group_id, workload(r).spec["device_id"])
+
+    # L4ES POST during restart returns data_status="retained" with no data_reused/data_reset yet.
+    Answers.push({"POST", workspace_path(r) <> "/sandboxes"}, 201, %{
+      "name" => "sbx-gen2",
+      "state" => "starting",
+      "mem_mib" => 4096,
+      "data_status" => "retained",
+      "last_stop_diagnostics" => ["kernel OOM"]
+    })
+
+    due!(r)
+
+    # At ready (connected/1), L4ES GET returns the real disk facts: data_reused=false, data_reset=true.
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "running",
+      "mem_mib" => 4096,
+      "data_status" => "retained",
+      "data_reused" => false,
+      "data_reset" => true,
+      "last_stop_diagnostics" => ["kernel OOM", "systemd unit failure", "secret-node-7"]
+    })
+
+    connect!(r)
+
+    recovery_notices =
+      Enum.filter(Task.messages(), &String.contains?(&1["content"], "[Sandbox Recovery]"))
+
+    assert [notice] = recovery_notices
+    assert notice["content"] =~ "lost: kernel OOM, systemd unit failure"
+    assert notice["content"] =~ "4 GiB RAM"
+    assert notice["content"] =~ "Disk: fresh"
+    refute notice["content"] =~ "Disk: reused"
+    refute notice["content"] =~ "secret-node-7"
+
+    # Reconnecting in the same generation does not emit a duplicate notice.
+    connect!(r)
+
+    assert length(
+             Enum.filter(Task.messages(), &String.contains?(&1["content"], "[Sandbox Recovery]"))
+           ) == 1
+  end
+
+  test "cross-generation restart retries [Sandbox Recovery] notice after transient L4ES GET failure",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "lost"})
+    assert due!(r).spec["state"] == "lost"
+    due!(r)
+
+    reply!(r)
+    assert :ok = CodingSandboxes.wake(r.group_id, workload(r).spec["device_id"])
+    due!(r)
+
+    # Simulate transient L4ES GET failure during connected/1.
+    Answers.push({"GET", sandbox_path(r)}, 503, %{"error" => "unavailable"})
+    connect!(r)
+    assert workload(r).spec["prev_end_state"] == "lost"
+    refute Enum.any?(Task.messages(), &String.contains?(&1["content"], "[Sandbox Recovery]"))
+
+    # Next ready check succeeds and delivers [Sandbox Recovery].
+    Answers.push({"GET", sandbox_path(r)}, 200, %{
+      "state" => "running",
+      "mem_mib" => 4096,
+      "data_reused" => true,
+      "last_stop_diagnostics" => ["kernel panic"]
+    })
+
+    due!(r)
+
+    assert [notice] =
+             Enum.filter(Task.messages(), &String.contains?(&1["content"], "[Sandbox Recovery]"))
+
+    assert notice["content"] =~ "lost: kernel panic"
+    assert notice["content"] =~ "4 GiB RAM"
+    assert notice["content"] =~ "Disk: reused"
+    assert workload(r).spec["prev_end_state"] == nil
+  end
+
+  test "cross-generation restart with legacy L4ES (no last_stop_diagnostics) emits no [Sandbox Recovery] notice",
+       %{reservation: r} do
+    :ok = CodingSandboxes.reserve(r)
+    due!(r)
+    connect!(r)
+
+    Answers.push({"GET", sandbox_path(r)}, 200, %{"state" => "lost"})
+    assert due!(r).spec["state"] == "lost"
+    due!(r)
+
+    reply!(r)
+    assert :ok = CodingSandboxes.wake(r.group_id, workload(r).spec["device_id"])
+    due!(r)
+    connect!(r)
+
+    refute Enum.any?(Task.messages(), &String.contains?(&1["content"], "[Sandbox Recovery]"))
   end
 end

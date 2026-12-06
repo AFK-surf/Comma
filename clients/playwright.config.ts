@@ -131,10 +131,7 @@ export default defineConfig({
     {
       name: "app-shell",
       // Analytics owns its server.
-      testIgnore: [
-        /packages\/app\/e2e\/analytics\//,
-        /packages\/app\/e2e\/compute-visual\//,
-      ],
+      testIgnore: [/packages\/app\/e2e\/analytics\//],
       testMatch: /packages\/app\/e2e\/.*\.spec\.ts/,
       // Specs split by test. A spec whose worker fixture builds or serves the
       // app keeps its tests on one worker, or shares one build across workers.
@@ -142,15 +139,6 @@ export default defineConfig({
       use: {
         ...devices["Desktop Chrome"],
         ...offlineChromium,
-        viewport: { width: 1280, height: 800 },
-      },
-    },
-    {
-      name: "app-shell-firefox-icon-geometry",
-      testMatch: /packages\/app\/e2e\/shell-layout\.spec\.ts/,
-      grep: /font size preference scales core conversation typography without changing icon geometry/,
-      use: {
-        ...devices["Desktop Firefox"],
         viewport: { width: 1280, height: 800 },
       },
     },

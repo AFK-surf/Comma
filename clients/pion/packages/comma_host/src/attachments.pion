@@ -1,0 +1,90 @@
+// What a message takes from outside the composer's picker: a picture or files pasted from the system's clipboard
+// (clipboard.pion) and files let go on the window (drops.pion). The same bounds as the core's for an attachment
+// (`clients/packages/core` MAX_ATTACHMENTS_PER_MESSAGE, the 10 MB the API takes: comma_bridge `upload_words`): each
+// file at most `ATTACH_FILE_MAX` bytes, at most `ATTACH_FILES_MAX` on one message counting those already on it. A
+// folder's own entry, an empty file and one past the bounds are refused, each with its reason; the rest keep their
+// order.
+
+import "comma_app"
+
+///|
+/// The most bytes one attached file has (10 MB).
+pub let ATTACH_FILE_MAX : Int = 10485760
+
+///|
+/// The most files one message carries.
+pub let ATTACH_FILES_MAX : Int = 8
+
+///|
+/// Why a file was left out.
+#derive(Eq)
+pub enum Refusal {
+  // (its name, its size)
+  TooLarge(String, Int)
+  // (its name: the message already holds `ATTACH_FILES_MAX`)
+  TooMany(String)
+  // (a folder's own entry: "a/")
+  Folder(String)
+  // (no bytes)
+  Empty(String)
+}
+
+///|
+/// What a message takes of the files given, and what it leaves out.
+pub struct Admission {
+  pub taken : Array[(String, Bytes)]
+  pub refused : Array[Refusal]
+}
+
+///|
+/// `files` admitted onto a message that holds `already` attachments.
+pub fn admit_files(already : Int, files : Array[(String, Bytes)]) -> Admission {
+  let taken : Array[(String, Bytes)] = []
+  let refused : Array[Refusal] = []
+  let mut count = if already < 0 { 0 } else { already }
+  for f in files {
+    let (name, bytes) = f
+    if name.ends_with("/") {
+      refused.push(Refusal::Folder(name))
+    } else if bytes.length() == 0 {
+      refused.push(Refusal::Empty(name))
+    } else if bytes.length() > ATTACH_FILE_MAX {
+      refused.push(Refusal::TooLarge(name, bytes.length()))
+    } else if count >= ATTACH_FILES_MAX {
+      refused.push(Refusal::TooMany(name))
+    } else {
+      taken.push(f)
+      count = count + 1
+    }
+  }
+  Admission::{ taken, refused }
+}
+
+///|
+/// The words a notice says for the files left out ("" none): one line, the first reason with how many share it.
+pub fn refusal_words(refused : Array[Refusal]) -> String {
+  if refused.length() == 0 {
+    return ""
+  }
+  let mut large = 0
+  let mut many = 0
+  let mut other = 0
+  for r in refused {
+    match r {
+      Refusal::TooLarge(_, _) => large = large + 1
+      Refusal::TooMany(_) => many = many + 1
+      _ => other = other + 1
+    }
+  }
+  let parts : Array[String] = []
+  if large > 0 {
+    parts.push(comma_app::en_zh(large.to_string() + " over 10 MB", large.to_string() + " 个超过 10 MB"))
+  }
+  if many > 0 {
+    parts.push(comma_app::en_zh(many.to_string() + " past the 8 files a message takes", many.to_string() + " 个超出每条消息 8 个文件的上限"))
+  }
+  if other > 0 {
+    parts.push(comma_app::en_zh(other.to_string() + " empty or a folder", other.to_string() + " 个为空或是文件夹"))
+  }
+  comma_app::en_zh("Not attached: ", "未添加：") + parts.join(comma_app::en_zh(", ", "，"))
+}

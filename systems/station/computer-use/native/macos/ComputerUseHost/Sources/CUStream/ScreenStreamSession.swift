@@ -64,6 +64,9 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
     private var pids: Set<pid_t> = []
     private var appNames: [String] = []
     private var hadWindows = false
+    /// Prevents overlapping SCShareableContent display-relocation queries when an app
+    /// window migrates between physical display and the Computer Use virtual desktop.
+    private var switchingDisplay = false
     /// Captured area in global top-left-origin points. Guarded by `queue`.
     private var captureRect = CGRect.zero
     /// The captured area as the pointer is placed in it, read on the main thread (`followCursor`).
@@ -431,6 +434,12 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
     private func followWindows() {
         guard let stream, let display else { return }
         let windows = Self.windowBounds(of: pids)
+        // When target app windows migrated onto another display (e.g., virtual desktop <-> main display),
+        // re-anchor the SCContentFilter to the new SCDisplay instead of reporting `windows: 0`.
+        if !windows.isEmpty, windows.allSatisfy({ !$0.intersects(display.frame) }) {
+            relocateAppDisplayIfNeeded(for: windows)
+            return
+        }
         let rect = Self.captureRect(windows: windows, displayFrame: display.frame)
         guard rect != captureRect || windows.isEmpty == hadWindows else { return }
         hadWindows = !windows.isEmpty
@@ -440,6 +449,44 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
         // Another part of the display: from a key frame.
         forceKey = true
         channel.sendJSON(64, geometry(rect))
+    }
+
+    private func relocateAppDisplayIfNeeded(for windows: [CGRect]) {
+        guard case let .apps(names) = target, !switchingDisplay else { return }
+        switchingDisplay = true
+        // Snapshot tracked PIDs on `self.queue` so `.apps([])` mode keeps following its original app
+        // instead of reading `NSWorkspace.shared.frontmostApplication` off the main thread.
+        let trackedPIDs = self.pids
+        Task { [weak self] in
+            defer {
+                self?.queue.async { self?.switchingDisplay = false }
+            }
+            guard let self,
+                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let nextDisplay = Self.display(containing: windows, in: content.displays)
+            else { return }
+            let byPID = content.applications.filter { trackedPIDs.contains($0.processID) }
+            let apps = !byPID.isEmpty
+                ? byPID
+                : (!names.isEmpty ? Self.applications(named: names, in: content.applications) : [])
+            guard !apps.isEmpty else { return }
+            self.queue.async { [weak self] in
+                guard let self, let stream = self.stream else { return }
+                if self.display?.displayID == nextDisplay.displayID { return }
+                let latestWindows = Self.windowBounds(of: self.pids)
+                let rect = Self.captureRect(windows: latestWindows, displayFrame: nextDisplay.frame)
+                self.display = nextDisplay
+                self.hadWindows = !latestWindows.isEmpty
+                self.captureRect = rect
+                self.setPointerRect(rect)
+                let filter = SCContentFilter(display: nextDisplay, including: apps, exceptingWindows: [])
+                let config = self.configuration(for: rect, display: nextDisplay)
+                stream.updateContentFilter(filter) { _ in }
+                stream.updateConfiguration(config) { _ in }
+                self.forceKey = true
+                self.channel.sendJSON(64, self.geometry(rect))
+            }
+        }
     }
 
     private func configuration(for rect: CGRect, display: SCDisplay) -> SCStreamConfiguration {
@@ -580,11 +627,18 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
 
     private static func display(containing windows: [CGRect], in displays: [SCDisplay]) -> SCDisplay? {
         guard let first = windows.first else { return nil }
-        return displays.max { lhs, rhs in
+        guard let best = displays.max(by: { lhs, rhs in
             let left = lhs.frame.intersection(first)
             let right = rhs.frame.intersection(first)
-            return left.width * left.height < right.width * right.height
+            let leftArea = left.isNull ? 0 : left.width * left.height
+            let rightArea = right.isNull ? 0 : right.width * right.height
+            return leftArea < rightArea
+        }) else {
+            return nil
         }
+        let overlap = best.frame.intersection(first)
+        guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return nil }
+        return best
     }
 
     /// The union of the windows, clipped to the display. Without a window, the whole display.

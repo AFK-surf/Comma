@@ -812,6 +812,125 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
   expect(router.state.location.pathname).toBe("/tasks/w1/grp_1/cnv_code");
 });
 
+it("closes at once on a coding Task, and its failure toast retries the same Task with the same key", async () => {
+  let startCalls = 0;
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : undefined,
+    calls: (name) => {
+      if (name === "coding.repos")
+        return [{ owner: "acme", name: "web", defaultBranch: "main", private: false }];
+      if (name === "coding.branches") return ["main"];
+      if (name === "coding.start") {
+        startCalls += 1;
+        if (startCalls === 1)
+          throw Object.assign(new Error("slow down"), { code: "rate_limited" });
+        return { taskId: "cnv_code", groupId: "grp_1" };
+      }
+      return null;
+    },
+  });
+  const onClose = vi.fn();
+  const rootRoute = createRootRoute({
+    component: () =>
+      core.wrap(<NewStationTaskDialog onClose={onClose} workspace="w1" />),
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Claude Code" }));
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "fix the flaky test"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  // The window closed on the Task; its failure is a toast with a retry.
+  expect(onClose).toHaveBeenCalledTimes(1);
+  await user().click(await screen.findByRole("button", { name: "Retry" }));
+  await flush();
+  // Retrying makes the same Task again, as the window made it: the same words and key.
+  const starts = core.sentTo("coding.start");
+  expect(starts).toHaveLength(2);
+  expect(starts[1]).toEqual(starts[0]);
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(await screen.findByTestId("new-task-created-toast")).toBeTruthy();
+});
+
+it("keeps a coding Task too long to send in the window, and Edit on a failure hands its words back", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : undefined,
+    calls: (name) => {
+      if (name === "coding.repos")
+        return [{ owner: "acme", name: "web", defaultBranch: "main", private: false }];
+      if (name === "coding.branches") return ["main"];
+      if (name === "coding.start")
+        throw Object.assign(new Error("no"), { code: "conflict" });
+      return null;
+    },
+  });
+  const onClose = vi.fn();
+  const onEditFailed = vi.fn();
+  const rootRoute = createRootRoute({
+    component: () =>
+      core.wrap(
+        <NewStationTaskDialog
+          onClose={onClose}
+          onEditFailed={onEditFailed}
+          workspace="w1"
+        />
+      ),
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
+    <>
+      <RouterProvider router={router} />
+      <Toaster />
+    </>
+  );
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "Claude Code" }));
+  const box = screen.getByRole("textbox", { name: "What should it do?" });
+  await user().click(box);
+  await user().paste("x".repeat(16_001));
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  // Too long to send: the window stays with its error, and nothing is started.
+  expect(onClose).not.toHaveBeenCalled();
+  expect(core.sentTo("coding.start")).toHaveLength(0);
+  expect(await screen.findByText(/too long to send/)).toBeTruthy();
+  await user().clear(box);
+  await user().type(box, "fix it");
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  await user().click(await screen.findByRole("button", { name: "Edit" }));
+  expect(onEditFailed).toHaveBeenCalledWith("fix it");
+});
+
 it("offers Cloud computer, Code and the computers, and brings a remembered plain sandbox back to Cloud computer", async () => {
   localStorage.setItem(
     "comma.newTaskChoice",

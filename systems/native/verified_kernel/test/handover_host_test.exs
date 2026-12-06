@@ -458,4 +458,65 @@ defmodule SalixVerifiedKernel.HandoverHostTest do
 
     assert Session.query(external(14, 10, %{status: :active}), :external_handover, {2, 8}) == []
   end
+
+  test "fresh input keeps its paired pre-delivery source-context headers in the new generation" do
+    source_id = "groupconv:cnv1_alice:msg1_next:ptp1_alice"
+
+    multi_context = %{
+      id: 5,
+      seq: 5,
+      role: "summary",
+      no_wake: true,
+      source_message_id: source_id <> ":multi-session-context",
+      content: "Multi-session catchup context"
+    }
+
+    source_context = %{
+      id: 6,
+      seq: 6,
+      role: "summary",
+      no_wake: true,
+      source_message_id: source_id <> ":source-context",
+      content: "Inbound message source: cnv1_alice"
+    }
+
+    fresh = %{
+      id: 7,
+      seq: 7,
+      role: "user",
+      source_message_id: source_id,
+      content: "next question",
+      trusted_origin: Map.put(@origin, "source_message_id", source_id)
+    }
+
+    state =
+      session(%{
+        messages: messages(190_000) ++ [multi_context, source_context, fresh],
+        next_message_id: 8,
+        last_seq: 7
+      })
+
+    {_result, event, next} = handed_over(state, :maybe_compact, facts())
+    assert event["handover"]["reason"] == "context_limit"
+    assert event["compacted_through"] == 4
+    assert event["handover"]["pending_source_message_ids"] == []
+
+    assert [
+             %{role: "summary"},
+             %{id: 5, role: "summary", content: "Multi-session catchup context"},
+             %{id: 6, role: "summary", content: "Inbound message source: cnv1_alice"},
+             %{id: 7, role: "user", content: "next question"}
+           ] = Session.query(next, :provider_context)
+  end
+
+  test "a handover generation normalizes with empty provider states and no adopted prior context" do
+    fresh = %{id: 5, seq: 5, role: "user", content: "fresh turn", trusted_origin: @origin}
+    state = session(%{messages: messages(190_000) ++ [fresh], next_message_id: 6, last_seq: 5})
+
+    {_result, _event, next} = handed_over(state, :maybe_compact, facts())
+    {:ok, normalized} = Session.lifecycle(next, :normalize)
+
+    assert Session.get(normalized, :context_provider_states) == %{}
+    refute Session.query(normalized, :adopted_llm_context?)
+  end
 end

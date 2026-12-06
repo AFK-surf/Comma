@@ -3378,7 +3378,7 @@ pub let ms_reply_thread_enter : Double = 380.0
 
 ///|
 /// motionDuration (ms) `replyThreadExit`.
-pub let ms_reply_thread_exit : Double = 280.0
+pub let ms_reply_thread_exit : Double = 220.0
 
 ///|
 /// motionDuration (ms) `menuEnter`.
@@ -3635,6 +3635,10 @@ pub let motion_scale_menu_exit : Double = 0.99
 ///|
 /// motionScale `commandPaletteExit`.
 pub let motion_scale_command_palette_exit : Double = 0.96
+
+///|
+/// motionScale `replyThreadExit`.
+pub let motion_scale_reply_thread_exit : Double = 0.96
 
 ///|
 /// motionScale `revealItem`.

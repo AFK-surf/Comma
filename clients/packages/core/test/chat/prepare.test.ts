@@ -1,7 +1,6 @@
 import { CoreClient } from "@comma/core-kernel/client";
-import { describe, expect, expectTypeOf, it } from "vitest";
-import type { ChatApi } from "../../src/chat/api.ts";
-import { resolveTaskRef, type TaskRef } from "../../src/task-ref.ts";
+import { describe, expect, it } from "vitest";
+import { resolveTaskRef } from "../../src/task-ref.ts";
 import { base64, fromBase64 } from "../../src/record.ts";
 import {
   FakeHost,
@@ -60,8 +59,6 @@ describe("a conversation read ahead of its opening", () => {
     const t = setup();
     const isolatedGroup = "grp_isolated";
     const ref = resolveTaskRef({ ...ask, groupId: isolatedGroup }, ask.groupId);
-    expectTypeOf<Parameters<ChatApi["sendMessage"]>[0]>().toEqualTypeOf<TaskRef>();
-    expectTypeOf<{ conversationId: string }>().not.toMatchTypeOf<TaskRef>();
     t.api.on("GET", "/v1/comma/collaborations", {
       data: [
         {

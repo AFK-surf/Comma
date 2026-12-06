@@ -305,6 +305,118 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     refute_received {:triage_consumer_called, _, _}
   end
 
+  test "human file replies continue an owned thread and respect leave and unjoined checks", %{
+    connect: connect
+  } do
+    root = human_mention_envelope(connect, "Ev-human-file-root", "1787019032.000001")
+    root_ts = root["event"]["ts"]
+    assert callback(connect, root) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+
+    image_only =
+      root_envelope(connect, "Ev-human-file-only")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [%{"id" => "F_HUMAN_1", "name" => "shot-1.png"}])
+      |> put_in(["event", "ts"], "1787019033.000001")
+      |> put_in(["event", "event_ts"], "1787019033.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, image_only) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, image_only_payload, _})
+
+    assert inspect(image_only_payload, printable_limit: :infinity, limit: :infinity) =~
+             "shot-1.png"
+
+    text_and_image =
+      root_envelope(connect, "Ev-human-file-with-text")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "没看到卡片")
+      |> put_in(["event", "files"], [%{"id" => "F_HUMAN_2", "name" => "shot-2.png"}])
+      |> put_in(["event", "ts"], "1787019034.000001")
+      |> put_in(["event", "event_ts"], "1787019034.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, text_and_image) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, text_and_image_payload, _})
+    assert text_and_image_payload.content =~ "没看到卡片"
+
+    assert inspect(text_and_image_payload, printable_limit: :infinity, limit: :infinity) =~
+             "shot-2.png"
+
+    plain_subtype_image =
+      root_envelope(connect, "Ev-human-plain-file")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [%{"id" => "F_HUMAN_3", "name" => "shot-3.png"}])
+      |> put_in(["event", "ts"], "1787019035.000001")
+      |> put_in(["event", "event_ts"], "1787019035.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, plain_subtype_image) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, plain_payload, _})
+    assert inspect(plain_payload, printable_limit: :infinity, limit: :infinity) =~ "shot-3.png"
+
+    malformed_file_share =
+      root_envelope(connect, "Ev-human-empty-file-share")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "no file maps")
+      |> put_in(["event", "files"], [])
+      |> put_in(["event", "ts"], "1787019036.000001")
+      |> put_in(["event", "event_ts"], "1787019036.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, malformed_file_share) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    unjoined_file_reply =
+      root_envelope(connect, "Ev-human-unjoined-file")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [%{"id" => "F_UNJOINED", "name" => "other.png"}])
+      |> put_in(["event", "ts"], "1787019037.000001")
+      |> put_in(["event", "event_ts"], "1787019037.000001")
+      |> put_in(["event", "thread_ts"], "1787019009.000001")
+
+    assert callback(connect, unjoined_file_reply) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+
+    identity = [
+      connect["group_id"],
+      connect["connect_id"],
+      connect["workspace_id"],
+      connect["bot_user_id"],
+      connect["approved_channel_id"],
+      root_ts
+    ]
+
+    assert :ok = apply(SalixStore.SlackRouterThreadParticipations, :mark_left, identity)
+
+    after_leave =
+      image_only
+      |> Map.put("event_id", "Ev-human-file-after-leave")
+      |> put_in(["event", "ts"], "1787019038.000001")
+      |> put_in(["event", "event_ts"], "1787019038.000001")
+
+    assert callback(connect, after_leave) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+  end
+
+  test "human file-only direct message is admitted as a command", %{connect: connect} do
+    dm =
+      root_envelope(connect, "Ev-human-dm-file-only")
+      |> put_in(["event", "channel"], "D_HUMAN_FILE_DM")
+      |> put_in(["event", "channel_type"], "im")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [%{"id" => "F_DM_1", "name" => "dm-shot.png"}])
+      |> put_in(["event", "ts"], "1787019039.000001")
+      |> put_in(["event", "event_ts"], "1787019039.000001")
+
+    assert callback(connect, dm) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, dm_payload, _})
+    assert inspect(dm_payload, printable_limit: :infinity, limit: :infinity) =~ "dm-shot.png"
+  end
+
   test "leaving a command thread blocks human and peer continuations until a human mention", %{
     connect: connect
   } do
@@ -719,6 +831,322 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
       |> put_in(["event", "thread_ts"], root_ts)
 
     assert callback(legacy_connect, plain_message_mention) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+  end
+
+  test "ignored Slack callbacks emit closed-set reason_class and non-PII shape while keeping {:error, :ignored}",
+       %{connect: connect} do
+    previous_sink = SystemsRuntime.get_env(:salix_im, :diagnostic_sink)
+    parent = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_im, :diagnostic_sink, fn diagnostic ->
+      SystemsRuntime.Proc.send(parent, {:slack_diagnostic, diagnostic})
+    end)
+
+    on_exit(fn -> restore_env(:salix_im, :diagnostic_sink, previous_sink) end)
+
+    screenshot_file = %{
+      "id" => "F_DIAG_SHOT",
+      "name" => "capture.png",
+      "mimetype" => "image/png",
+      "url_private_download" => "https://files.slack.com/files-pri/T1-F1/capture.png"
+    }
+
+    # 1. Directed elsewhere on provisioned connect.
+    other_mention =
+      connect
+      |> root_envelope("Ev-diag-directed-elsewhere")
+      |> put_in(["event", "text"], "<@U_OTHER_MEMBER> please check")
+
+    assert callback(connect, other_mention) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "directed_elsewhere"
+    assert diag.author_kind == "human"
+    assert diag.has_text == true
+    assert diag.has_files == false
+    assert diag.is_thread_reply == false
+    refute Map.has_key?(diag, :text)
+
+    # 2. Thread explicitly left by router (human file_share screenshot reply without text).
+    root_ts = "1787019200.000001"
+    root = human_mention_envelope(connect, "Ev-diag-left-root", root_ts)
+    assert callback(connect, root) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.message.received"}})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.message.delivered"}})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.accepted"}})
+
+    assert :ok =
+             SalixStore.SlackRouterThreadParticipations.mark_left(
+               connect["group_id"],
+               connect["connect_id"],
+               connect["workspace_id"],
+               connect["bot_user_id"],
+               root["event"]["channel"],
+               root_ts
+             )
+
+    left_file_reply =
+      connect
+      |> root_envelope("Ev-diag-thread-left-file")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [screenshot_file])
+      |> put_in(["event", "ts"], "1787019201.000001")
+      |> put_in(["event", "event_ts"], "1787019201.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, left_file_reply) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "thread_left"
+    assert diag.event_subtype == "file_share"
+    assert diag.author_kind == "human"
+    assert diag.has_text == false
+    assert diag.has_files == true
+    assert diag.is_thread_reply == true
+
+    # 3. Own bot message echo on provisioned connect.
+    own_bot_reply =
+      connect
+      |> root_envelope("Ev-diag-own-bot")
+      |> put_in(["event", "user"], connect["bot_user_id"])
+      |> put_in(["event", "bot_id"], connect["bot_id"])
+      |> put_in(["event", "text"], "router reply")
+      |> put_in(["event", "ts"], "1787019202.000001")
+      |> put_in(["event", "event_ts"], "1787019202.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, own_bot_reply) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "own_bot_message"
+    assert diag.author_kind == "own_bot"
+    assert diag.is_thread_reply == true
+
+    # 4. Unowned thread file_share reply on provisioned connect falls back to ambient observation.
+    unowned_file_reply =
+      connect
+      |> root_envelope("Ev-diag-triage-ambient")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "")
+      |> put_in(["event", "files"], [screenshot_file])
+      |> put_in(["event", "ts"], "1787019203.000002")
+      |> put_in(["event", "event_ts"], "1787019203.000002")
+      |> put_in(["event", "thread_ts"], "1787019203.000001")
+
+    assert callback(connect, unowned_file_reply) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "triage_ambient_observation"
+    assert diag.event_subtype == "file_share"
+    assert diag.author_kind == "human"
+    assert diag.has_text == false
+    assert diag.has_files == true
+    assert diag.is_thread_reply == true
+
+    # 5. Unsupported subtype (/me) stays ignored and is classified as unsupported_event.
+    me_message =
+      connect
+      |> root_envelope("Ev-diag-me-message")
+      |> put_in(["event", "subtype"], "me_message")
+      |> put_in(["event", "text"], "waves")
+      |> put_in(["event", "ts"], "1787019204.000001")
+      |> put_in(["event", "event_ts"], "1787019204.000001")
+
+    assert callback(connect, me_message) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "unsupported_event"
+    assert diag.event_subtype == "me_message"
+    assert diag.author_kind == "human"
+    assert diag.has_text == true
+    assert diag.has_files == false
+
+    # 6. Malformed file_share carrying text but empty files list is classified as inadmissible_message.
+    malformed_file_share =
+      connect
+      |> root_envelope("Ev-diag-malformed-file-share")
+      |> put_in(["event", "subtype"], "file_share")
+      |> put_in(["event", "text"], "caption without files")
+      |> put_in(["event", "files"], [])
+      |> put_in(["event", "ts"], "1787019205.000001")
+      |> put_in(["event", "event_ts"], "1787019205.000001")
+
+    assert callback(connect, malformed_file_share) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "inadmissible_message"
+    assert diag.event_subtype == "file_share"
+    assert diag.has_text == true
+    assert diag.has_files == false
+
+    # 7. Unrelated channel message on a non-provisioned legacy connect emits not_relevant.
+    legacy_connect =
+      update_connect!(connect, %{
+        "triage_provisioned_at" => nil,
+        "approved_channel_id" => nil,
+        "triage_enabled" => false
+      })
+
+    chatter =
+      legacy_connect
+      |> root_envelope("Ev-diag-legacy-not-relevant")
+      |> put_in(["event", "channel"], "C_LEGACY_CHANNEL")
+      |> put_in(["event", "text"], "ordinary channel chatter")
+      |> put_in(["event", "ts"], "1787019206.000001")
+      |> put_in(["event", "event_ts"], "1787019206.000001")
+
+    assert callback(legacy_connect, chatter) == {:error, :ignored}
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "not_relevant"
+    assert diag.author_kind == "human"
+    assert diag.has_text == true
+    assert diag.has_files == false
+    assert diag.is_thread_reply == false
+  end
+
+  test "same-app bot reply on a provisioned legacy thread stays observation-only and rejected callbacks bound subtype",
+       %{connect: connect} do
+    previous_sink = SystemsRuntime.get_env(:salix_im, :diagnostic_sink)
+    parent = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_im, :diagnostic_sink, fn diagnostic ->
+      SystemsRuntime.Proc.send(parent, {:slack_diagnostic, diagnostic})
+    end)
+
+    on_exit(fn -> restore_env(:salix_im, :diagnostic_sink, previous_sink) end)
+
+    root_ts = "1787019300.000001"
+    root = human_mention_envelope(connect, "Ev-same-app-root", root_ts)
+    assert callback(connect, root) == {:ok, :accepted}
+    settle_receive({:explicit_mention_delivery, _, _, _})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.message.received"}})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.message.delivered"}})
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.accepted"}})
+
+    same_app_other_bot =
+      connect
+      |> root_envelope("Ev-same-app-other-bot")
+      |> put_in(["event", "user"], "U_OTHER_DRIVER")
+      |> put_in(["event", "bot_id"], "B_OTHER_DRIVER")
+      |> put_in(["event", "app_id"], connect["app_id"])
+      |> put_in(["event", "subtype"], "bot_message")
+      |> put_in(["event", "text"], "same-app driver reply")
+      |> put_in(["event", "ts"], "1787019301.000001")
+      |> put_in(["event", "event_ts"], "1787019301.000001")
+      |> put_in(["event", "thread_ts"], root_ts)
+
+    assert callback(connect, same_app_other_bot) == {:error, :ignored}
+    settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.ignored"} = diag})
+    assert diag.reason_class == "own_bot_message"
+    assert diag.author_kind == "bot"
+
+    # Unauthenticated callbacks with arbitrary string or non-scalar map subtypes must
+    # collapse cleanly to "other" without raising or leaking payload contents.
+    forged_string =
+      connect
+      |> root_envelope("Ev-forged-subtype")
+      |> put_in(["event", "subtype"], "forged_attacker_subtype_pii")
+
+    assert ProviderHTTP.handle_slack_event(
+             connect,
+             forged_string,
+             [
+               {"x-slack-request-timestamp",
+                Integer.to_string(SystemsClock.system_time(:second))},
+               {"x-slack-signature", "v0=invalid"}
+             ],
+             Jason.encode!(forged_string)
+           ) == {:error, :invalid_signature}
+
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.rejected"} = rejected_diag})
+    assert rejected_diag.reason_class == "invalid_signature"
+    assert rejected_diag.event_subtype == "other"
+
+    forged_map =
+      connect
+      |> root_envelope("Ev-forged-map-subtype")
+      |> put_in(["event", "subtype"], %{"secret" => "pii"})
+      |> put_in(["event", "text"], %{"secret" => "pii"})
+
+    assert ProviderHTTP.handle_slack_event(
+             connect,
+             forged_map,
+             [
+               {"x-slack-request-timestamp",
+                Integer.to_string(SystemsClock.system_time(:second))},
+               {"x-slack-signature", "v0=invalid"}
+             ],
+             Jason.encode!(forged_map)
+           ) == {:error, :invalid_signature}
+
+    settle_receive({:slack_diagnostic, %{event_type: "slack.callback.rejected"} = map_diag})
+    assert map_diag.reason_class == "invalid_signature"
+    assert map_diag.event_subtype == "other"
+    assert map_diag.has_text == false
+  end
+
+  test "question card press whose synthetic answer is ignored leaves the Slack card unanswered",
+       %{connect: connect} do
+    connect_without_bot_user = update_connect!(connect, %{"bot_user_id" => ""})
+    card_ts = "1787019400.000001"
+    thread_ts = "1787019400.000000"
+
+    payload = %{
+      "type" => "block_actions",
+      "api_app_id" => connect_without_bot_user["app_id"],
+      "team" => %{"id" => connect_without_bot_user["workspace_id"]},
+      "user" => %{"id" => "U_CARD_HUMAN"},
+      "channel" => %{"id" => connect_without_bot_user["approved_channel_id"]},
+      "message" => %{
+        "ts" => card_ts,
+        "thread_ts" => thread_ts,
+        "text" => "Choose an option",
+        "blocks" => []
+      },
+      "actions" => [
+        %{
+          "action_id" => "bft_question_send",
+          "action_ts" => "1787019401.000001",
+          "value" => Jason.encode!(%{"l" => ["Proceed"], "k" => "en"})
+        }
+      ],
+      "state" => %{
+        "values" => %{
+          "bft_question_actions" => %{
+            "bft_question_pick" => %{
+              "selected_option" => %{
+                "value" => "0",
+                "text" => %{"type" => "plain_text", "text" => "Proceed"}
+              }
+            }
+          }
+        }
+      }
+    }
+
+    raw = URI.encode_query(%{"payload" => Jason.encode!(payload)})
+    timestamp = SystemsClock.system_time(:second)
+
+    mac =
+      :crypto.mac(
+        :hmac,
+        :sha256,
+        connect_without_bot_user["signing_secret"],
+        "v0:#{timestamp}:#{raw}"
+      )
+      |> Base.encode16(case: :lower)
+
+    headers = [
+      {"x-slack-request-timestamp", Integer.to_string(timestamp)},
+      {"x-slack-signature", "v0=" <> mac}
+    ]
+
+    assert ProviderHTTP.handle_slack_interaction(
+             connect_without_bot_user["app_id"],
+             payload,
+             headers,
+             raw
+           ) == {:error, {:ignored, :question_answer_not_routed}}
+
+    settle_refute_receive({:slack_write, "/api/chat.update", _}, 50)
     settle_refute_receive({:explicit_mention_delivery, _, _, _}, 50)
   end
 

@@ -20,6 +20,7 @@ import { miniAppWindowRoute, useMiniAppWindows } from "../apps/miniAppOpen";
 import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
 import {
   RightSidebar,
+  RightSidebarBrowserControlToolbar,
   RightSidebarBrowserToolbar,
   type RightSidebarTab,
 } from "@comma/ui/components/right-sidebar";
@@ -35,7 +36,7 @@ import {
   markNativeSurfaceVisible,
   useNativeSurfaceSuppressed,
 } from "@comma/ui/components/native-surface/nativeSurfaceSuppression";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   getNativeBridge,
   type BrowserSidebarCornerRadii,
@@ -134,6 +135,21 @@ const changesTabId = (pageId: string) => `${changesTabPrefix}${pageId}`;
 const driveFileIdFromTab = (tabId: string) =>
   tabId.startsWith(driveTabPrefix) ? tabId.slice(driveTabPrefix.length) : undefined;
 
+/**
+ * Strips query strings and fragments before persisting a browser URL into chat
+ * history (takeover often ends on OAuth/2FA callback URLs with tokens).
+ */
+function sanitizeAgentControlReturnUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export function ChatSidebar({
   maxWidth,
   primaryContentMinWidth,
@@ -203,6 +219,7 @@ export function ChatSidebarSurface({
   onOpenTasksFilter?: ((filter: TasksFilterLink) => void) | undefined;
 }) {
   const registry = useChatRegistry();
+  const locale = useCommaLocale();
   const messages = useCommaMessages();
   const routerName = useRouterDisplayName();
   const { settings } = useCommaClientSettings();
@@ -288,6 +305,7 @@ export function ChatSidebarSurface({
     activeHost && activeSession ? activeHost : renderedSidebar?.host;
   const displayedSession =
     activeHost && activeSession ? activeSession : renderedSidebar?.session;
+  const activeChat = activeSidebarChat(displayedSession);
   const canSendBrowserInspection = Boolean(
     displayedHost &&
     displayedHost.workspaceId !== "__global__" &&
@@ -299,6 +317,23 @@ export function ChatSidebarSurface({
     canSendBrowserInspection ? displayedHost?.conversationId : undefined
   );
   const inspectionChannel = inspectionConversation.channel;
+  const distinctSubtaskHost =
+    activeChat &&
+    activeChat.workspaceId !== "__global__" &&
+    (!displayedHost ||
+      chatSidebarHostKey(activeChat) !== chatSidebarHostKey(displayedHost))
+      ? activeChat
+      : undefined;
+  const subtaskReturnConversation = useConversation(
+    distinctSubtaskHost?.workspaceId,
+    distinctSubtaskHost?.groupId,
+    distinctSubtaskHost?.conversationId
+  );
+  const agentControlReturnConversation = distinctSubtaskHost
+    ? subtaskReturnConversation
+    : canSendBrowserInspection
+      ? inspectionConversation
+      : undefined;
   // The versions of the document shown: each message of the conversation that carried a file of its name.
   const shownDocument = (displayedSession?.filePreviews ?? []).find(
     (preview) => preview.id === displayedSession?.activeFilePreviewId
@@ -392,7 +427,6 @@ export function ChatSidebarSurface({
     [displayedHost, registry]
   );
 
-  const activeChat = activeSidebarChat(displayedSession);
   const chats = displayedSession?.chats ?? [];
   const browserPages = displayedSession?.browserPages ?? [];
   const drivePreviews = displayedSession?.drivePreviews ?? [];
@@ -794,6 +828,21 @@ export function ChatSidebarSurface({
                   chatSidebarBrowserPageSessionId(hostKey, page.id)
                 )}
                 onNativeStateChanged={recordNativeBrowserState}
+                onAgentControlReturned={({ tabId, url }) => {
+                  if (agentControlReturnConversation?.channel) {
+                    const safeUrl = sanitizeAgentControlReturnUrl(url);
+                    const text = locale.startsWith("zh")
+                      ? `我已将浏览器标签页（${tabId}${safeUrl ? `，当前页面：${safeUrl}` : ""}）的控制权交还给你，请先重新 snapshot 确认最新页面状态再继续。`
+                      : `I've returned control of the browser tab (${tabId}${safeUrl ? `, current URL: ${safeUrl}` : ""}). Take a fresh snapshot before continuing.`;
+                    agentControlReturnConversation.send(text, { consumeDraft: false });
+                  } else {
+                    toast.info(
+                      locale.startsWith("zh")
+                        ? "已释放标签页控制权；请回到对应任务会话通知 Agent 继续。"
+                        : "Released tab control. Reply in the task chat if the agent needs to resume."
+                    );
+                  }
+                }}
                 onInspectElement={
                   canSendBrowserInspection ? handleBrowserInspection : undefined
                 }
@@ -1318,6 +1367,7 @@ function BrowserSidebarPanel({
   nativeCapacityBlockedAtEpoch,
   nativeCapacityEpoch,
   nativeState,
+  onAgentControlReturned,
   onNativeStateChanged,
   onInspectElement,
   onPageMetadataChange,
@@ -1329,6 +1379,9 @@ function BrowserSidebarPanel({
   nativeCapacityBlockedAtEpoch?: number | undefined;
   nativeCapacityEpoch: number;
   nativeState?: BrowserSidebarState | undefined;
+  onAgentControlReturned?:
+    | ((context: { tabId: string; url?: string | undefined }) => void)
+    | undefined;
   onNativeStateChanged: (
     state: BrowserSidebarState,
     capacityAttemptEpoch?: number | undefined
@@ -1375,6 +1428,7 @@ function BrowserSidebarPanel({
   const panelMountedRef = useRef(false);
   const panelRequestGenerationRef = useRef(0);
   const inspectionGenerationRef = useRef(0);
+  const controlPendingRef = useRef(false);
 
   useLayoutEffect(() => {
     const generation = panelGenerationRef.current + 1;
@@ -1545,6 +1599,32 @@ function BrowserSidebarPanel({
     [bridge.browserSidebar, sessionId]
   );
 
+  const setAgentControl = async (action: "take" | "return") => {
+    if (controlPendingRef.current) return;
+    controlPendingRef.current = true;
+    const panelGeneration = panelGenerationRef.current;
+    try {
+      const state = await bridge.browserSidebar.setAgentControl({
+        action,
+        sessionId,
+      });
+      if (!isCurrentPanelGeneration(panelGeneration)) return;
+      publishBrowserState(state);
+      if (
+        action === "return" &&
+        state.available &&
+        state.active &&
+        !state.agentControl
+      ) {
+        onAgentControlReturned?.({ tabId: page.id, url: state.url ?? page.url });
+      }
+    } catch {
+      // Best-effort control handoff; Main remains authoritative on next state event.
+    } finally {
+      controlPendingRef.current = false;
+    }
+  };
+
   return (
     <section
       aria-label="Browser"
@@ -1613,6 +1693,20 @@ function BrowserSidebarPanel({
           }}
         />
       )}
+      {page.kind !== "terminal" &&
+      bridge.platform === "electron" &&
+      browserState.agentControl ? (
+        <RightSidebarBrowserControlToolbar
+          agentControl={browserState.agentControl}
+          disabled={!browserState.active}
+          onReturnControl={() => {
+            void setAgentControl("return");
+          }}
+          onTakeControl={() => {
+            void setAgentControl("take");
+          }}
+        />
+      ) : null}
       {visible && browserState.active && browserState.passkey ? (
         <BrowserPasskeyDialog
           onDismiss={() => {

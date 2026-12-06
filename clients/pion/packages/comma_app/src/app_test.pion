@@ -63,15 +63,19 @@ test "highlighter: TypeScript, Bash, JSON, Python classes" {
   debug_assert(lang_of("Rust") == Lang::Rust && lang_of("exs") == Lang::Elixir && lang_of("pion") == Lang::Pion && lang_of("zz") == Lang::Text, "languages")
 }
 
-test "Home: the empty chat, To decide and Running; the deck folds below 681 (1024 keeps it)" {
+test "Home: the empty chat, To decide and the task panel's running popover; the deck folds below 681 (1024 keeps it)" {
   let m = comma_app_state::AppModel::new()
   let t = page(m)
   t.run_shown(800.0)
   debug_assert(shows(t, msg("chat_empty_title")), "the empty chat's words")
-  debug_assert(shows(t, "To decide") && shows(t, "Running") && shows(t, "冒烟任务") && shows(t, "整理 Q4 季度报告"), "the deck: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "To decide") && shows(t, "冒烟任务") && !shows(t, "Running"), "the deck holds To decide with no Running dock: \{joined(drawn_words(t))}")
+  // (running tasks open from the task panel's "N running" popover)
+  t.tap_text("2 running")
+  t.run_shown(400.0)
+  debug_assert(shows(t, "整理 Q4 季度报告"), "the running popover lists in-progress tasks: \{joined(drawn_words(t))}")
   t.tap_text("整理 Q4 季度报告")
   t.run_shown(400.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in Home opens it")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in the popover opens it")
   t.dispose()
   let n = page(comma_app_state::AppModel::new(w=1024.0, h=700.0), w=1024.0, h=700.0)
   n.run_shown(800.0)
@@ -262,18 +266,20 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
   t.tap_text("Standup Board")
   t.run_shown(600.0)
   debug_assert(m.app_running.get() == Some("a-standup"), "running")
+  // (People offered on this device: Debug's choice, as a personal workspace needs it)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
   t.run_shown(800.0)
   t.tap_text("Kai")
   t.run_shown(600.0)
-  debug_assert(shows(t, "kai@example.com") && shows(t, msg("people_member_host")) && shows(t, msg("people_task_together")), "a person: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "kai@example.com") && shows(t, msg("people_task_together")) && shows(t, msg("people_detail_tasks")), "a person: \{joined(drawn_words(t))}")
   t.dispose()
 }
 
-test "Drive's columns: the container queries, then the name keeps 200 with the preview open" {
+test "Drive's columns: the container queries" {
   debug_assert(drive_columns(1000.0) == (drive_versions_width, drive_size_width, drive_modified_width), "wide: every column")
-  let (v, s, m) = drive_columns(588.0)
-  debug_assert(v == 0.0 && s == drive_size_width && m == drive_modified_narrow_width, "preview open: no Versions, Last modified narrow: \{v} \{s} \{m}")
+  let (v, s, m) = drive_columns(600.0)
+  debug_assert(v == drive_versions_width && s == 0.0 && m == 0.0, "from @sm, below @lg: Versions alone: \{v} \{s} \{m}")
   debug_assert(drive_columns(300.0) == (0.0, 0.0, 0.0), "below @sm: the name alone")
 }
 
@@ -334,9 +340,9 @@ test "web view slots: the host mounts the security check, a running Mini App and
   let ta = page(a)
   ta.run_shown(800.0)
   debug_assert(asked.contains(WebSlot::MiniAppSlot("a-standup")), "the Mini App's view")
-  // (the host's view spans the app's slot, never collapsed to its own width)
+  // (the host's view spans the app's slot (the panel beside the gallery), never collapsed to its own width)
   match ta.query(view::Role::Group, label="host-web-view") {
-    Some(n) => { let (_x, _y, w, h) = n.rect; debug_assert(w > 500.0 && h > 300.0, "the web view's size: \{w}x\{h}") }
+    Some(n) => { let (_x, _y, w, h) = n.rect; debug_assert(w > 400.0 && h > 300.0, "the web view's size: \{w}x\{h}") }
     None => debug_assert(false, "the host's web view in the slot")
   }
   ta.dispose()

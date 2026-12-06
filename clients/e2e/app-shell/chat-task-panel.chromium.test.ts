@@ -995,7 +995,8 @@ test("focus returning to a chip the run has scrolled past leaves the reader at t
   // grows under it; once more than a viewport of it lies below the chip,
   // the reader reads on to the tail with the wheel, and the thread follows
   // the tail from there, with the chip scrolled away above.
-  await chip.click();
+  await chip.focus();
+  await chip.press("Enter");
   await testClock().advance(100);
   expect(await chipIsActive(), "the pressed chip keeps the focus").toBe(true);
   const chipBottom = async () => {

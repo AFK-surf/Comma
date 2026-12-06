@@ -126,6 +126,7 @@ export function focusScreenWindow(id: string): boolean {
  * starts in Watch.
  */
 const inControl = new Set<string>();
+const inHumanTakeover = new Set<string>();
 
 /** Whether the screen of this page was in Control where it last showed. */
 export function screenInControl(id: string): boolean {
@@ -137,6 +138,18 @@ export function keepScreenControl(id: string, control: boolean): () => void {
   if (control) inControl.add(id);
   else inControl.delete(id);
   return () => void inControl.delete(id);
+}
+
+/** Whether the screen of this page had a latched human takeover where it last showed. */
+export function screenInHumanTakeover(id: string): boolean {
+  return inHumanTakeover.has(id);
+}
+
+/** Keeps whether the screen of this page is in latched human takeover across panel <-> window moves. */
+export function keepScreenHumanTakeover(id: string, active: boolean): () => void {
+  if (active) inHumanTakeover.add(id);
+  else inHumanTakeover.delete(id);
+  return () => void inHumanTakeover.delete(id);
 }
 
 /** Closes the screen's window: the screen goes back to its tab. */

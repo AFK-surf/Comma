@@ -334,6 +334,23 @@ struct ChatParticipant: Sendable, Equatable {
     let status: String?
     let issue: String?
     let updatedAt: Double?
+    let waiting: Bool
+    let waitTool: String?
+    let waitStartedAt: Double?
+    let loopWake: Bool
+
+    init(participantID: String, state: String, status: String?, issue: String?, updatedAt: Double?,
+         waiting: Bool = false, waitTool: String? = nil, waitStartedAt: Double? = nil, loopWake: Bool = false) {
+        self.participantID = participantID
+        self.state = state
+        self.status = status
+        self.issue = issue
+        self.updatedAt = updatedAt
+        self.waiting = waiting
+        self.waitTool = waitTool
+        self.waitStartedAt = waitStartedAt
+        self.loopWake = loopWake
+    }
 }
 
 struct ChatBoundWorker: Sendable, Equatable {
@@ -415,7 +432,9 @@ final class ChatViewReader: @unchecked Sendable {
         state.timeline = timeline
         state.participant = json.object("participantStatus").map { said in
             ChatParticipant(participantID: said.text("participantId") ?? "", state: said.text("state") ?? "",
-                            status: said.string("status"), issue: said.string("issue"), updatedAt: said.double("updatedAt"))
+                            status: said.string("status"), issue: said.string("issue"), updatedAt: said.double("updatedAt"),
+                            waiting: said.bool("waiting"), waitTool: said.string("waitTool"),
+                            waitStartedAt: said.double("waitStartedAt"), loopWake: said.bool("loopWake"))
         }
         state.boundWorker = json.object("boundWorker").flatMap { worker in
             worker.string("participantId").map { ChatBoundWorker(participantID: $0, actorID: worker.string("actorId"), name: worker.text("name") ?? "") }

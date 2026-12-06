@@ -1,0 +1,527 @@
+// What the desktop keeps and does on this device beside the core, its file system and programs on a thread of its own
+// (the desk worker: `desk_step`), never the render thread:
+//
+// - This device's desktop preferences (`desktop-prefs.json`: keep the computer awake while Tasks run) and the
+//   browser's site permissions (`site-permissions.json`, comma_host's `SitePermissions`), read at start, written as
+//   they change.
+// - Keeping the computer awake (`hostapi::keep_awake`, the Electron app's `lid-sleep-guard.ts` in what this host
+//   gives: the system's sleep assertion while the app runs) while a recording runs, or, where the person turned it on
+//   from the menu bar, while a Task is in progress; let go as soon as neither holds, and on quit.
+// - The last file saved to Downloads, shown in the system's file manager (`hostapi::reveal_file`) from the menu.
+// - The optional helpers probed (helpers_host.pion), Synchronicity's daemon asked, Comma nearby browsed.
+// - The app reset (`app-reset.spec.ts`: what the app holds after a reset is what a fresh launch holds): the recording
+//   cancelled, every window beside the main one closed, the session signed out (its credential revoked at the server
+//   and the vault's entry let go: the core's sign-out), every cache entry let go (comma_host `NetApp::wipe_store`), the
+//   desktop's own files removed (`DESK_FILES`, the recordings), the preferences and site permissions back to their defaults, the
+//   computer let sleep. The main window stays, at sign-in.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+///|
+/// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
+/// `recording-<n>.wav`): what a reset removes.
+pub let DESK_FILES : Array[String] = ["desktop-prefs.json", "site-permissions.json"]
+
+///|
+/// What the desk worker is asked.
+pub enum DeskCmd {
+  // (the data directory)
+  Load(String)
+  // (a file and its new text)
+  Save(String, String)
+  // (the data directory)
+  Reset(String)
+  // (the package's resources directory, its architecture, PATH, the data directory)
+  Probe(String, String, String, String)
+  // (the mDNS tool, this computer's receiver id)
+  Browse(String, String)
+  // (the helper's program, its arguments, the method, the params' JSON)
+  Rpc(String, ImmArray[String], String, String)
+}
+
+///|
+/// What it says.
+pub enum DeskEv {
+  // (the preferences' JSON and the site permissions' JSON: "" where none were kept)
+  Loaded(String, String)
+  Saved(String, Bool)
+  // (how many it removed, those it could not)
+  ResetDone(Int, ImmArray[String])
+  // (each helper's state's JSON, Synchronicity's daemon's)
+  Probed(String, String)
+  // (the receivers' JSON, or why it could not look)
+  Browsed(Bool, String)
+  // (whether it answered, its result's JSON or why not)
+  Answered(Bool, String)
+}
+
+///|
+/// `path` and all it holds removed: how many entries went, and those that would not.
+pub fn remove_tree(w : World, path : String, failed : Array[String]) -> Int {
+  if !fs_exists(w, path) {
+    return 0
+  }
+  let mut n = 0
+  if fs_is_dir(w, path) {
+    for name in fs_list_dir(w, path) {
+      if name == "." || name == ".." {
+        continue
+      }
+      n = n + remove_tree(w, path + "/" + name, failed)
+    }
+  }
+  if fs_remove(w, path) {
+    n + 1
+  } else {
+    failed.push(path)
+    n
+  }
+}
+
+///|
+/// The desk worker's step (its own thread, with a `World`).
+pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
+  match cmd {
+    DeskCmd::Load(dir) => {
+      let read = fn(name : String) -> String {
+        match fs_read(w, dir + "/" + name) {
+          Ok(t) => t
+          Err(_) => ""
+        }
+      }
+      emit(DeskEv::Loaded(read("desktop-prefs.json"), read("site-permissions.json")))
+    }
+    DeskCmd::Save(path, text) => {
+      let ok = match fs_write(w, path, text) {
+        Ok(_) => true
+        Err(_) => {
+          let _ = fs_mkdir_p(w, parent_of_path(path))
+          fs_write(w, path, text) is Ok(_)
+        }
+      }
+      emit(DeskEv::Saved(path, ok))
+    }
+    DeskCmd::Reset(dir) => {
+      let failed : Array[String] = []
+      let mut n = 0
+      for f in DESK_FILES {
+        n = n + remove_tree(w, dir + "/" + f, failed)
+      }
+      for f in fs_list_dir(w, dir) {
+        if f.starts_with(RECORDING_PREFIX) && f.ends_with(".wav") {
+          n = n + remove_tree(w, dir + "/" + f, failed)
+        }
+      }
+      emit(DeskEv::ResetDone(n, failed.to_imm()))
+    }
+    DeskCmd::Probe(resources, arch, path, dir) => {
+      let os = desktop_os()
+      let states : Array[json::Json] = []
+      let mut synch = ""
+      for h in all_helpers() {
+        let env = env_get(w, h.env_name()).unwrap_or("")
+        let s = probe_helper(h, os, helper_candidates(h, os, env, resources, arch, path), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) })
+        states.push(helper_json(h, s))
+        match (h, s) {
+          (Helper::Synch, HelperState::Found(program)) => {
+            let st = synch_status(w, program, dir + "/synchronicity")
+            synch = comma_protocol::encode(match st {
+              SynchStatus::SynchRunning(t) => comma_protocol::jobj([("status", comma_protocol::jstr("running")), ("said", comma_protocol::jstr(t))])
+              SynchStatus::SynchStopped(t) => comma_protocol::jobj([("status", comma_protocol::jstr("stopped")), ("said", comma_protocol::jstr(t))])
+              SynchStatus::SynchUnavailable(t) => comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("said", comma_protocol::jstr(t))])
+            })
+          }
+          (Helper::Synch, HelperState::Missing(why, guide)) => synch = comma_protocol::encode(comma_protocol::jobj([("status", comma_protocol::jstr("unavailable")), ("said", comma_protocol::jstr(why)), ("guide", comma_protocol::jstr(guide))]))
+          _ => ()
+        }
+      }
+      emit(DeskEv::Probed(comma_protocol::encode(json::Json::Array(states)), synch))
+    }
+    DeskCmd::Browse(tool, self_id) =>
+    match browse_nearby(w, desktop_os(), tool, 3, self_id) {
+      Ok(found) => {
+        let items : Array[json::Json] = []
+        for s in found {
+          let addrs : Array[json::Json] = []
+          for a in s.addresses {
+            addrs.push(comma_protocol::jstr(a))
+          }
+          items.push(comma_protocol::jobj([("name", comma_protocol::jstr(s.name)), ("id", comma_protocol::jstr(s.id)), ("airDrop", comma_protocol::jstr(s.air_drop)), ("addresses", json::Json::Array(addrs)), ("port", json::Json::Int(s.port.to_int64()))]))
+        }
+        emit(DeskEv::Browsed(true, comma_protocol::encode(json::Json::Array(items))))
+      }
+      Err(e) => emit(DeskEv::Browsed(false, e))
+    }
+    DeskCmd::Rpc(program, args, method, params) => {
+      let p = match json::parse(params) {
+        Ok(v) => v
+        Err(_) => comma_protocol::jobj([])
+      }
+      match helper_rpc(w, program, args.to_array(), method, p) {
+        Ok(v) => emit(DeskEv::Answered(true, comma_protocol::encode(v)))
+        Err(e) => emit(DeskEv::Answered(false, e))
+      }
+    }
+  }
+}
+
+fn parent_of_path(p : String) -> String {
+  let mut i = p.length() - 1
+  while i >= 0 && p.code_unit_at(i) != 0x2F && p.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  if i <= 0 { "." } else { p.slice(0, i) }
+}
+
+///|
+/// This device's desktop preferences.
+#derive(Eq)
+pub struct DeskPrefs {
+  // Keep the computer awake while a Task is in progress.
+  pub awake_while_working : Bool
+}
+
+///|
+pub fn default_desk_prefs() -> DeskPrefs {
+  DeskPrefs::{ awake_while_working: false }
+}
+
+///|
+pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("awakeWhileWorking", json::Json::Bool(self.awake_while_working))]))
+}
+
+///|
+/// The preferences read from `text` (to_json's); what is missing or not readable is the default.
+pub fn desk_prefs_of(text : String) -> DeskPrefs {
+  match json::parse(text) {
+    Ok(v) => DeskPrefs::{ awake_while_working: v.get_bool("awakeWhileWorking").unwrap_or(false) }
+    Err(_) => default_desk_prefs()
+  }
+}
+
+///|
+/// The reasons the computer is kept awake: held while any is.
+pub struct AwakeGuard {
+  reasons : Array[String]
+  set : (Bool) -> Unit
+  pub mut on : Bool
+}
+
+///|
+/// A guard telling the system through `set` (`hostapi::keep_awake`).
+pub fn AwakeGuard::new(set~ : (Bool) -> Unit = fn(on : Bool) { hostapi::keep_awake(on) }) -> AwakeGuard {
+  AwakeGuard::{ reasons: [], set, on: false }
+}
+
+///|
+/// `reason` held (`on`) or let go.
+pub fn AwakeGuard::hold(self : AwakeGuard, reason : String, on : Bool) -> Unit {
+  let had = self.reasons.contains(reason)
+  if on && !had {
+    self.reasons.push(reason)
+  } else if !on && had {
+    let keep : Array[String] = []
+    for r in self.reasons {
+      if r != reason {
+        keep.push(r)
+      }
+    }
+    self.reasons.clear()
+    self.reasons.extend(keep)
+  }
+  let want = self.reasons.length() > 0
+  if want != self.on {
+    self.on = want
+    (self.set)(want)
+  }
+}
+
+///|
+/// Every reason let go (a reset, quitting).
+pub fn AwakeGuard::release(self : AwakeGuard) -> Unit {
+  self.reasons.clear()
+  if self.on {
+    self.on = false
+    (self.set)(false)
+  }
+}
+
+///|
+/// The desktop's own state and its worker, for the bridge's app.
+pub struct DeskHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[DeskCmd, DeskEv]
+  pub dir : String
+  pub book : comma_host::WindowBook
+  pub sites : comma_host::SitePermissions
+  pub awake : AwakeGuard
+  pub prefs : signals::Signal[DeskPrefs]
+  // (the helpers' states and Synchronicity's, as JSON: "" not probed yet)
+  pub helpers : signals::Signal[String]
+  pub synch : signals::Signal[String]
+  pub nearby : signals::Signal[String]
+  pub rpc_said : signals::Signal[String]
+  // (the last file saved to Downloads: its path)
+  pub last_download : signals::Signal[String]
+  // (a reset under way, and what to do as it ends)
+  mut resetting : Bool
+  mut after_reset : () -> Unit
+  wipe : () -> Unit
+  audio : Option[AudioHost]
+  // (what else closes its windows at a reset: the Mini Apps' own)
+  closers : Array[() -> Unit]
+  pub mut resets : Int
+  pub mut reset_failed : Array[String]
+  mut loaded : Bool
+}
+
+///|
+/// The desk for `bridge`, its files in `dir`, its worker `worker` (its loop `desk_step`); `wipe` lets the cache go
+/// (comma_host `NetApp::wipe_store`; nothing for the demo).
+pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard) -> DeskHost {
+  let d = DeskHost::{
+    bridge,
+    worker,
+    dir,
+    book,
+    sites: comma_host::SitePermissions::new(),
+    awake: match awake { Some(a) => a; None => AwakeGuard::new() },
+    prefs: signals::signal(default_desk_prefs()),
+    helpers: signals::signal(""),
+    synch: signals::signal(""),
+    nearby: signals::signal(""),
+    rpc_said: signals::signal(""),
+    last_download: signals::signal(""),
+    resetting: false,
+    after_reset: fn() { () },
+    wipe,
+    audio,
+    closers: [],
+    resets: 0,
+    reset_failed: [],
+    loaded: false,
+  }
+  d.sites.on_change(fn() {
+    if d.loaded {
+      d.save("site-permissions.json", d.sites.to_json())
+    }
+  })
+  worker.bind(fn(ev : DeskEv) { d.heard(ev) })
+  if dir != "" {
+    let _ = worker.send(DeskCmd::Load(dir))
+  } else {
+    d.loaded = true
+  }
+  d
+}
+
+fn DeskHost::save(self : DeskHost, name : String, text : String) -> Unit {
+  if self.dir != "" {
+    let _ = self.worker.send(DeskCmd::Save(self.dir + "/" + name, text))
+  }
+}
+
+fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
+  match ev {
+    DeskEv::Loaded(prefs, sites) => {
+      self.loaded = true
+      if prefs != "" {
+        self.prefs.set(desk_prefs_of(prefs))
+      }
+      if sites != "" {
+        self.sites.load(sites)
+      }
+    }
+    DeskEv::Saved(path, ok) =>
+    if !ok {
+      hostapi::log("desk: could not keep " + path)
+    }
+    DeskEv::ResetDone(n, failed) => {
+      self.resetting = false
+      self.resets = self.resets + 1
+      self.reset_failed = failed.to_array()
+      hostapi::log("desk: reset removed " + n.to_string() + " entries")
+      (self.after_reset)()
+    }
+    DeskEv::Probed(helpers, synch) => {
+      self.helpers.set(helpers)
+      self.synch.set(synch)
+      // (the helpers as the pages show them: Settings › Channels' "This computer")
+      self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Helpers(helper_rows(helpers)))))
+    }
+    DeskEv::Browsed(ok, said) => self.nearby.set(if ok { said } else { "{\"error\":" + comma_protocol::encode(comma_protocol::jstr(said)) + "}" })
+    DeskEv::Answered(ok, said) => self.rpc_said.set((if ok { "ok " } else { "failed " }) + said)
+  }
+}
+
+///|
+/// Keep the computer awake while a Task runs: turned on or off, kept.
+pub fn DeskHost::set_awake_while_working(self : DeskHost, on : Bool) -> Unit {
+  let p = DeskPrefs::{ ..signals::untracked(fn() { self.prefs.get() }), awake_while_working: on }
+  self.prefs.set(p)
+  self.save("desktop-prefs.json", p.to_json())
+}
+
+///|
+/// What keeps the computer awake now, given whether a Task is in progress and a recording runs.
+pub fn DeskHost::follow_work(self : DeskHost, tasks_running : Bool, recording : Bool) -> Unit {
+  let p = signals::untracked(fn() { self.prefs.get() })
+  self.awake.hold("tasks", p.awake_while_working && tasks_running)
+  self.awake.hold("recording", recording)
+}
+
+///|
+/// A file saved to Downloads as `name`: its path kept for the menu's "Show in folder" (`downloads` the folder).
+pub fn DeskHost::saved_download(self : DeskHost, downloads : String, name : String) -> Unit {
+  if downloads != "" {
+    let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+    self.last_download.set(downloads + sep + name)
+  }
+}
+
+///|
+/// The last download shown in the system's file manager: whether it could be.
+pub fn DeskHost::reveal_download(self : DeskHost) -> Bool {
+  let p = signals::untracked(fn() { self.last_download.get() })
+  p != "" && hostapi::reveal_file(p)
+}
+
+///|
+/// The helpers' JSON (`helper_json`'s array) as the pages' rows: its name, whether it is there, why not.
+pub fn helper_rows(said : String) -> Array[comma_app_state::HelperRow] {
+  let out : Array[comma_app_state::HelperRow] = []
+  match json::parse(said) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        out.push(comma_app_state::HelperRow::{ name: x.get_str("helper").unwrap_or(""), found: x.get_str("status").unwrap_or("") == "available", reason: x.get_str("reason").unwrap_or("") })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The helpers probed again (`resources` the package's, `arch` its architecture, `path` PATH).
+pub fn DeskHost::probe(self : DeskHost, resources : String, arch : String, path : String) -> Unit {
+  let _ = self.worker.send(DeskCmd::Probe(resources, arch, path, self.dir))
+}
+
+///|
+/// Comma nearby browsed with the found mDNS tool (`self_id` this computer's receiver).
+pub fn DeskHost::browse(self : DeskHost, tool : String, self_id : String) -> Unit {
+  let _ = self.worker.send(DeskCmd::Browse(tool, self_id))
+}
+
+///|
+/// One MCP call of a found helper's stdio server.
+pub fn DeskHost::rpc(self : DeskHost, program : String, args : Array[String], method : String, params : String) -> Unit {
+  let _ = self.worker.send(DeskCmd::Rpc(program, args.to_imm(), method, params))
+}
+
+///|
+/// `f` closes windows of its own at a reset (the Mini App host's).
+pub fn DeskHost::on_reset_close(self : DeskHost, f : () -> Unit) -> Unit {
+  self.closers.push(f)
+}
+
+///|
+/// The app reset. `done` runs once the desktop's files are gone. False while one is under way already.
+pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Bool {
+  if self.resetting {
+    return false
+  }
+  self.resetting = true
+  self.after_reset = done
+  // (what runs: the recording, the windows beside the main one)
+  match self.audio {
+    Some(a) => a.cancel()
+    None => ()
+  }
+  for wv in self.book.open_list() {
+    self.book.close(wv.1)
+  }
+  for f in self.closers {
+    f()
+  }
+  // (the session: revoked at the server, the vault's entry let go, the account's cache with it)
+  if signals::untracked(fn() { self.bridge.model.route.get() }) != comma_app_state::Route::Login {
+    self.bridge.sign_out()
+  }
+  // (the rest of the cache, after what the sign-out asked)
+  (self.wipe)()
+  // (this device's choices, back to a fresh launch's)
+  self.loaded = false
+  self.sites.clear()
+  self.prefs.set(default_desk_prefs())
+  self.last_download.set("")
+  self.helpers.set("")
+  self.synch.set("")
+  self.nearby.set("")
+  self.awake.release()
+  self.loaded = true
+  if self.dir == "" {
+    self.resetting = false
+    self.resets = self.resets + 1
+    done()
+    return true
+  }
+  if !self.worker.send(DeskCmd::Reset(self.dir)) {
+    self.resetting = false
+    return false
+  }
+  true
+}
+
+///|
+/// What the system opened the app with since last asked (`hostapi::shared_in`: files dropped on its icon, "Open
+/// With", a share): attached to the open composer within its bounds. How many files came.
+pub fn take_shared_in(bridge : comma_bridge::Bridge, said : String, file : (Int) -> Bytes) -> Int {
+  if said == "" {
+    return 0
+  }
+  let v = match json::parse(said) {
+    Ok(v) => v
+    Err(_) => return 0
+  }
+  let files : Array[(String, Bytes)] = []
+  match v.get_array("files") {
+    Some(items) => {
+      for i, f in items {
+        files.push((f.get_str("name").unwrap_or("file"), file(i)))
+      }
+    }
+    None => ()
+  }
+  if files.length() == 0 {
+    return 0
+  }
+  let m = bridge.model
+  let a = comma_host::admit_files(m.attachments_for(m.thread_now()).length(), files)
+  if a.taken.length() > 0 {
+    bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+  }
+  if a.refused.length() > 0 {
+    bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_host::refusal_words(a.refused), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+  files.length()
+}
+
+///|
+/// The words of the menu's keep-awake item.
+pub fn awake_item_words(on : Bool) -> String {
+  if on {
+    comma_app::en_zh("✓ Keep Awake While Tasks Run", "✓ 任务运行时保持唤醒")
+  } else {
+    comma_app::en_zh("Keep Awake While Tasks Run", "任务运行时保持唤醒")
+  }
+}

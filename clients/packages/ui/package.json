@@ -26,10 +26,8 @@
     "generate:css": "tsx ./scripts/generate-css.ts",
     "export:provider-marks": "tsx ./scripts/export-provider-marks.tsx",
     "storybook": "pnpm generate:css && storybook dev -p 6006",
-    "storybook:e2e": "pnpm generate:css && storybook dev --ci --no-open --exact-port -p 6011",
     "build-storybook": "pnpm generate:css && storybook build",
     "deploy:storybook:preview": "wrangler versions upload --config wrangler.jsonc --name \"$CLOUDFLARE_STORYBOOK_WORKER_NAME\"",
-    "test:e2e": "playwright test --config playwright.config.ts",
     "test-storybook": "pnpm generate:css && vitest run --project=storybook"
   },
   "dependencies": {

@@ -2067,4 +2067,52 @@ defmodule SalixWeb.StationTasksTest do
     assert length(FakeTask.messages()) == before
     assert [_aborted] = FakeTask.aborted()
   end
+
+  test "sandbox_notice and cloud_vm_notice messages serialize as platform ember/salix author",
+       context do
+    run_id = connect!(context.view)
+    assert :ok = StationTasks.joined(context.row)
+    settle_receive({:asked, ^run_id, "task.put", %{"through" => 2}})
+
+    assert {:ok, _} =
+             StationTasks.notice(
+               context.row.group_id,
+               context.row.conversation_id,
+               context.row.agent_id,
+               "notice-1",
+               "Sandbox restarted after OOM.",
+               "sandbox_notice"
+             )
+
+    assert {:ok, _} =
+             StationTasks.notice(
+               context.row.group_id,
+               context.row.conversation_id,
+               context.row.agent_id,
+               "notice-2",
+               "Cloud VM cutover complete.",
+               "cloud_vm_notice"
+             )
+
+    assert :ok =
+             StationTasks.give(
+               context.row.group_id,
+               context.row.conversation_id,
+               context.row.device_id
+             )
+
+    settle_receive({:asked, ^run_id, "task.put", %{"messages" => delivered}})
+
+    authors =
+      delivered
+      |> Enum.filter(
+        &(&1["text"] in ["Sandbox restarted after OOM.", "Cloud VM cutover complete."])
+      )
+      |> Enum.map(& &1["author"])
+
+    assert authors == [
+             %{"kind" => "ember", "id" => "salix"},
+             %{"kind" => "ember", "id" => "salix"}
+           ]
+  end
 end

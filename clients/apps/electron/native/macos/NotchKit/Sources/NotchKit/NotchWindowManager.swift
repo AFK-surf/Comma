@@ -29,6 +29,7 @@ final class NotchWindowManager {
         }
 
         if model.windowShouldBeVisible {
+            updateMousePassthrough(for: NSEvent.mouseLocation, window: window, model: model)
             presentWindow(window, for: model)
             syncGlassStabilization(
                 for: model,
@@ -38,9 +39,26 @@ final class NotchWindowManager {
             )
         } else {
             stopGlassStabilization()
+            window.ignoresMouseEvents = true
             window.orderOut(nil)
         }
         lastPresentationState = model.presentationState
+    }
+
+    func updateMousePassthrough(at screenPoint: NSPoint, with model: NotchRuntimeModel) {
+        guard let window, model.windowShouldBeVisible else { return }
+        updateMousePassthrough(for: screenPoint, window: window, model: model)
+    }
+
+    private func updateMousePassthrough(
+        for screenPoint: NSPoint,
+        window: NotchWindow,
+        model: NotchRuntimeModel
+    ) {
+        let shouldIgnore = !model.containsInteractivePoint(screenPoint)
+        if window.ignoresMouseEvents != shouldIgnore {
+            window.ignoresMouseEvents = shouldIgnore
+        }
     }
 
     func close() {
@@ -80,25 +98,25 @@ final class NotchWindowManager {
 
     private func presentWindow(_ window: NotchWindow, for model: NotchRuntimeModel) {
         if model.presentationState == .expanded {
-            focusGlassWindow(window, reassert: lastPresentationState != model.presentationState)
+            let enteringExpanded = lastPresentationState != .expanded
+            if enteringExpanded && model.lastExpandWasUserInitiated {
+                focusGlassWindow(window)
+            } else {
+                window.orderFrontRegardless()
+            }
         } else {
             window.orderFrontRegardless()
         }
     }
 
-    private func focusGlassWindow(_ window: NotchWindow, reassert: Bool) {
+    private func focusGlassWindow(_ window: NotchWindow) {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
-        guard reassert else { return }
 
         Task { @MainActor [weak window] in
             await Task.yield()
             guard let window, window.isVisible else { return }
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            guard window.isVisible else { return }
-            window.makeKeyAndOrderFront(nil)
+            window.contentView?.configureTransparentBackingIfPossible()
             window.orderFrontRegardless()
         }
     }
@@ -117,14 +135,15 @@ final class NotchWindowManager {
         guard didEnterExpanded, glassStabilizationTask == nil else { return }
 
         // AppKit can briefly replace the hosting view's transparent backing while
-        // a newly-key expanded window settles its glass effect. Reassert only
-        // during a bounded post-transition window; steady state does no polling.
+        // a newly-expanded window settles its glass effect. Reassert backing and
+        // front order without re-requesting key focus (which would steal keyboard
+        // focus from other apps or the Check computer viewer).
         glassStabilizationTask = Task { @MainActor [weak window] in
-            for _ in 0 ..< 3 {
-                try? await Task.sleep(nanoseconds: 700_000_000)
+            let delays: [UInt64] = [120_000_000, 330_000_000, 450_000_000]
+            for delay in delays {
+                try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, let window, window.isVisible else { return }
                 window.contentView?.configureTransparentBackingIfPossible()
-                window.makeKeyAndOrderFront(nil)
                 window.orderFrontRegardless()
             }
         }

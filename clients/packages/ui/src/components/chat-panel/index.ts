@@ -12,6 +12,17 @@ export type {
   ChatPanelImageGroupStackSlot,
 } from "./ChatPanelImageGroup";
 export {
+  ChatPanelImageCompare,
+  ChatPanelImageComparisons,
+} from "./ChatPanelImageCompare";
+export type {
+  ChatPanelImageCompareImage,
+  ChatPanelImageCompareMode,
+  ChatPanelImageCompareProps,
+  ChatPanelImageComparison,
+  ChatPanelImageComparisonsProps,
+} from "./ChatPanelImageCompare";
+export {
   ChatPanelAudio,
   downloadMediaSource,
   ChatPanelFile,

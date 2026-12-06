@@ -110,6 +110,87 @@ function mount(
   return { core, onClose };
 }
 
+function mountDualTeams(calls: (name: string, params: unknown) => unknown) {
+  const onClose = vi.fn();
+  const fromPersonal: ForwardSource = {
+    ...source,
+    workspaceId: "ws_me",
+    groupId: "g_me",
+  };
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "workspaces") {
+        return {
+          status: "ready",
+          activeWorkspaceId: "ws_me",
+          workspaces: [
+            { id: "ws_me", groupId: "g_me", name: "Me", kind: "personal" },
+            {
+              id: "ws_acme",
+              groupId: "g_acme",
+              name: "Acme",
+              kind: "team",
+              orgName: "Acme",
+            },
+            {
+              id: "ws_northwind",
+              groupId: "g_northwind",
+              name: "Northwind",
+              kind: "team",
+              orgName: "Northwind",
+            },
+          ],
+        };
+      }
+      if (topic.topic === "taskRequests" && topic.prefer === "ws_acme") {
+        return {
+          workspace: "ws_acme",
+          people: [colleague("u_lin", "Lin Chen")],
+          grants: [],
+          targets: [],
+          incoming: [],
+          sent: [],
+          links: [],
+          own: "review",
+          error: false,
+        };
+      }
+      if (topic.topic === "taskRequests" && topic.prefer === "ws_northwind") {
+        return {
+          workspace: "ws_northwind",
+          people: [colleague("u_mei", "Mei Zhou")],
+          grants: [],
+          targets: [],
+          incoming: [],
+          sent: [],
+          links: [],
+          own: "review",
+          error: false,
+        };
+      }
+      return undefined;
+    },
+    calls,
+  });
+  const root = createRootRoute({
+    component: () =>
+      core.wrap(
+        <>
+          <ForwardToCollaborationDialog onClose={onClose} source={fromPersonal} />
+          <Toaster />
+        </>
+      ),
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/", component: () => null }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(<RouterProvider router={router} />);
+  return { core, onClose };
+}
+
 describe("Send to collaboration", () => {
   it("sends the message to the Task picked, without its files when unticked", async () => {
     const { core, onClose } = mount((name) =>
@@ -182,6 +263,7 @@ describe("Send to collaboration", () => {
       "checked",
       true
     );
+    expect(screen.queryByTestId("collab-forward-new-workspace")).toBeNull();
     const send = screen.getByRole("button", { name: /Send/ });
     expect(send).toHaveProperty("disabled", true);
 
@@ -454,6 +536,179 @@ describe("Send to collaboration", () => {
     expect(core.sentTo("collaborations.forward")).toEqual([
       expect.objectContaining({ task: "t_old" }),
       expect.objectContaining({ task: "t_fresh" }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("collapses multiple Team Workspaces into one New collaboration option with a workspace dropdown", async () => {
+    const { core, onClose } = mountDualTeams((name) => {
+      if (name === "collaborations.forwardTargets")
+        return { targets: [target("t_launch", "Launch week", 4)] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_nw", group_id: "g_nw" } };
+      return null;
+    });
+    await flush();
+
+    // Only one New collaboration option appears regardless of how many Team Workspaces exist.
+    expect(screen.getAllByRole("radio", { name: /New collaboration/ })).toHaveLength(1);
+    expect(screen.queryByTestId("collab-forward-new-workspace")).toBeNull();
+
+    // Selecting New collaboration shows the Team workspace dropdown defaulting to the first workspace.
+    await user().click(screen.getByRole("radio", { name: /New collaboration/ }));
+    await flush();
+    const trigger = screen.getByRole("button", { name: /Team workspace/ });
+    expect(trigger.textContent).toContain("Acme");
+
+    // Pick a teammate in Acme, then switch to Northwind: Acme's pick does not carry into Northwind, so Send disables until a Northwind teammate is picked.
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: /Send/ })).toHaveProperty(
+      "disabled",
+      false
+    );
+
+    await user().click(trigger);
+    await user().click(await screen.findByRole("option", { name: "Northwind" }));
+    await flush();
+    expect(trigger.textContent).toContain("Northwind");
+    expect(screen.getByRole("button", { name: /Send/ })).toHaveProperty(
+      "disabled",
+      true
+    );
+
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Mei Zhou" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    expect(core.sentTo("collaborations.start")).toEqual([
+      expect.objectContaining({
+        workspace: "ws_northwind",
+        people: ["u_mei"],
+      }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("keeps the workspace dropdown unlocked after a failed forward while still reusing the started task on retry", async () => {
+    let forwards = 0;
+    const { core, onClose } = mountDualTeams((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start")
+        return { task: { id: "t_acme", group_id: "g_acme_new" } };
+      if (name === "collaborations.forward" && forwards++ === 0)
+        throw Object.assign(new Error("too large"), {
+          code: "file_too_large",
+          status: 413,
+        });
+      return null;
+    });
+    await flush();
+
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    expect(onClose).not.toHaveBeenCalled();
+
+    const trigger = screen.getByRole("button", { name: /Team workspace/ });
+    expect(trigger).toHaveProperty("disabled", false);
+    expect(screen.getByTestId("people-together-with")).toHaveProperty("disabled", true);
+
+    // Switching to another workspace unlocks its teammate picker; switching back re-locks Acme and reuses t_acme on retry.
+    await user().click(trigger);
+    await user().click(await screen.findByRole("option", { name: "Northwind" }));
+    await flush();
+    expect(screen.getByTestId("people-together-with")).toHaveProperty(
+      "disabled",
+      false
+    );
+
+    await user().click(trigger);
+    await user().click(await screen.findByRole("option", { name: "Acme" }));
+    await flush();
+    expect(screen.getByTestId("people-together-with")).toHaveProperty("disabled", true);
+
+    await user().click(
+      screen.getByRole("checkbox", { name: /Include 2 attached files/ })
+    );
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    expect(core.sentTo("collaborations.start")).toHaveLength(1);
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      expect.objectContaining({ task: "t_acme" }),
+      expect.objectContaining({ task: "t_acme", attachments: [] }),
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("starts a fresh task in another workspace after a failed forward in the first workspace", async () => {
+    let starts = 0;
+    let forwards = 0;
+    const { core, onClose } = mountDualTeams((name) => {
+      if (name === "collaborations.forwardTargets") return { targets: [] };
+      if (name === "collaborations.start") {
+        starts += 1;
+        return {
+          task: {
+            id: starts === 1 ? "t_acme" : "t_nw",
+            group_id: starts === 1 ? "g_acme_new" : "g_nw_new",
+          },
+        };
+      }
+      if (name === "collaborations.forward" && forwards++ === 0)
+        throw Object.assign(new Error("too large"), {
+          code: "file_too_large",
+          status: 413,
+        });
+      return null;
+    });
+    await flush();
+
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Lin Chen" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Switch to Northwind after Acme's forward failed and send there with a new start key.
+    await user().click(screen.getByRole("button", { name: /Team workspace/ }));
+    await user().click(await screen.findByRole("option", { name: "Northwind" }));
+    await flush();
+    await user().click(screen.getByTestId("people-together-with"));
+    await user().click(
+      await screen.findByRole("menuitemcheckbox", { name: "Mei Zhou" })
+    );
+    await user().keyboard("{Escape}");
+    await user().click(screen.getByRole("button", { name: /Send/ }));
+    await flush();
+
+    const startCalls = core.sentTo("collaborations.start") as Array<{
+      workspace: string;
+      people: string[];
+      key: string;
+    }>;
+    expect(startCalls).toEqual([
+      expect.objectContaining({ workspace: "ws_acme", people: ["u_lin"] }),
+      expect.objectContaining({ workspace: "ws_northwind", people: ["u_mei"] }),
+    ]);
+    expect(startCalls[1]?.key).not.toBe(startCalls[0]?.key);
+    expect(core.sentTo("collaborations.forward")).toEqual([
+      expect.objectContaining({ task: "t_acme" }),
+      expect.objectContaining({ task: "t_nw" }),
     ]);
     expect(onClose).toHaveBeenCalled();
   });

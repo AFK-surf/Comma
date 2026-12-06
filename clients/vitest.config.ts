@@ -163,6 +163,21 @@ const noDeadline = { testTimeout: 0, hookTimeout: 0 };
 const mocksPerTest = { clearMocks: true, restoreMocks: true };
 
 const nodeInclude = ["{apps,packages}/**/test/**/*.test.ts", "scripts/**/*.test.ts"];
+// These files exercise the Mac host, including opt-in tests with native artifacts.
+// Local runs collect the whole Node project. CI runs these files on its Mac job.
+const macOSNodeFiles = [
+  "apps/electron/src/main/test/airdrop-sender.test.ts",
+  "apps/electron/src/main/test/airdrop.test.ts",
+  "apps/electron/src/main/test/app-module.test.ts",
+  "apps/electron/src/main/test/browser-site-permissions-platform.test.ts",
+  "apps/electron/src/main/test/local-file-snapshot-store.test.ts",
+  "apps/electron/test/native-build.test.ts",
+  "apps/electron/test/native-file-applications.test.ts",
+  "apps/electron/test/opendropkit-release.test.ts",
+  "packages/core/test/image-transcoder.test.ts",
+  "packages/native-bridge/src/test/native-partner-contracts.test.ts",
+];
+const nodeUnitPlatform = process.env.COMMA_NODE_UNIT_PLATFORM;
 const domInclude = ["{apps,packages}/**/test/**/*.test.tsx"];
 const domExclude = [...testExclude, "**/*.chromium.test.tsx"];
 
@@ -827,6 +842,16 @@ export default defineConfig({
   test: {
     clearMocks: true,
     restoreMocks: true,
+    tags: [
+      {
+        name: "macos-host",
+        description: "Checks the Mac browser host’s fonts or modifier keys",
+      },
+      {
+        name: "macos-host-only",
+        description: "Uses macOS glyph rasterization for pixel comparisons",
+      },
+    ],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
@@ -849,8 +874,11 @@ export default defineConfig({
           name: "node",
           environment: "node",
           pool: "forks",
-          include: nodeInclude,
-          exclude: testExclude,
+          include: nodeUnitPlatform === "macos" ? macOSNodeFiles : nodeInclude,
+          exclude:
+            nodeUnitPlatform === "linux"
+              ? [...testExclude, ...macOSNodeFiles]
+              : testExclude,
           globalSetup: ["./packages/test-utils/src/install-electron.ts"],
           setupFiles: [
             "./packages/test-utils/src/setup-network.ts",

@@ -1,0 +1,411 @@
+// Drive, Plugins and the Inbox held to the React tests they port, each test naming its case: Drive's select all and
+// its selection bar (DriveRoute.test.tsx), a Markdown preview's toolbar (Outline, Copy as Markdown, Download's menu)
+// and the list's container widths; Plugins' installed detail (Uninstall, Try in Chat), View all, the MCP servers'
+// states and Add MCP server's form (PluginsRoute.test.tsx); the Inbox's empty and unopened states, the "···" row menu
+// and the rail's actions dismissed by a press elsewhere (InboxView.test.tsx).
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn dp_drive() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn dp_md_file(id : String, name : String, body : String) -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body }
+}
+
+fn dp_checked(t : ui::Tester, label : String) -> Bool {
+  match t.get(view::Role::Checkbox, label~).check {
+    Some(view::Check::On) => true
+    _ => false
+  }
+}
+
+// React: DriveRoute.test.tsx:128 "sorts by the header, and deletes the selection through the core" (select all, the
+// selection bar's count, Download all; this Drive takes no Delete from a client)
+test "drive: select all checks every entry into the selection bar; Download all saves each file, not folders" {
+  let (m, fx, t) = dp_drive()
+  t.click(view::Role::Checkbox, label=msg("drive_select_all"))
+  t.run_shown(300.0)
+  debug_assert(dp_checked(t, msg("drive_select_all")), "select all on")
+  let mut shown = 0
+  for f in m.files.get() {
+    if f.space == "s-smoke" && f.path.length() == 0 {
+      shown += 1
+    }
+  }
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "\{shown}")])), "\{shown} selected: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is Some(_), "the selection bar")
+  t.click(view::Role::Button, label=msg("drive_download_all"))
+  t.run_shown(300.0)
+  debug_assert(asked_download(fx, "f-brief") && asked_download(fx, "f-greet"), "each file saved")
+  debug_assert(!asked_download(fx, "f-reports"), "a folder not")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "cleared after")
+  t.dispose()
+}
+
+fn asked_download(fx : Array[comma_app_state::Effect], id : String) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(_, x, _)) => if x == id { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+// React: DriveRoute.test.tsx (DriveSelectionBar's Ask Comma Agent: the entries put to Home's composer)
+test "drive: Ask Comma Agent takes the checked files to Home's composer; clearing the bar unchecks select all" {
+  let (m, _fx, t) = dp_drive()
+  t.click(view::Role::Checkbox, label=msg("drive_select_all"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_clear_selection"))
+  t.run_shown(300.0)
+  debug_assert(!dp_checked(t, msg("drive_select_all")) && t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "cleared")
+  t.click(view::Role::Checkbox, label=msg("drive_select_all"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
+  t.run_shown(300.0)
+  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value + m.ui.draft.get().1
+    None => m.ui.draft.get().1
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Home && words.contains("@smoke-brief.md") && words.contains("@greet.ts"), "on Home with the files: \{words}")
+  t.dispose()
+}
+
+// React: file-preview DocumentCopy.test.tsx / FilePreviewToolbar (a Markdown file: Outline of its headings, Copy as
+// Markdown, Download's menu: Download, Reveal, a window of its own)
+test "drive: a Markdown preview's toolbar lists its outline, copies its Markdown and opens Download's menu" {
+  let (m, fx, t) = dp_drive()
+  // (RightSidebar.tsx:277-278: the preview aside takes its room in one step while its surface slides, so Drive's toolbar steps once)
+  ui::sizes_across_known([("", 4)])
+  let body = "# Plan\n\nIntro.\n\n## Risks\n\nNone.\n\n## Owners\n\nLin."
+  let files = m.files.get().copy()
+  files.push(dp_md_file("f-plan-md", "plan.md", body))
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-plan-md")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::TabList, label=msg("drive_preview_sidebar")) is Some(_), "the preview's tab strip")
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_shown(300.0)
+  for h in ["Plan", "Risks", "Owners"] {
+    debug_assert(t.query(view::Role::MenuItem, label=h) is Some(_), "outline row \{h}")
+  }
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_shown(200.0)
+  debug_assert(t.clipboard() == body, "the Markdown copied as it is")
+  debug_assert(shows(t, msg("file_preview_document_copied")), "and said: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "plan.md")]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("file_download_reveal_in_finder")) is Some(_), "Reveal offered")
+  t.click(view::Role::MenuItem, label=msg("ui_file_download"))
+  t.run_shown(300.0)
+  debug_assert(asked_download(fx, "f-plan-md"), "downloaded")
+  t.dispose()
+}
+
+// React: FilePreviewToolbar (a document of one heading has no Outline; a file not Markdown has no Copy as Markdown)
+test "drive: Outline needs two headings, and Copy as Markdown is a Markdown file's alone" {
+  let (m, _fx, t) = dp_drive()
+  // (RightSidebar.tsx:277-278: the preview aside takes its room in one step while its surface slides, so Drive's toolbar steps once)
+  ui::sizes_across_known([("", 4)])
+  let files = m.files.get().copy()
+  files.push(dp_md_file("f-one", "one.md", "# Only\n\nText."))
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-one")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_outline")) is None, "one heading: no outline")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_copy_markdown")) is Some(_), "Markdown: Copy as Markdown")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_copy_markdown")) is None, "code: no Copy as Markdown")
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "greet.ts")])) is Some(_), "Download for every file")
+  t.dispose()
+}
+
+// React: DriveRoute container queries (theme.css `--container-sm/lg/xl`: 480, 640, 768) at their edges
+test "drive: the list's columns turn on exactly at 480, 640 and 768" {
+  debug_assert(drive_columns(comma_tokens::width_sm - 0.5) == (0.0, 0.0, 0.0) && drive_columns(comma_tokens::width_sm).0 == drive_versions_width, "Versions from 480")
+  let (_, s1, m1) = drive_columns(comma_tokens::width_lg - 0.5)
+  let (_, s2, m2) = drive_columns(comma_tokens::width_lg)
+  debug_assert(s1 == 0.0 && m1 == 0.0 && s2 == drive_size_width && m2 == drive_modified_narrow_width, "Size and the narrow Last modified from 640")
+  debug_assert(drive_columns(comma_tokens::width_xl - 0.5).2 == drive_modified_narrow_width && drive_columns(comma_tokens::width_xl).2 == drive_modified_width, "the wide Last modified from 768")
+  debug_assert(comma_tokens::width_sm == 480.0 && comma_tokens::width_lg == 640.0 && comma_tokens::width_xl == 768.0, "the tokens are React's")
+}
+
+fn dp_plugins() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+// React: PluginsRoute.test.tsx:1277 "opens an installed plugin detail and uninstalls it"
+test "plugins: an installed plugin's page names its tools; Uninstall asks the host to remove it" {
+  let (m, fx, t) = dp_plugins()
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("linear")))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Linear") && shows(t, "Search issues") && shows(t, "Create issue"), "its name and tools: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("plugins_uninstall"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("linear", false)), "uninstalled")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1729 "localizes the catalog, detail actions …" (Try in Chat: the plugin's prompt in
+// Home's composer)
+test "plugins: Try in Chat closes the plugin's page and puts its prompt in Home's composer" {
+  let (m, _fx, t) = dp_plugins()
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("linear")))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("plugins_try_in_chat"))
+  t.run_shown(400.0)
+  let want = msg("plugins_try_in_chat_prompt", args=[("name", "Linear")])
+  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value + m.ui.draft.get().1
+    None => m.ui.draft.get().1
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.plugin_open.get() is None, "Home, the page closed")
+  debug_assert(words.contains(want), "the prompt: \{words}")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1465 "opens the installed plugins list page from View all and returns via plugin detail"
+test "plugins: View all lists every installed plugin; one opens its page, Back returns to the catalog" {
+  let (m, _fx, t) = dp_plugins()
+  debug_assert(t.query(view::Role::ScrollArea, label=msg("plugins_installed")) is Some(_), "the installed row scrolls across")
+  t.click(view::Role::Button, label=msg("plugins_view_all_installed"))
+  t.run_shown(400.0)
+  for name in ["Slack", "Feishu / Lark", "Linear"] {
+    debug_assert(shows(t, name), "installed \{name}: \{joined(drawn_words(t))}")
+  }
+  t.tap_text("Linear")
+  t.run_shown(400.0)
+  debug_assert(m.plugin_open.get() == Some("linear"), "its page")
+  t.click(view::Role::Button, label=msg("plugins_back"))
+  t.run_shown(400.0)
+  debug_assert(m.plugin_open.get() is None, "back")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1561 "lists each server with its state and what can be done with it"
+test "plugins: each MCP server says its state; Sign in for one waiting, Reconnect for one failed, each the core's" {
+  let (m, fx, t) = plugins_at("plugins_mcps")
+  m.act(comma_app_state::AppAction::McpServersLoaded([
+    comma_app_state::McpServerItem::{ id: "s1", name: "Docs search", url: "https://mcp.example.com/docs", status: "connected", tools: 3 },
+    comma_app_state::McpServerItem::{ id: "s2", name: "Ticket desk", url: "https://mcp.example.com/tickets", status: "needs_authorization", tools: 0 },
+    comma_app_state::McpServerItem::{ id: "s3", name: "Old wiki", url: "https://mcp.example.com/wiki", status: "failed", tools: 0 },
+  ]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_status_connected", args=[("count", "3")])), "connected with its tools: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("team_settings_mcp_needs_authorization")) && shows(t, msg("team_settings_mcp_failed")), "the other states said")
+  t.click(view::Role::Button, label=msg("plugins_mcp_sign_in"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectMcp("s2")), "Sign in through the core")
+  t.click(view::Role::Button, label=msg("plugins_mcp_reconnect"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectMcp("s3")), "Reconnect through the core")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1510 "adds a server by its address …" (Connect waits for a URL) and :1535 "keeps the
+// form and says why when a server cannot be added"
+test "plugins: Add MCP server labels its fields, Connect waits for a URL, an address not http(s) is refused, Cancel closes" {
+  let (_m, fx, t) = plugins_at("plugins_mcps")
+  t.click(view::Role::Button, label=msg("plugins_mcp_add"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "the dialog")
+  debug_assert(shows(t, msg("plugins_mcp_url")) && shows(t, msg("plugins_mcp_name")), "the fields' labels")
+  debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "no URL: Connect disabled")
+  t.click(view::Role::TextField, label=msg("plugins_mcp_url"))
+  t.type_text("   ")
+  t.run_shown(100.0)
+  debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "blank: still disabled")
+  t.type_text("mcp.example.com")
+  t.run_shown(100.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("plugins_mcp_connect")).disabled, "typed: enabled")
+  t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_error_invalid_url")), "refused, said: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "the form kept")
+  let mut added = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::AddMcp(_, _)) => added = true
+      _ => ()
+    }
+  }
+  debug_assert(!added, "nothing asked of the core")
+  t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "Cancel closes it")
+  t.dispose()
+}
+
+fn dp_inbox(rows : Array[comma_app_state::TaskItem], unread : Array[String]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let now = comma_app_state::fixture_now_ms
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=now)
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false }))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 1)])
+  t.run_shown(400.0)
+  (m, fx, t)
+}
+
+fn dp_row(id : String, title : String, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" }
+}
+
+// React: InboxView.test.tsx:248 "shows an empty state when synced with no conversations"
+test "inbox: no notifications says so, and nothing is open" {
+  let (_m, _fx, t) = dp_inbox([], [])
+  debug_assert(shows(t, msg("inbox_empty")), "empty: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("inbox_no_selection")), "nothing open")
+  debug_assert(t.query(view::Role::Checkbox) is None && t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "no checkbox, no selection bar")
+  t.dispose()
+}
+
+// React: InboxView.test.tsx:773 "dismisses the actions menu on a blank-area click without deleting notifications"
+test "inbox: the rail's actions menu closes on a press elsewhere, deleting nothing" {
+  let (m, _fx, t) = dp_inbox([dp_row("i1", "Kickoff sync", comma_app_state::TaskState::NeedsReview)], ["i1"])
+  t.click(view::Role::Button, label=msg("inbox_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_delete_all")) is Some(_), "the menu")
+  t.tap(1200.0, 600.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_delete_all")) is None, "closed")
+  debug_assert(shows(t, "Kickoff sync") && m.inbox_unread.get().contains("i1"), "nothing deleted or marked")
+  t.dispose()
+}
+
+// React: InboxView.test.tsx:1060 "opens the row menu from the trailing More button …" and :893 "closes the open
+// notification when the reader deletes it"
+test "inbox: a row's ··· opens its menu; Delete notification on the open row closes it" {
+  let (m, _fx, t) = dp_inbox([dp_row("i1", "Finish release checklist", comma_app_state::TaskState::Done), dp_row("i2", "Nightly run", comma_app_state::TaskState::Done)], [])
+  t.tap_text("Finish release checklist")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("i1"), "open")
+  let (x, y) = drawn_at(t, "Finish release checklist")
+  t.move_to(x, y)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("inbox_item_actions")) is Some(_), "its menu")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_mark_as_unread")) is Some(_) && t.query(view::Role::MenuItem, label=msg("inbox_delete_notification")) is Some(_), "Mark as unread, Delete notification")
+  t.click(view::Role::MenuItem, label=msg("inbox_delete_notification"))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && !shows(t, "Finish release checklist"), "deleted and closed")
+  debug_assert(shows(t, "Nightly run") && shows(t, msg("inbox_no_selection")), "the rest kept, nothing open")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1729 "localizes the catalog, detail actions …" (an available plugin's page: Add to Comma)
+test "plugins: an available plugin's page offers Add to Comma, which asks the host to install it" {
+  let (m, fx, t) = dp_plugins()
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("notion")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None, "not installed: no Uninstall")
+  t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("notion", true)), "installed")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1670 "shows one remaining plugin directly …" (the catalog's rows: Add on one available)
+test "plugins: a catalog row's Add installs that plugin alone" {
+  let (_m, fx, t) = dp_plugins()
+  let adds = t.all(view::Role::Button, label=msg("plugins_add"))
+  debug_assert(adds.length() >= 2, "Add on each available plugin: \{adds.length()}")
+  let (x, y, w, h) = adds[0].rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(300.0)
+  let mut installs = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SetPlugin(_, true) => installs += 1
+      _ => ()
+    }
+  }
+  debug_assert(installs == 1, "one install asked: \{installs}")
+  t.dispose()
+}
+
+// React: InboxView.test.tsx:922 "toggles a row between unread and read from the context menu" (from its ···)
+test "inbox: a row's ··· marks it read, and then offers Mark as unread" {
+  let (m, _fx, t) = dp_inbox([dp_row("i1", "Kickoff sync", comma_app_state::TaskState::Done), dp_row("i2", "Nightly run", comma_app_state::TaskState::Done)], ["i1"])
+  let (x, y) = drawn_at(t, "Kickoff sync")
+  t.move_to(x, y)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("inbox_mark_as_read"))
+  t.run_shown(300.0)
+  debug_assert(!m.inbox_unread.get().contains("i1"), "read")
+  t.move_to(x, y)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_mark_as_unread")) is Some(_) && t.query(view::Role::MenuItem, label=msg("inbox_mark_as_read")) is None, "now Mark as unread")
+  t.click(view::Role::MenuItem, label=msg("inbox_mark_as_unread"))
+  t.run_shown(300.0)
+  debug_assert(m.inbox_unread.get().contains("i1"), "unread again")
+  t.dispose()
+}
+
+// React: DriveRoute (a folder opened: its entries, select all over them alone)
+test "drive: a folder opened lists its own entries, and select all checks those alone" {
+  let (m, _fx, t) = dp_drive()
+  t.tap_text("reports")
+  t.run_shown(400.0)
+  debug_assert(m.drive.get().path == ["reports"], "in reports")
+  debug_assert(shows(t, "Q4-report.docx") && !shows(t, "greet.ts"), "its entries: \{joined(drawn_words(t))}")
+  t.click(view::Role::Checkbox, label=msg("drive_select_all"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "one selected: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1138 "lists, categorizes, and searches workspace skills" (a search matching none says so)
+test "plugins: a Skills search matching nothing says no skill matches" {
+  let (m, _fx, t) = plugins_at("plugins_skills")
+  more_fed(m, comma_app_state::MoreFeed::Skills([comma_app_state::SkillRow::{ id: "s1", name: "Standup", description: "Write the daily standup" }], false))
+  t.run_shown(300.0)
+  t.act(view::Role::TextField, view::Action::SetText("zzz"), label=msg("plugins_skills_search"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_skills_no_results")) && !shows(t, "Standup"), "none: \{joined(drawn_words(t))}")
+  t.act(view::Role::TextField, view::Action::SetText("daily"), label=msg("plugins_skills_search"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Standup"), "by its description")
+  t.dispose()
+}
+
+// React: PluginsRoute.test.tsx:1593 "filters MCP servers from the MCPs tab search field" (no match: said; none at all: empty)
+test "plugins: the MCPs tab says it has no servers, and that a search matched none" {
+  let (m, _fx, t) = plugins_at("plugins_mcps")
+  m.act(comma_app_state::AppAction::McpServersLoaded([]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_empty")), "empty: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "s1", name: "Docs search", url: "https://mcp.example.com/docs", status: "connected", tools: 2 }]))
+  t.run_shown(300.0)
+  t.act(view::Role::TextField, view::Action::SetText("wiki"), label=msg("plugins_mcp_search"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mcp_no_results")) && !shows(t, "Docs search"), "no match: \{joined(drawn_words(t))}")
+  t.dispose()
+}

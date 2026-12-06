@@ -10,5 +10,13 @@ export type {
   RightSidebarTab,
   RightSidebarToolbarButtonProps,
 } from "./RightSidebar";
+export {
+  RightSidebarAgentControlToolbar,
+  RightSidebarBrowserControlToolbar,
+} from "./RightSidebarBrowserControlToolbar";
+export type {
+  RightSidebarAgentControlToolbarProps,
+  RightSidebarBrowserControlToolbarProps,
+} from "./RightSidebarBrowserControlToolbar";
 export { RightSidebarBrowserToolbar } from "./RightSidebarBrowserToolbar";
 export type { RightSidebarBrowserToolbarProps } from "./RightSidebarBrowserToolbar";

@@ -29,6 +29,7 @@ defmodule SalixIM.ProviderHTTP do
 
   alias SalixIM.Provider.Slack.{
     Addressee,
+    InboundEvent,
     InitialChannelContext,
     InitialThreadContext,
     MessageReferences,
@@ -48,6 +49,7 @@ defmodule SalixIM.ProviderHTTP do
     FeishuMessageMirror,
     GroupDirectory,
     LarkMessageAck,
+    LarkSuiteProgressCard,
     MentionReplyLatency,
     OpenQuestionCards,
     ProviderConnects,
@@ -57,11 +59,11 @@ defmodule SalixIM.ProviderHTTP do
     ProviderRecipientIdentity,
     ProviderReceipts,
     QuestionCard,
-    SlackMentionAck,
     SlackMessageMirror,
     SlackRouterStatus,
     SlackScopes,
-    SlackTaskCard
+    SlackTaskCard,
+    ThreadPeople
   }
 
   def slack_manifest(app_name) do
@@ -277,6 +279,13 @@ defmodule SalixIM.ProviderHTTP do
               true ->
                 SlackProvider.apply_checkbox_action(nil, connect, payload)
             end
+          else
+            {:error, {:ignored, reason}}
+            when reason in [:connect_disabled, :app_address_mismatch] ->
+              {:error, :ignored}
+
+            other ->
+              other
           end
         end)
 
@@ -337,7 +346,10 @@ defmodule SalixIM.ProviderHTTP do
         {:ok, :ignored} ->
           {:error, {:ignored, :question_answer_not_routed}}
 
-        {:ok, _taken} ->
+        {:ok, {:ignored, _reason}} ->
+          {:error, {:ignored, :question_answer_not_routed}}
+
+        {:ok, :ok} ->
           blocks =
             SlackQuestionCard.answered_blocks(
               at(payload, ["message", "blocks"]),
@@ -358,6 +370,9 @@ defmodule SalixIM.ProviderHTTP do
           card_thread = OpenQuestionCards.slack_thread(channel, explicit_thread_ts, card_ts)
           OpenQuestionCards.pressed(:slack, connect, channel, card_thread, card_ts)
           {:ok, :accepted}
+
+        {:error, {:ignored, _reason}} ->
+          {:error, :ignored}
 
         {:error, _reason} = error ->
           error
@@ -471,6 +486,9 @@ defmodule SalixIM.ProviderHTTP do
                    slack_command_timeout(deadline)
                  end) do
             enqueue_slack_command(connect, params, thread_ts, deadline, prefix)
+          else
+            {:error, {:ignored, _reason}} -> {:error, :ignored}
+            other -> other
           end
         end)
       end
@@ -602,37 +620,47 @@ defmodule SalixIM.ProviderHTTP do
       |> maybe_put_callback_request_id(request_id)
       |> put_slack_callback_retry(headers)
 
-    result =
-      with {:ok, connect} <- current_slack_ingress_connect(connect),
-           :ok <- ensure_slack_provider_connect(connect),
-           :ok <- verify_slack_app_address(envelope, connect),
-           :ok <- verify_slack_signature(headers, raw_body, connect),
-           :ok <- verify_slack_team(envelope, connect),
-           :ok <- ensure_slack_event_after_materialization(connect, envelope),
-           # After signature verification, before routing: edits/deletes are
-           # excluded from history, so the mirror must see them here. A failed
-           # outbox insert fails the callback so Slack retries.
-           :ok <-
-             slack_ingress_stage("im_ingress_mirror", fn ->
-               SlackMessageMirror.observe(connect, envelope)
-             end),
-           :ok <-
-             SalixIM.ChatPresence.Slack.observe_event(
-               connect,
-               envelope,
-               slack_envelope_event_time_ms(envelope) * 1_000
-             ),
-           {:ok, status} <- consume_slack_event(connect, envelope) do
-        slack_event_status_result(status)
-      else
-        other -> other
+    {diagnostic_connect, diagnostic_result} =
+      case current_slack_ingress_connect(connect) do
+        {:ok, current_connect} ->
+          outcome =
+            with :ok <- ensure_slack_provider_connect(current_connect),
+                 :ok <- verify_slack_app_address(envelope, current_connect),
+                 :ok <- verify_slack_signature(headers, raw_body, current_connect),
+                 :ok <- verify_slack_team(envelope, current_connect),
+                 :ok <- ensure_slack_event_after_materialization(current_connect, envelope),
+                 # After signature verification, before routing: edits/deletes are
+                 # excluded from history, so the mirror must see them here. A failed
+                 # outbox insert fails the callback so Slack retries.
+                 :ok <-
+                   slack_ingress_stage("im_ingress_mirror", fn ->
+                     SlackMessageMirror.observe(current_connect, envelope)
+                   end),
+                 :ok <-
+                   SalixIM.ChatPresence.Slack.observe_event(
+                     current_connect,
+                     envelope,
+                     slack_envelope_event_time_ms(envelope) * 1_000
+                   ),
+                 {:ok, status} <- consume_slack_event(current_connect, envelope) do
+              slack_event_status_result(status)
+            else
+              other -> other
+            end
+
+          {current_connect, outcome}
+
+        other ->
+          {connect, other}
       end
 
+    result = public_slack_event_result(diagnostic_result)
+
     # A delivered reply may close a question card of its thread.
-    OpenQuestionCards.observe_reply(:slack, connect, envelope, result)
+    OpenQuestionCards.observe_reply(:slack, diagnostic_connect, envelope, result)
 
     slack_ingress_stage("im_ingress_diagnostic", fn ->
-      emit_slack_diagnostic(connect, envelope, result)
+      emit_slack_diagnostic(diagnostic_connect, envelope, diagnostic_result)
     end)
 
     result
@@ -652,7 +680,9 @@ defmodule SalixIM.ProviderHTTP do
         # Task binding, command ownership, or legacy participation can wake an
         # agent. No route may turn another recipient's message into a command.
         if Addressee.directed_elsewhere?(connect, envelope["event"] || %{}) do
-          {:ok, :ignored}
+          # Its author still wrote in the thread (`SalixIM.ThreadPeople`).
+          record_slack_thread_author(connect, envelope["event"] || %{})
+          {:ok, {:ignored, :directed_elsewhere}}
         else
           case slack_task_thread_event?(connect, envelope) do
             {:ok, true} -> consume_slack_task_thread_event(connect, envelope)
@@ -669,10 +699,10 @@ defmodule SalixIM.ProviderHTTP do
   # settlement remains the higher-priority metadata-only route above.
   defp slack_task_thread_event?(connect, envelope) do
     event = envelope["event"] || %{}
-    channel_id = slack_event_channel_id(event)
-    thread_ts = slack_event_thread_ts(event)
+    channel_id = InboundEvent.channel_id(event)
+    thread_ts = InboundEvent.thread_ts(event)
 
-    if trim(event["type"]) in ["app_mention", "message"] and channel_id != "" and
+    if InboundEvent.type(event) in ["app_mention", "message"] and channel_id != "" and
          thread_ts != "" do
       case SlackConversationIngress.get_thread_binding(
              trim(connect["group_id"]),
@@ -729,7 +759,7 @@ defmodule SalixIM.ProviderHTTP do
             {:error, :not_found}
 
           not is_nil(current["disabled_at"]) ->
-            {:error, :ignored}
+            {:error, {:ignored, :connect_disabled}}
 
           slack_connect_identity_current?(snapshot, current) ->
             {:ok, slack_enriched_connect(current, snapshot)}
@@ -831,7 +861,7 @@ defmodule SalixIM.ProviderHTTP do
       &ProviderReceipts.delete_slack/2,
       fn ->
         if connect["disabled_at"] do
-          {:ok, :ignored}
+          {:ok, {:ignored, :connect_disabled}}
         else
           enqueue_slack_event(connect, envelope)
         end
@@ -844,7 +874,7 @@ defmodule SalixIM.ProviderHTTP do
   # inbound Agent; none depends on the receipt, so all three start now and
   # overlap the receipt write. The route joins them from the read scope.
   defp prefetch_slack_route_records(connect, event) do
-    if trim(event["type"]) in ["app_mention", "message"] and
+    if InboundEvent.type(event) in ["app_mention", "message"] and
          SalixStore.ReadScope.active?() do
       group_id = trim(connect["group_id"])
       keys = slack_route_keys(event)
@@ -908,7 +938,7 @@ defmodule SalixIM.ProviderHTTP do
       &ProviderReceipts.delete_slack/2,
       fn ->
         if connect["disabled_at"] do
-          {:ok, :ignored}
+          {:ok, {:ignored, :connect_disabled}}
         else
           enqueue_slack_event(connect, envelope)
         end
@@ -927,7 +957,10 @@ defmodule SalixIM.ProviderHTTP do
       connect,
       envelope,
       fn route -> consume_slack_thread_continuation(connect, envelope, route) end,
-      fn -> {:ok, :ignored} end
+      fn ->
+        {:ok,
+         {:ignored, InboundEvent.provisioned_ignore_reason(connect, envelope["event"] || %{})}}
+      end
     )
   end
 
@@ -1086,7 +1119,16 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_event_status_result(:duplicate), do: {:ok, :duplicate}
   defp slack_event_status_result(:ignored), do: {:error, :ignored}
+  defp slack_event_status_result({:ignored, reason}), do: {:error, {:ignored, reason}}
   defp slack_event_status_result(:ok), do: {:ok, :accepted}
+
+  defp public_slack_event_result(
+         {:error, {:ignored, :invalid_task_card_metadata_route}} = result
+       ),
+       do: result
+
+  defp public_slack_event_result({:error, {:ignored, _reason}}), do: {:error, :ignored}
+  defp public_slack_event_result(result), do: result
 
   def handle_feishu_request(app_id, envelope, headers, raw_body) do
     started = SystemsClock.monotonic_time()
@@ -1496,7 +1538,7 @@ defmodule SalixIM.ProviderHTTP do
     connect_app_id = trim(connect["app_id"])
 
     if callback_app_id != "" and connect_app_id != "" and callback_app_id != connect_app_id,
-      do: {:error, :ignored},
+      do: {:error, {:ignored, :app_address_mismatch}},
       else: :ok
   end
 
@@ -1519,7 +1561,7 @@ defmodule SalixIM.ProviderHTTP do
     event_ms = slack_envelope_event_time_ms(envelope)
 
     if cutoff_ms > 0 and event_ms > 0 and event_ms < cutoff_ms,
-      do: {:error, :ignored},
+      do: {:error, {:ignored, :before_materialization_cutoff}},
       else: :ok
   end
 
@@ -1563,7 +1605,7 @@ defmodule SalixIM.ProviderHTTP do
         process_slack_task_card_event(connect, envelope)
 
       slack_task_card_projection_echo?(event) ->
-        {:error, :ignored}
+        {:error, {:ignored, :task_card_echo}}
 
       slack_channel_created?(event) ->
         process_slack_channel_created(connect, envelope)
@@ -1574,23 +1616,21 @@ defmodule SalixIM.ProviderHTTP do
       # Never process this connect's own messages. Other Slack apps are valid
       # senders and still pass through the normal mention/thread relevance
       # checks below.
-      slack_event_from_own_connect?(connect, event) ->
-        {:error, :ignored}
+      InboundEvent.from_own_connect?(connect, event) ->
+        {:error, {:ignored, :own_bot_message}}
 
-      event["type"] == "app_mention" ->
+      InboundEvent.type(event) == "app_mention" ->
         process_slack_provider_event(connect, envelope, opts)
 
       # User-authored messages have no subtype; messages from another Slack App
       # use `bot_message`. Slack marks replies also shared to the channel as
       # `thread_broadcast`. Image uploads use `file_share`, so file-bearing
       # messages also continue to the normal mention/thread relevance checks.
-      event["type"] == "message" and
-          (trim(event["subtype"]) in ["", "bot_message", "thread_broadcast"] or
-             slack_event_has_files?(event)) ->
+      InboundEvent.enqueueable_message?(event) ->
         process_slack_provider_event(connect, envelope, opts)
 
       true ->
-        {:error, :ignored}
+        {:error, {:ignored, :unsupported_event}}
     end
   end
 
@@ -2302,10 +2342,9 @@ defmodule SalixIM.ProviderHTTP do
         :handled ->
           {:ok, %{ok: true, status: "handled"}}
 
+        # A request for the bot gets `OnIt` from its progress card
+        # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
         :queued ->
-          if feishu_person_message?(envelope),
-            do: LarkMessageAck.acknowledge(:feishu, connect, message_id)
-
           {:ok, %{ok: true, status: "queued"}}
 
         # A `<salix-command>` message the control-command runner took over.
@@ -2483,15 +2522,29 @@ defmodule SalixIM.ProviderHTTP do
     with :ok <- upsert_feishu_observed(connect, envelope) do
       emit_feishu_diagnostic(connect, envelope, {:lifecycle, :received, source_message_id})
 
+      metadata = feishu_message_metadata(connect, envelope, message_id)
+      assigned? = LarkMessageAck.assigned?(:feishu, connect, envelope, metadata["bot_mentioned"])
+
       case FeishuThreadTaskBinding.append_message(connect, binding, %{
              "source_message_id" => source_message_id,
              "content" => feishu_message_text(connect, message),
-             "metadata" => feishu_message_metadata(connect, envelope, message_id),
+             "metadata" => metadata,
              "user_id" => first_nonblank([sender_id["open_id"], sender_id["user_id"]]),
              "attachments" => feishu_event_attachments(connect, envelope, message_id)
            }) do
-        {:ok, _result} ->
+        {:ok, result} ->
           emit_feishu_diagnostic(connect, envelope, {:lifecycle, :delivered, source_message_id})
+
+          # A request for the bot gets `OnIt` until the Worker's turn ends.
+          if assigned?,
+            do:
+              LarkSuiteProgressCard.record_conversation_inbound(
+                connect["group_id"],
+                metadata,
+                source_message_id,
+                result["conversation_id"]
+              )
+
           {:ok, :queued}
 
         {:error, reason} = error ->
@@ -2524,7 +2577,9 @@ defmodule SalixIM.ProviderHTTP do
              attachments: feishu_event_attachments(connect, envelope, message_id),
              command_text: command_text,
              trusted_source_text:
-               feishu_message_text(connect, get_in(envelope, ["event", "message"]) || %{})
+               feishu_message_text(connect, get_in(envelope, ["event", "message"]) || %{}),
+             assigned:
+               LarkMessageAck.assigned?(:feishu, connect, envelope, metadata["bot_mentioned"])
            ) do
         {:ok, :queued} ->
           emit_feishu_diagnostic(connect, envelope, {:lifecycle, :delivered, source_message_id})
@@ -2799,14 +2854,15 @@ defmodule SalixIM.ProviderHTTP do
 
   defp feishu_url_verification_challenge(_envelope), do: :not_challenge
 
-  # Same observational rule as the Feishu emitter: never throw.
+  # Same observational rule as the Feishu emitter: never throw, and never log
+  # raw exception messages that could embed untrusted payload values.
   defp emit_slack_diagnostic(connect, envelope, result) do
     connect
     |> slack_diagnostic(envelope, result)
     |> Diagnostics.emit()
   rescue
     exception ->
-      Logger.warning("slack diagnostic construction failed: #{Exception.message(exception)}")
+      Logger.warning("slack diagnostic construction failed: #{inspect(exception.__struct__)}")
       :ok
   end
 
@@ -2814,6 +2870,7 @@ defmodule SalixIM.ProviderHTTP do
     {status, severity, reason_class, event_type, summary} = slack_diagnostic_outcome(result)
     event = envelope["event"] || %{}
     source_message_id = slack_diagnostic_source_message_id(connect, envelope, result)
+    shape = InboundEvent.diagnostic_fields(connect, event)
 
     %{
       provider: "slack",
@@ -2834,14 +2891,19 @@ defmodule SalixIM.ProviderHTTP do
       request_id: trim(envelope["request_id"]),
       message_id: slack_event_message_id(connect, event),
       source_message_id: source_message_id,
-      channel_id: slack_event_channel_id(event),
-      thread_ts: first_nonblank([slack_event_thread_ts(event), event["ts"]]),
+      channel_id: InboundEvent.channel_id(event),
+      thread_ts: first_nonblank([InboundEvent.thread_ts(event), event["ts"]]),
       message_ts: first_nonblank([event["ts"], event["event_ts"]]),
-      user_id: trim(event["user"]),
+      user_id: InboundEvent.user_id(event),
       callback_mode: trim(envelope["type"]),
       delivery_state: status,
       retry_num: trim(envelope[@slack_retry_num_key]),
-      retry_reason: trim(envelope[@slack_retry_reason_key])
+      retry_reason: trim(envelope[@slack_retry_reason_key]),
+      event_subtype: shape.event_subtype,
+      author_kind: shape.author_kind,
+      has_text: shape.has_text,
+      has_files: shape.has_files,
+      is_thread_reply: shape.is_thread_reply
     }
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
     |> Map.new()
@@ -2913,7 +2975,7 @@ defmodule SalixIM.ProviderHTTP do
   defp slack_source_message_id(connect, envelope) do
     event = envelope["event"] || %{}
 
-    if slack_app_authored?(event) or slack_thread_broadcast_mention?(connect, event) do
+    if InboundEvent.app_authored?(event) or slack_thread_broadcast_mention?(connect, event) do
       slack_app_source_message_id(connect, event)
     else
       case {safe_connect_value(connect, "connect_id"), trim(envelope["event_id"])} do
@@ -2926,7 +2988,8 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_thread_broadcast_mention?(connect, event)
        when is_map(connect) and is_map(event) do
-    trim(event["subtype"]) == "thread_broadcast" and slack_event_mentions_bot?(connect, event)
+    InboundEvent.subtype(event) == "thread_broadcast" and
+      slack_event_mentions_bot?(connect, event)
   end
 
   defp slack_thread_broadcast_mention?(_connect, _event), do: false
@@ -2934,13 +2997,13 @@ defmodule SalixIM.ProviderHTTP do
   defp slack_app_source_message_id(connect, event) do
     SourceMessageId.app(
       safe_connect_value(connect, "connect_id"),
-      slack_event_channel_id(event),
+      InboundEvent.channel_id(event),
       first_nonblank([event["ts"], event["event_ts"]])
     )
   end
 
   defp slack_event_message_id(connect, event) do
-    channel_id = slack_event_channel_id(event)
+    channel_id = InboundEvent.channel_id(event)
     message_ts = first_nonblank([event["ts"], event["event_ts"]])
 
     case {safe_connect_value(connect, "connect_id"), channel_id, message_ts} do
@@ -2960,95 +3023,67 @@ defmodule SalixIM.ProviderHTTP do
 
   defp process_slack_provider_event(connect, envelope, opts) do
     event = envelope["event"] || %{}
-    text = trim(event["text"])
 
-    if slack_misdirected_app_mention?(connect, event) or
-         (text == "" and not slack_event_has_files?(event) and
-            TableBlocks.from_message(event) == []) do
-      {:error, :ignored}
-    else
-      case dispatch_meeting_provider(connect, envelope) do
-        {:ok, :handled} ->
-          :ok
+    cond do
+      slack_misdirected_app_mention?(connect, event) ->
+        {:error, {:ignored, :misdirected_app_mention}}
 
-        :ignored ->
-          if Keyword.get(opts, :command_thread?, false) or slack_message_relevant?(connect, event) do
-            enqueue_slack_relevant_event(connect, envelope)
-          else
-            {:error, :ignored}
-          end
+      not InboundEvent.has_deliverable_content?(event) ->
+        {:error, {:ignored, :empty_message}}
 
-        {:error, _} = err ->
-          err
-      end
+      true ->
+        case dispatch_meeting_provider(connect, envelope) do
+          {:ok, :handled} ->
+            :ok
+
+          :ignored ->
+            if Keyword.get(opts, :command_thread?, false) or
+                 slack_message_relevant?(connect, event) do
+              enqueue_slack_relevant_event(connect, envelope)
+            else
+              {:error, {:ignored, :not_relevant}}
+            end
+
+          {:error, _} = err ->
+            err
+        end
     end
   end
 
   defp slack_channel_created?(event) do
     channel = event["channel"]
 
-    trim(event["type"]) == "channel_created" and is_map(channel) and
+    InboundEvent.type(event) == "channel_created" and is_map(channel) and
       trim(channel["id"]) != ""
   end
 
   defp slack_misdirected_app_mention?(connect, event) do
-    trim(event["type"]) == "app_mention" and not slack_event_mentions_bot?(connect, event)
+    InboundEvent.type(event) == "app_mention" and not slack_event_mentions_bot?(connect, event)
   end
 
   defp slack_bot_channel_join?(connect, event) do
-    trim(event["type"]) == "member_joined_channel" and
+    InboundEvent.type(event) == "member_joined_channel" and
       trim(event["user"]) != "" and
       trim(event["user"]) == trim(connect["bot_user_id"]) and
-      slack_event_channel_id(event) != ""
-  end
-
-  defp slack_event_from_own_connect?(connect, event) do
-    bot_user_id = trim(connect["bot_user_id"])
-    event_user_id = slack_event_user_id(event)
-
-    if event_user_id != "" do
-      bot_user_id != "" and event_user_id == bot_user_id
-    else
-      connect_app_id = trim(connect["app_id"])
-      connect_bot_id = trim(connect["bot_id"])
-      event_app_id = first_nonblank([event["app_id"], get_in(event, ["bot_profile", "app_id"])])
-      event_bot_id = trim(event["bot_id"])
-
-      cond do
-        connect_bot_id != "" and event_bot_id != "" ->
-          event_bot_id == connect_bot_id
-
-        connect_app_id != "" and event_app_id != "" ->
-          event_app_id == connect_app_id
-
-        # A legacy connect without bot_id cannot safely distinguish a bot-id-only
-        # self event from another app. Fail closed until the explicit backfill
-        # resolves and persists the connected bot identity.
-        event_bot_id != "" ->
-          true
-
-        true ->
-          false
-      end
-    end
+      InboundEvent.channel_id(event) != ""
   end
 
   defp slack_task_card_projection_echo?(event) do
-    trim(event["type"]) == "message" and
+    InboundEvent.type(event) == "message" and
       get_in(event, ["metadata", "event_type"]) == SlackTaskCard.metadata_event_type()
   end
 
   defp process_slack_channel_created(connect, envelope) do
     if ProviderConnects.slack_auto_join_public_channels?(connect),
       do: process_slack_channel_created_for_agent(connect, envelope),
-      else: {:error, :ignored}
+      else: {:error, {:ignored, :channel_auto_join_disabled}}
   end
 
   defp process_slack_channel_created_for_agent(connect, envelope) do
     with {:ok, agent} <- ProviderConnects.resolve_im_connect_inbound_agent(connect) do
       case trim(agent["role"]) do
         "router" -> enqueue_slack_channel_created(connect, envelope)
-        "worker" -> {:error, :ignored}
+        "worker" -> {:error, {:ignored, :non_router_inbound_agent}}
         role -> {:error, {:unsupported_inbound_agent_role, role}}
       end
     end
@@ -3111,7 +3146,7 @@ defmodule SalixIM.ProviderHTTP do
     with {:ok, agent} <- ProviderConnects.resolve_im_connect_inbound_agent(connect) do
       case trim(agent["role"]) do
         "router" -> enqueue_slack_bot_channel_join(connect, envelope)
-        "worker" -> {:error, :ignored}
+        "worker" -> {:error, {:ignored, :non_router_inbound_agent}}
         role -> {:error, {:unsupported_inbound_agent_role, role}}
       end
     end
@@ -3120,7 +3155,7 @@ defmodule SalixIM.ProviderHTTP do
   defp enqueue_slack_bot_channel_join(connect, envelope) do
     event = envelope["event"] || %{}
     event_id = trim(envelope["event_id"])
-    channel_id = slack_event_channel_id(event)
+    channel_id = InboundEvent.channel_id(event)
 
     metadata =
       ProviderRecipientIdentity.put(
@@ -3151,17 +3186,8 @@ defmodule SalixIM.ProviderHTTP do
     end
   end
 
-  defp slack_event_channel_id(event) do
-    channel = event["channel"]
-
-    first_nonblank([
-      if(is_map(channel), do: channel["id"], else: channel),
-      event["channel_id"]
-    ])
-  end
-
   defp slack_channel_join_onboarding_content(connect, event) do
-    channel_id = slack_event_channel_id(event)
+    channel_id = InboundEvent.channel_id(event)
     workspace_label = slack_workspace_label(connect)
     channel_type = blank_default(event["channel_type"], "unknown")
     inviter = blank_default(event["inviter"], "unknown")
@@ -3209,14 +3235,14 @@ defmodule SalixIM.ProviderHTTP do
   # ignored so the bot does not process traffic that was never directed at it.
   # Triage-provisioned connects never reach this legacy relevance path.
   defp slack_message_relevant?(connect, event) do
-    case trim(event["type"]) do
+    case InboundEvent.type(event) do
       "app_mention" ->
         slack_event_mentions_bot?(connect, event) and
-          (not slack_app_authored?(event) or
+          (not InboundEvent.app_authored?(event) or
              slack_router_thread_participation_status(
                connect,
-               slack_event_channel_id(event),
-               slack_event_thread_ts(event)
+               InboundEvent.channel_id(event),
+               InboundEvent.thread_ts(event)
              ) != :left)
 
       "message" ->
@@ -3230,15 +3256,16 @@ defmodule SalixIM.ProviderHTTP do
             # app-authored mention or a human `thread_broadcast` ("Also send to
             # channel") mention only as a `message` event, so accept those
             # shapes after the own-connect guard.
-            (slack_app_authored?(event) and
+            (InboundEvent.app_authored?(event) and
                slack_router_thread_participation_status(
                  connect,
-                 slack_event_channel_id(event),
-                 slack_event_thread_ts(event)
+                 InboundEvent.channel_id(event),
+                 InboundEvent.thread_ts(event)
                ) != :left) or
-              (not slack_app_authored?(event) and trim(event["subtype"]) == "thread_broadcast")
+              (not InboundEvent.app_authored?(event) and
+                 InboundEvent.subtype(event) == "thread_broadcast")
 
-          slack_thread_reply?(event) ->
+          InboundEvent.thread_reply?(event) ->
             slack_bot_thread_participant?(connect, event)
 
           true ->
@@ -3252,37 +3279,15 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_event_mentions_bot?(connect, event), do: Addressee.mentions_self?(connect, event)
 
-  defp slack_app_authored?(event),
-    do: trim(event["bot_id"]) != "" or trim(event["app_id"]) != ""
-
   defp slack_human_direct_message?(event),
-    do: trim(event["channel_type"]) == "im" and not slack_app_authored?(event)
-
-  defp slack_thread_reply?(event) do
-    thread_ts = slack_event_thread_ts(event)
-    thread_ts != "" and thread_ts != trim(event["ts"])
-  end
-
-  defp slack_event_thread_ts(event) do
-    case trim(event["thread_ts"]) do
-      "" ->
-        if trim(event["subtype"]) == "thread_broadcast" and is_map(event["root"]) do
-          first_nonblank([event["root"]["thread_ts"], event["root"]["ts"]])
-        else
-          ""
-        end
-
-      thread_ts ->
-        thread_ts
-    end
-  end
+    do: InboundEvent.direct_message?(event) and not InboundEvent.app_authored?(event)
 
   defp slack_bot_thread_participant?(connect, event) do
     group_id = trim(connect["group_id"])
     connect_id = trim(connect["connect_id"])
     bot_user_id = trim(connect["bot_user_id"])
-    channel = slack_event_channel_id(event)
-    thread_ts = slack_event_thread_ts(event)
+    channel = InboundEvent.channel_id(event)
+    thread_ts = InboundEvent.thread_ts(event)
 
     if group_id == "" or connect_id == "" or channel == "" or thread_ts == "" do
       false
@@ -3436,6 +3441,7 @@ defmodule SalixIM.ProviderHTTP do
     with {:ok, route} <- resolve_slack_message_route(connect, slack_route_keys(event)) do
       message = slack_provider_message(connect, envelope, await_slack_user_profile(profile))
       message = maybe_preload_slack_initial_context(connect, route, message)
+      message = put_slack_assignment(connect, envelope, message)
 
       emit_slack_diagnostic(connect, envelope, {:lifecycle, :received, message.source_message_id})
       observe_slack_mention(connect, message)
@@ -3448,12 +3454,9 @@ defmodule SalixIM.ProviderHTTP do
             {:lifecycle, :delivered, message.source_message_id}
           )
 
-          # Only a relevant message reaches this path: a mention, a DM, or a
-          # reply in a thread the bot takes part in. Mark a person's message.
-          if message.metadata["app_authored"] != true do
-            SlackMentionAck.acknowledge(connect, message.channel_id, message.message_ts)
-          end
-
+          # The thread's status window (`SalixIM.SlackRouterStatusActor`)
+          # decides whether the message is a request for the bot, and owns
+          # its status and its `:eyes:` mark.
           :ok
 
         :command ->
@@ -3569,15 +3572,15 @@ defmodule SalixIM.ProviderHTTP do
     message_ts = first_nonblank([event["ts"], event["event_ts"]])
 
     %{
-      channel_id: slack_event_channel_id(event),
-      thread_ts: first_nonblank([slack_event_thread_ts(event), message_ts])
+      channel_id: InboundEvent.channel_id(event),
+      thread_ts: first_nonblank([InboundEvent.thread_ts(event), message_ts])
     }
   end
 
   @slack_user_profile_join_ms 3_000
 
   defp start_slack_user_profile(connect, event) do
-    user_id = slack_event_user_id(event)
+    user_id = InboundEvent.user_id(event)
     event_profile = slack_event_user_profile(event, user_id)
 
     if slack_user_display_name(event_profile, user_id) != "" do
@@ -3600,15 +3603,15 @@ defmodule SalixIM.ProviderHTTP do
 
   defp slack_provider_message(connect, envelope, user_profile) do
     event = envelope["event"] || %{}
-    app_authored = slack_app_authored?(event)
+    app_authored = InboundEvent.app_authored?(event)
     text = trim(event["text"])
-    channel_id = slack_event_channel_id(event)
+    channel_id = InboundEvent.channel_id(event)
     message_ts = first_nonblank([event["ts"], event["event_ts"]])
-    event_thread_ts = slack_event_thread_ts(event)
+    event_thread_ts = InboundEvent.thread_ts(event)
     thread_ts = first_nonblank([event_thread_ts, message_ts])
     event_ts = first_nonblank([event["event_ts"], message_ts])
-    event_type = if(app_authored, do: "message", else: trim(event["type"]))
-    user_id = slack_event_user_id(event)
+    event_type = if(app_authored, do: "message", else: InboundEvent.type(event))
+    user_id = InboundEvent.user_id(event)
     user_label = slack_user_display_name(user_profile, user_id)
     source_message_id = slack_source_message_id(connect, envelope)
     conversation_text = slack_conversation_text(connect, event, text)
@@ -3664,10 +3667,70 @@ defmodule SalixIM.ProviderHTTP do
       attachments: slack_event_file_attachments(connect, event, message_ts),
       pre_deliveries: [],
       source_text: text,
+      assignment: nil,
+      one_on_one: false,
+      mentions_others: false,
+      thread_people: nil,
       router_content: router_content,
       conversation_content:
         provider_conversation_content(conversation_text <> table_context <> reference_context)
     }
+  end
+
+  # What ingress knows of a delivered message for the status window: a DM,
+  # a mention of the bot, an answer to an open question card of the thread
+  # (by its decider, or by anyone when it names none), or a plain reply in a
+  # thread the bot takes part in, and whether the thread is one person's
+  # alone (`SalixIM.ThreadPeople`, which records every person's message). An
+  # app's message is never a request and is not a person. Read before
+  # `OpenQuestionCards.observe_reply/4` closes the card it answers.
+  defp put_slack_assignment(connect, envelope, message) do
+    event = envelope["event"] || %{}
+    app? = InboundEvent.app_authored?(event)
+    direct? = InboundEvent.direct_message?(event) or not slack_group_channel?(message)
+
+    one_on_one? =
+      not app? and not direct? and
+        ThreadPeople.one_on_one?(
+          :slack,
+          connect,
+          message.channel_id,
+          message.thread_ts,
+          InboundEvent.user_id(event),
+          root?: message.message_ts == message.thread_ts,
+          seed: message.thread_people
+        )
+
+    assignment =
+      cond do
+        app? -> "none"
+        direct? -> "direct"
+        Addressee.mentions_self?(connect, event) -> "mention"
+        OpenQuestionCards.answers_open_card?(:slack, connect, envelope) -> "card"
+        InboundEvent.thread_reply?(event) -> "thread"
+        true -> "none"
+      end
+
+    %{
+      message
+      | assignment: assignment,
+        one_on_one: one_on_one?,
+        mentions_others: Addressee.for_event(connect, event) in ["other", "mixed"]
+    }
+  end
+
+  defp record_slack_thread_author(connect, event) do
+    if InboundEvent.thread_reply?(event) and not InboundEvent.app_authored?(event) do
+      ThreadPeople.record(
+        :slack,
+        connect,
+        InboundEvent.channel_id(event),
+        InboundEvent.thread_ts(event),
+        InboundEvent.user_id(event)
+      )
+    end
+
+    :ok
   end
 
   defp maybe_preload_slack_initial_context(
@@ -3784,10 +3847,23 @@ defmodule SalixIM.ProviderHTTP do
     }
   end
 
+  # The people who wrote in the thread before this message, only when the
+  # loaded history is the whole thread. App messages are not people.
+  defp slack_thread_people(%{root_preloaded: true, has_more: false, messages: messages}) do
+    messages
+    |> Enum.reject(&(trim(&1["bot_id"]) != "" or trim(&1["subtype"]) == "bot_message"))
+    |> Enum.map(&trim(&1["user"]))
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  defp slack_thread_people(_context), do: nil
+
   defp apply_slack_initial_thread_context(message, {:ok, context}) do
     %{
       message
-      | metadata:
+      | thread_people: slack_thread_people(context),
+        metadata:
           Map.put(
             message.metadata,
             "slack_thread_context",
@@ -3880,10 +3956,6 @@ defmodule SalixIM.ProviderHTTP do
       end)
     end
   end
-
-  defp slack_event_user_id(%{"user" => %{"id" => id}}), do: trim(id)
-  defp slack_event_user_id(%{"user" => user_id}), do: trim(user_id)
-  defp slack_event_user_id(_event), do: ""
 
   defp slack_event_user_profile(event, user_id) when is_map(event) do
     user = event["user"]
@@ -4327,7 +4399,7 @@ defmodule SalixIM.ProviderHTTP do
           {:ok, SlackAPI.installation(connect)}
         end
 
-      channel_id = slack_event_channel_id(event)
+      channel_id = InboundEvent.channel_id(event)
 
       Enum.map(files, fn file ->
         url = SalixIM.SlackFiles.download_url(file)
@@ -4367,10 +4439,6 @@ defmodule SalixIM.ProviderHTTP do
 
   defp failed_slack_attachment(attachment, reason) do
     Map.put(attachment, "to_blob", fn _agent_id -> {:error, reason} end)
-  end
-
-  defp slack_event_has_files?(event) do
-    event["files"] |> List.wrap() |> Enum.any?(&is_map/1)
   end
 
   defp telegram_update_message(update) do
@@ -4649,6 +4717,9 @@ defmodule SalixIM.ProviderHTTP do
           SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
         end
 
+        # Its author still wrote in the thread (`SalixIM.ThreadPeople`).
+        LarkMessageAck.record_dropped(:feishu, connect, envelope)
+
         if trim(connect["bot_open_id"]) == "" do
           {:ignored, :bot_identity_missing}
         else
@@ -4667,6 +4738,7 @@ defmodule SalixIM.ProviderHTTP do
               # Not for the Router, but maybe for the Group's triage
               # (`SalixIM.GroupTriage`); the callback answer is unchanged.
               SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
+              LarkMessageAck.record_dropped(:feishu, connect, envelope)
               {:ignored, reason}
             end
         end
@@ -4786,13 +4858,6 @@ defmodule SalixIM.ProviderHTTP do
         :ok
     end
   end
-
-  # What `SalixIM.LarkMessageAck` marks once a message is queued: a queued
-  # message passed `ensure_feishu_router_relevant/2`, so it is addressed to the
-  # bot (a private chat, a mention, or a reply on a conversation of the bot).
-  # Only a bot's message is left unmarked.
-  defp feishu_person_message?(envelope),
-    do: LarkMessageAck.marked?(get_in(envelope, ["event", "sender", "sender_type"]))
 
   defp feishu_message_from_own_connect?(connect, sender) do
     sender_id = sender["sender_id"] || %{}

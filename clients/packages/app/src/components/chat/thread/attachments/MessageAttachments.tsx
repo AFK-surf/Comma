@@ -1,5 +1,10 @@
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { ChatPanelFile, ChatPanelImageGroup } from "@comma/ui/components/chat-panel";
+import {
+  ChatPanelFile,
+  ChatPanelImageComparisons,
+  ChatPanelImageGroup,
+  type ChatPanelImageCompareImage,
+} from "@comma/ui/components/chat-panel";
 import { useContext, useState } from "react";
 import type {
   ChatAttachment,
@@ -7,13 +12,14 @@ import type {
   LocalFilePreview,
 } from "@comma/core/chat";
 import { MessageInlineVideo } from "../inline/MessageInlineVideo";
+import type { BeforeAfterImagePair } from "../rows/assistant/messageMarkdownImages";
 import { ThreadFileSourceContext } from "../threadContexts";
 import { AttachmentPill } from "./AttachmentPill";
 import { AttachmentPreviewCard, opensAsPreviewCard } from "./AttachmentPreviewCard";
 import { attachmentLabel, formatAttachmentSize } from "./attachmentLabels";
 import { ChatImageGroupPlaceholder } from "./images/ChatImageGroupPlaceholder";
 import { useImageGroupReveal } from "./images/useImageGroupReveal";
-import { useImagePreviews } from "./images/useImagePreviews";
+import { useImagePreviews, type ImagePreviews } from "./images/useImagePreviews";
 import { useImagePreviewTargets } from "./images/useImagePreviewTargets";
 import { useAttachmentFileActions } from "./useAttachmentFileActions";
 import { useInlineVideos } from "./useInlineVideos";
@@ -21,11 +27,14 @@ import { useNearViewportActivation } from "./useNearViewportActivation";
 
 export function MessageAttachments({
   attachments,
+  imagePairs,
   messageId,
   onPreviewLocalFile,
   section = "all",
 }: {
   attachments: ChatAttachment[];
+  /** Images the message shows as the before and after of one change, compared in place of two separate pictures. */
+  imagePairs?: readonly BeforeAfterImagePair[] | undefined;
   messageId: string;
   onPreviewLocalFile?:
     | ((previewRef: ChatImagePreviewRef) => Promise<LocalFilePreview | undefined>)
@@ -70,7 +79,20 @@ export function MessageAttachments({
     sourceContext,
     targets,
   });
-  const { groupedImages, handlePreviewImageError } = images;
+  const { groupedPreviews, handlePreviewImageError } = images;
+  // A pair is compared once both its images show. Until then, and when one
+  // cannot be shown, each is an image or a file card like any other.
+  const comparisons = (imagePairs ?? []).flatMap((pair) => {
+    const before = groupedPreviews.find(({ position }) => position === pair.before);
+    const after = groupedPreviews.find(({ position }) => position === pair.after);
+    return before && after ? [{ after, before }] : [];
+  });
+  const comparedPositions = new Set(
+    comparisons.flatMap(({ after, before }) => [before.position, after.position])
+  );
+  const groupedImages = groupedPreviews.flatMap(({ image, position }) =>
+    comparedPositions.has(position) ? [] : [image]
+  );
   const { imageGroupSettled, placeholderImageCount, unavailableImageAttachments } =
     useImageGroupReveal({ attachments, images, showImages, targets });
   const nonImageAttachments =
@@ -102,6 +124,20 @@ export function MessageAttachments({
       onErrorCapture={handlePreviewImageError}
       ref={previewElementRef}
     >
+      {imageGroupActivated && imageGroupSettled && comparisons.length > 0 ? (
+        <div className="comma-chat-image-comparisons">
+          <ChatPanelImageComparisons
+            comparisons={comparisons.map(({ after, before }) => ({
+              after: comparedImage(after, attachments),
+              before: comparedImage(before, attachments),
+              id: `${before.key}:${after.key}`,
+              ...(before.image.alt === after.image.alt
+                ? { title: after.image.alt }
+                : {}),
+            }))}
+          />
+        </div>
+      ) : null}
       {imageGroupActivated && imageGroupSettled ? (
         groupedImages.length > 0 ? (
           inlineMediaSection ? (
@@ -204,4 +240,19 @@ export function MessageAttachments({
       ) : null}
     </div>
   );
+}
+
+function comparedImage(
+  { image, position, read }: ImagePreviews["groupedPreviews"][number],
+  attachments: ChatAttachment[]
+): ChatPanelImageCompareImage {
+  // A Worker's file gives its size with its blob.
+  const size = attachments[position]?.size ?? attachments[position]?.blobRef?.size;
+  return {
+    alt: image.alt,
+    read,
+    src: image.src,
+    ...(size === undefined ? {} : { fileSize: size }),
+    ...(image.onContextMenu ? { onContextMenu: image.onContextMenu } : {}),
+  };
 }

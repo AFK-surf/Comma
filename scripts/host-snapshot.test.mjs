@@ -320,6 +320,30 @@ fi
     assert.equal(existsSync(brokenBaseFile), false);
     assert.equal(existsSync(brokenDelta), false);
 
+    const release = "gradle-build-v1-release-";
+    const releaseBase = join(family, `${release}base.tar`);
+    const releaseDelta = join(family, "deltas", `${release}base.tar`);
+    await gradleJob("save", `${release}base`);
+    rmSync(gradle, { recursive: true });
+    await gradleJob("restore", `${release}next`, release);
+    writeFileSync(join(gradle, newEntry), "release output");
+    await gradleJob("save", `${release}next`);
+    assert.equal(existsSync(releaseDelta), true);
+    assert.equal(existsSync(join(family, `${release}next.tar`)), false);
+
+    rmSync(gradle, { recursive: true });
+    const releasePR = await gradleJob("restore", `${release}pr`, release, {
+      GITHUB_REF: "refs/pull/1/merge",
+    });
+    assert.equal(releasePR.outputs["matched-key"], `${release}base`);
+    assert.equal(readFileSync(join(gradle, newEntry), "utf8"), "release output");
+
+    truncateSync(releaseBase, 1024 ** 3);
+    utimesSync(releaseBase, new Date(0), new Date(0));
+    await gradleJob("save", `${release}after-eviction`);
+    assert.equal(existsSync(releaseBase), false);
+    assert.equal(existsSync(releaseDelta), false);
+
     // Without the store, nothing is restored or saved.
     rmSync(store, { recursive: true });
     const none = await job("guest", {

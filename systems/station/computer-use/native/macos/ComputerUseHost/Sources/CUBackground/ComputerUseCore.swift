@@ -20,6 +20,9 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
     /// public `--element-index`. Used to re-locate the element in a fresh
     /// tree via parent-chain matching when an action runs later.
     public var nodeSignatures: [CachedNodeSignature]
+    /// Monotonic invalidation epoch stamped at save time so takeover/pause can
+    /// invalidate pre-takeover disk snapshots deterministically.
+    public var epoch: UInt64?
 
     public init(
         id: String,
@@ -33,7 +36,8 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
         screenshotPath: String?,
         screenshotSize: CGSizeCodable?,
         fingerprint: String,
-        nodeSignatures: [CachedNodeSignature]
+        nodeSignatures: [CachedNodeSignature],
+        epoch: UInt64? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -47,6 +51,7 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
         self.screenshotSize = screenshotSize
         self.fingerprint = fingerprint
         self.nodeSignatures = nodeSignatures
+        self.epoch = epoch
     }
 }
 
@@ -61,6 +66,27 @@ public struct CachedNodeSignature: Codable, Equatable, Sendable {
     public var title: String
     public var identifier: String
     public var childIndexAmongSameRole: Int
+    /// Stable element index emitted in the snapshot (may be non-contiguous when
+    /// elements are inserted/removed on the same window across revisions).
+    public var index: Int?
+
+    public init(
+        depth: Int,
+        role: String,
+        subrole: String,
+        title: String,
+        identifier: String,
+        childIndexAmongSameRole: Int,
+        index: Int? = nil
+    ) {
+        self.depth = depth
+        self.role = role
+        self.subrole = subrole
+        self.title = title
+        self.identifier = identifier
+        self.childIndexAmongSameRole = childIndexAmongSameRole
+        self.index = index
+    }
 }
 
 public struct CGRectCodable: Codable, Equatable, Sendable {
@@ -118,6 +144,8 @@ public enum ComputerUseError: Error, CustomStringConvertible {
     case invalidArgument(String)
     case cgWindowUnavailable(pid: pid_t, title: String)
     case snapshotStoreFailure(String)
+    case stoppedByUser
+    case pausedByUser(String)
 
     public var description: String {
         switch self {
@@ -137,7 +165,7 @@ public enum ComputerUseError: Error, CustomStringConvertible {
         case let .screenshotUnavailable(windowID):
             return "screenshotUnavailable windowID=\(windowID)"
         case .coordinateActionRequiresScreenshot:
-            return "coordinateActionRequiresScreenshot"
+            return "coordinateActionRequiresScreenshot: snapshot has no screenshot; call get_app_state or re-run the prior action with screenshot=true before using x/y coordinates"
         case let .elementNotFound(index):
             return "elementNotFound \(index)"
         case let .elementFrameUnavailable(index):
@@ -160,6 +188,10 @@ public enum ComputerUseError: Error, CustomStringConvertible {
             return "cgWindowUnavailable pid=\(pid) title=\"\(title)\""
         case let .snapshotStoreFailure(message):
             return "snapshotStoreFailure \(message)"
+        case .stoppedByUser:
+            return SessionRegistry.stoppedByUserMessage
+        case let .pausedByUser(message):
+            return message
         }
     }
 }
@@ -212,7 +244,7 @@ struct RuntimeAXNode {
     let selected: Bool?
     let expanded: Bool?
     let focused: Bool?
-    let frame: CGRect?
+    var frame: CGRect?
     let actions: [String]
     let isValueSettable: Bool
     let valueTypeDescription: String?
@@ -227,6 +259,7 @@ struct RuntimeAppSnapshot {
     let windowTitle: String
     let windowFrame: CGRect
     let nodes: [RuntimeAXNode]
+    let nodeIndexMap: [Int: Int]
     let focusedElementIndex: Int?
     let selectedText: String?
     let screenshotURL: URL?
@@ -235,11 +268,188 @@ struct RuntimeAppSnapshot {
     /// The window has more elements than a snapshot keeps (`ComputerUseCore.maxSnapshotNodes`).
     var nodesCut = false
 
-    func node(index: Int) throws -> RuntimeAXNode {
-        guard let node = nodes.first(where: { $0.index == index }) else {
-            throw ComputerUseError.elementNotFound(index)
+    init(
+        app: NSRunningApplication,
+        appElement: AXUIElement,
+        windowElement: AXUIElement,
+        windowID: Int,
+        windowLayer: Int,
+        windowTitle: String,
+        windowFrame: CGRect,
+        nodes: [RuntimeAXNode],
+        focusedElementIndex: Int?,
+        selectedText: String?,
+        screenshotURL: URL?,
+        screenshotSize: CGSize?,
+        fingerprint: String,
+        nodesCut: Bool = false
+    ) {
+        self.app = app
+        self.appElement = appElement
+        self.windowElement = windowElement
+        self.windowID = windowID
+        self.windowLayer = windowLayer
+        self.windowTitle = windowTitle
+        self.windowFrame = windowFrame
+        self.nodes = nodes
+        var map: [Int: Int] = [:]
+        map.reserveCapacity(nodes.count)
+        for (offset, node) in nodes.enumerated() {
+            map[node.index] = offset
         }
-        return node
+        self.nodeIndexMap = map
+        self.focusedElementIndex = focusedElementIndex
+        self.selectedText = selectedText
+        self.screenshotURL = screenshotURL
+        self.screenshotSize = screenshotSize
+        self.fingerprint = fingerprint
+        self.nodesCut = nodesCut
+    }
+
+    func node(index: Int) throws -> RuntimeAXNode {
+        if let offset = nodeIndexMap[index] {
+            return nodes[offset]
+        }
+        throw ComputerUseError.elementNotFound(index)
+    }
+
+    func withWindowFrame(_ frame: CGRect) -> RuntimeAppSnapshot {
+        RuntimeAppSnapshot(
+            app: app,
+            appElement: appElement,
+            windowElement: windowElement,
+            windowID: windowID,
+            windowLayer: windowLayer,
+            windowTitle: windowTitle,
+            windowFrame: frame,
+            nodes: nodes,
+            focusedElementIndex: focusedElementIndex,
+            selectedText: selectedText,
+            screenshotURL: screenshotURL,
+            screenshotSize: screenshotSize,
+            fingerprint: fingerprint,
+            nodesCut: nodesCut
+        )
+    }
+}
+
+/// In-memory revision cache and per-window stable element ID allocator.
+/// Eliminates disk JSON round-trips and full pre-action AX walks when the
+/// live `AXUIElement` handles from the referenced snapshot are still valid,
+/// and keeps element indices stable across revisions of the same window so
+/// structural diffs stay small.
+@MainActor
+final class ComputerUseRevisionStore {
+    static let shared = ComputerUseRevisionStore()
+
+    struct WindowKey: Hashable {
+        let pid: pid_t
+        let windowID: Int
+    }
+
+    struct Entry {
+        let metadata: ComputerUseSnapshotMetadata
+        let snapshot: RuntimeAppSnapshot
+    }
+
+    private struct WindowIDTable {
+        var nextID: Int = 0
+        var activeIDs: [AXElementKey: Int] = [:]
+        var previousIDs: [AXElementKey: Int] = [:]
+    }
+
+    private static let maxSnapshots = 16
+    private static let maxWindows = 16
+
+    private var entries: [String: Entry] = [:]
+    private var snapshotOrder: [String] = []
+    private var windowTables: [WindowKey: WindowIDTable] = [:]
+    private var windowOrder: [WindowKey] = []
+
+    func store(metadata: ComputerUseSnapshotMetadata, snapshot: RuntimeAppSnapshot) {
+        entries[metadata.id] = Entry(metadata: metadata, snapshot: snapshot)
+        snapshotOrder.removeAll(where: { $0 == metadata.id })
+        snapshotOrder.append(metadata.id)
+        while snapshotOrder.count > Self.maxSnapshots {
+            let evicted = snapshotOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    func entry(for snapshotID: String) -> Entry? {
+        entries[snapshotID]
+    }
+
+    func metadata(for snapshotID: String) -> ComputerUseSnapshotMetadata? {
+        entries[snapshotID]?.metadata
+    }
+
+    /// Assigns stable monotonic indices for `elements` in `(pid, windowID)`.
+    /// First capture on a window yields `0, 1, 2, ...` in DFS order; subsequent
+    /// captures preserve the same ID for surviving `AXUIElement`s (via `CFEqual`).
+    func assignStableIDs(for elements: [AXUIElement], pid: pid_t, windowID: Int) -> [Int] {
+        let key = WindowKey(pid: pid, windowID: windowID)
+        var table = windowTables[key] ?? WindowIDTable()
+        var newActive: [AXElementKey: Int] = [:]
+        newActive.reserveCapacity(elements.count)
+        var assigned: [Int] = []
+        assigned.reserveCapacity(elements.count)
+
+        for element in elements {
+            let elemKey = AXElementKey(element)
+            let id: Int
+            if let existing = table.activeIDs[elemKey] {
+                id = existing
+            } else if let recent = table.previousIDs[elemKey] {
+                id = recent
+            } else {
+                id = table.nextID
+                table.nextID += 1
+            }
+            newActive[elemKey] = id
+            assigned.append(id)
+        }
+
+        table.previousIDs = table.activeIDs
+        table.activeIDs = newActive
+        windowTables[key] = table
+
+        windowOrder.removeAll(where: { $0 == key })
+        windowOrder.append(key)
+        while windowOrder.count > Self.maxWindows {
+            let evicted = windowOrder.removeFirst()
+            windowTables.removeValue(forKey: evicted)
+        }
+
+        return assigned
+    }
+
+    func clear() {
+        entries.removeAll()
+        snapshotOrder.removeAll()
+        windowTables.removeAll()
+        windowOrder.removeAll()
+    }
+}
+
+enum ScreenshotCapturePolicy {
+    case always
+    case never
+    /// Captures a screenshot when `prefer` is true, or automatically falls back
+    /// to capturing one when the accessibility tree is empty/sparse (`<= sparseThreshold` nodes).
+    case auto(prefer: Bool)
+
+    static let sparseTreeNodeThreshold = 3
+
+    func shouldCapture(nodeCount: Int) -> Bool {
+        switch self {
+        case .always:
+            return true
+        case .never:
+            return false
+        case let .auto(prefer):
+            return prefer || nodeCount <= Self.sparseTreeNodeThreshold
+        }
     }
 }
 
@@ -247,12 +457,56 @@ struct WindowSelection {
     var titleSubstring: String?
 }
 
-enum ComputerUseSnapshotStore {
-    static var rootURL: URL {
+private final class SnapshotEpochState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return epoch
+    }
+
+    @discardableResult
+    func advance() -> UInt64 {
+        lock.lock()
+        epoch &+= 1
+        let next = epoch
+        lock.unlock()
+        return next
+    }
+}
+
+public enum ComputerUseSnapshotStore {
+    private static let epochState = SnapshotEpochState()
+
+    /// Advances the snapshot validity epoch so every disk-backed snapshot saved
+    /// before a user takeover/pause is deterministically rejected on load.
+    @discardableResult
+    public static func invalidateAll() -> UInt64 {
+        epochState.advance()
+    }
+
+    public static var currentEpoch: UInt64 {
+        epochState.current
+    }
+
+    public static var rootURL: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(
             "computerusenext",
             isDirectory: true
         )
+    }
+
+    /// Returns true only when `path` resolves directly inside `rootURL`
+    /// (following symlinks) and has a `.png` file extension.
+    public static func isAllowedScreenshotPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let fileResolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL
+        guard fileResolved.pathExtension.lowercased() == "png" else { return false }
+        return fileResolved.deletingLastPathComponent().path == rootResolved.path
     }
 
     static func ensureRootDirectory() throws {
@@ -302,12 +556,21 @@ enum ComputerUseSnapshotStore {
             screenshotPath: screenshotPath,
             screenshotSize: screenshotSize,
             fingerprint: snapshot.fingerprint,
-            nodeSignatures: nodeSignatures(for: snapshot.nodes)
+            nodeSignatures: nodeSignatures(for: snapshot.nodes),
+            epoch: epochState.current
         )
 
         let data = try JSONEncoder.computerUse.encode(ComputerUseSnapshotFile(metadata: metadata))
         try data.write(to: metadataURL(for: snapshotID), options: .atomic)
         return metadata
+    }
+
+    @MainActor
+    static func loadMetadata(snapshotID: String) throws -> ComputerUseSnapshotMetadata {
+        if let cached = ComputerUseRevisionStore.shared.metadata(for: snapshotID) {
+            return cached
+        }
+        return try load(snapshotID: snapshotID)
     }
 
     static func load(snapshotID: String) throws -> ComputerUseSnapshotMetadata {
@@ -316,7 +579,12 @@ enum ComputerUseSnapshotStore {
             throw ComputerUseError.snapshotNotFound(snapshotID)
         }
         let data = try Data(contentsOf: url)
-        return try JSONDecoder.computerUse.decode(ComputerUseSnapshotFile.self, from: data).metadata
+        let metadata = try JSONDecoder.computerUse.decode(ComputerUseSnapshotFile.self, from: data).metadata
+        let activeEpoch = epochState.current
+        if activeEpoch > 0 && metadata.epoch != activeEpoch {
+            throw ComputerUseError.staleState(appName: metadata.appName)
+        }
+        return metadata
     }
 }
 
@@ -342,10 +610,11 @@ enum ComputerUseCore {
             }
     }
 
+    @MainActor
     static func captureSnapshot(
         appIdentifier: String,
         selection: WindowSelection = .init(),
-        includeScreenshot: Bool = true
+        screenshotPolicy: ScreenshotCapturePolicy = .auto(prefer: true)
     ) throws -> RuntimeAppSnapshot {
         guard AXIsProcessTrusted() else {
             throw ComputerUseError.accessibilityPermissionDenied
@@ -355,13 +624,14 @@ enum ComputerUseCore {
         return try captureSnapshot(
             app: app,
             selection: selection,
-            includeScreenshot: includeScreenshot
+            screenshotPolicy: screenshotPolicy
         )
     }
 
+    @MainActor
     static func captureSnapshot(
         metadata: ComputerUseSnapshotMetadata,
-        includeScreenshot: Bool
+        screenshotPolicy: ScreenshotCapturePolicy
     ) throws -> RuntimeAppSnapshot {
         guard AXIsProcessTrusted() else {
             throw ComputerUseError.accessibilityPermissionDenied
@@ -374,7 +644,7 @@ enum ComputerUseCore {
         return try captureSnapshot(
             app: app,
             selection: WindowSelection(titleSubstring: metadata.windowTitle),
-            includeScreenshot: includeScreenshot,
+            screenshotPolicy: screenshotPolicy,
             preferredWindowID: metadata.windowID,
             preferredWindowFrame: metadata.windowFrame.cgRect
         )
@@ -383,9 +653,10 @@ enum ComputerUseCore {
     /// Re-captures the exact `(pid, windowID)` after the host migrated the window
     /// onto the virtual desktop, omitting the stale pre-migration frame hint and
     /// refusing to fall back to another window if the migrated window closed.
+    @MainActor
     static func recaptureMigratedSnapshot(
         metadata: ComputerUseSnapshotMetadata,
-        includeScreenshot: Bool
+        screenshotPolicy: ScreenshotCapturePolicy = .auto(prefer: true)
     ) throws -> RuntimeAppSnapshot {
         guard AXIsProcessTrusted() else {
             throw ComputerUseError.accessibilityPermissionDenied
@@ -398,7 +669,7 @@ enum ComputerUseCore {
         return try captureSnapshot(
             app: app,
             selection: WindowSelection(titleSubstring: metadata.windowTitle),
-            includeScreenshot: includeScreenshot,
+            screenshotPolicy: screenshotPolicy,
             preferredWindowID: metadata.windowID,
             preferredWindowFrame: nil,
             requireExactWindowID: true
@@ -432,16 +703,38 @@ enum ComputerUseCore {
 
     static func formattedState(
         snapshot: RuntimeAppSnapshot,
-        metadata: ComputerUseSnapshotMetadata
+        metadata: ComputerUseSnapshotMetadata,
+        diffAgainst previous: RuntimeAppSnapshot? = nil,
+        previousID: String? = nil,
+        forceFull: Bool = false
     ) -> ComputerUseCommandOutput {
-        let stateDump = ComputerUseStateFormatter.format(snapshot: snapshot)
-        var text = """
-        Computer Use state (ComputerUseNext Snapshot: \(metadata.id))
-        <app_state>
-        \(stateDump)
-        </app_state>
-        """
+        let body: String
+        if !forceFull,
+           let previous,
+           let previousID,
+           let diff = ComputerUseStateFormatter.formatDiff(
+               previous: previous,
+               previousID: previousID,
+               current: snapshot
+           )
+        {
+            body = """
+            Computer Use state (ComputerUseNext Snapshot: \(metadata.id))
+            <app_state_diff base="\(previousID)">
+            \(diff)
+            </app_state_diff>
+            """
+        } else {
+            let stateDump = ComputerUseStateFormatter.format(snapshot: snapshot)
+            body = """
+            Computer Use state (ComputerUseNext Snapshot: \(metadata.id))
+            <app_state>
+            \(stateDump)
+            </app_state>
+            """
+        }
 
+        var text = body
         if let screenshotPath = metadata.screenshotPath {
             text += "\nScreenshot: \(screenshotPath)"
         }
@@ -453,6 +746,75 @@ enum ComputerUseCore {
         return ComputerUseCommandOutput(text: text, metadata: metadata)
     }
 
+    /// Fast live pre-action validation using the in-memory revision cache.
+    /// Avoids disk JSON reads and full-tree AX walks (~50–250 ms) by checking
+    /// liveness of the cached app, window, and (when provided) target `AXUIElement`
+    /// directly via a single `kAXRoleAttribute` IPC (~0.02 ms). Falls back to
+    /// full `validateSnapshot` + `resolveCachedElement` on cache miss or live check miss.
+    @MainActor
+    static func resolveLiveSnapshot(
+        snapshotID: String,
+        requireStableFrame: Bool = false
+    ) throws -> (metadata: ComputerUseSnapshotMetadata, snapshot: RuntimeAppSnapshot, fromCache: Bool) {
+        if let cached = ComputerUseRevisionStore.shared.entry(for: snapshotID) {
+            if !cached.snapshot.app.isTerminated,
+               cuAttribute(cached.snapshot.windowElement, name: kAXRoleAttribute as String) as String? != nil
+            {
+                let liveSnapshot = cuFrame(cached.snapshot.windowElement)
+                    .map { cached.snapshot.withWindowFrame($0) }
+                    ?? cached.snapshot
+                if requireStableFrame {
+                    try ensureStableFrameForCoordinateAction(
+                        metadata: cached.metadata,
+                        fresh: liveSnapshot
+                    )
+                }
+                return (cached.metadata, liveSnapshot, true)
+            }
+        }
+
+        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
+        let fresh = try validateSnapshot(metadata)
+        if requireStableFrame {
+            try ensureStableFrameForCoordinateAction(metadata: metadata, fresh: fresh)
+        }
+        return (metadata, fresh, false)
+    }
+
+    /// Resolves a single element target for an action, preferring an O(1) live
+    /// `AXUIElement` check against the cached revision before falling back to
+    /// a full AX walk + signature path resolution.
+    @MainActor
+    static func resolveActionElement(
+        snapshotID: String,
+        elementIndex: Int
+    ) throws -> (metadata: ComputerUseSnapshotMetadata, snapshot: RuntimeAppSnapshot, node: RuntimeAXNode, fromCache: Bool) {
+        if let cached = ComputerUseRevisionStore.shared.entry(for: snapshotID),
+           !cached.snapshot.app.isTerminated,
+           cuAttribute(cached.snapshot.windowElement, name: kAXRoleAttribute as String) as String? != nil,
+           var node = try? cached.snapshot.node(index: elementIndex),
+           let liveRole = cuAttribute(node.element, name: kAXRoleAttribute as String) as String?,
+           liveRole == node.role
+        {
+            if let liveFrame = cuFrame(node.element) {
+                node.frame = liveFrame
+            }
+            let liveSnapshot = cuFrame(cached.snapshot.windowElement)
+                .map { cached.snapshot.withWindowFrame($0) }
+                ?? cached.snapshot
+            return (cached.metadata, liveSnapshot, node, true)
+        }
+
+        let metadata = try ComputerUseSnapshotStore.load(snapshotID: snapshotID)
+        let fresh = try validateSnapshot(metadata)
+        let node = try resolveCachedElement(
+            cachedIndex: elementIndex,
+            metadata: metadata,
+            fresh: fresh
+        )
+        return (metadata, fresh, node, false)
+    }
+
     /// Re-fetch the target window and its AX tree. Fails only when the window
     /// is actually gone (closed, app quit, different window surfaced).
     ///
@@ -461,9 +823,10 @@ enum ComputerUseCore {
     /// sub-pixel frame shifts that don't affect element resolution. Coordinate
     /// actions layer their own drift check on top via
     /// `ensureStableFrameForCoordinateAction`.
+    @MainActor
     static func validateSnapshot(_ metadata: ComputerUseSnapshotMetadata) throws -> RuntimeAppSnapshot {
         do {
-            return try captureSnapshot(metadata: metadata, includeScreenshot: false)
+            return try captureSnapshot(metadata: metadata, screenshotPolicy: .never)
         } catch {
             throw ComputerUseError.staleState(appName: metadata.appName)
         }
@@ -510,33 +873,64 @@ enum ComputerUseCore {
         return try fresh.node(index: freshIndex)
     }
 
-    static func persistAndFormat(snapshot: RuntimeAppSnapshot) throws -> ComputerUseCommandOutput {
+    @MainActor
+    static func persistAndFormat(
+        snapshot: RuntimeAppSnapshot,
+        diffAgainst previous: RuntimeAppSnapshot? = nil,
+        previousID: String? = nil,
+        forceFull: Bool = false
+    ) throws -> ComputerUseCommandOutput {
         let metadata = try ComputerUseSnapshotStore.save(snapshot: snapshot)
-        return formattedState(snapshot: snapshot, metadata: metadata)
+        ComputerUseRevisionStore.shared.store(metadata: metadata, snapshot: snapshot)
+        return formattedState(
+            snapshot: snapshot,
+            metadata: metadata,
+            diffAgainst: previous,
+            previousID: previousID,
+            forceFull: forceFull
+        )
     }
 
+    @MainActor
     static func captureSettledSnapshot(
         afterActionOn snapshot: RuntimeAppSnapshot,
-        includeScreenshot: Bool
+        screenshotPolicy: ScreenshotCapturePolicy,
+        fastSinglePassWhenChanged: Bool = false,
+        shouldAbort: (() -> Bool)? = nil
     ) throws -> RuntimeAppSnapshot {
         guard AXIsProcessTrusted() else {
             throw ComputerUseError.accessibilityPermissionDenied
         }
 
         let deadline = ProcessInfo.processInfo.systemUptime + ComputerUseActionSettleTiming.timeout
-        let requiredStablePasses = ComputerUseActionSettleTiming.requiredStablePasses
+        let configuredPasses = ComputerUseActionSettleTiming.requiredStablePasses
+        let explicitPasses = ProcessInfo.processInfo.environment["CUNEXT_ACTION_SETTLE_STABLE_PASSES"] != nil
         var lastFingerprint: String?
         var stablePasses = 0
         var latestSnapshot: RuntimeAppSnapshot?
 
         while true {
+            if shouldAbort?() == true {
+                throw SessionRegistry.shared.isPausedByUser
+                    ? ComputerUseError.pausedByUser(SessionRegistry.shared.currentPauseMessage)
+                    : ComputerUseError.stoppedByUser
+            }
             let candidate = try captureSnapshot(
                 app: snapshot.app,
                 selection: WindowSelection(titleSubstring: snapshot.windowTitle),
-                includeScreenshot: false,
+                screenshotPolicy: .never,
                 preferredWindowID: snapshot.windowID
             )
             latestSnapshot = candidate
+
+            // For synchronous AX mutations (like `set_value`), once the tree
+            // already reflects the mutation we don't need a redundant second walk.
+            if fastSinglePassWhenChanged,
+               !explicitPasses,
+               candidate.fingerprint != snapshot.fingerprint
+            {
+                break
+            }
 
             if candidate.fingerprint == lastFingerprint {
                 stablePasses += 1
@@ -545,7 +939,7 @@ enum ComputerUseCore {
                 stablePasses = 1
             }
 
-            if stablePasses >= requiredStablePasses {
+            if stablePasses >= configuredPasses {
                 break
             }
 
@@ -559,6 +953,12 @@ enum ComputerUseCore {
             )
         }
 
+        if shouldAbort?() == true {
+            throw SessionRegistry.shared.isPausedByUser
+                ? ComputerUseError.pausedByUser(SessionRegistry.shared.currentPauseMessage)
+                : ComputerUseError.stoppedByUser
+        }
+
         guard let latestSnapshot else {
             throw ComputerUseError.windowNotFound(
                 app: snapshot.app.localizedName ?? snapshot.app.bundleIdentifier ?? "Unknown",
@@ -566,7 +966,7 @@ enum ComputerUseCore {
             )
         }
 
-        guard includeScreenshot else {
+        guard screenshotPolicy.shouldCapture(nodeCount: latestSnapshot.nodes.count) else {
             return latestSnapshot
         }
 
@@ -603,10 +1003,11 @@ enum ComputerUseCore {
         return AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
     }
 
+    @MainActor
     private static func captureSnapshot(
         app: NSRunningApplication,
         selection: WindowSelection,
-        includeScreenshot: Bool,
+        screenshotPolicy: ScreenshotCapturePolicy,
         preferredWindowID: Int? = nil,
         preferredWindowFrame: CGRect? = nil,
         requireExactWindowID: Bool = false
@@ -633,7 +1034,9 @@ enum ComputerUseCore {
 
         let (nodes, nodesCut) = flattenTree(
             from: windowMatch.element,
-            focusedElement: focusedElement
+            focusedElement: focusedElement,
+            pid: app.processIdentifier,
+            windowID: windowMatch.cgWindow.windowID
         )
 
         let focusedIndex = focusedElement.flatMap { focused in
@@ -644,7 +1047,7 @@ enum ComputerUseCore {
             cuAttribute($0, name: kAXSelectedTextAttribute as String) as String?
         }
 
-        let screenshotCapture = includeScreenshot
+        let screenshotCapture = screenshotPolicy.shouldCapture(nodeCount: nodes.count)
             ? BackgroundWindowCapture.captureWindowScreenshot(windowID: windowMatch.cgWindow.windowID)
             : nil
 
@@ -883,43 +1286,186 @@ enum ComputerUseCore {
     /// table, a terminal's history, a web page) or, as an app reports it, have no end; the walk stops there.
     static let maxSnapshotNodes = 5000
 
+    /// Batch-fetched attributes for every node in `flattenTree`, reducing 13
+    /// separate Mach IPC round-trips per node down to 1.
+    @MainActor
+    private static let batchNodeAttributes: CFArray = [
+        kAXChildrenAttribute as CFString,
+        kAXValueAttribute as CFString,
+        kAXRoleAttribute as CFString,
+        kAXSubroleAttribute as CFString,
+        kAXTitleAttribute as CFString,
+        kAXHelpAttribute as CFString,
+        kAXIdentifierAttribute as CFString,
+        kAXURLAttribute as CFString,
+        kAXEnabledAttribute as CFString,
+        kAXSelectedAttribute as CFString,
+        kAXExpandedAttribute as CFString,
+        kAXPositionAttribute as CFString,
+        kAXSizeAttribute as CFString,
+    ] as CFArray
+
+    private struct FetchedNodeAttributes {
+        let children: [AXUIElement]
+        let value: Any?
+        let role: String
+        let subrole: String
+        let title: String
+        let help: String
+        let identifier: String
+        let url: URL?
+        let enabled: Bool?
+        let selected: Bool?
+        let expanded: Bool?
+        let frame: CGRect?
+    }
+
+    internal static func isAXErrorPlaceholder(_ value: AnyObject) -> Bool {
+        if CFGetTypeID(value) == CFNullGetTypeID() {
+            return true
+        }
+        return CFGetTypeID(value) == AXValueGetTypeID()
+            && AXValueGetType(value as! AXValue) == .axError
+    }
+
+    @MainActor
+    private static func fetchNodeAttributes(_ element: AXUIElement) -> FetchedNodeAttributes {
+        var rawValues: CFArray?
+        let error = AXUIElementCopyMultipleAttributeValues(
+            element,
+            batchNodeAttributes,
+            [],
+            &rawValues
+        )
+        if error == .success, let arr = rawValues as? [AnyObject], arr.count == 13 {
+            let children = arr[0] as? [AXUIElement] ?? []
+            let rawValue: Any? = isAXErrorPlaceholder(arr[1]) ? nil : arr[1]
+            let role = arr[2] as? String ?? "AXUnknown"
+            let subrole = arr[3] as? String ?? ""
+            let title = arr[4] as? String ?? ""
+            let help = arr[5] as? String ?? ""
+            let identifier = arr[6] as? String ?? ""
+            let url = arr[7] as? URL
+            let enabled = (arr[8] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+            }
+            let selected = (arr[9] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+            }
+            let expanded = (arr[10] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+            }
+            let frame: CGRect?
+            if CFGetTypeID(arr[11]) == AXValueGetTypeID(),
+               CFGetTypeID(arr[12]) == AXValueGetTypeID(),
+               let pos = cuCGPoint(from: arr[11] as! AXValue),
+               let size = cuCGSize(from: arr[12] as! AXValue)
+            {
+                frame = CGRect(origin: pos, size: size)
+            } else {
+                frame = nil
+            }
+            return FetchedNodeAttributes(
+                children: children,
+                value: rawValue,
+                role: role,
+                subrole: subrole,
+                title: title,
+                help: help,
+                identifier: identifier,
+                url: url,
+                enabled: enabled,
+                selected: selected,
+                expanded: expanded,
+                frame: frame
+            )
+        }
+
+        return FetchedNodeAttributes(
+            children: cuAttribute(element, name: kAXChildrenAttribute as String) as [AXUIElement]? ?? [],
+            value: cuRawAttribute(element, name: kAXValueAttribute as String),
+            role: cuAttribute(element, name: kAXRoleAttribute as String) as String? ?? "AXUnknown",
+            subrole: cuAttribute(element, name: kAXSubroleAttribute as String) as String? ?? "",
+            title: cuTitle(element),
+            help: cuAttribute(element, name: kAXHelpAttribute as String) as String? ?? "",
+            identifier: cuAttribute(element, name: kAXIdentifierAttribute as String) as String? ?? "",
+            url: cuAttribute(element, name: kAXURLAttribute as String) as URL?,
+            enabled: cuBoolAttribute(element, name: kAXEnabledAttribute as String),
+            selected: cuBoolAttribute(element, name: kAXSelectedAttribute as String),
+            expanded: cuBoolAttribute(element, name: kAXExpandedAttribute as String),
+            frame: cuFrame(element)
+        )
+    }
+
     /// The window's elements, depth first, each once, at most `maxSnapshotNodes`; and whether elements were left out.
+    @MainActor
     private static func flattenTree(
         from root: AXUIElement,
-        focusedElement: AXUIElement?
+        focusedElement: AXUIElement?,
+        pid: pid_t,
+        windowID: Int
     ) -> (nodes: [RuntimeAXNode], cut: Bool) {
-        var nodes: [RuntimeAXNode] = []
-        let cut = walkTree(
-            from: AXElementKey(root),
-            limit: maxSnapshotNodes,
-            children: { key in
-                (cuAttribute(key.element, name: kAXChildrenAttribute as String) as [AXUIElement]? ?? []).map(AXElementKey.init)
-            },
-            visit: { key, depth in
-                let element = key.element
-                let value = cuRawAttribute(element, name: kAXValueAttribute as String)
-                nodes.append(RuntimeAXNode(
-                    index: nodes.count,
-                    depth: depth,
-                    element: element,
-                    role: cuAttribute(element, name: kAXRoleAttribute as String) as String? ?? "AXUnknown",
-                    subrole: cuAttribute(element, name: kAXSubroleAttribute as String) as String? ?? "",
-                    title: cuTitle(element),
-                    value: value,
-                    help: cuAttribute(element, name: kAXHelpAttribute as String) as String? ?? "",
-                    identifier: cuAttribute(element, name: kAXIdentifierAttribute as String) as String? ?? "",
-                    url: cuAttribute(element, name: kAXURLAttribute as String) as URL?,
-                    enabled: cuBoolAttribute(element, name: kAXEnabledAttribute as String),
-                    selected: cuBoolAttribute(element, name: kAXSelectedAttribute as String),
-                    expanded: cuBoolAttribute(element, name: kAXExpandedAttribute as String),
-                    focused: focusedElement.map { CFEqual($0, element) },
-                    frame: cuFrame(element),
-                    actions: cuActions(element),
-                    isValueSettable: cuIsAttributeSettable(element, name: kAXValueAttribute as String),
-                    valueTypeDescription: describeValueType(value)
-                ))
+        var rawNodes: [(depth: Int, element: AXUIElement, attrs: FetchedNodeAttributes, actions: [String], settable: Bool)] = []
+        var stack: [(key: AXElementKey, depth: Int)] = [(AXElementKey(root), 0)]
+        var visited = Set<AXElementKey>()
+        var cut = false
+
+        while let current = stack.popLast() {
+            guard visited.insert(current.key).inserted else { continue }
+            if visited.count > maxSnapshotNodes {
+                cut = true
+                break
             }
+            let element = current.key.element
+            let attrs = fetchNodeAttributes(element)
+            let actions = cuActions(element)
+            let settable = cuIsAttributeSettable(element, name: kAXValueAttribute as String)
+            rawNodes.append((current.depth, element, attrs, actions, settable))
+
+            let maxNewChildren = maxSnapshotNodes - visited.count + 1
+            var nextChildren: [AXElementKey] = []
+            var seenInParent = Set<AXElementKey>()
+            for child in attrs.children {
+                let childKey = AXElementKey(child)
+                guard !visited.contains(childKey), seenInParent.insert(childKey).inserted else { continue }
+                nextChildren.append(childKey)
+                if nextChildren.count >= maxNewChildren { break }
+            }
+            for childKey in nextChildren.reversed() {
+                stack.append((childKey, current.depth + 1))
+            }
+        }
+
+        let stableIDs = ComputerUseRevisionStore.shared.assignStableIDs(
+            for: rawNodes.map(\.element),
+            pid: pid,
+            windowID: windowID
         )
+        var nodes: [RuntimeAXNode] = []
+        nodes.reserveCapacity(rawNodes.count)
+        for (offset, item) in rawNodes.enumerated() {
+            let attrs = item.attrs
+            nodes.append(RuntimeAXNode(
+                index: stableIDs[offset],
+                depth: item.depth,
+                element: item.element,
+                role: attrs.role,
+                subrole: attrs.subrole,
+                title: attrs.title,
+                value: attrs.value,
+                help: attrs.help,
+                identifier: attrs.identifier,
+                url: attrs.url,
+                enabled: attrs.enabled,
+                selected: attrs.selected,
+                expanded: attrs.expanded,
+                focused: focusedElement.map { CFEqual($0, item.element) },
+                frame: attrs.frame,
+                actions: item.actions,
+                isValueSettable: item.settable,
+                valueTypeDescription: describeValueType(attrs.value)
+            ))
+        }
         return (nodes, cut)
     }
 
@@ -1004,7 +1550,7 @@ private enum ComputerUseActionSettleTiming {
     }
 
     static var pollInterval: TimeInterval {
-        milliseconds(from: "CUNEXT_ACTION_SETTLE_POLL_MS", fallback: 80)
+        milliseconds(from: "CUNEXT_ACTION_SETTLE_POLL_MS", fallback: 30)
     }
 
     static var requiredStablePasses: Int {
@@ -1066,6 +1612,90 @@ enum ComputerUseStateFormatter {
         """
     }
 
+    /// Emits a compact structural diff (`+`/`-`/`~`) against `previous` on the
+    /// same window. Returns `nil` when a full dump is clearer or shorter
+    /// (different window, tiny tree, or >= 60% of nodes changed).
+    static func formatDiff(
+        previous: RuntimeAppSnapshot,
+        previousID: String,
+        current: RuntimeAppSnapshot
+    ) -> String? {
+        guard previous.app.processIdentifier == current.app.processIdentifier,
+              previous.windowID == current.windowID,
+              current.nodes.count > 15
+        else {
+            return nil
+        }
+
+        var prevLines: [Int: String] = [:]
+        prevLines.reserveCapacity(previous.nodes.count)
+        for node in previous.nodes {
+            prevLines[node.index] = format(node: node)
+        }
+
+        var currentIDs = Set<Int>()
+        currentIDs.reserveCapacity(current.nodes.count)
+        var diffLines: [String] = []
+        var unchangedCount = 0
+
+        for node in current.nodes {
+            currentIDs.insert(node.index)
+            let line = format(node: node)
+            if let oldLine = prevLines[node.index] {
+                if oldLine == line {
+                    unchangedCount += 1
+                } else {
+                    diffLines.append("~ \(line)")
+                }
+            } else {
+                diffLines.append("+ \(line)")
+            }
+        }
+
+        for node in previous.nodes where !currentIDs.contains(node.index) {
+            if let oldLine = prevLines[node.index] {
+                diffLines.append("- \(oldLine)")
+            }
+        }
+
+        // If most of the tree changed (e.g., navigation to a new view), emit full state.
+        let threshold = max(10, Int(Double(current.nodes.count) * 0.6))
+        if diffLines.count >= threshold {
+            return nil
+        }
+
+        let appName = current.app.localizedName ?? current.app.bundleIdentifier ?? "Unknown"
+        let focusedLine = if let focusedIndex = current.focusedElementIndex,
+                             let focusedNode = try? current.node(index: focusedIndex)
+        {
+            "\nThe focused UI element is \(focusedIndex) \(describeRole(focusedNode.role))."
+        } else {
+            ""
+        }
+        let selectedTextLine = if let selectedText = current.selectedText, selectedText.isEmpty == false {
+            """
+
+            Selected text: ```
+            \(selectedText)
+            ```
+            """
+        } else {
+            ""
+        }
+        let cutLine = current.nodesCut
+            ? "\nThe window has more elements than these \(current.nodes.count): the rest are not listed."
+            : ""
+        let body = diffLines.isEmpty
+            ? "(no accessibility tree changes)"
+            : diffLines.joined(separator: "\n")
+
+        return """
+        App=\(current.app.bundleIdentifier ?? appName) (pid \(current.app.processIdentifier))
+        Window: "\(current.windowTitle)", App: \(appName) (diff vs \(previousID), \(unchangedCount) unchanged).
+        \(body)\(cutLine)\(focusedLine)\(selectedTextLine)
+        """
+    }
+
     private static func format(node: RuntimeAXNode) -> String {
         let indent = String(repeating: "\t", count: node.depth)
         let stateDescription = describeStates(node)
@@ -1099,28 +1729,38 @@ enum ComputerUseStateFormatter {
         return " (\(states.joined(separator: ", ")))"
     }
 
+    private static func sanitizeSingleLine(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
     private static func describeDetails(_ node: RuntimeAXNode) -> [String] {
         var details: [String] = []
 
-        if node.title.isEmpty == false {
-            details.append(node.title)
+        let safeTitle = sanitizeSingleLine(node.title)
+        if safeTitle.isEmpty == false {
+            details.append(safeTitle)
         }
 
-        if node.identifier.isEmpty == false {
-            details.append("ID: \(node.identifier)")
+        let safeIdentifier = sanitizeSingleLine(node.identifier)
+        if safeIdentifier.isEmpty == false {
+            details.append("ID: \(safeIdentifier)")
         }
 
-        if node.help.isEmpty == false {
-            details.append("Help: \(node.help)")
+        let safeHelp = sanitizeSingleLine(node.help)
+        if safeHelp.isEmpty == false {
+            details.append("Help: \(safeHelp)")
         }
 
         if let url = node.url {
-            details.append("URL: \(url.absoluteString)")
+            details.append("URL: \(sanitizeSingleLine(url.absoluteString))")
         }
 
-        let valueString = stringifyValue(node.value)
+        let valueString = sanitizeSingleLine(stringifyValue(node.value))
         if valueString.isEmpty == false,
-           valueString != node.title
+           valueString != safeTitle
         {
             details.append("Value: \(valueString)")
         }
@@ -1140,7 +1780,6 @@ enum ComputerUseStateFormatter {
 extension JSONEncoder {
     static var computerUse: JSONEncoder {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
@@ -1330,7 +1969,7 @@ func childIndicesAmongSameRole(
     return result
 }
 
-/// Build a signature for each node aligned with `nodes[i].index`.
+/// Build a signature for each node aligned with `nodes[i]`.
 func nodeSignatures(for nodes: [RuntimeAXNode]) -> [CachedNodeSignature] {
     let depths = nodes.map(\.depth)
     let roles = nodes.map(\.role)
@@ -1348,7 +1987,8 @@ func nodeSignatures(for nodes: [RuntimeAXNode]) -> [CachedNodeSignature] {
             subrole: node.subrole,
             title: node.title,
             identifier: node.identifier,
-            childIndexAmongSameRole: childIndices[i]
+            childIndexAmongSameRole: childIndices[i],
+            index: node.index
         )
     }
 }
@@ -1361,13 +2001,24 @@ func resolveFreshElementIndex(
     cached: [CachedNodeSignature],
     fresh: [RuntimeAXNode]
 ) -> Int? {
-    guard cachedIndex >= 0, cachedIndex < cached.count, !fresh.isEmpty else {
+    guard !cached.isEmpty, !fresh.isEmpty else {
+        return nil
+    }
+    let cachedOffset: Int?
+    if let matched = cached.firstIndex(where: { $0.index == cachedIndex }) {
+        cachedOffset = matched
+    } else if cachedIndex >= 0, cachedIndex < cached.count, cached[cachedIndex].index == nil {
+        cachedOffset = cachedIndex
+    } else {
+        cachedOffset = nil
+    }
+    guard let startOffset = cachedOffset else {
         return nil
     }
 
     let cachedParents = parentIndicesFromDepths(cached.map(\.depth))
     var path: [CachedNodeSignature] = []
-    var cursor: Int? = cachedIndex
+    var cursor: Int? = startOffset
     while let c = cursor {
         path.append(cached[c])
         cursor = cachedParents[c]
@@ -1382,7 +2033,7 @@ func resolveFreshElementIndex(
         parents: freshParents
     )
 
-    // Root is index 0 by construction of flattenTree. Verify root role still
+    // Root is position 0 by construction of flattenTree. Verify root role still
     // matches — if the window root changed role entirely, the tree is alien.
     guard let rootStep = path.first, rootStep.role == fresh[0].role else {
         return nil
@@ -1409,7 +2060,7 @@ func resolveFreshElementIndex(
         }
         freshCursor = best
     }
-    return freshCursor
+    return fresh[freshCursor].index
 }
 
 private func matchScore(

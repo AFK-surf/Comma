@@ -1,14 +1,16 @@
 // Settings' part of the model: the sidebar's search over labels and keywords, a preference kept and handed to the
 // host, the changes shown at once, a dialog closed once it sent what it asked, Close Settings closing its dialog.
 
-test "settings search: labels and keywords filter the 17 categories; an empty search keeps them all" {
+test "settings search: labels and keywords filter the categories; an empty search keeps them all; a Team Workspace's groups" {
   let label = fn(t : SettingsTab) -> String { t.id() }
   let all = settings_groups_for("", label)
   let mut n = 0
   for g in all {
     n += g.1.length()
   }
-  debug_assert(n == 17, "17 categories: \{n}")
+  debug_assert(n == 23, "a personal workspace's 23 categories: \{n}")
+  let team = settings_groups_for("", label, team=true)
+  debug_assert(team.length() == 3 && team[1].0 == "settings_group_team_workspace" && team[1].1.length() == 7 && !team[2].1.contains(SettingsTab::UsageBilling), "a Team Workspace: its account's, the organization's seven, its own")
   let billing = settings_groups_for("Invoice", label)
   debug_assert(billing.length() == 1 && billing[0].1 == [SettingsTab::UsageBilling], "a keyword, any case")
   let zh = settings_groups_for("标签", label)

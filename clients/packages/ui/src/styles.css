@@ -20,6 +20,7 @@
 @import "./components/file-type-icon/file-type-icon.css";
 @import "./components/chat-panel/chat-panel-image-group.css";
 @import "./components/chat-panel/chat-panel-image-filmstrip.css";
+@import "./components/chat-panel/chat-panel-image-compare.css";
 @import "./components/comma-mascot/comma-mascot.css";
 @import "./components/comma-mascot/comma-logo-animation.css";
 @import "./components/settings-panel/settings-row-overflow.css";

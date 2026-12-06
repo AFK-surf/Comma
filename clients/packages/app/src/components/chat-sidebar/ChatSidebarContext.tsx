@@ -137,6 +137,8 @@ export type ChatSidebarScreenPage = {
    * device), and its view asks the sandbox to show the screen while it is open (`coding.screen`).
    */
   task?: string | undefined;
+  /** The sidebar host conversation that opened this screen page (kept across pop-out windows and route switches). */
+  host?: ChatSidebarHost | undefined;
 };
 
 /** A screen page's id: one tab per computer and set of apps. */
@@ -221,6 +223,10 @@ export type ChatSidebarContextValue = {
   activeSession?: ChatSidebarSession | undefined;
   /** The host the sidebar shows now, read when an action needs it. */
   getActiveHost: () => ChatSidebarHost | undefined;
+  /** Reads the sidebar session for a specific host (used by popped-out screen windows to route return handoffs). */
+  getSessionForHost?:
+    | ((host: ChatSidebarHost) => ChatSidebarSession | undefined)
+    | undefined;
   addBrowserTab: (host: ChatSidebarHost) => void;
   canOpenChildChat: (host: ChatSidebarHost) => boolean;
   closeBrowserPage: (host: ChatSidebarHost, pageId: string) => void;
@@ -451,7 +457,8 @@ const sameConsumedBrowserState = (
   previous.visible === next.visible &&
   previous.url === next.url &&
   previous.reason === next.reason &&
-  previous.reasonCode === next.reasonCode;
+  previous.reasonCode === next.reasonCode &&
+  previous.agentControl === next.agentControl;
 
 export function ChatSidebarProvider({ children }: { children: ReactNode }) {
   const activeRegistration = useRef<symbol | undefined>(undefined);
@@ -487,6 +494,11 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
   registrySessionsRef.current = registry.sessions;
   activeHostRef.current = registry.activeHost;
   const getActiveHost = useCallback(() => activeHostRef.current, []);
+  const getSessionForHost = useCallback(
+    (host: ChatSidebarHost) =>
+      registrySessionsRef.current.get(chatSidebarHostKey(host)),
+    []
+  );
 
   const observeNativeBrowserState = useCallback((state: BrowserSidebarState) => {
     const sessionId = state.sessionId;
@@ -1322,7 +1334,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       setRegistry((current) => {
         const sessions = updateSidebarSession(current.sessions, host, (session) => {
           const pages = session.screenPages ?? [];
-          const page = { ...target, id };
+          const page = { ...target, id, host: target.host ?? host };
           return {
             ...session,
             activeSurface: "screen",
@@ -1888,6 +1900,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeMailPreview,
       duplicateBrowserPage,
       getActiveHost,
+      getSessionForHost,
       getNativeBrowserCapacityBlockedEpoch,
       openBrowser,
       openChat,
@@ -1935,6 +1948,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeMailPreview,
       duplicateBrowserPage,
       getActiveHost,
+      getSessionForHost,
       getNativeBrowserCapacityBlockedEpoch,
       openBrowser,
       openChat,
@@ -2291,9 +2305,22 @@ function adoptGlobalSidebar(
   ) {
     return current;
   }
+  const screenPages = session.screenPages;
+  const adoptedSession: ChatSidebarSession = screenPages?.some(
+    (page) => !page.host || sameChatSidebarHost(page.host, globalBrowserHost)
+  )
+    ? {
+        ...session,
+        screenPages: screenPages.map((page) =>
+          !page.host || sameChatSidebarHost(page.host, globalBrowserHost)
+            ? { ...page, host }
+            : page
+        ),
+      }
+    : session;
   const sessions = new Map(current.sessions);
   sessions.delete(globalKey);
-  sessions.set(key, session);
+  sessions.set(key, adoptedSession);
   const openSessionKeys = new Set(current.openSessionKeys);
   openSessionKeys.delete(globalKey);
   openSessionKeys.add(key);

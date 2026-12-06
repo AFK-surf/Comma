@@ -16,6 +16,7 @@ import "comma_net"
 import "comma_ui"
 import "host"
 import "hostapi"
+import "signals"
 import "ui"
 import "view"
 
@@ -163,6 +164,22 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let feed = resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   let shell = install_shell(bridge, opts.channel, feed, updates, mini)
+  // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
+  // their files and programs on two threads of their own.
+  let dir = data_dir(w, opts)
+  let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let (audio_worker, audio_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let book = comma_host::native_window_book()
+  let scripted = env_get(w, "COMMA_AUDIO_FAKE").unwrap_or("").to_int().unwrap_or(0)
+  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~)
+  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~)
+  desk.on_reset_close(fn() { mini.close_all_windows() })
+  follow_site_permissions(desk.sites)
+  let mac = desktop_os() == DesktopOs::MacOS
+  let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
+  let clip = comma_host::install_clipboard(bridge)
+  shell.attach(desk~, quick~, audio~, downloads=downloads_dir(w))
+  desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""))
   hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
   // hands over to the running app inside `ui::run` (MBUI_SINGLE_INSTANCE=gui) and never reaches it, so it touches
@@ -176,6 +193,8 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
       }
     })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     ui::run(
       "Comma",
       fn(root : view::View) {
@@ -189,10 +208,19 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
         shell.follow(root)
+        // (files let go on the window; the keys as they go down: a picture or files pasted where a message is written,
+        // and Quick Chat's chords: keys.pion)
+        let _ = comma_host::install_drops(root, bridge)
+        install_desktop_keys(root, bridge, if mac { ui::mod_cmd } else { ui::mod_ctrl }, quick~, clip~)
       },
       theme=comma_ui::ui_theme,
     )
-    // The window closed: the workers end (the net worker's streams' sockets shut down at once) and join with the scope.
+    // The window closed: the workers end (the net worker's streams' sockets shut down at once) and join with the scope;
+    // a recording under way is cancelled and the computer let sleep.
+    audio.cancel()
+    desk.awake.release()
+    desk_worker.close()
+    audio_worker.close()
     updates.close()
     if said_up {
       app.quit()
@@ -201,6 +229,20 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     }
   })
   0
+}
+
+// Where the system keeps downloads (`hostapi::save_file`'s folder): ~/Downloads, %USERPROFILE%\Downloads.
+fn downloads_dir(w : World) -> String {
+  if desktop_os() == DesktopOs::Windows {
+    return match env_get(w, "USERPROFILE") {
+      Some(p) => p + "\\Downloads"
+      None => ""
+    }
+  }
+  match env_get(w, "HOME") {
+    Some(h) => h + "/Downloads"
+    None => ""
+  }
 }
 
 // The demo, its Mini Apps in the system's web view; `run_app` (COMMA_DEMO_APP) signed in and running that app at once

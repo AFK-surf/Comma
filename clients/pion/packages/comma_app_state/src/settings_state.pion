@@ -301,6 +301,13 @@ pub fn AppModel::pref_on(self : AppModel, key : String, default : Bool) -> Bool 
   self.pref(key, if default { "true" } else { "false" }) == "true"
 }
 
+///|
+/// Whether People is offered (activeWorkspace.ts `usePeopleEnabled`): always in a Team Workspace, elsewhere only when
+/// this device turned it on in Debug (`peopleEnabled`).
+pub fn AppModel::people_enabled(self : AppModel) -> Bool {
+  self.settings_feed.get().team || self.pref_on("peopleEnabled", false)
+}
+
 fn with_pref(prefs : Array[(String, String)], key : String, value : String) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   for p in prefs {
@@ -443,6 +450,19 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
     SettingsTab::Permissions => ["permission", "privacy", "macOS", "权限", "隐私"]
     SettingsTab::ArchivedTasks => ["archive", "archived", "unarchive", "归档"]
     SettingsTab::SharedTasks => ["share", "shared", "link", "public", "分享", "链接"]
+    SettingsTab::TaskRequests => ["request", "invite", "people", "请求", "邀请"]
+    SettingsTab::MiniApps => ["app", "mini app", "access", "应用"]
+    SettingsTab::InboundApi => ["api", "key", "webhook", "inbound", "密钥"]
+    SettingsTab::Devices => ["device", "computer", "node", "设备", "电脑"]
+    SettingsTab::Tailscale => ["tailscale", "tailnet", "vpn", "network", "网络"]
+    SettingsTab::Debug => ["debug", "developer", "session history", "调试"]
+    SettingsTab::TeamGeneral => ["organization", "team", "name", "url", "组织", "团队"]
+    SettingsTab::TeamMembers => ["member", "seat", "invite", "成员", "席位"]
+    SettingsTab::TeamPermissions => ["role", "permission", "model policy", "admin", "角色", "权限"]
+    SettingsTab::TeamSecurity => ["sso", "security", "runtime", "安全"]
+    SettingsTab::TeamPlugins => ["plugin", "install", "插件"]
+    SettingsTab::TeamMcp => ["mcp", "connection", "server", "连接"]
+    SettingsTab::TeamUsage => ["usage", "credits", "balance", "pool", "用量", "额度"]
   }
 }
 
@@ -467,9 +487,9 @@ pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool
 
 ///|
 /// The categories the sidebar shows for `query`, by group (a group with none is left out); `label` names each.
-pub fn settings_groups_for(query : String, label : (SettingsTab) -> String) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   let out : Array[(String, Array[SettingsTab])] = []
-  for g in settings_groups() {
+  for g in settings_groups(team~) {
     let kept : Array[SettingsTab] = []
     for t in g.1 {
       if settings_matches(t, label(t), query) {

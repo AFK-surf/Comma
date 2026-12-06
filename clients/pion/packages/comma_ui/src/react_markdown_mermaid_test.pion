@@ -1,0 +1,305 @@
+// MarkdownStream's Markdown and Mermaid contracts ported from the React tests, each test naming the case it ports:
+// the Mermaid block's Preview / Source switch, its icon-only copy and its feedback (1,400ms), its words in the
+// person's language, the fence drawn as a diagram inside a Markdown block, a diagram past the bound shown as its
+// source, references resolved after their use, Chinese bold labels and a fence that grows without its marks shown.
+
+import "comma_i18n"
+import "comma_tokens"
+import "markdown"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+fn para_runs(src : String) -> Array[text::Run] {
+  let doc = markdown::parse_document(src, markdown_options())
+  let runs : Array[text::Run] = []
+  for b in doc.blocks {
+    match b {
+      markdown::Block::Paragraph(inl) => inline_runs(inl, runs, comma_tokens::weight_regular, false, false)
+      _ => ()
+    }
+  }
+  runs
+}
+
+fn md_case(src : String, loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> ui::Tester {
+  case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = markdown_block_node(w, src, loc~)
+    })
+  }, h=900.0)
+}
+
+fn times_in(s : String, part : String) -> Int {
+  let n = s.length()
+  let m = part.length()
+  let mut count = 0
+  let mut i = 0
+  while i + m <= n {
+    let mut same = true
+    let mut j = 0
+    while j < m && same {
+      if s.code_unit_at(i + j) != part.code_unit_at(j) {
+        same = false
+      }
+      j += 1
+    }
+    if same {
+      count += 1
+      i += m
+    } else {
+      i += 1
+    }
+  }
+  count
+}
+
+fn chosen(t : ui::Tester, label : String) -> Bool {
+  match t.get(view::Role::Radio, label~).check {
+    Some(view::Check::On) => true
+    _ => false
+  }
+}
+
+fn any_drawn_has(t : ui::Tester, part : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(part) {
+      return true
+    }
+  }
+  false
+}
+
+// React: MarkdownStream.test.tsx:814 "switches Mermaid modes and exposes icon-only copy feedback"
+test "mermaid block: Preview chosen first, Source switches; Copy Mermaid code copies the source and says so for 1,400ms" {
+  let src = "flowchart TD\n  A --> B"
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, src)
+    })
+  })
+  debug_assert(chosen(t, "Preview") && !chosen(t, "Source"), "Preview is pressed first, Source not")
+  debug_assert(t.query(view::Role::RadioGroup, label="Mermaid display mode") is Some(_), "the switch is named Mermaid display mode")
+  // (styles.css `.markdown-stream-diagram-preview { height: 280px }`)
+  let (_px, _py, _pw, ph) = t.get(view::Role::ScrollArea, label="Mermaid diagram").rect
+  debug_assert((ph - 280.0).abs() < 1.0, "Mermaid diagram preview is 280px tall: \{ph}")
+  t.click(view::Role::Radio, label="Source")
+  t.run_shown(300.0)
+  debug_assert(!chosen(t, "Preview") && chosen(t, "Source"), "Source pressed, Preview not")
+  debug_assert(any_drawn_has(t, "flowchart TD"), "the source's words shown")
+  debug_assert(t.query(view::Role::Button, label="Copy code") is None, "the copy is named for Mermaid, not as a code block's")
+  let (cx, cy, cw, ch) = t.get(view::Role::Button, label="Copy Mermaid code").rect
+  debug_assert((cw - ch).abs() < 0.5, "icon-only: a square button \{cw}×\{ch}")
+  t.tap(cx + cw / 2.0, cy + ch / 2.0)
+  t.run_shown(100.0)
+  debug_assert(t.clipboard() == src, "the whole source copied: \{t.clipboard()}")
+  debug_assert(t.query(view::Role::Button, label="Mermaid code copied") is Some(_), "the label says it was copied")
+  t.run_shown(1200.0)
+  debug_assert(t.query(view::Role::Button, label="Mermaid code copied") is Some(_), "still copied before 1,400ms")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Mermaid code") is Some(_), "back to Copy Mermaid code after 1,400ms")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:814 (the same labels from messages.markdown_*, in the person's language)
+test "mermaid block: its switch and copy speak the locale it is given" {
+  let zh = comma_i18n::Locale::ZhCn
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, "graph LR\nA-->B", loc=zh)
+    })
+  })
+  let preview = comma_i18n::format(zh, comma_i18n::m_markdown_preview, [])
+  let source = comma_i18n::format(zh, comma_i18n::m_markdown_source, [])
+  let copy = comma_i18n::format(zh, comma_i18n::m_markdown_copy_mermaid, [])
+  debug_assert(preview != "Preview" && copy != "Copy Mermaid code", "the Chinese catalog has its own words")
+  debug_assert(chosen(t, preview) && t.query(view::Role::Radio, label=source) is Some(_), "预览 / 源代码")
+  debug_assert(t.query(view::Role::Button, label=copy) is Some(_), "the copy in Chinese")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:891 "renders highlighted code tokens, Mermaid SVG, and KaTeX math" (the fence is the
+// diagram, CommaMermaidNode, wherever MarkdownStream draws a document: Drive's preview, a Task's report)
+test "markdown block: a mermaid fence is drawn as its diagram with the switch, not as plain code" {
+  let t = md_case("# Flow\n\n```mermaid\nflowchart LR\n  A[Plan] --> B[Ship]\n```\n\nAfter.")
+  debug_assert(t.find("Flow") is Some(_) && t.find("After.") is Some(_), "the blocks around it")
+  debug_assert(t.query(view::Role::Group, label="Mermaid diagram") is Some(_), "a Mermaid figure")
+  debug_assert(t.find("Plan") is Some(_) && t.find("Ship") is Some(_), "its boxes drawn")
+  debug_assert(!any_drawn_has(t, "-->"), "no arrow source drawn as code")
+  debug_assert(t.query(view::Role::Radio, label="Preview") is Some(_), "with its Preview / Source switch")
+  t.dispose()
+  let z = md_case("```mermaid\ngraph TD\nA-->B\n```", loc=comma_i18n::Locale::ZhCn)
+  debug_assert(z.query(view::Role::Radio, label=comma_i18n::format(comma_i18n::Locale::ZhCn, comma_i18n::m_markdown_preview, [])) is Some(_), "the block's locale reaches the diagram")
+  z.dispose()
+}
+
+// React: MarkdownStream.tsx:3826 (an error and no SVG: the source shown with what went wrong) via
+// MarkdownStream.test.tsx:984 "defers Mermaid preview rendering"
+test "mermaid block: past the bound or of an unknown kind it shows its source, says so, and still copies" {
+  let mut big = "flowchart TD\n"
+  for i in 0..<(mermaid_nodes_max + 5) {
+    big = big + "  N\{i} --> N\{i + 1}\n"
+  }
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, big, label="Big")
+    })
+  })
+  debug_assert(t.query(view::Role::Status, label="This diagram is too large to draw here, so it is shown as its source.") is Some(_), "too large said")
+  debug_assert(t.query(view::Role::Radio, label="Preview") is None, "no preview to switch to")
+  debug_assert(any_drawn_has(t, "N0"), "its source drawn")
+  t.click(view::Role::Button, label="Copy Mermaid code")
+  t.run_shown(100.0)
+  debug_assert(t.clipboard() == big, "copies the whole source")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:227 "renders markdown with Comma-owned text, links, table, and code block header"
+test "markdown block: heading, a link with its address, a table and a code block" {
+  let src = "# Release notes\n\nUse **Comma** with [docs](https://comma.ai).\n\n| Feature | Status |\n| --- | --- |\n| Streaming | Ready |\n\n```tsx\nconst ready = true\n```"
+  let t = md_case(src)
+  for w in ["Release notes", "Streaming", "Ready", "const ready = true"] {
+    debug_assert(t.find(w) is Some(_), "drawn: \{w}")
+  }
+  let mut linked = false
+  for r in para_runs("Use **Comma** with [docs](https://comma.ai).") {
+    if r.text == "docs" && r.link == "https://comma.ai" {
+      linked = true
+    }
+  }
+  debug_assert(linked, "docs links to https://comma.ai")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:2540 "links a reference once its definition arrives after it" and :2592 "links a
+// reference once a multiline definition arrives after it"
+test "markdown: a reference link resolves to a definition after it, a label's case and line breaks folded" {
+  let find_link = fn(src : String) -> String {
+    for r in para_runs(src) {
+      if r.text == "Guide" {
+        return r.link
+      }
+    }
+    ""
+  }
+  debug_assert(find_link("[Guide][guide]\n\nTail paragraph") == "", "no definition yet: no link")
+  debug_assert(find_link("[Guide][guide]\n\nTail paragraph\n\n[guide]: https://example.com/guide") == "https://example.com/guide", "the definition after it")
+  debug_assert(find_link("[Guide][guide name]\n\nTail paragraph\n\n[guide\n name]: https://example.com/guide") == "https://example.com/guide", "a multiline definition")
+  let t = md_case("[Guide][guide]\n\n[guide]: https://example.com/guide")
+  debug_assert(t.find("Guide") is Some(_) && !any_drawn_has(t, "[guide]"), "the definition itself is not drawn")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:2675 "renders each label in bold through streaming completion" (Chinese bold labels)
+test "markdown: Chinese bold labels ending in a full-width colon are bold, and no ** is drawn" {
+  let lines = ["**做什么：**它是模型。", "**和普通大模型有什么不同：**它返回结构化结果。", "**为什么引人关注：**主打速度和成本。", "**怎么用：**发布说明。"]
+  let labels = ["做什么：", "和普通大模型有什么不同：", "为什么引人关注：", "怎么用："]
+  for i in 0..<lines.length() {
+    let mut bold = false
+    for r in para_runs(lines[i]) {
+      if r.text == labels[i] && r.weight == comma_tokens::weight_semibold {
+        bold = true
+      }
+      debug_assert(!r.text.contains("**"), "no ** left in \{lines[i]}")
+    }
+    debug_assert(bold, "bold label: \{labels[i]}")
+  }
+  let t = md_case("- " + lines.join("\n- "))
+  debug_assert(!any_drawn_has(t, "**"), "the list draws no **")
+  debug_assert(any_drawn_has(t, "它是模型。"), "the words after the label")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:171 "keeps linked image previews inside one navigable link"
+test "markdown: a linked image keeps its alt words inside the one link" {
+  let mut alt_linked = false
+  for r in para_runs("[![Chart](https://example.com/chart.png)](https://example.com/report)") {
+    if r.text == "Chart" && r.link == "https://example.com/report" {
+      alt_linked = true
+    }
+  }
+  debug_assert(alt_linked, "the image's alt is the link's words")
+}
+
+// React: MarkdownStream.test.tsx:2469 "does not duplicate code fence prefixes while the fence content grows"
+test "markdown block: a code fence growing chunk by chunk never draws its ``` marks or a line twice" {
+  let stream = signals::signal("```ts\nconst a = 1")
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(w : view::View) {
+      let _ = w.width(view::Live::Is(Some(520.0)))
+      w.switch_by(fn() { stream.get() }, fn(v : view::View, src : String) {
+        let _ = markdown_block_node(v, src)
+      })
+    })
+  })
+  for next in ["```ts\nconst a = 1\nconst b = 2", "```ts\nconst a = 1\nconst b = 2\n```"] {
+    stream.set(next)
+    t.run_shown(100.0)
+    debug_assert(!any_drawn_has(t, "```"), "no fence marks drawn")
+    let mut a_lines = 0
+    for d in t.drawn() {
+      a_lines += times_in(d.words, "const a = 1")
+    }
+    debug_assert(a_lines == 1, "the first line once: \{a_lines}")
+  }
+  debug_assert(t.find("const b = 2") is Some(_) || any_drawn_has(t, "const b = 2"), "the grown line drawn")
+  t.dispose()
+}
+
+// React: MarkdownStream.tsx copyCode (`resetTimer.current()` then `uiClock.after(1400, …)`): a second copy restarts
+// the feedback's 1,400ms
+test "mermaid block: copying again while it says copied keeps it said for 1,400ms from the second copy" {
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(600.0)))
+      let _ = mermaid_node(w, "graph TD\nA-->B")
+    })
+  })
+  t.click(view::Role::Button, label="Copy Mermaid code")
+  t.run_shown(1000.0)
+  t.click(view::Role::Button, label="Mermaid code copied")
+  t.run_shown(1000.0)
+  debug_assert(t.query(view::Role::Button, label="Mermaid code copied") is Some(_), "still said 1,000ms after the second copy (2,000ms after the first)")
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Mermaid code") is Some(_), "back after 1,400ms from the second")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:891 "renders … Mermaid SVG" (a sequence diagram drawn: its participants and messages)
+test "mermaid block: a sequence diagram's participants and messages are drawn, not its source" {
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(700.0)))
+      let _ = mermaid_node(w, "sequenceDiagram\n  participant A as App\n  participant R as Router\n  A->>R: Send message\n  R-->>A: Stream reply")
+    })
+  })
+  for w in ["App", "Router", "Send message", "Stream reply"] {
+    debug_assert(t.find(w) is Some(_), "drawn: \{w}")
+  }
+  debug_assert(!any_drawn_has(t, "sequenceDiagram") && !any_drawn_has(t, "->>"), "not its source")
+  t.dispose()
+}
+
+// React: MarkdownStream.test.tsx:891 (a state diagram drawn natively too)
+test "mermaid block: a state diagram's states are drawn with their words" {
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(700.0)))
+      let _ = mermaid_node(w, "stateDiagram-v2\n  [*] --> Draft\n  Draft --> Review: submit\n  Review --> [*]")
+    })
+  })
+  debug_assert(t.find("Draft") is Some(_) && t.find("Review") is Some(_), "its states")
+  debug_assert(t.query(view::Role::Radio, label="Preview") is Some(_), "previewable")
+  t.dispose()
+}
+
+// React: MarkdownStream.tsx (`language === "mermaid"`, the fence's language word in any case)
+test "markdown: a fence is Mermaid by its info's first word in any case, not by a longer word" {
+  debug_assert(is_mermaid_info("mermaid") && is_mermaid_info("Mermaid") && is_mermaid_info("MERMAID") && is_mermaid_info("  mermaid\ttitle=Flow") && is_mermaid_info("mermaid title"), "Mermaid")
+  debug_assert(!is_mermaid_info("mermaidjs") && !is_mermaid_info("ts") && !is_mermaid_info("") && !is_mermaid_info("mer"), "not Mermaid")
+}

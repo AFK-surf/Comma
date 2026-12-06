@@ -11,6 +11,7 @@ import { fakeTimersStepWhenIdle } from "@comma/test-utils/settle";
 import {
   BROWSER_SIDEBAR_PARTITION,
   BROWSER_SIDEBAR_WEB_PREFERENCES,
+  CLIENT_AGENT_PRESENCE_IDLE_MS,
   CLIENT_BROWSER_CLOSE_TIMEOUT_MS,
   CLIENT_BROWSER_OPEN_TIMEOUT_MS,
   CLIENT_CDP_TIMEOUT_MS,
@@ -33,7 +34,8 @@ import {
 import { BROWSER_AGENT_COMMAND_TIMEOUT_MS } from "../modules/browser-sidebar/agent";
 import { browserSidebarElementInspectorRectSource } from "../modules/browser-sidebar/element-inspector";
 import { NativeSurfaceService } from "../modules/surfaces";
-import { realMainClock } from "../clock";
+import { realMainClock, type MainClock } from "../clock";
+import { ManualMainClock } from "../test-clock";
 
 // The file's timers run on the test's clock, which moves to the next timer
 // whenever the test waits.
@@ -589,7 +591,8 @@ describe("NativeBrowserSidebarService", () => {
   });
 
   it("lists and controls exact tabs while screenshots use the tab's own view", async () => {
-    const harness = await createHarness();
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
     await harness.service.open({
       sessionId: "host-a",
       tabId: "tab-a",
@@ -618,7 +621,8 @@ describe("NativeBrowserSidebarService", () => {
       })
     ).resolves.toEqual({ result: { value: "Linear" } });
     expect(view.webContents.debugger.attach).toHaveBeenCalledWith("1.3");
-    expect(view.webContents.debugger.detach).toHaveBeenCalledOnce();
+    expect(view.webContents.debugger.attach).toHaveBeenCalledOnce();
+    expect(view.webContents.debugger.detach).not.toHaveBeenCalled();
 
     await expect(
       harness.service.sendClientCdpCommand({
@@ -643,7 +647,7 @@ describe("NativeBrowserSidebarService", () => {
         visible: true,
       },
     });
-    expect(view.webContents.debugger.sendCommand).toHaveBeenLastCalledWith(
+    expect(view.webContents.debugger.sendCommand).toHaveBeenCalledWith(
       "Page.captureScreenshot",
       {
         captureBeyondViewport: false,
@@ -651,7 +655,8 @@ describe("NativeBrowserSidebarService", () => {
         fromSurface: true,
       }
     );
-    expect(view.webContents.debugger.detach).toHaveBeenCalledTimes(2);
+    expect(view.webContents.debugger.attach).toHaveBeenCalledOnce();
+    expect(view.webContents.debugger.detach).not.toHaveBeenCalled();
 
     view.webContents.debugger.sendCommand.mockRejectedValueOnce(
       new Error("CDP failed")
@@ -663,11 +668,12 @@ describe("NativeBrowserSidebarService", () => {
         tabId: "tab-a",
       })
     ).rejects.toThrow("CDP failed");
-    expect(view.webContents.debugger.detach).toHaveBeenCalledTimes(3);
+    expect(view.webContents.debugger.detach).toHaveBeenCalledOnce();
   });
 
   it("keeps the agent's debugger attached while a page dialog waits for its answer", async () => {
-    const harness = await createHarness();
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
     await harness.service.open({
       sessionId: "host-a",
       tabId: "tab-a",
@@ -684,8 +690,8 @@ describe("NativeBrowserSidebarService", () => {
         case "Page.getFrameTree":
           return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
         case "Runtime.evaluate":
-          if (call.includes("__commaAgent.resolve(")) {
-            return { result: { value: { ref: "e1", next: 2 } } };
+          if (call.includes("__commaAgent.resolveClick(")) {
+            return { result: { value: { ref: "e1", next: 2, x: 40, y: 20 } } };
           }
           if (call.includes("__commaAgent.snapshot(")) {
             return {
@@ -698,9 +704,6 @@ describe("NativeBrowserSidebarService", () => {
                 },
               },
             };
-          }
-          if (call.includes("__commaAgent.clickPoint(el")) {
-            return { result: { value: { value: { x: 40, y: 20 } } } };
           }
           return { result: { value: { value: null } } };
         case "Input.dispatchMouseEvent":
@@ -741,6 +744,10 @@ describe("NativeBrowserSidebarService", () => {
     expect(cdp.sendCommand).toHaveBeenCalledWith("Page.handleJavaScriptDialog", {
       accept: true,
     });
+    // Persistent presence stays attached after dialog closes until the idle lease expires.
+    expect(cdp.detach).not.toHaveBeenCalled();
+    expect(cdp.isAttached()).toBe(true);
+    await clock.advanceTo(clock.now() + CLIENT_AGENT_PRESENCE_IDLE_MS);
     expect(cdp.detach).toHaveBeenCalledOnce();
     expect(cdp.isAttached()).toBe(false);
   });
@@ -895,14 +902,16 @@ describe("NativeBrowserSidebarService", () => {
       await vi.advanceTimersByTimeAsync(BROWSER_AGENT_COMMAND_TIMEOUT_MS);
       await rejection;
       expect(cdp.detach).toHaveBeenCalledOnce();
-      expect(cdp.removeListener).toHaveBeenCalledOnce();
+      expect(cdp.removeListener).toHaveBeenCalledWith("message", expect.any(Function));
+      expect(cdp.removeListener).toHaveBeenCalledWith("detach", expect.any(Function));
     } finally {
       vi.useRealTimers();
     }
   });
 
   it("resizes the sidebar view immediately while an agent command is in flight and still serializes CDP on the same tab", async () => {
-    const harness = await createHarness();
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
     await harness.service.open({
       sessionId: "host-a",
       tabId: "tab-a",
@@ -967,8 +976,621 @@ describe("NativeBrowserSidebarService", () => {
       snapshot: '- heading "Linear"',
     });
     await expect(screenshotRequest).resolves.toMatchObject({ pngImage });
-    expect(cdp.attach).toHaveBeenCalledTimes(2);
+    expect(cdp.attach).toHaveBeenCalledOnce();
+    expect(cdp.detach).not.toHaveBeenCalled();
+    await clock.advanceTo(clock.now() + CLIENT_AGENT_PRESENCE_IDLE_MS);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+  });
+
+  it("arms new-document presence before openClientTab loads, reuses persistent CDP across commands, and cleanly deactivates after 30s idle", async () => {
+    const clock = new ManualMainClock();
+    const firstNavigation = deferred<unknown>();
+    const order: string[] = [];
+    let requested: BrowserSidebarOpenTabRequest | undefined;
+    let nextScriptId = 1;
+    const harness = await createHarness({
+      clock,
+      loadNavigation: async () => {
+        order.push("loadURL");
+        await firstNavigation.promise;
+      },
+      onClientOpenTabRequested: (_ownerWindowId, request) => {
+        requested = request;
+        return true;
+      },
+    });
+
+    const opening = harness.service.openClientTab({ url: "https://example.com/start" });
+    await harness.service.open({
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      sessionId: "renderer-session",
+      tabId: requested!.tabId,
+      url: requested!.url,
+    });
+    const view = harness.views[0]!;
+    const cdp = view.webContents.debugger;
+    const addedBeforeLoad = cdp.sendCommand.mock.calls.filter(
+      ([method]) => method === "Page.addScriptToEvaluateOnNewDocument"
+    );
+    expect(addedBeforeLoad.length).toBeGreaterThanOrEqual(2);
+    expect(cdp.isAttached()).toBe(true);
+    expect(
+      addedBeforeLoad.some(([, params]) =>
+        String(params?.source).includes('"mode":"enter"')
+      )
+    ).toBe(true);
+
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: `script-${nextScriptId++}` };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 7 };
+      }
+      if (method === "Runtime.evaluate") {
+        const call = String(params?.expression ?? "")
+          .split("\n")
+          .at(-1)!;
+        if (call.includes("__commaAgent.snapshot(")) {
+          return {
+            result: {
+              value: {
+                next: 2,
+                text: '- button "Go" [e1]',
+                title: "Start",
+                url: "https://example.com/start",
+              },
+            },
+          };
+        }
+        return { result: { value: { x: 210, y: 360 } } };
+      }
+      return {};
+    });
+
+    firstNavigation.resolve(undefined);
+    await expect(opening).resolves.toMatchObject({ tabId: requested!.tabId });
+    expect(order).toEqual(["loadURL"]);
+    expect(
+      cdp.sendCommand.mock.calls.some(
+        ([method, params]) =>
+          method === "Page.addScriptToEvaluateOnNewDocument" &&
+          String(params?.source).includes('"mode":"steady"')
+      )
+    ).toBe(true);
+
+    // Survives a 20s LLM thinking gap without detaching or deactivating.
+    await clock.advanceTo(clock.now() + 20_000);
+    expect(cdp.isAttached()).toBe(true);
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // Next command reuses the same attached debugger session.
+    await expect(
+      harness.service.runClientAgentCommand("snapshot", { tabId: requested!.tabId })
+    ).resolves.toMatchObject({ snapshot: '- button "Go" [e1]' });
+    expect(cdp.attach).toHaveBeenCalledOnce();
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // Stays attached up to 29s, then deactivates and detaches cleanly at 30s.
+    expect(CLIENT_AGENT_PRESENCE_IDLE_MS).toBe(30_000);
+    await clock.advanceTo(clock.now() + CLIENT_AGENT_PRESENCE_IDLE_MS - 1_000);
+    expect(cdp.isAttached()).toBe(true);
+    await clock.advanceTo(clock.now() + 1_000);
+    expect(cdp.isAttached()).toBe(false);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+    expect(
+      cdp.sendCommand.mock.calls.some(
+        ([method, params]) =>
+          method === "Runtime.evaluate" &&
+          String(params?.expression ?? "").includes("__commaAgentCursor.deactivate")
+      )
+    ).toBe(true);
+    expect(
+      cdp.sendCommand.mock.calls.some(
+        ([method]) => method === "Page.removeScriptToEvaluateOnNewDocument"
+      )
+    ).toBe(true);
+  });
+
+  it("renews the 30s agent presence lease on captureClientScreenshot and sendClientCdpCommand without detaching", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://linear.app/",
+    });
+    const cdp = harness.views[0]!.webContents.debugger;
+    const pngImage = Buffer.from([137, 80, 78, 71]);
+    let nextScriptId = 1;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: `script-${nextScriptId++}` };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 7 };
+      }
+      if (method === "Page.captureScreenshot") {
+        return { data: pngImage.toString("base64") };
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (expr === "document.title") return { result: { value: "Linear" } };
+        if (expr.includes("__commaAgent.snapshot(")) {
+          return {
+            result: {
+              value: {
+                next: 2,
+                text: '- heading "Linear"',
+                title: "Linear",
+                url: "https://linear.app/",
+              },
+            },
+          };
+        }
+        return { result: { value: { x: 210, y: 360 } } };
+      }
+      return {};
+    });
+
+    await harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" });
+    await clock.advanceTo(clock.now() + 20_000);
+    expect(cdp.isAttached()).toBe(true);
+
+    // Screenshot reuses attachment, does NOT deactivate glow, and renews 30s lease.
+    await expect(
+      harness.service.captureClientScreenshot({ tabId: "tab-a" })
+    ).resolves.toMatchObject({ pngImage });
+    expect(cdp.attach).toHaveBeenCalledOnce();
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // 40s after snapshot (20s after screenshot): still active.
+    await clock.advanceTo(clock.now() + 20_000);
+    expect(cdp.isAttached()).toBe(true);
+
+    // Generic CDP command also renews the lease.
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Runtime.evaluate",
+        params: { expression: "document.title" },
+        tabId: "tab-a",
+      })
+    ).resolves.toEqual({ result: { value: "Linear" } });
+    expect(cdp.attach).toHaveBeenCalledOnce();
+    await clock.advanceTo(clock.now() + 20_000);
+    expect(cdp.isAttached()).toBe(true);
+
+    // 30s idle after the last command cleanly deactivates and detaches.
+    await clock.advanceTo(clock.now() + 10_000);
+    expect(cdp.isAttached()).toBe(false);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+  });
+
+  it("keeps presence attached past 30s while a page dialog waits, then expires 30s after external dismissal", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://shop.example/",
+    });
+    const cdp = harness.views[0]!.webContents.debugger;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+        cdp.emit("Page.javascriptDialogOpening", {
+          message: "Confirm?",
+          type: "confirm",
+        });
+        return new Promise(() => undefined);
+      }
+      return { result: { value: { x: 40, y: 20 } } };
+    });
+
+    await expect(
+      harness.service.runClientAgentCommand("click", { tabId: "tab-a", x: 40, y: 20 })
+    ).resolves.toMatchObject({ dialog: { message: "Confirm?", type: "confirm" } });
+
+    await clock.advanceTo(clock.now() + 60_000);
+    expect(cdp.isAttached()).toBe(true);
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    cdp.emit("Page.javascriptDialogClosed");
+    await clock.advanceTo(clock.now() + 29_000);
+    expect(cdp.isAttached()).toBe(true);
+    await clock.advanceTo(clock.now() + 1_000);
+    expect(cdp.isAttached()).toBe(false);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+  });
+
+  it("deactivates immediately on real human mouseDown or non-modifier keyDown while ignoring synthetic CDP input and hover/modifiers", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://linear.app/",
+    });
+    const view = harness.views[0]!;
+    const cdp = view.webContents.debugger;
+    let nextScriptId = 1;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: `script-${nextScriptId++}` };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") {
+        // Electron fires before-mouse-event for CDP synthetic mouse input too.
+        view.emitStateChange("before-mouse-event", {}, { type: "mouseDown" });
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (expr.includes("__commaAgent.snapshot(")) {
+          return {
+            result: {
+              value: {
+                next: 2,
+                text: '- button "Save" [e1]',
+                title: "Linear",
+                url: "https://linear.app/",
+              },
+            },
+          };
+        }
+        return { result: { value: { x: 40, y: 20 } } };
+      }
+      return {};
+    });
+
+    // Synthetic mouseDown during agent click must NOT be mistaken for human takeover.
+    await harness.service.runClientAgentCommand("click", {
+      tabId: "tab-a",
+      x: 40,
+      y: 20,
+    });
+    expect(cdp.isAttached()).toBe(true);
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // Hover, bare modifier keys, and meta shortcuts do NOT take over.
+    view.emitStateChange("before-mouse-event", {}, { type: "mouseMove" });
+    view.emitStateChange("before-input-event", {}, { key: "Shift", type: "keyDown" });
+    view.emitStateChange(
+      "before-input-event",
+      {},
+      { key: "c", meta: true, type: "keyDown" }
+    );
+    await clock.advanceTo(clock.now() + 100);
+    expect(cdp.isAttached()).toBe(true);
+
+    // Real human mouseDown transitions directly from "agent" to "human" control:
+    // deactivates glow/detaches CDP, keeps the control bar mounted in "human"
+    // state without a 40px unmount jump, and locks out agent commands until return.
+    view.emitStateChange("before-mouse-event", {}, { type: "mouseDown" });
+    await clock.advanceTo(clock.now() + 10);
+    expect(cdp.isAttached()).toBe(false);
+    expect(cdp.detach).toHaveBeenCalledOnce();
+    expect(harness.sidebarStates.at(-1)?.agentControl).toBe("human");
+    expect(
+      cdp.sendCommand.mock.calls.some(
+        ([method, params]) =>
+          method === "Runtime.evaluate" &&
+          String(params?.expression ?? "").includes("__commaAgentCursor.deactivate")
+      )
+    ).toBe(true);
+    await expect(
+      harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" })
+    ).resolves.toMatchObject({ error: "user_took_control", tabId: "tab-a" });
+
+    // Return control, re-enter presence, and verify real human non-modifier keyDown takes over too.
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+    await harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" });
+    expect(cdp.isAttached()).toBe(true);
+    view.emitStateChange("before-input-event", {}, { key: "a", type: "keyDown" });
+    await clock.advanceTo(clock.now() + 10);
+    expect(cdp.isAttached()).toBe(false);
     expect(cdp.detach).toHaveBeenCalledTimes(2);
+    expect(harness.sidebarStates.at(-1)?.agentControl).toBe("human");
+  });
+
+  it("aborts in-flight agent commands on explicit Take control, blocks further agent actions, and resumes on Return to agent", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://linear.app/",
+    });
+    const view = harness.views[0]!;
+    const cdp = view.webContents.debugger;
+    let scriptId = 0;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: `script-${++scriptId}` };
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (expr.includes("__commaAgentCursor.activate")) {
+          return { result: { value: { x: 100, y: 80 } } };
+        }
+        if (expr.includes("__commaAgent.check(")) {
+          return { result: { value: false } };
+        }
+        if (expr.includes("__commaAgent.snapshot(")) {
+          return {
+            result: {
+              value: {
+                next: 2,
+                pageHeight: 720,
+                scrollY: 0,
+                text: '- button "Save" [e1]',
+                title: "Linear",
+                truncated: false,
+                url: "https://linear.app/",
+                viewportHeight: 720,
+              },
+            },
+          };
+        }
+        return { result: { value: true } };
+      }
+      return {};
+    });
+
+    // Agent starts with a snapshot (creating refs for doc-1), then an in-flight wait.
+    const initialSnap = await harness.service.runClientAgentCommand("snapshot", {
+      tabId: "tab-a",
+    });
+    expect(initialSnap).toMatchObject({ tabId: "tab-a", title: "Linear" });
+
+    const inFlightWait = harness.service.runClientAgentCommand("wait", {
+      tabId: "tab-a",
+      text: "Never appears",
+      timeoutMs: 10_000,
+    });
+    await clock.advanceTo(clock.now() + 10);
+    expect(cdp.isAttached()).toBe(true);
+    expect(harness.sidebarStates.some((s) => s.agentControl === "agent")).toBe(true);
+
+    // User clicks Take control while the agent command is mid-flight.
+    const taken = await harness.service.setAgentControl({
+      action: "take",
+      sessionId: "host-a",
+    });
+    expect(taken.agentControl).toBe("human");
+    expect(cdp.isAttached()).toBe(false);
+    expect(view.webContents.focus).toHaveBeenCalled();
+    expect(
+      cdp.sendCommand.mock.calls.some(
+        ([method, params]) =>
+          method === "Runtime.evaluate" &&
+          String(params?.expression ?? "").includes("__commaAgentCursor.deactivate")
+      )
+    ).toBe(true);
+
+    // The in-flight wait resolves immediately with user_took_control.
+    const abortedResult = await inFlightWait;
+    expect(abortedResult).toMatchObject({
+      error: "user_took_control",
+      tabId: "tab-a",
+    });
+
+    // Subsequent agent commands, CDP commands, screenshots, and close-tab are refused while human holds control.
+    const blocked = await harness.service.runClientAgentCommand("snapshot", {
+      tabId: "tab-a",
+    });
+    expect(blocked).toMatchObject({
+      error: "user_took_control",
+      tabId: "tab-a",
+    });
+    await expect(harness.service.closeClientTab({ tabId: "tab-a" })).rejects.toThrow(
+      /took control/i
+    );
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/took control/i);
+    await expect(
+      harness.service.captureClientScreenshot({ tabId: "tab-a" })
+    ).rejects.toThrow(/took control/i);
+    expect(cdp.isAttached()).toBe(false);
+
+    // User clicks Return to agent -> control clears, pre-takeover refs are stale,
+    // and a fresh snapshot lets the agent pick up right where it left off.
+    const returned = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(returned.agentControl).toBeUndefined();
+
+    // Taking control while a screenshot CDP command is already in flight must
+    // reject with user_took_control without re-activating presence.
+    let releaseScreenshot!: (value: unknown) => void;
+    const origImpl = cdp.sendCommand.getMockImplementation()!;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.captureScreenshot") {
+        return new Promise((resolve) => {
+          releaseScreenshot = resolve;
+        });
+      }
+      return origImpl(method, params);
+    });
+    const inFlightShot = harness.service.captureClientScreenshot({ tabId: "tab-a" });
+    await clock.advanceTo(clock.now() + 10);
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    releaseScreenshot({ data: Buffer.from("png").toString("base64") });
+    await expect(inFlightShot).rejects.toThrow(/took control/i);
+    expect(cdp.isAttached()).toBe(false);
+    cdp.sendCommand.mockImplementation(origImpl);
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+
+    const staleRefClick = await harness.service.runClientAgentCommand("click", {
+      ref: "e1",
+      tabId: "tab-a",
+    });
+    expect(staleRefClick).toMatchObject({
+      error: "stale_element",
+      tabId: "tab-a",
+    });
+
+    const resumed = await harness.service.runClientAgentCommand("snapshot", {
+      tabId: "tab-a",
+    });
+    expect(resumed).toMatchObject({ tabId: "tab-a", title: "Linear" });
+    expect("error" in resumed).toBe(false);
+    expect(cdp.isAttached()).toBe(true);
+  });
+
+  it("degrades safely when the debugger detaches externally and recovers on the next command", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://linear.app/",
+    });
+    const cdp = harness.views[0]!.webContents.debugger;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (
+        method === "Runtime.evaluate" &&
+        String(params?.expression ?? "").includes("__commaAgent.snapshot(")
+      ) {
+        return {
+          result: {
+            value: {
+              next: 2,
+              text: '- heading "Linear"',
+              title: "Linear",
+              url: "https://linear.app/",
+            },
+          },
+        };
+      }
+      return { result: { value: { x: 210, y: 360 } } };
+    });
+
+    await harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" });
+    expect(cdp.isAttached()).toBe(true);
+
+    // User opens DevTools: Chromium emits debugger detach.
+    cdp.emitDetach("replaced_with_devtools");
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // Stale idle timer must not run or throw after external detach.
+    await clock.advanceTo(clock.now() + 60_000);
+    expect(cdp.detach).not.toHaveBeenCalled();
+
+    // Next agent command re-attaches cleanly after DevTools closes.
+    await expect(
+      harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" })
+    ).resolves.toMatchObject({ snapshot: '- heading "Linear"' });
+    expect(cdp.attach).toHaveBeenCalledTimes(2);
+    expect(cdp.isAttached()).toBe(true);
+  });
+
+  it("does not abort an in-flight navigation when hiding a tab that has active agent presence", async () => {
+    const clock = new ManualMainClock();
+    let step2Navigation: ReturnType<typeof deferred<unknown>> | undefined;
+    const harness = await createHarness({
+      clock,
+      loadNavigation: async (url) => {
+        if (url === "https://example.com/step2" || url === "https://example.com/user") {
+          step2Navigation = deferred<unknown>();
+          await step2Navigation.promise;
+        }
+      },
+    });
+    await harness.service.open({
+      sessionId: "host-a",
+      tabId: "tab-a",
+      bounds: { height: 720, width: 420, x: 860, y: 0 },
+      url: "https://example.com/step1",
+    });
+    const view = harness.views[0]!;
+    const cdp = view.webContents.debugger;
+    cdp.sendCommand.mockImplementation(async (method, params) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (expr === "document.readyState !== 'loading'") {
+          return { result: { value: true } };
+        }
+        if (expr.includes("__commaAgent.snapshot(")) {
+          return {
+            result: {
+              value: {
+                next: 2,
+                text: '- heading "Step"',
+                title: "Step",
+                url: view.webContents.getURL(),
+              },
+            },
+          };
+        }
+        return { result: { value: { x: 210, y: 360 } } };
+      }
+      return {};
+    });
+
+    await harness.service.runClientAgentCommand("snapshot", { tabId: "tab-a" });
+    const navigating = harness.service.runClientAgentCommand("navigate", {
+      tabId: "tab-a",
+      url: "https://example.com/step2",
+    });
+    await clock.advanceTo(clock.now() + 10);
+
+    // Hiding the view (e.g. renderer opens a DOM overlay) must not stop the agent's navigation.
+    await harness.service.update({ sessionId: "host-a", visible: false });
+    expect(view.webContents.stop).not.toHaveBeenCalled();
+
+    step2Navigation!.resolve(undefined);
+    await clock.advanceTo(clock.now() + 10);
+    await clock.advanceTo(clock.now() + 200);
+    await expect(navigating).resolves.toMatchObject({
+      url: "https://example.com/step2",
+    });
+
+    // Once agent presence expires, hiding an ordinary user navigation still pauses it.
+    await clock.advanceTo(clock.now() + CLIENT_AGENT_PRESENCE_IDLE_MS);
+    expect(cdp.isAttached()).toBe(false);
+    await harness.service.update({
+      sessionId: "host-a",
+      url: "https://example.com/user",
+      visible: true,
+    });
+    await harness.service.update({ sessionId: "host-a", visible: false });
+    expect(view.webContents.stop).toHaveBeenCalledOnce();
   });
 
   it("returns bounded inspected element context and can cancel selection", async () => {
@@ -2411,12 +3033,14 @@ describe("NativeBrowserSidebarService", () => {
 });
 
 async function createHarness({
+  clock,
   dropWebContentsFromViewOnDestroy,
   loadNavigation,
   onClientCloseTabRequested,
   onClientOpenTabRequested,
   onBrowserSidebarStateChanged,
 }: {
+  clock?: MainClock | undefined;
   dropWebContentsFromViewOnDestroy?: boolean | undefined;
   loadNavigation?: ((url: string) => Promise<unknown>) | undefined;
   onClientCloseTabRequested?:
@@ -2473,6 +3097,7 @@ async function createHarness({
   let unregisterOwner: ((windowId: string) => void) | undefined;
   const releaseOwnerListener = vi.fn();
   const service = new NativeBrowserSidebarService({
+    clock,
     createView,
     createComposerView,
     composerUrl: "assets://./#/browser-inspection-composer",
@@ -2646,9 +3271,10 @@ function createTestView(
   const destroyedListeners: Array<() => void> = [];
   const stateListeners = new Map<string, Array<(...args: unknown[]) => void>>();
   let debuggerAttached = false;
-  const debuggerListeners = new Set<
+  const debuggerMessageListeners = new Set<
     (event: unknown, method: string, params: unknown) => void
   >();
+  const debuggerDetachListeners = new Set<(event: unknown, reason: string) => void>();
   const webContents = {
     id: nextWebContentsId++,
     capturePage: vi.fn(async (_rect?: SurfaceBounds) => fakePageImage()),
@@ -2677,25 +3303,36 @@ function createTestView(
           _params?: Record<string, unknown>
         ): Promise<unknown> => ({})
       ),
-      on: vi.fn(
-        (
-          _event: "message",
-          listener: (event: unknown, method: string, params: unknown) => void
-        ) => {
-          debuggerListeners.add(listener);
+      on: vi.fn((event: string, listener: (...args: never[]) => void) => {
+        if (event === "detach") {
+          debuggerDetachListeners.add(
+            listener as (event: unknown, reason: string) => void
+          );
+        } else {
+          debuggerMessageListeners.add(
+            listener as (event: unknown, method: string, params: unknown) => void
+          );
         }
-      ),
-      removeListener: vi.fn(
-        (
-          _event: "message",
-          listener: (event: unknown, method: string, params: unknown) => void
-        ) => {
-          debuggerListeners.delete(listener);
+      }),
+      removeListener: vi.fn((event: string, listener: (...args: never[]) => void) => {
+        if (event === "detach") {
+          debuggerDetachListeners.delete(
+            listener as (event: unknown, reason: string) => void
+          );
+        } else {
+          debuggerMessageListeners.delete(
+            listener as (event: unknown, method: string, params: unknown) => void
+          );
         }
-      ),
+      }),
       /** Delivers a protocol event to the attached session's listeners. */
       emit(method: string, params: Record<string, unknown> = {}) {
-        for (const listener of debuggerListeners) listener({}, method, params);
+        for (const listener of debuggerMessageListeners) listener({}, method, params);
+      },
+      /** Simulates Chromium detaching the debugger externally (e.g. user opened DevTools). */
+      emitDetach(reason = "replaced_with_devtools") {
+        debuggerAttached = false;
+        for (const listener of debuggerDetachListeners) listener({}, reason);
       },
     },
     focus: vi.fn(),

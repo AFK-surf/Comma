@@ -114,4 +114,32 @@ struct ConversationStateTests {
         try state.reconcile(conversation: Conversation(id: "c1", groupID: "g1", title: "Task", status: "completed", kind: "agent_task", messages: [reply, manualDone, cancelled]))
         #expect(state.messages.map(\.id) == ["reply"])
     }
+
+    @Test func participantStatusDecodesAndPreservesWaitingFields() throws {
+        let decoded = try JSONDecoder().decode(
+            ParticipantStatus.self,
+            from: Data("""
+            {"conversation_id":"c1","participant_id":"p1","state":"active","status":"waiting","updated_at":42,"waiting":true,"wait_tool":"wait_for","wait_started_at":40,"loop_wake":true}
+            """.utf8)
+        )
+        #expect(decoded.waiting == true)
+        #expect(decoded.waitTool == "wait_for")
+        #expect(decoded.waitStartedAt == 40)
+        #expect(decoded.loopWake == true)
+
+        var state = ConversationState(target: target)
+        let stream = state.beginStream()
+        try state.apply(event: snapshot(), incarnation: stream)
+        try state.apply(
+            event: event("""
+            {"type":"participant_status","conversation_id":"c1","participant_id":"p1","state":"active","status":"waiting","updated_at":42,"waiting":true,"wait_tool":"wait_for","wait_started_at":40,"loop_wake":false}
+            """),
+            incarnation: stream
+        )
+        let status = try #require(state.participantStatuses.first)
+        #expect(status.waiting == true)
+        #expect(status.waitTool == "wait_for")
+        #expect(status.waitStartedAt == 40)
+        #expect(status.loopWake == false)
+    }
 }

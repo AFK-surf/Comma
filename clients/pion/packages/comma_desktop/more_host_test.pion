@@ -1,0 +1,144 @@
+// The desktop's part of the pages' asks (more_host.pion): the meeting recorder never left recording or uploading,
+// the app reset run to its end, a Drive file shown only once its save landed, the browser's picture given up in time
+// and never attached to a Task the person left.
+
+import "comma_app_state"
+import "comma_bridge"
+import "signals"
+import "ui"
+
+fn more_act(b : comma_bridge::Bridge, a : comma_app_state::MoreAct) -> Unit {
+  b.act(comma_app_state::AppAction::More(a))
+}
+
+fn meeting_now(b : comma_bridge::Bridge) -> comma_app_state::MeetingRecorder {
+  signals::untracked(fn() { b.model.more.meeting.get() })
+}
+
+test "meeting: a microphone that never starts fails the recording; one stopped leaves Uploading once kept, or says why" {
+  let b = signed_in_bridge()
+  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
+  // (no microphone here: the recording fails at once, never left showing Recording)
+  let bare = MoreHost::new(b)
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  bare.effect(comma_app_state::MoreCmd::RecordMeeting)
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::UploadFailed("microphone", 0L), "failed, not Recording")
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard))
+  // (the desktop's microphone: started, stopped, the recording kept)
+  let (w, _ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let a = AudioHost::new(b, w, "/tmp/comma-meeting-test", scripted=4800)
+  let h = MoreHost::new(b, audio=a)
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  h.effect(comma_app_state::MoreCmd::RecordMeeting)
+  a.heard(AudioEv::Started(48000, 1))
+  h.tick()
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Recording(1000L, false) && !h.waits(), "recording, no frame asked for meanwhile")
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L)))
+  h.effect(comma_app_state::MoreCmd::StopMeeting)
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "stopping")
+  a.heard(AudioEv::Saved("/tmp/comma-meeting-test/recording-1.wav", 60000L, [].to_imm()))
+  h.tick()
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Saved("/tmp/comma-meeting-test/recording-1.wav") && !h.waits(), "kept: out of Uploading")
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge))
+  // (the system refuses the microphone after the start: failed, not Recording)
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(2000L)))
+  h.effect(comma_app_state::MoreCmd::RecordMeeting)
+  a.heard(AudioEv::Denied)
+  h.tick()
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::UploadFailed("denied", 0L), "denied: said")
+}
+
+test "reset: Ask, Confirm, the desk's reset, then back to Idle; the model's steps end at Idle without a new run" {
+  // (the model's machine alone: stop, clear, restart asked in turn; the host's end of it brings Idle)
+  let m = comma_app_state::AppModel::new()
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"]))))
+  for e in [comma_app_state::ResetEvent::Ask, comma_app_state::ResetEvent::Confirm, comma_app_state::ResetEvent::Stopped, comma_app_state::ResetEvent::Cleared] {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Reset(e)))
+  }
+  debug_assert(fx == [comma_app_state::Effect::More(comma_app_state::MoreCmd::ResetStep("stop")), comma_app_state::Effect::More(comma_app_state::MoreCmd::ResetStep("clear")), comma_app_state::Effect::More(comma_app_state::MoreCmd::ResetStep("restart"))], "stop, clear, restart")
+  debug_assert(m.more.reset.get() == comma_app_state::AppReset::Restarting, "restarting")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::ResetFinished))
+  debug_assert(m.more.reset.get() == comma_app_state::AppReset::Idle, "ended")
+  // (the desktop: the desk resets, the app at sign-in, the reset at Idle)
+  let b = signed_in_bridge()
+  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
+  let (dw, _dctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let desk = DeskHost::new(b, dw, "", script_book(opened, closed))
+  let h = MoreHost::new(b, desk~)
+  more_act(b, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
+  more_act(b, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Confirm))
+  h.effect(comma_app_state::MoreCmd::ResetStep("stop"))
+  h.effect(comma_app_state::MoreCmd::ResetStep("clear"))
+  if signals::untracked(fn() { b.model.more.reset.get() }) == comma_app_state::AppReset::Restarting {
+    h.effect(comma_app_state::MoreCmd::ResetStep("restart"))
+  }
+  debug_assert(signals::untracked(fn() { b.model.more.reset.get() }) == comma_app_state::AppReset::Idle && desk.resets == 1, "reset, back to Idle")
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login, "at sign-in")
+}
+
+test "reveal: shown once its save lands; a refused save shows nothing, now or for a later save of the same file" {
+  let b = signed_in_bridge()
+  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
+  let m = b.model
+  let shown : Array[String] = []
+  let h = MoreHost::new(b, reveal=fn(p : String) { shown.push(p); true })
+  let f = comma_app_state::DriveFile::{ id: "f-notes", space: "s1", path: [], name: "notes.md", folder: false, size: 8L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s1", name: "Drive", remote: true, synced: true }], [f]))
+  let surf = fn(a : comma_app_state::SurfaceAct) { let _ = m.dispatch(comma_app_state::AppAction::Surface(a)) }
+  // (Reveal asked: the save that follows it is the one shown; here it is refused)
+  h.reveals.push(("f-notes", h.last_transfer(), 0))
+  surf(comma_app_state::SurfaceAct::DownloadFile("f-notes"))
+  surf(comma_app_state::SurfaceAct::TransferSaid(h.last_transfer(), comma_app_state::TransferStage::Refused("disk full")))
+  h.tick()
+  debug_assert(shown.length() == 0 && !h.waits(), "refused: nothing shown, nothing kept waiting")
+  // (an ordinary save of the same file later: no Reveal left to show it)
+  surf(comma_app_state::SurfaceAct::DownloadFile("f-notes"))
+  surf(comma_app_state::SurfaceAct::TransferSaid(h.last_transfer(), comma_app_state::TransferStage::Moved("/home/lin/Downloads/notes.md")))
+  h.tick()
+  debug_assert(shown.length() == 0, "a plain download shows nothing")
+  h.reveals.push(("f-notes", h.last_transfer(), 0))
+  h.tick()
+  debug_assert(shown.length() == 0 && h.waits(), "waits for its save")
+  surf(comma_app_state::SurfaceAct::DownloadFile("f-notes"))
+  surf(comma_app_state::SurfaceAct::TransferSaid(h.last_transfer(), comma_app_state::TransferStage::Moved("/home/lin/Downloads/notes.md")))
+  h.tick()
+  debug_assert(shown == ["/home/lin/Downloads/notes.md"] && !h.waits(), "shown once")
+}
+
+test "browser picture: attached where it was asked; given up after its frames, or once the person moved on" {
+  let b = signed_in_bridge()
+  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
+  let answers : Array[Option[Bytes]] = []
+  let at : Array[Int] = [0]
+  let grab = fn() -> Option[Bytes] {
+    if at[0] >= answers.length() {
+      None
+    } else {
+      at[0] = at[0] + 1
+      answers[at[0] - 1]
+    }
+  }
+  let h = MoreHost::new(b, grab~)
+  answers.push(None)
+  answers.push(Some("PNG".to_bytes()))
+  h.effect(comma_app_state::MoreCmd::CaptureBrowser(0))
+  debug_assert(h.waits(), "the first frame has none yet")
+  h.tick()
+  debug_assert(!h.waits() && signals::untracked(fn() { b.model.more.attachments.get() }).items.length() == 1, "attached")
+  // (never comes: given up after its frames)
+  h.effect(comma_app_state::MoreCmd::CaptureBrowser(0))
+  for _ in 0..<GRAB_FRAMES_MAX {
+    h.tick()
+  }
+  debug_assert(!h.waits(), "given up")
+  // (the person opens a Task meanwhile: the late picture goes nowhere)
+  h.effect(comma_app_state::MoreCmd::CaptureBrowser(0))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t-other")))
+  answers.push(Some("PNG".to_bytes()))
+  h.tick()
+  debug_assert(!h.waits() && signals::untracked(fn() { b.model.more.attachments.get() }).items.length() == 1 && at[0] == 2, "not attached elsewhere, never even grabbed")
+}

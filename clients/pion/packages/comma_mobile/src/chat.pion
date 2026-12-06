@@ -108,7 +108,7 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
     for p in msg.parts {
       match p {
         comma_app_state::Part::Markdown(src) => {
-          let doc = markdown::parse_document(src, markdown::Options::gfm())
+          let doc = markdown::parse_document(src, comma_ui::markdown_options())
           for slot in md_slots(doc.blocks) {
             match slot[0] {
               markdown::Block::CodeBlock(_, info, code) => {

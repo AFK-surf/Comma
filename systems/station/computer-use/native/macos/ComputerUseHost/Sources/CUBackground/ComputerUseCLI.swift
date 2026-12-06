@@ -10,6 +10,8 @@ public enum ComputerUseCLIError: Error, CustomStringConvertible, Equatable {
     case unexpectedArgument(String)
     case invalidInteger(flag: String, value: String)
     case invalidDouble(flag: String, value: String)
+    case invalidBool(flag: String, value: String)
+    case invalidStepsJSON(String)
 
     public var description: String {
         switch self {
@@ -29,6 +31,10 @@ public enum ComputerUseCLIError: Error, CustomStringConvertible, Equatable {
             "invalid integer for \(flag): \(value)"
         case let .invalidDouble(flag, value):
             "invalid number for \(flag): \(value)"
+        case let .invalidBool(flag, value):
+            "invalid boolean for \(flag): \(value)"
+        case let .invalidStepsJSON(message):
+            "invalid steps JSON: \(message)"
         }
     }
 }
@@ -42,6 +48,54 @@ public enum PermissionAction: Equatable, Sendable {
     case status
 }
 
+public struct ComputerUseOutputOptions: Equatable, Sendable {
+    /// `nil` means automatic: capture screenshot on `get_app_state`, raw coordinate actions,
+    /// or when the settled AX tree is empty/sparse (`<= 3` nodes).
+    public var screenshot: Bool?
+    /// When `true`, emit the full accessibility tree instead of an incremental diff.
+    public var full: Bool
+
+    public init(screenshot: Bool? = nil, full: Bool = false) {
+        self.screenshot = screenshot
+        self.full = full
+    }
+}
+
+public enum ComputerUseBatchStep: Equatable, Sendable {
+    case click(elementIndex: Int?, x: Double?, y: Double?)
+    case typeText(text: String, elementIndex: Int?)
+    case setValue(elementIndex: Int, value: String)
+    case pressKey(key: String)
+    case scroll(elementIndex: Int, direction: String, pages: Int)
+    case performSecondaryAction(elementIndex: Int, action: String)
+    case drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
+    case wait(milliseconds: Int)
+
+    public var opName: String {
+        switch self {
+        case .click: "click"
+        case .typeText: "type_text"
+        case .setValue: "set_value"
+        case .pressKey: "press_key"
+        case .scroll: "scroll"
+        case .performSecondaryAction: "perform_secondary_action"
+        case .drag: "drag"
+        case .wait: "wait"
+        }
+    }
+
+    public var usesCoordinates: Bool {
+        switch self {
+        case let .click(elementIndex, x, y):
+            elementIndex == nil && x != nil && y != nil
+        case .drag:
+            true
+        default:
+            false
+        }
+    }
+}
+
 public enum ComputerUseCLICommand: Equatable {
     case listApps
     case getAppState(app: String, windowTitle: String?)
@@ -52,6 +106,7 @@ public enum ComputerUseCLICommand: Equatable {
     case scroll(snapshotID: String, elementIndex: Int, direction: String, pages: Int)
     case performSecondaryAction(snapshotID: String, elementIndex: Int, action: String)
     case drag(snapshotID: String, fromX: Double, fromY: Double, toX: Double, toY: Double)
+    case actions(snapshotID: String, steps: [ComputerUseBatchStep])
     case permissions(PermissionAction)
 }
 
@@ -64,14 +119,15 @@ public enum ComputerUseCLI {
       <binary> permissions                                       # open authorization window (non-blocking)
       <binary> permissions status                                # report TCC status for required panes
       <binary> list-apps
-      <binary> get-app-state --app <name-or-bundle-id> [--window-title <substring>]
-      <binary> click --snapshot-id <id> [--element-index <n> | --x <px> --y <px>]
-      <binary> type-text --snapshot-id <id> --text <text> [--element-index <n>]
-      <binary> set-value --snapshot-id <id> --element-index <n> --value <value>
-      <binary> press-key --snapshot-id <id> --key <combo>
-      <binary> scroll --snapshot-id <id> --element-index <n> --direction <up|down|left|right> [--pages <n>]
-      <binary> perform-secondary-action --snapshot-id <id> --element-index <n> --action <label>
-      <binary> drag --snapshot-id <id> --from-x <px> --from-y <px> --to-x <px> --to-y <px>
+      <binary> get-app-state --app <name-or-bundle-id> [--window-title <substring>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> click --snapshot-id <id> [--element-index <n> | --x <px> --y <px>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> type-text --snapshot-id <id> --text <text> [--element-index <n>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> set-value --snapshot-id <id> --element-index <n> --value <value> [--screenshot <true|false>] [--full <true|false>]
+      <binary> press-key --snapshot-id <id> --key <combo> [--screenshot <true|false>] [--full <true|false>]
+      <binary> scroll --snapshot-id <id> --element-index <n> --direction <up|down|left|right> [--pages <n>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> perform-secondary-action --snapshot-id <id> --element-index <n> --action <label> [--screenshot <true|false>] [--full <true|false>]
+      <binary> drag --snapshot-id <id> --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--screenshot <true|false>] [--full <true|false>]
+      <binary> actions --snapshot-id <id> --steps-json <json-array> [--screenshot <true|false>] [--full <true|false>]
 
     required permissions:
       accessibility, screen-recording
@@ -98,13 +154,28 @@ public enum ComputerUseCLI {
 
     Inspection
       list-apps            (no args) — running apps with pid + bundle id.
-      get-app-state        app:string (name or bundle id), window_title?:string
+      get-app-state        app:string (name or bundle id), window_title?:string,
+                           screenshot?:bool (default true)
                            — launches installed apps silently in the background
                            onto the virtual desktop if needed, captures a
-                           snapshot (screenshot + accessibility tree), returns
+                           snapshot (accessibility tree + screenshot), returns
                            a snapshot_id you reference below.
 
-    Element actions (all require snapshot_id from get-app-state)
+    Element actions (all require snapshot_id from the latest state; accept
+    optional screenshot?:bool [default false on rich AX trees, auto true on
+    coordinate actions or sparse trees] and full?:bool [default false, returns
+    compact <app_state_diff>])
+      actions              snapshot_id, steps:[{op, ...}] (1..20 sequential
+                           steps settled once at the end — prefer this for
+                           multi-step form fills, shortcuts, or click+type!)
+                           Supported ops: click, type_text, set_value,
+                           press_key, scroll, perform_secondary_action, drag,
+                           wait ({op:"wait", ms:200}).
+      script               code:string, timeout_ms?:int (default 30000, max
+                           110000) — isolated JS Code-Act runner for loops,
+                           conditionals, and multi-step extraction in one turn
+                           (globals: cua, log, sleep, help(); cua auto-tracks
+                           lastSnapshotId and lastText).
       click                snapshot_id:string, element_index?:int
                            OR snapshot_id, x:int, y:int (screenshot coords).
       type-text            snapshot_id, text:string, element_index?:int
@@ -118,18 +189,30 @@ public enum ComputerUseCLI {
                            to_y:int
 
     Workflow
-      1. get-app-state to obtain a snapshot_id and its screenshot.
-      2. Use the screenshot to locate what you want; prefer element_index
-         (resilient to pixel shifts) over raw x/y.
-      3. Re-run get-app-state between actions — snapshot_ids become stale
-         as soon as the UI changes and actions will reject stale ids.
+      1. get-app-state to obtain a snapshot_id, accessibility tree, and initial screenshot.
+      2. Prefer actions (batch) for sequential steps and element_index over raw x/y.
+      3. Every action returns a new snapshot_id plus <app_state_diff> (or full
+         <app_state>); use that new snapshot_id directly without calling
+         get-app-state again. Pass screenshot:true only when you need to inspect visuals.
+      4. If any call fails with user_took_control (the user took control in Comma
+         or paused/brought windows back from the Notch), stop calling actions
+         immediately, tell the user you paused for them, and wait until they return
+         control before calling get-app-state to refresh and continue.
 
     Background mode runs alongside the user: no app hiding, no dim mask.
     The user's pointer is untouched; a colored border briefly haloes the
     target window after each action.
     """
 
+    public static let maxBatchSteps = 20
+
     public static func parse(arguments: [String]) throws -> ComputerUseCLICommand {
+        try parseWithOptions(arguments: arguments).command
+    }
+
+    public static func parseWithOptions(
+        arguments: [String]
+    ) throws -> (command: ComputerUseCLICommand, options: ComputerUseOutputOptions) {
         guard let subcommand = arguments.first else {
             throw ComputerUseCLIError.missingSubcommand
         }
@@ -139,16 +222,21 @@ public enum ComputerUseCLI {
         }
 
         if subcommand == "permissions" {
-            return try parsePermissions(positional: Array(arguments.dropFirst()))
+            return (try parsePermissions(positional: Array(arguments.dropFirst())), ComputerUseOutputOptions())
         }
 
         let flags = try parseFlags(arguments: Array(arguments.dropFirst()))
+        let options = try ComputerUseOutputOptions(
+            screenshot: optionalBool(flags, "--screenshot"),
+            full: optionalBool(flags, "--full") ?? false
+        )
 
+        let command: ComputerUseCLICommand
         switch subcommand {
         case "list-apps":
-            return .listApps
+            command = .listApps
         case "get-app-state":
-            return try .getAppState(
+            command = try .getAppState(
                 app: requiredString(flags, "--app"),
                 windowTitle: flags["--window-title"]
             )
@@ -157,9 +245,9 @@ public enum ComputerUseCLI {
             let elementIndex = try optionalInt(flags, "--element-index")
             let x = try optionalDouble(flags, "--x")
             let y = try optionalDouble(flags, "--y")
-            return .click(snapshotID: snapshotID, elementIndex: elementIndex, x: x, y: y)
+            command = .click(snapshotID: snapshotID, elementIndex: elementIndex, x: x, y: y)
         case "type-text":
-            return try .typeText(
+            command = try .typeText(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 text: requiredString(flags, "--text"),
                 elementIndex: optionalInt(flags, "--element-index")
@@ -169,39 +257,151 @@ public enum ComputerUseCLI {
             guard let value = flags["--value"] else {
                 throw ComputerUseCLIError.missingValue("--value")
             }
-            return try .setValue(
+            command = try .setValue(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 elementIndex: requiredInt(flags, "--element-index"),
                 value: value
             )
         case "press-key":
-            return try .pressKey(
+            command = try .pressKey(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 key: requiredString(flags, "--key")
             )
         case "scroll":
-            return try .scroll(
+            command = try .scroll(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 elementIndex: requiredInt(flags, "--element-index"),
                 direction: requiredString(flags, "--direction"),
                 pages: optionalInt(flags, "--pages") ?? 1
             )
         case "perform-secondary-action":
-            return try .performSecondaryAction(
+            command = try .performSecondaryAction(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 elementIndex: requiredInt(flags, "--element-index"),
                 action: requiredString(flags, "--action")
             )
         case "drag":
-            return try .drag(
+            command = try .drag(
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 fromX: requiredDouble(flags, "--from-x"),
                 fromY: requiredDouble(flags, "--from-y"),
                 toX: requiredDouble(flags, "--to-x"),
                 toY: requiredDouble(flags, "--to-y")
             )
+        case "actions":
+            let snapshotID = try requiredString(flags, "--snapshot-id")
+            let rawJSON = try requiredString(flags, "--steps-json")
+            let steps = try parseBatchSteps(json: rawJSON)
+            command = .actions(snapshotID: snapshotID, steps: steps)
         default:
             throw ComputerUseCLIError.unknownSubcommand(subcommand)
+        }
+        return (command, options)
+    }
+
+    public static func parseBatchSteps(json: String) throws -> [ComputerUseBatchStep] {
+        guard let data = json.data(using: .utf8),
+              let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else {
+            throw ComputerUseCLIError.invalidStepsJSON("expected a JSON array of step objects")
+        }
+        guard !rawArray.isEmpty else {
+            throw ComputerUseCLIError.invalidStepsJSON("steps must not be empty")
+        }
+        guard rawArray.count <= maxBatchSteps else {
+            throw ComputerUseCLIError.invalidStepsJSON("at most \(maxBatchSteps) steps are allowed")
+        }
+        return try rawArray.enumerated().map { idx, obj in
+            try parseBatchStep(obj, stepNumber: idx + 1)
+        }
+    }
+
+    private static func parseBatchStep(_ obj: [String: Any], stepNumber: Int) throws -> ComputerUseBatchStep {
+        guard let rawOp = (obj["op"] as? String ?? obj["action"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_"),
+            !rawOp.isEmpty
+        else {
+            throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber): missing 'op'")
+        }
+        func intVal(_ key: String) -> Int? {
+            if let n = obj[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.intValue }
+            if let s = obj[key] as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }
+        func doubleVal(_ key: String) -> Double? {
+            if let n = obj[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.doubleValue }
+            if let s = obj[key] as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }
+        func reqInt(_ key: String) throws -> Int {
+            guard let v = intVal(key) else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(rawOp)): '\(key)' must be an integer")
+            }
+            return v
+        }
+        func reqDouble(_ key: String) throws -> Double {
+            guard let v = doubleVal(key), v.isFinite else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(rawOp)): '\(key)' must be a number")
+            }
+            return v
+        }
+        func reqStr(_ key: String) throws -> String {
+            guard let s = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(rawOp)): '\(key)' is required")
+            }
+            return s
+        }
+        switch rawOp {
+        case "click":
+            let elementIndex = intVal("element_index")
+            let x = doubleVal("x")
+            let y = doubleVal("y")
+            if elementIndex == nil, (x == nil || y == nil) {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (click): requires 'element_index' or 'x' and 'y'")
+            }
+            return .click(elementIndex: elementIndex, x: x, y: y)
+        case "type_text":
+            guard let text = obj["text"] as? String, !text.isEmpty else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (type_text): 'text' is required")
+            }
+            return .typeText(text: text, elementIndex: intVal("element_index"))
+        case "set_value":
+            guard let value = obj["value"] as? String else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (set_value): 'value' is required")
+            }
+            return try .setValue(elementIndex: reqInt("element_index"), value: value)
+        case "press_key":
+            let key = (obj["key"] as? String ?? obj["combo"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !key.isEmpty else {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (press_key): 'key' is required")
+            }
+            return .pressKey(key: key)
+        case "scroll":
+            return try .scroll(
+                elementIndex: reqInt("element_index"),
+                direction: reqStr("direction"),
+                pages: max(1, intVal("pages") ?? 1)
+            )
+        case "perform_secondary_action":
+            return try .performSecondaryAction(
+                elementIndex: reqInt("element_index"),
+                action: reqStr("action")
+            )
+        case "drag":
+            return try .drag(
+                fromX: reqDouble("from_x"),
+                fromY: reqDouble("from_y"),
+                toX: reqDouble("to_x"),
+                toY: reqDouble("to_y")
+            )
+        case "wait":
+            let ms = max(0, min(5000, intVal("ms") ?? intVal("milliseconds") ?? 200))
+            return .wait(milliseconds: ms)
+        default:
+            throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber): unsupported op '\(rawOp)'")
         }
     }
 
@@ -276,6 +476,20 @@ public enum ComputerUseCLI {
             throw ComputerUseCLIError.invalidDouble(flag: flag, value: value)
         }
         return doubleValue
+    }
+
+    private static func optionalBool(_ flags: [String: String], _ flag: String) throws -> Bool? {
+        guard let raw = flags[flag] else {
+            return nil
+        }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes":
+            return true
+        case "false", "0", "no":
+            return false
+        default:
+            throw ComputerUseCLIError.invalidBool(flag: flag, value: raw)
+        }
     }
 
     private static func requiredDouble(_ flags: [String: String], _ flag: String) throws -> Double {

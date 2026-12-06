@@ -3886,7 +3886,8 @@ defmodule SalixIM.ProviderConnects do
               source_message_id,
               agent_id,
               Map.get(payload, :session_id),
-              Keyword.get(opts, :trusted_source_text)
+              Keyword.get(opts, :trusted_source_text),
+              Keyword.get(opts, :assigned)
             )
           end
 

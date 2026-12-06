@@ -469,7 +469,7 @@ To deploy sandboxes:
 4. The release names the image `Coding sandbox image` built from its sources. Salix adds it and its dm-verity root to each L4ES workspace.
    x86_64 images have make, GCC/G++, headers, Go, the `systems` CI build packages, rustup and elan (Rust and Lean install on first use).
    FFmpeg/ffprobe use Debian snapshots.
-   They also have Chromium (`CHROMIUM_BIN`), fonts for Latin, CJK and emoji text, and an Xvfb display (`DISPLAY=:99`, 1280×720) for programs that need a window.
+   They also have Chromium (`CHROMIUM_BIN`), fonts for Latin, CJK and emoji text, and an on-demand Xvfb display (`DISPLAY=:99`, 1280×720, `comma-display.service`) started on first headed browser launch or screen view.
    The Station gives Claude Code and Codex the Playwright MCP server (`COMMA_BROWSER_MCP_CONFIG`, `browser-mcp.json`): browser tools that open this Chromium as a window on the display, with a profile kept in memory.
    The sandbox's Station can serve that display on the device mesh to the owner of the Task, and to no other person, to look at: no view drives the display.
    Nothing runs for this until the owner asks to see the screen. Salix then tells the Station whom to admit, and again each time the owner's client asks while it views.

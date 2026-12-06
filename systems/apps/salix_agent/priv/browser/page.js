@@ -568,15 +568,9 @@
     return hit;
   }
 
-  // Scrolls the element into view and returns its click point in top-level
-  // viewport coordinates, or a reason why it cannot be clicked now.
-  async function clickPoint(el) {
-    if (!el.isConnected) return { error: "stale_element" };
-    if (el.localName === "option") {
-      return { error: "invalid_input" };
-    }
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  // Returns the element's click point in top-level viewport coordinates if it
+  // is currently visible, enabled and unoccluded, or null otherwise.
+  function visibleClickPoint(el) {
     const win = el.ownerDocument.defaultView;
     const rect = el.getBoundingClientRect();
     const left = Math.max(0, rect.left);
@@ -585,10 +579,10 @@
     const bottom = Math.min(win.innerHeight, rect.bottom);
     let x = left + (right - left) / 2;
     let y = top + (bottom - top) / 2;
-    if (!rect.width || !rect.height || right <= left || bottom <= top || el.matches(":disabled")) return { error: "browser_operation_failed" };
+    if (!rect.width || !rect.height || right <= left || bottom <= top || el.matches(":disabled")) return null;
     const hit = hitAt(el.ownerDocument, x, y, el);
     const inside = (node) => node === el || el.contains(node) || Boolean(el.shadowRoot && el.shadowRoot.contains(node));
-    if (!hit || !inside(hit)) return { error: "browser_operation_failed" };
+    if (!hit || !inside(hit)) return null;
     // In a frame, the point must also reach the frame element in every
     // parent document: something drawn over the frame would take the click.
     let frame = win;
@@ -598,10 +592,107 @@
       const frameRect = owner.getBoundingClientRect();
       x += frameRect.left + owner.clientLeft;
       y += frameRect.top + owner.clientTop;
-      if (hitAt(owner.ownerDocument, x, y) !== owner) return { error: "browser_operation_failed" };
+      if (hitAt(owner.ownerDocument, x, y) !== owner) return null;
       frame = frame.parent;
     }
     return { x, y };
+  }
+
+  // Returns an element's top-level viewport centre if on screen, for cursor cues.
+  function centerPoint(el) {
+    if (el.ownerDocument !== document) return null;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (!rect.width || !rect.height || x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+    return { x, y };
+  }
+
+  // Scrolls the element into view only when needed and returns its click point
+  // in top-level viewport coordinates, or a reason why it cannot be clicked now.
+  async function clickPoint(el) {
+    if (!el.isConnected) return { error: "stale_element" };
+    if (el.localName === "option") {
+      return { error: "invalid_input" };
+    }
+    const immediate = visibleClickPoint(el);
+    if (immediate) return immediate;
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    // Two frames let scroll-driven layout settle. A hidden tab draws no
+    // frames, so a timer ends the wait there.
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+      setTimeout(resolve, 100);
+    });
+    return visibleClickPoint(el) || { error: "browser_operation_failed" };
+  }
+
+  // Notes whether the next synthetic mouse press reaches the element's window.
+  function armClick(el) {
+    const win = el.ownerDocument.defaultView;
+    const token = (S.clickToken || 0) + 1;
+    S.clickToken = token;
+    S.pressed = false;
+    const reached = () => { if (S.clickToken === token) S.pressed = true; };
+    for (const type of ["pointerdown", "mousedown", "click"]) {
+      win.addEventListener(type, reached, { capture: true, once: true });
+    }
+    return null;
+  }
+
+  // Fallback click from the page when an off-screen window dropped mouse input.
+  function clickIfMissed(el) {
+    if (S.pressed) return false;
+    el.focus();
+    el.click();
+    return true;
+  }
+
+  // Fused target-resolution + action helpers so drivers execute in one evaluate.
+  async function resolveClick(target, opts, arm) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const point = await clickPoint(el);
+    if (point.error) return { error: point.error, ref: resolved.ref, next: resolved.next };
+    if (arm) armClick(el);
+    return { ref: resolved.ref, next: resolved.next, x: point.x, y: point.y };
+  }
+
+  function resolveFill(target, opts, text) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const reason = numberFill(el, text) || prepareFill(el);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
+  }
+
+  function resolveSelect(target, opts, value) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const point = centerPoint(el);
+    const reason = selectOption(el, value);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point };
+  }
+
+  function resolveFocus(target, opts) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    el.focus();
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
+  }
+
+  function resolveScrollTo(target, opts) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const reason = scrollTo(el);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
   }
 
   // Prepares a field for Input.insertText: focus and select its content.
@@ -664,6 +755,9 @@
 
   // Wait conditions. Returns true when the condition holds now.
   function check(condition) {
+    if (condition.urlContains != null && !location.href.includes(condition.urlContains)) {
+      return false;
+    }
     if (condition.text != null) {
       const wanted = norm(condition.text).toLowerCase();
       if (!wanted) return true;
@@ -686,6 +780,112 @@
     return true;
   }
 
-  Object.assign(S, { snapshot, resolve, element, clickPoint, prepareFill, numberFill, selectOption, scrollTo, scrollBy, check, describe });
+  function queryAllVisible(selector, limit) {
+    const out = [];
+    let more = false;
+    const walk = (root, depth) => {
+      for (const el of root.querySelectorAll(selector)) {
+        if (!visible(el)) continue;
+        if (out.length >= limit) {
+          more = true;
+          return;
+        }
+        out.push(el);
+      }
+      for (const el of root.querySelectorAll("*")) {
+        if (more) return;
+        if (el.shadowRoot) walk(el.shadowRoot, depth);
+        if ((el.localName === "iframe" || el.localName === "frame") && depth < 8) {
+          const inner = sameOriginDocument(el);
+          if (inner) walk(inner, depth + 1);
+        }
+      }
+    };
+    walk(document, 0);
+    return { elements: out, more };
+  }
+
+  // Extracts bounded visible data matching a CSS selector without exposing
+  // hidden content, password values or javascript: URLs.
+  function extract(opts) {
+    if (!opts || typeof opts.selector !== "string" || !opts.selector.trim()) {
+      return { error: "invalid_input" };
+    }
+    const maxItems = Math.max(1, Math.min(100, opts.maxItems || 50));
+    const maxChars = Math.max(200, Math.min(12000, opts.maxChars || 4000));
+    let matched;
+    let scanTruncated = false;
+    try {
+      const found = queryAllVisible(opts.selector, 200);
+      matched = found.elements;
+      scanTruncated = found.more;
+    } catch (_) {
+      return { error: "invalid_input" };
+    }
+    const fields = Array.isArray(opts.fields) && opts.fields.length ? opts.fields : ["text"];
+    const textOnly = fields.length === 1 && fields[0] === "text";
+    const items = [];
+    let chars = 0;
+    let truncated = scanTruncated;
+
+    const safeValue = (el) => {
+      const tag = el.localName;
+      if (tag === "input") {
+        const type = (el.getAttribute("type") || "text").toLowerCase();
+        if (type === "password") return "";
+        if (type === "checkbox" || type === "radio") return el.checked ? "checked" : "unchecked";
+        return clip(norm(el.value), 300);
+      }
+      if (tag === "textarea") return clip(norm(el.value), 300);
+      if (tag === "select") {
+        return clip(Array.from(el.selectedOptions).map((o) => norm(o.label || o.textContent)).join(", "), 200);
+      }
+      if (el.isContentEditable) return clip(textOf(el), 300);
+      return "";
+    };
+
+    const safeHref = (el) => {
+      const href = el.localName === "a" || el.localName === "area" ? (el.href || el.getAttribute("href")) : el.getAttribute("href");
+      if (!href || /^javascript:/i.test(String(href).trim())) return "";
+      return clip(String(href), 300);
+    };
+
+    for (const el of matched) {
+      if (items.length >= maxItems) {
+        truncated = true;
+        break;
+      }
+      let entry;
+      if (textOnly) {
+        entry = clip(textOf(el) || safeValue(el), 500);
+      } else {
+        entry = {};
+        for (const field of fields) {
+          if (field === "text") entry.text = clip(textOf(el) || safeValue(el), 500);
+          else if (field === "href") {
+            const href = safeHref(el);
+            if (href) entry.href = href;
+          } else if (field === "value") {
+            const val = safeValue(el);
+            if (val) entry.value = val;
+          }
+        }
+      }
+      const size = JSON.stringify(entry).length + 2;
+      if (items.length > 0 && chars + size > maxChars) {
+        truncated = true;
+        break;
+      }
+      items.push(entry);
+      chars += size;
+    }
+
+    return { items, count: matched.length, truncated };
+  }
+
+  Object.assign(S, {
+    snapshot, resolve, element, clickPoint, prepareFill, numberFill, selectOption, scrollTo, scrollBy, check, describe,
+    armClick, clickIfMissed, resolveClick, resolveFill, resolveSelect, resolveFocus, resolveScrollTo, extract,
+  });
   return true;
 })();

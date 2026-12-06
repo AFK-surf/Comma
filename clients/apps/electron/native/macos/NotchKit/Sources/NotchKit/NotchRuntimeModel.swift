@@ -34,6 +34,12 @@ final class NotchRuntimeModel {
 
     var selectedDisplayID: UInt32?
     var onLayoutInvalidated: (() -> Void)?
+    /// Notified whenever `presentationState` changes: `(isExpanded, userInitiated)`.
+    var onPresentationStateChanged: ((Bool, Bool) -> Void)?
+    /// Notified when the pointer moves inside `expandedHitFrame` while expanded.
+    var onPointerEnteredExpanded: (() -> Void)?
+    /// True only when the latest expansion came from an explicit user action.
+    var lastExpandWasUserInitiated = false
     var isAnimatingCollapse = false
     var expandedOverlayVisibleHeight: CGFloat = 0
     /// Incremented to request a one-shot "absorb" scale pulse of the notch shell
@@ -91,7 +97,15 @@ final class NotchRuntimeModel {
     }
 
     var windowShouldBeVisible: Bool {
-        !isSelectedScreenInFullScreen
+        !isSelectedScreenInFullScreen || scene.visibleInFullScreen
+    }
+
+    var currentNotchHeight: CGFloat {
+        deviceNotchFrame.height > 0 ? deviceNotchFrame.height : configuration.fallbackNotchSize.height
+    }
+
+    var isPointerInExpandedFrame: Bool {
+        presentationState == .expanded && expandedHitFrame.contains(NSEvent.mouseLocation)
     }
 
     func updateScene(_ scene: NotchScene) {
@@ -102,12 +116,16 @@ final class NotchRuntimeModel {
             && scene.notificationToken != nil
             && scene.notificationToken != lastNotificationToken
 
+        let wasExpanded = presentationState == .expanded
         self.scene = scene
         lastNotificationToken = scene.notificationToken
 
         if !scene.hasActivity {
             transitionToCollapsed()
             recalculateLayout()
+            if wasExpanded {
+                onPresentationStateChanged?(false, false)
+            }
             return
         }
 
@@ -143,35 +161,44 @@ final class NotchRuntimeModel {
         recalculateLayout()
     }
 
-    func open() {
+    func open(userInitiated: Bool = true) {
         guard scene.hasActivity, windowShouldBeVisible else { return }
+        let wasExpanded = presentationState == .expanded
         cancelPendingNotificationReset()
         cancelPendingCollapseCompletion()
         isAnimatingCollapse = false
+        lastExpandWasUserInitiated = userInitiated
         presentationState = .expanded
         recalculateLayout()
+        if !wasExpanded || userInitiated {
+            onPresentationStateChanged?(true, userInitiated)
+        }
     }
 
-    func close() {
+    func close(userInitiated: Bool = false) {
         cancelPendingNotificationReset()
         cancelPendingCollapseCompletion()
         let wasExpanded = presentationState == .expanded
         isAnimatingCollapse = false
+        lastExpandWasUserInitiated = false
         presentationState = scene.hasActivity ? .active : .collapsed
         updateCompactHoverState(for: NSEvent.mouseLocation)
         if wasExpanded || presentationState == .collapsed {
             startCollapseAnimation()
         }
         recalculateLayout()
+        if wasExpanded {
+            onPresentationStateChanged?(false, userInitiated)
+        }
     }
 
     func toggle() {
         guard windowShouldBeVisible else { return }
 
         if presentationState == .expanded {
-            close()
+            close(userInitiated: true)
         } else {
-            open()
+            open(userInitiated: true)
         }
     }
 
@@ -189,19 +216,22 @@ final class NotchRuntimeModel {
             return
         case .active, .notifying:
             guard compactHitFrame.contains(point) else { return }
-            open()
+            open(userInitiated: true)
         case .expanded:
             if compactHitFrame.contains(point) {
-                close()
+                close(userInitiated: true)
                 return
             }
             if !expandedHitFrame.contains(point) {
-                close()
+                close(userInitiated: true)
             }
         }
     }
 
     func handleMouseMoved(at point: NSPoint) {
+        if presentationState == .expanded, expandedHitFrame.contains(point) {
+            onPointerEnteredExpanded?()
+        }
         updateCompactHoverState(for: point)
     }
 

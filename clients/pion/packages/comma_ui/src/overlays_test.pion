@@ -1,0 +1,377 @@
+// The new floating and composite parts as a person meets them: a context menu at the pointer (kept in the window, its
+// keys, its submenu, its presets), a hover card (its delays, its handoff, kept inside its boundary), the drop overlay,
+// a choice list (pointer, arrows, number keys, many), the selection bar and the in-window notice.
+// (React: menu/test/{CopyContextMenu,LinkContextMenu,submenuSafeArea}.test.tsx, hover-card/test/{HoverCard,
+// HoverPanel}.test.tsx, ai-input/test/AiInput.test.tsx's drop overlay, choice-list/test/ChoiceList.test.tsx)
+
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+test "context menu: opens at the pointer, its first row takes the keys, a row acts and closes it, Escape closes it" {
+  let cm = ContextMenu::new()
+  let did = ui::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Message"))))
+      let _ = context_menu_on(a, cm)
+      context_menu_node(layer, a, cm, fn() { copy_menu_entries(fn(id : String) { did.v = id }, reply="Reply", forward="Forward") }, label="Message actions")
+    })
+  })
+  let (ax, ay, _, _) = rect_of(t, view::Role::Region, "Message")
+  t.right_click(ax + 100.0, ay + 50.0)
+  t.run_shown(400.0)
+  debug_assert(cm.open.get(), "a right press opens it")
+  debug_assert(t.focus_said().contains("Reply"), "the first row has the keys: \{t.focus_said()}")
+  let (mx, my, mw, _) = rect_of(t, view::Role::Menu, "Message actions")
+  debug_assert((mx - (ax + 100.0 + comma_tokens::space_xs)).abs() < 1.0 && (my - (ay + 50.0)).abs() < 1.0, "its top left is spacing.xs right of the pointer: \{mx},\{my}")
+  debug_assert(mw >= tw(44.0), "at least min-w-44: \{mw}")
+  debug_assert(t.query(view::Role::Separator) is Some(_), "Forward comes after a separator")
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(did.v == "copy" && !cm.open.get(), "↓ from Reply to Copy, Enter acts and closes: \{did.v}")
+  cm.open_at(10.0, 10.0)
+  t.run_shown(400.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!cm.open.get(), "Escape closes it")
+  t.dispose()
+}
+
+test "context menu: flips to the pointer's left and moves up to stay in the window near its corner" {
+  let cm = ContextMenu::new()
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(800.0))).height(view::Live::Is(Some(600.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Page"))))
+      let _ = context_menu_on(a, cm)
+      context_menu_node(layer, a, cm, fn() { text_edit_menu_entries(fn(_id : String) { () }) }, label="Edit")
+    })
+  })
+  t.right_click(830.0, 630.0)
+  t.run_shown(400.0)
+  let (mx, my, mw, mh) = rect_of(t, view::Role::Menu, "Edit")
+  debug_assert(mx + mw <= 900.0 && my + mh <= 700.0 && mx >= 0.0 && my >= 0.0, "inside the 900×700 window: \{mx},\{my} \{mw}×\{mh}")
+  debug_assert(mx + mw <= 830.0, "flipped to the pointer's left")
+  for l in ["Copy", "Paste", "Cut", "Select all"] {
+    debug_assert(t.query(view::Role::MenuItem, label=l) is Some(_), "TextEdit has \{l}")
+  }
+  t.dispose()
+}
+
+test "context menu: Shift+F10 opens it from the keys; disabled preset rows do nothing; a submenu opens with →" {
+  let cm = ContextMenu::new()
+  let did = ui::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Image" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    let _ = context_menu_on(a, cm)
+    context_menu_node(layer, a, cm, fn() {
+      let all = media_menu_entries(fn(id : String) { did.v = id }, can_attach=false, copy_frame="Copy frame")
+      all.push(context_submenu("Open in", [menu_item("Preview", fn() { did.v = "preview" }), menu_item("Finder", fn() { did.v = "finder" })], divided=true))
+      all
+    }, label="Media")
+  })
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Image")
+  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(100.0)
+  t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+  t.run_shown(400.0)
+  debug_assert(cm.open.get(), "Shift+F10 opens it")
+  debug_assert(t.get(view::Role::MenuItem, label="Add to context").disabled, "Add to context is disabled without can_attach")
+  debug_assert(t.get(view::Role::MenuItem, label="Copy frame").disabled, "Copy frame is disabled without can_copy_frame")
+  let (lx, ly, lw, lh) = rect_of(t, view::Role::MenuItem, "Add to context")
+  t.tap(lx + lw / 2.0, ly + lh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(did.v == "" && cm.open.get(), "a disabled row does nothing")
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::MenuItem, "Open in")
+  t.tap(sx + sw / 2.0, sy + sh / 2.0)
+  t.run_shown(400.0)
+  let (px, _, _, _) = rect_of(t, view::Role::MenuItem, "Preview")
+  debug_assert(px > sx + sw - 1.0, "the submenu opens beside its row: \{px} > \{sx + sw}")
+  t.click(view::Role::MenuItem, label="Finder")
+  t.run_shown(400.0)
+  debug_assert(did.v == "finder" && !cm.open.get(), "a submenu row acts and closes the whole menu: \{did.v}")
+  debug_assert(headless::submenu_in_aim_corridor(110.0, 105.0, 100.0, 100.0, 200.0, 50.0, 100.0, 200.0), "a point aimed at the submenu is in its corridor")
+  debug_assert(!headless::submenu_in_aim_corridor(110.0, 40.0, 100.0, 100.0, 200.0, 50.0, 100.0, 200.0), "one heading away is not")
+  t.dispose()
+}
+
+test "link menu leaves out Copy message where none is given; copy menu leaves out Reply and Forward" {
+  let link = link_menu_entries(fn(_id : String) { () })
+  debug_assert(link.length() == 3, "three link rows")
+  let link4 = link_menu_entries(fn(_id : String) { () }, copy_message="Copy message")
+  debug_assert(link4.length() == 4, "four with Copy message")
+  debug_assert(copy_menu_entries(fn(_id : String) { () }).length() == 1, "Copy alone")
+}
+
+test "hover card: opens after its delay, not before; leaving closes it after the close delay; a press dismisses it" {
+  let open = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Quote" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "Preview body" }) }, label="Quote preview", open=open)
+  })
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Quote")
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(150.0)
+  debug_assert(!open.get(), "not before 250ms")
+  t.run_shown(200.0)
+  debug_assert(open.get() && t.find("Preview body") is Some(_), "open after its delay")
+  let (_, cy, cw, _) = rect_of(t, view::Role::Group, "Quote preview")
+  debug_assert((cw - tw(80.0)).abs() < 0.5, "320 wide: \{cw}")
+  debug_assert(cy >= by + bh + comma_tokens::space_md - 1.0, "under its trigger, spacing.md away")
+  t.move_to(850.0, 650.0)
+  t.run_shown(50.0)
+  debug_assert(open.get(), "still open within its close delay")
+  t.run_shown(300.0)
+  debug_assert(!open.get(), "closed after it")
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "open again")
+  t.tap(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(50.0)
+  debug_assert(!open.get(), "a press on its trigger dismisses it at once")
+  t.dispose()
+}
+
+test "hover card: kept 12px inside its boundary and no wider than it less 24px" {
+  let open = signals::signal(true)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(route : view::View) -> Unit {
+      let _ = route.width(view::Live::Is(Some(300.0))).height(view::Live::Is(Some(300.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).says(view::Live::Is(Some(view::said(view::Role::Region, label="Route"))))
+      let a = button_node(route, fn() { "Edge" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+      hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "Bounded" }) }, label="Bounded card", boundary=route, open=open)
+    })
+  })
+  t.run_shown(400.0)
+  let (rx, _, rw, _) = rect_of(t, view::Role::Region, "Route")
+  let (cx, _, cw, _) = rect_of(t, view::Role::Group, "Bounded card")
+  debug_assert((cw - (rw - hover_card_boundary_inset)).abs() < 0.5, "as wide as the boundary less 24: \{cw} of \{rw}")
+  debug_assert(cx >= rx + hover_card_boundary_padding - 0.5 && cx + cw <= rx + rw - hover_card_boundary_padding + 0.5, "inside the boundary: \{cx}+\{cw} in \{rx}+\{rw}")
+  // (the placement itself, pure)
+  debug_assert(hover_card_x(250.0, 40.0, 100.0, 0.0, 300.0) == 188.0, "moved left to stay 12 inside")
+  debug_assert(hover_card_x(5.0, 40.0, 100.0, 0.0, 300.0) == 12.0, "moved right to stay 12 inside")
+  debug_assert(hover_card_x(250.0, 40.0, 100.0, 0.0, 300.0, end=true) == 188.0, "its end lined up, kept in")
+  debug_assert(hover_card_x(100.0, 40.0, 100.0, 0.0, 300.0, end=true) == 40.0, "its end lined up with the anchor's")
+  debug_assert(hover_card_width(320.0, 200.0) == 176.0 && hover_card_width(320.0, 1000.0) == 320.0, "boundary max width")
+  t.dispose()
+}
+
+test "hover card: a second card taking over closes the first at once" {
+  let a_open = signals::signal(false)
+  let b_open = signals::signal(false)
+  let t = layered(fn(p0 : view::View, layer : Layer) {
+    let p = p0.box(fn(r : view::View) -> Unit { let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(400.0)) })
+    let a = button_node(p, fn() { "First" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "One" }) }, label="A card", open=a_open)
+    let b = button_node(p, fn() { "Second" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, b, fn(c : view::View) { let _ = text_node(c, fn() { "Two" }) }, label="B card", open=b_open)
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "First")
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  debug_assert(a_open.get(), "first open")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Second")
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(b_open.get() && !a_open.get(), "the second took over")
+  t.dispose()
+}
+
+test "drop overlay: hidden and pressless at rest, seen as files are held over its box, files taken where let go" {
+  let held = signals::signal(false)
+  let got = ui::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(shell : view::View) -> Unit {
+      let _ = shell.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Composer"))))
+      let _ = file_drop(shell, held, fn(_p : ui::Pick) { got.v = got.v + 1 })
+      let _ = drop_overlay_node(shell, fn() { held.get() }, fn() { "Drop anything here" }, fn() { "Files, images and videos" })
+    })
+  })
+  debug_assert(t.query(view::Role::Status, label="Drop anything here") is None, "not read out at rest")
+  let (sx, sy, _, _) = rect_of(t, view::Role::Region, "Composer")
+  t.hold_files(Some((sx + 100.0, sy + 100.0)))
+  t.run_shown(300.0)
+  debug_assert(held.get(), "held over it")
+  let (ox, oy, ow, oh) = rect_of(t, view::Role::Status, "Drop anything here")
+  debug_assert((ox - (sx + comma_tokens::space_md)).abs() < 1.0 && (ow - (600.0 - 2.0 * comma_tokens::space_md)).abs() < 1.0 && (oh - (200.0 - 2.0 * comma_tokens::space_md)).abs() < 1.0 && oy > sy, "inset-md over the box: \{ox},\{oy} \{ow}×\{oh}")
+  t.drop_files(sx + 100.0, sy + 100.0, [("a.txt", "hi".to_bytes())])
+  t.run_shown(300.0)
+  debug_assert(got.v == 1 && !held.get(), "taken, the overlay gone")
+  t.dispose()
+}
+
+test "choice list: a press picks one, the arrows move it, number keys pick, a disabled option is skipped" {
+  let value : signals::Signal[Array[String]] = signals::signal([])
+  let opts = [choice_option("a", "Alpha", description="First"), choice_option("b", "Beta", badge="Recommended"), choice_option("c", "Gamma", disabled=true), choice_option("d", "Delta")]
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(360.0)))
+      let _ = choice_list_node(w, opts, value, label="Pick one", shortcuts=fn() { true })
+    })
+  })
+  t.click(view::Role::Radio, label="Beta")
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["b"], "Beta picked: \{value.get().join(",")}")
+  cause(fn() { value.set(["a"]) })
+  t.tab()
+  t.run_shown(100.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["b"], "↓ to Beta: \{value.get().join(",")}")
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["d"], "↓ skips the disabled Gamma: \{value.get().join(",")}")
+  t.key(1000 + 49)
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["a"], "1 picks Alpha: \{value.get().join(",")}")
+  t.key(1000 + 51)
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["a"], "3 does not pick the disabled Gamma")
+  debug_assert(t.find("1") is Some(_) && t.find("Recommended") is Some(_) && t.find("First") is Some(_), "keys, badge and description shown")
+  let (_, _, w0, h0) = rect_of(t, view::Role::Radio, "Alpha")
+  debug_assert(w0 > 300.0 && h0 >= 44.0, "the whole row is the target: \{w0}×\{h0}")
+  t.dispose()
+}
+
+test "choice list (multiple): checkboxes keep the options' order; unchecking removes one" {
+  let value : signals::Signal[Array[String]] = signals::signal([])
+  let opts = [choice_option("a", "Alpha"), choice_option("b", "Beta"), choice_option("c", "Gamma")]
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = choice_list_node(p, opts, value, label="Pick many", multiple=true)
+  })
+  t.click(view::Role::Checkbox, label="Gamma")
+  t.run_shown(100.0)
+  t.click(view::Role::Checkbox, label="Alpha")
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["a", "c"], "in the options' order: \{value.get().join(",")}")
+  t.click(view::Role::Checkbox, label="Gamma")
+  t.run_shown(100.0)
+  debug_assert(value.get() == ["a"], "unchecked: \{value.get().join(",")}")
+  debug_assert(choice_toggle(opts, ["a"], "b", true, multiple=false) == ["b"], "single replaces")
+  t.dispose()
+}
+
+test "selection bar: comes for a selection at the list's foot, its pills act, its close clears it" {
+  let n = signals::signal(0)
+  let archived = ui::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(list : view::View) -> Unit {
+      let _ = list.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(400.0))).says(view::Live::Is(Some(view::said(view::Role::List, label="Files"))))
+      selection_bar_node(list, fn() { n.get() > 0 }, fn() { "\{n.get()} selected" }, fn() { n.set(0) }, actions=fn(b : view::View) {
+        let _ = selection_bar_button_node(b, fn() { "Archive" }, fn() { archived.v = archived.v + 1 })
+      }, label="Selected files")
+    })
+  })
+  debug_assert(t.query(view::Role::Toolbar, label="Selected files") is None, "none without a selection")
+  cause(fn() { n.set(3) })
+  t.run_shown(400.0)
+  let (lx, ly, lw, lh) = rect_of(t, view::Role::List, "Files")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Toolbar, "Selected files")
+  debug_assert(((bx + bw / 2.0) - (lx + lw / 2.0)).abs() < 1.0 && ((ly + lh) - (by + bh) - comma_tokens::space_3xl).abs() < 1.0, "centred, bottom-3xl up")
+  debug_assert(t.find("3 selected") is Some(_), "its count")
+  t.click(view::Role::Button, label="Archive")
+  debug_assert(archived.v == 1, "a pill acts")
+  t.click(view::Role::Button, label="Clear selection")
+  t.run_shown(400.0)
+  debug_assert(n.get() == 0 && t.query(view::Role::Toolbar, label="Selected files") is None, "close clears it")
+  t.dispose()
+}
+
+test "in-window notice: its words centred, both buttons call back" {
+  let shown = ui::ref_new(0)
+  let back = ui::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(panel : view::View) -> Unit {
+      let _ = panel.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+      let _ = in_window_notice_node(panel, fn() { "Opened in a window" }, fn() { "This app is open in a window of its own." }, fn() { shown.v = shown.v + 1 }, fn() { back.v = back.v + 1 })
+    })
+  })
+  t.click(view::Role::Button, label="Show window")
+  t.click(view::Role::Button, label="Move back")
+  debug_assert(shown.v == 1 && back.v == 1, "both act")
+  let (sx, _, sw, _) = rect_of(t, view::Role::Status, "Opened in a window")
+  debug_assert(sw > 300.0 && sx >= 40.0, "fills its panel")
+  t.dispose()
+}
+
+test "hover card: closing, it lets a press through at once; let go, it hands nothing to the next card" {
+  let open = signals::signal(false)
+  let shown = signals::signal(true)
+  let under = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Quote" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    hover_card_node(layer, a, fn(c : view::View) { let _ = text_node(c, fn() { "Body" }) }, label="Quote preview", open=open)
+    let _ = button_node(p, fn() { "Under" }, fn() { under.v = under.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
+    p.show(fn() { shown.get() }, fn(q : view::View) {
+      let b = button_node(q, fn() { "Other" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+      hover_card_node(layer, b, fn(c : view::View) { let _ = text_node(c, fn() { "Other body" }) }, label="Other preview")
+    })
+  })
+  let (ax, ay, aw, ah) = rect_of(t, view::Role::Button, "Quote")
+  let (ux, uy, uw, uh) = rect_of(t, view::Role::Button, "Under")
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "open")
+  t.move_to(850.0, 650.0)
+  t.run_shown(110.0)
+  debug_assert(!open.get(), "closing")
+  t.tap(ux + uw / 2.0, uy + uh / 2.0)
+  debug_assert(under.v == 1, "the press reaches what is under the leaving card")
+  // (a card open, then let go with its trigger: the next card opens on its own)
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Other")
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label="Other preview") is Some(_), "the other card open")
+  cause(fn() { shown.set(false) })
+  t.run_shown(400.0)
+  t.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "the first opens again, nothing left of the one let go")
+  t.dispose()
+}
+
+test "selection bar: leaving, it takes no press" {
+  let n = signals::signal(2)
+  let under = ui::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(list : view::View) -> Unit {
+      let _ = list.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(300.0)))
+      let _ = list.box(fn(fill : view::View) -> Unit {
+        let _ = fill.over(view::Live::Is(true))
+        let _ = button_node(fill, fn() { "Row" }, fn() { under.v = under.v + 1 }, hierarchy=Hierarchy::TertiaryGray)
+      })
+      selection_bar_node(list, fn() { n.get() > 0 }, fn() { "\{n.get()} selected" }, fn() { n.set(0) }, label="Selected")
+    })
+  })
+  t.run_shown(300.0)
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Toolbar, "Selected")
+  cause(fn() { n.set(0) })
+  t.run_shown(20.0)
+  debug_assert(t.press_lands_at(bx + bw / 2.0, by + bh / 2.0) != "Selected", "nothing of the leaving bar takes the press: \{t.press_lands_at(bx + bw / 2.0, by + bh / 2.0)}")
+  t.dispose()
+}
+
+test "context menu: an open submenu closes with its menu" {
+  let cm = ContextMenu::new()
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Target" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+    let _ = context_menu_on(a, cm)
+    context_menu_node(layer, a, cm, fn() { [context_submenu("Open in", [menu_item("Preview", fn() { () })])] }, label="Menu")
+  })
+  cm.open_at(10.0, 10.0)
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label="Open in")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Preview") is Some(_), "the submenu open")
+  cm.close()
+  t.move_to(850.0, 650.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Preview") is None, "closed with its menu")
+  cm.open_at(10.0, 10.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Preview") is None, "it closed with its menu and does not come back open")
+  t.dispose()
+}

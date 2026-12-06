@@ -100,9 +100,8 @@ pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> U
   let h = MiniAppHost::{ bridge, pages: [], windows: Map::new(), log, ready: [] }
   let _ = ui::on_before_frame(fn() { h.pump() })
   if windows && hostapi::windows_in_process() {
-    ui::set_window_tree(fn(_wid : Int, what : String) -> (view::View) -> Unit {
-      fn(root : view::View) { h.window_tree(root, what) }
-    })
+    // (Invar's one maker of windows' trees is windows.pion's: this host makes its kind's)
+    window_kind("mini-app", fn(root : view::View, _wid : Int, what : String) { h.window_tree(root, what) })
     ui::when_window_closed(fn(wid : Int) {
       match h.windows.get(wid) {
         Some(app) => {
@@ -114,6 +113,7 @@ pub fn install_mini_app_host(bridge : comma_bridge::Bridge, log~ : (String) -> U
       }
     })
     bridge.on_app_window(Some(fn(id : String) { h.open_window(id) }))
+    bridge.on_app_window_close(Some(fn(id : String) { h.close_window(id) }))
   }
   h
 }
@@ -141,6 +141,55 @@ fn MiniAppHost::open_window(self : MiniAppHost, id : String) -> Unit {
     return
   }
   self.windows.set(wid, id)
+}
+
+///|
+/// The app `id`'s own window closed: the app back in the Apps page's place, its window let go of after the frame under
+/// way.
+pub fn MiniAppHost::close_window(self : MiniAppHost, id : String) -> Unit {
+  let wids : Array[Int] = []
+  for w in self.windows.keys() {
+    if self.windows.get(w) == Some(id) {
+      wids.push(w)
+    }
+  }
+  for w in wids {
+    self.windows.remove(w)
+    self.drop_pages(id)
+    self.bridge.set_app_windowed(id, false)
+    ui::after_frame(fn() { ui::window_close_here(w) })
+  }
+}
+
+///|
+/// Every app's own window closed (the app reset): each app back in the Apps page's place, its window let go of after
+/// the frame under way.
+pub fn MiniAppHost::close_all_windows(self : MiniAppHost) -> Unit {
+  let wids : Array[Int] = []
+  for w in self.windows.keys() {
+    wids.push(w)
+  }
+  for w in wids {
+    match self.windows.get(w) {
+      Some(app) => {
+        self.windows.remove(w)
+        self.drop_pages(app)
+        self.bridge.set_app_windowed(app, false)
+      }
+      None => ()
+    }
+    ui::after_frame(fn() { ui::window_close_here(w) })
+  }
+}
+
+///|
+/// How many apps run in a window of their own now.
+pub fn MiniAppHost::windows_open(self : MiniAppHost) -> Int {
+  let mut n = 0
+  for _w in self.windows.keys() {
+    n = n + 1
+  }
+  n
 }
 
 // The tree of an app's own window: its container, as on the Apps page.

@@ -158,6 +158,8 @@
   "station.notice.auth": "Auth failed; an admin needs to check the account: {error}",
   "station.notice.cannotStart": "Couldn't start the agent: {error}",
   "station.notice.exited": "Agent process exited unexpectedly; reply to resume: {error}",
+  "station.notice.exitedOom": "Agent process was likely terminated by the sandbox Linux OOM killer; reduce concurrency or memory usage and reply to retry: {error}",
+  "station.notice.exitedOomWithMemory": "Agent process was likely terminated by the sandbox Linux OOM killer ({memory}); reduce concurrency or memory usage and reply to retry: {error}",
   "station.notice.failed": "This turn failed: {error}",
   "station.notice.file": "(File)",
   "station.notice.noResult": "This turn stopped without a result; reply to continue",

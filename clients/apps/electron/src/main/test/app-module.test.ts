@@ -314,6 +314,63 @@ describe("Electron main composition root", () => {
         )
       );
       expect(prefs).toEqual({ showInNotch: false });
+      await expect(
+        readFile(
+          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
+          "utf8"
+        )
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      await rm(connectorRuntimeRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("writes and cleans up the runtime-scoped notch-bridge pairing file", async () => {
+    let resolvePaired!: (config: unknown) => void;
+    const paired = new Promise<unknown>((resolve) => {
+      resolvePaired = resolve;
+    });
+    const setBridgeConfig = vi.fn((config: unknown) => {
+      if (config !== undefined) resolvePaired(config);
+    });
+    const notch = { ...createNotchProvider(), setBridgeConfig };
+    const connectorRuntimeRoot = await mkdtemp(join(tmpdir(), "comma-cu-bridge-"));
+    const app = await createTestElectronMainContext({ connectorRuntimeRoot, notch });
+
+    try {
+      const configured = await paired;
+      expect(configured).toEqual(
+        expect.objectContaining({
+          socketPath: expect.stringMatching(/\.sock$/),
+          token: expect.stringMatching(/^[0-9a-f]{64}$/),
+        })
+      );
+      const pairing = JSON.parse(
+        await readFile(
+          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
+          "utf8"
+        )
+      );
+      expect(configured).toEqual(pairing);
+
+      // Turning off CU's default preference while Task Notch stays on keeps the bridge
+      // paired so explicit virtual_desktop=true sessions still merge into NotchHost.
+      await app.appPreferences.update({ showComputerUseInNotch: false });
+      const pairingAfterCuDefaultOff = JSON.parse(
+        await readFile(
+          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
+          "utf8"
+        )
+      );
+      expect(pairingAfterCuDefaultOff).toEqual(pairing);
+    } finally {
+      await app.close();
+      expect(setBridgeConfig).toHaveBeenLastCalledWith(undefined);
+      await expect(
+        readFile(
+          join(connectorRuntimeRoot, "computer-use", "notch-bridge.json"),
+          "utf8"
+        )
+      ).rejects.toMatchObject({ code: "ENOENT" });
       await rm(connectorRuntimeRoot, { force: true, recursive: true });
     }
   });

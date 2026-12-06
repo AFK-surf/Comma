@@ -73,6 +73,8 @@ export type HeldScreenStream = {
    * first that listens: a copy goes onto this device's clipboard once.
    */
   onCopied(listener: (clip: ScreenClip) => void): () => void;
+  /** Runs once the underlying mesh view open request has been issued (or immediately if already opened/failed). */
+  whenOpened(listener: () => void): () => void;
   release(): void;
 };
 
@@ -83,6 +85,9 @@ type SharedStream = {
   drivers: Set<(view: HeldScreenStreamView) => void>;
   /** Drives or watches as its drivers say now. */
   steer(): void;
+  opened: boolean;
+  openedListeners: Set<() => void>;
+  markOpened(): void;
   /** Apart from `view`: they change many times a second, and only the statistics and the pointer read them. */
   stats: ScreenStreamStats;
   cursor: ScreenCursor | undefined;
@@ -96,6 +101,7 @@ type SharedStream = {
   retry(): void;
   close(): void;
   cancelClose: (() => void) | undefined;
+  cancelDropControl: (() => void) | undefined;
 };
 
 // A `<video>` takes some time to attach to a stream, and misses a frame written before: when a frame is shown again for
@@ -261,6 +267,14 @@ function open(
       reopen();
     },
     stats: {},
+    opened: false,
+    openedListeners: new Set(),
+    markOpened: () => {
+      if (shared.opened) return;
+      shared.opened = true;
+      for (const listener of shared.openedListeners) listener();
+      shared.openedListeners.clear();
+    },
     cursor: undefined,
     cursorListeners: new Set(),
     agentPointerListeners: new Set(),
@@ -280,6 +294,9 @@ function open(
     },
     close: () => {
       closed = true;
+      shared.markOpened();
+      shared.cancelDropControl?.();
+      shared.cancelDropControl = undefined;
       stopAgain();
       stopLooking();
       muteListeners.delete(hearMute);
@@ -288,6 +305,7 @@ function open(
       peer.close();
     },
     cancelClose: undefined,
+    cancelDropControl: undefined,
   };
   streams.set(key, shared);
   // The link's tone to who holds it, as it changes: the bars say it without the panel reading the statistics.
@@ -304,6 +322,12 @@ function open(
         const ask = (opus: boolean) => {
           const apps =
             options.target === "app" ? pinned.get(options.source.key) : undefined;
+          const observeEvent: typeof onEvent = (event) => {
+            onEvent(event);
+            if (event.type === "state" && event.state.control !== undefined) {
+              shared.markOpened();
+            }
+          };
           return mesh.open(
             {
               target: options.target,
@@ -319,7 +343,7 @@ function open(
               ...screenQualityBounds(options.quality, options.side),
               ...(options.quality ? { quality: options.quality } : {}),
             },
-            onEvent,
+            observeEvent,
             signal
           );
         };
@@ -330,6 +354,9 @@ function open(
       send: mesh.send,
       onStream: (media) => publish(key, shared, { media }),
       onState: (state) => {
+        if (state === "live" || state === "failed") {
+          shared.markOpened();
+        }
         // (a stream that failed has no link to tell of)
         if (state === "failed") {
           shared.stats.rtt = undefined;
@@ -343,6 +370,7 @@ function open(
         });
       },
       onFailure: (failure, code) => {
+        shared.markOpened();
         stopLooking();
         // Between the lock and what comes after it there may be no app at all: look again.
         if (looking && screenFailureKind(failure) === "app-gone") {
@@ -426,6 +454,7 @@ function open(
       },
       // Out of the mesh's reach (or this page decodes nothing): said so, and tried again by itself.
       onUnavailable: () => {
+        shared.markOpened();
         if (closed) return;
         if (looking) {
           looking = false;
@@ -492,6 +521,8 @@ export function holdScreenStream(
   const held = shared ?? open(key, options);
   held.cancelClose?.();
   held.cancelClose = undefined;
+  held.cancelDropControl?.();
+  held.cancelDropControl = undefined;
   held.holders.add(listen);
   const drive = (on: boolean) => {
     if (on) held.drivers.add(listen);
@@ -534,14 +565,38 @@ export function holdScreenStream(
       held.copiedListeners.add(listener);
       return () => void held.copiedListeners.delete(listener);
     },
+    whenOpened(listener) {
+      if (held.opened) {
+        listener();
+        return nothing;
+      }
+      held.openedListeners.add(listener);
+      return () => void held.openedListeners.delete(listener);
+    },
     release() {
       for (const cancel of repaints) cancel();
       for (const listener of cursorListeners) held.cursorListeners.delete(listener);
       for (const listener of agentPointerListeners)
         held.agentPointerListeners.delete(listener);
       held.holders.delete(listen);
-      drive(false);
-      if (held.holders.size > 0 || streams.get(key) !== held) return;
+      held.drivers.delete(listen);
+      if (held.holders.size > 0 || streams.get(key) !== held) {
+        held.steer();
+        return;
+      }
+      // Defer releasing Control across the current React commit so moving a screen
+      // between the sidebar panel and a pop-out window (unmount cleanup -> mount effect)
+      // keeps the station's desktop hold unbroken with zero wire dip.
+      let dropCancelled = false;
+      held.cancelDropControl?.();
+      held.cancelDropControl = () => {
+        dropCancelled = true;
+      };
+      queueMicrotask(() => {
+        if (dropCancelled) return;
+        held.cancelDropControl = undefined;
+        held.steer();
+      });
       held.cancelClose = uiClock.after(LINGER_MS, () => {
         streams.delete(key);
         held.close();

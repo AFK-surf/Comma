@@ -67,7 +67,12 @@ export function miniAppRuntimeSrc(): string {
 export const MINI_APP_MAX_RUNNING = 3;
 export const MINI_APP_START_TIMEOUT_MS = 10_000;
 const PING_EVERY_MS = 1000;
-const STALL_AFTER_MS = 5000;
+/**
+ * Pings in a row the app leaves unanswered before it counts as stalled. Counted in pings, not
+ * elapsed time: a throttled or busy host (a background tab, App Nap, a long task) runs its ticks
+ * late, and the app can only answer a ping it was sent.
+ */
+const STALL_AFTER_PINGS = 5;
 const MAX_PICKED_FILES = 10;
 const MAX_PICKED_BYTES = 20 * 1_048_576;
 /** A photo's longer side at most: the app gets a JPEG of about 1 MB or less. */
@@ -1122,7 +1127,7 @@ function RunningFrame({
           });
           return;
         case "pong":
-          lastPong = uiClock.monotonic();
+          unanswered = 0;
           return;
         case "call":
           if (typeof message.id === "number" && typeof message.op === "string")
@@ -1132,7 +1137,7 @@ function RunningFrame({
       }
     };
 
-    let lastPong = uiClock.monotonic();
+    let unanswered = 0;
     let initialized = false;
     const onWindowMessage = (event: MessageEvent) => {
       // Only this host's own frame hands over a port: any other window is ignored.
@@ -1181,12 +1186,12 @@ function RunningFrame({
           end({ status: "failed", reason: error.message ?? "" })
       );
       let n = 0;
-      lastPong = uiClock.monotonic();
       watchdog = uiClock.every(PING_EVERY_MS, () => {
-        if (uiClock.monotonic() - lastPong > STALL_AFTER_MS) {
+        if (unanswered >= STALL_AFTER_PINGS) {
           end({ status: "stalled" });
           return;
         }
+        unanswered += 1;
         channel?.port1.postMessage({ type: "ping", n: ++n });
       });
     };

@@ -1,0 +1,299 @@
+// Settings held to the React tests they port, each test naming its case: AppSettingsRoute's sidebar in a personal
+// workspace (six groups) and in a Team Workspace (the organization's seven pages), a settings dialog run by Enter
+// (Dialog.test.tsx through Profile's name), the account's deletion in its three steps (AccountDeletionDialog), the
+// Members directory's search and seats (TeamMembersDirectory), Tailscale's states and their acts
+// (useTailscaleCategory), and Inbound API's New key and its form.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+// (where `w` is drawn first below `after`, -1 where it is not)
+fn sa_y(t : ui::Tester, w : String, after : Double) -> Double {
+  let mut best = -1.0
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 && d.x > 100.0 && d.y > after && (best < 0.0 || d.y < best) {
+      best = d.y
+    }
+  }
+  best
+}
+
+fn sa_team_feed() -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true }
+}
+
+fn sa_channels(rows : Array[comma_app_state::ChannelRow], keys~ : Option[Array[comma_app_state::InboundKey]] = None, peers~ : Array[String] = []) -> comma_app_state::MoreFeed {
+  comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: rows, keys, peers })
+}
+
+// React: computeSettingsView.test.tsx / AppSettingsRoute (a personal workspace: Preferences, Work, System, Archived,
+// Shared, Advanced, in that order)
+test "settings: a personal workspace's sidebar holds its six groups in order, each with its categories" {
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::General)
+  // (the sidebar scrolls: the first three groups in view, in order; every group's categories there to reach)
+  let mut last = -1.0
+  for g in ["settings_group_preferences", "settings_group_work", "settings_group_system"] {
+    let y = sa_y(t, msg(g), last)
+    debug_assert(y > last, "\{g} shown below the one before: \{y} after \{last}")
+    last = y
+  }
+  for g in comma_app_state::settings_groups() {
+    for tab in g.1 {
+      debug_assert(t.query(view::Role::Button, label=tab_label(tab)) is Some(_), "category \{tab_label(tab)} of \{g.0}")
+    }
+  }
+  debug_assert(comma_app_state::settings_groups().length() == 6, "six groups")
+  debug_assert(!shows(t, msg("team_settings_members")), "no organization page")
+  t.dispose()
+}
+
+// React: AppSettingsRoute in a Team Workspace (Account & General, the organization's seven pages, Your workspace)
+test "settings: a Team Workspace's sidebar lists the organization's seven pages and none of the personal groups" {
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::General, feed=sa_team_feed())
+  let org = [comma_app_state::SettingsTab::TeamGeneral, comma_app_state::SettingsTab::TeamMembers, comma_app_state::SettingsTab::TeamPermissions, comma_app_state::SettingsTab::TeamSecurity, comma_app_state::SettingsTab::TeamPlugins, comma_app_state::SettingsTab::TeamMcp, comma_app_state::SettingsTab::TeamUsage]
+  let mut last = -1.0
+  for tab in org {
+    let y = sa_y(t, tab_label(tab), last)
+    debug_assert(y > last, "\{tab_label(tab)} in order: \{y}")
+    last = y
+  }
+  for g in ["settings_group_preferences", "settings_group_work", "settings_group_advanced"] {
+    debug_assert(!shows(t, msg(g)), "no personal group \{g}")
+  }
+  debug_assert(!shows(t, tab_label(comma_app_state::SettingsTab::UsageBilling)) && !shows(t, tab_label(comma_app_state::SettingsTab::Briefing)), "no personal billing or briefing")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:194 "runs the primary action on Enter" (through Profile's Edit name)
+test "settings: Profile's name dialog saves with Enter, as its primary action wears the return keycap" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::EditName)))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_profile_edit_name")) is Some(_), "the dialog")
+  t.click(view::Role::TextField, label=msg("settings_profile_name"))
+  t.type_text(" Chen")
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  let mut saved = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SaveName(n)) => saved = n
+      _ => ()
+    }
+  }
+  debug_assert(saved.contains(" Chen"), "Enter saved the name: \{saved}")
+  t.dispose()
+}
+
+// React: AccountDeletionDialog (what it does and Continue; the email typed and Send code only once it matches; the
+// code and Confirm deletion)
+test "settings: deleting the account takes three steps: Continue, the email typed to send a code, the code to confirm" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  t.click(view::Role::Button, label=msg("settings_delete_account"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_delete_account")) is Some(_), "the dialog")
+  debug_assert(t.query(view::Role::TextField, label=msg("settings_delete_account_type_email_label")) is None, "no field at first")
+  t.click(view::Role::Button, label=msg("settings_delete_account_continue"))
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("settings_delete_account_type_email_label"))
+  t.type_text("someone@example.com")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("settings_delete_account_send_code"))
+  t.run_shown(200.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestDeletionCode)), "another address sends nothing")
+  t.act(view::Role::TextField, view::Action::SetText(m.account.get().email), label=msg("settings_delete_account_type_email_label"))
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("settings_delete_account_send_code"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestDeletionCode)), "its own address sends the code")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), deletion_sent: true })))
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("settings_delete_account_code_label"))
+  t.type_text("424242")
+  t.click(view::Role::Button, label=msg("settings_delete_account_confirm"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeleteAccount("424242"))), "confirmed with its code")
+  t.dispose()
+}
+
+fn sa_team(m : comma_app_state::AppModel, can_manage : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme Studio",
+    slug: "acme",
+    role: if can_manage { "admin" } else { "member" },
+    can_manage,
+    member_count: 2,
+    seat_limit: 5,
+    members: [
+      comma_app_state::TeamMemberRow::{ id: "u1", name: "Lin", email: "lin@example.com", role: "owner", is_self: true, pending: false },
+      comma_app_state::TeamMemberRow::{ id: "u2", name: "Kai", email: "kai@example.com", role: "member", is_self: false, pending: false },
+    ],
+  }))))
+}
+
+// React: TeamMembersDirectory.chromium.test.tsx (the search over name and email, the seats, Invite for who manages)
+test "settings: Members searches by name or email, says the seats used, and offers Invite only to who manages" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=sa_team_feed())
+  sa_team(m, true)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "lin@example.com") && shows(t, "kai@example.com"), "both: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("team_settings_member_seats_fact", args=[("used", "2"), ("total", "5")])), "the seats")
+  debug_assert(!t.get(view::Role::Button, label=msg("team_settings_invite")).disabled, "Invite for an admin")
+  t.click(view::Role::TextField, label=msg("team_settings_member_search"))
+  t.type_text("kai@")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "kai@example.com") && !shows(t, "lin@example.com"), "by email: \{joined(drawn_words(t))}")
+  sa_team(m, false)
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::Button, label=msg("team_settings_invite")).disabled, "a member cannot invite")
+  t.dispose()
+}
+
+// React: useTailscaleCategory (off: Connect; connected: running, its devices, Disconnect; failed: Check again)
+test "settings: Tailscale says its state as the core read it, and each state's button asks the core" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelOff)]))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_state_disabled")) && shows(t, msg("settings_tailscale_description")), "off, and what it does: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_tailscale_connect"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ConnectTailnet([], false, "")), "Connect asked")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelLinked, detail="studio-mac")], peers=["build-box · 100.64.0.7"]))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_state_running")) && shows(t, "build-box · 100.64.0.7"), "running, its devices: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_tailscale_disconnect"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DisconnectTailnet), "Disconnect asked")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelUnavailable)]))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_error")), "the failure said")
+  t.click(view::Role::Button, label=msg("settings_tailscale_refresh"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChannel("tailnet")), "Check again reads it")
+  t.dispose()
+}
+
+// React: inbound-api (New key waits for the keys' read; its form's Create waits for a name)
+test "settings: Inbound API's New key waits for the keys, its form creates a key by the name typed" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_new")).disabled, "keys not read: New key disabled")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: true, url: "" }])))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Nightly sync"), "the key listed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_inbound_api_new"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_inbound_api_new")) is Some(_), "the form")
+  debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_create")).disabled, "no name: Create disabled")
+  t.click(view::Role::TextField, label=msg("settings_inbound_api_name_label"))
+  t.type_text("CI bot")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("settings_inbound_api_create"))
+  t.run_shown(400.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CreateKey("CI bot")), "created by its name")
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_inbound_api_new")) is None, "the form closed")
+  t.dispose()
+}
+
+fn sa_claim(m : comma_app_state::AppModel, st : comma_app_state::ClaimState) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Claim(st))))
+}
+
+fn sa_checks(fx : Array[comma_app_state::Effect], token : String) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::CheckClaim(token)) {
+      n += 1
+    }
+  }
+  n
+}
+
+// React: ImClaimRoute.test.tsx:200 "blocks invalid links immediately before asking the user to sign in"
+test "im claim: an invalid link says so at once, offers no sign-in, and Open Comma leaves it" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/tok_ABCdef123")))
+  sa_claim(m, comma_app_state::ClaimState::ClaimInvalid)
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("im_claim_invalid_title")) && shows(t, msg("im_claim_invalid_body")), "invalid said: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("im_claim_continue_sign_in")) is None, "no sign-in offered")
+  t.click(view::Role::Button, label=msg("im_claim_open_comma"))
+  t.run_shown(400.0)
+  debug_assert(m.more.route.get() == None, "left")
+  t.dispose()
+}
+
+// React: ImClaimRoute.test.tsx (a link the client could not check: Try again checks it again)
+test "im claim: a link that could not be checked says so and Try again checks it once more" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/tok_ABCdef123")))
+  sa_claim(m, comma_app_state::ClaimState::ClaimUnavailable)
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("im_claim_unavailable_title")) && sa_checks(fx, "tok_ABCdef123") == 1, "unavailable, checked once")
+  t.click(view::Role::Button, label=msg("im_claim_retry"))
+  t.run_shown(400.0)
+  debug_assert(sa_checks(fx, "tok_ABCdef123") == 2 && shows(t, msg("im_claim_loading")), "checked again: \{sa_checks(fx, "tok_ABCdef123")}")
+  t.dispose()
+}
+
+// React: ImClaimRoute.test.tsx:275 "prompts for explicit replacement on channel_already_linked …"
+test "im claim: signed in, a link that replaces a connection asks first; Replace confirms, Cancel leaves" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  let pv = comma_app_state::ClaimPreview::{ provider: "Telegram", peer: "@lin", replaces: true }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/tok_ABCdef123")))
+  sa_claim(m, comma_app_state::ClaimState::ClaimReady(pv))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("im_claim_replace_title", args=[("provider", "Telegram")])), "replace asked: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("im_claim_confirm_warning", args=[("provider", "Telegram"), ("peerHint", "@lin")])), "no plain warning over it")
+  t.click(view::Role::Button, label=msg("im_claim_replace_action", args=[("provider", "Telegram")]))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ConfirmClaim("tok_ABCdef123"))), "Replace confirms")
+  sa_claim(m, comma_app_state::ClaimState::ClaimReady(pv))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("im_claim_cancel"))
+  t.run_shown(400.0)
+  debug_assert(m.more.route.get() == None, "Cancel leaves")
+  t.dispose()
+}
+
+// React: useTailscaleCategory (waiting for approval: its words, and Disconnect)
+test "settings: Tailscale waiting for approval says so and offers Disconnect" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Tailscale)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([channel_row("tailnet", comma_app_state::ChannelState::ChannelPending)]))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_tailscale_state_needs_login")) && shows(t, msg("settings_tailscale_needs_approval_description")), "pending: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_tailscale_disconnect"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DisconnectTailnet), "Disconnect asked")
+  t.dispose()
+}
+
+// React: inbound-api (each key's switch turns it on or off; its delete removes it, each through the core)
+test "settings: an inbound key's switch turns it off and its delete removes it, each asked of the core" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::InboundApi)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: true, url: "" }])))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_inbound_api_status_active")), "active: \{joined(drawn_words(t))}")
+  t.click(view::Role::Switch, label=msg("settings_inbound_api_disable"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetKeyActive("k1", false)), "turned off")
+  debug_assert(t.get(view::Role::Button, label=msg("settings_inbound_api_delete")).disabled, "held while the change is under way")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(sa_channels([], keys=Some([comma_app_state::InboundKey::{ id: "k1", name: "Nightly sync", prefix: "ck_live_ab", active: false, url: "" }])))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_inbound_api_status_disabled")), "off, as the core says")
+  t.click(view::Role::Button, label=msg("settings_inbound_api_delete"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DeleteKey("k1")), "deleted")
+  t.dispose()
+}

@@ -1,0 +1,87 @@
+// Comma's channel app icon PNGs (`clients/assets/brand/comma/{prod,staging,dev}.png`, generated as base64 chunks in
+// app_icon_made.pion), decoded on first read and cached per channel.
+
+fn b64_val(c : Int) -> Int {
+  if c >= 0x41 && c <= 0x5A {
+    c - 0x41
+  } else if c >= 0x61 && c <= 0x7A {
+    c - 0x61 + 26
+  } else if c >= 0x30 && c <= 0x39 {
+    c - 0x30 + 52
+  } else if c == 0x2B {
+    62
+  } else if c == 0x2F {
+    63
+  } else {
+    -1
+  }
+}
+
+fn decode_b64(parts : Array[String]) -> Bytes {
+  let sb = StringBuilder::new()
+  for part in parts {
+    sb.write_string(part)
+  }
+  let s = sb.to_string()
+  let n = s.length()
+  let mut pad = 0
+  if n >= 1 && s.code_unit_at(n - 1) == 0x3D {
+    pad += 1
+  }
+  if n >= 2 && s.code_unit_at(n - 2) == 0x3D {
+    pad += 1
+  }
+  let out_len = (n / 4) * 3 - pad
+  let out = Bytes::new(out_len)
+  let mut i = 0
+  let mut j = 0
+  while i + 3 < n {
+    let a = b64_val(s.code_unit_at(i))
+    let b = b64_val(s.code_unit_at(i + 1))
+    let c = b64_val(s.code_unit_at(i + 2))
+    let d = b64_val(s.code_unit_at(i + 3))
+    let v = (a << 18) | (b << 12) | ((if c < 0 { 0 } else { c }) << 6) | (if d < 0 { 0 } else { d })
+    if j < out_len {
+      out[j] = ((v >> 16) & 0xFF).to_byte()
+      j += 1
+    }
+    if c >= 0 && j < out_len {
+      out[j] = ((v >> 8) & 0xFF).to_byte()
+      j += 1
+    }
+    if d >= 0 && j < out_len {
+      out[j] = (v & 0xFF).to_byte()
+      j += 1
+    }
+    i += 4
+  }
+  out
+}
+
+let cached_prod : Array[Option[Bytes]] = [None]
+let cached_staging : Array[Option[Bytes]] = [None]
+let cached_dev : Array[Option[Bytes]] = [None]
+
+fn cached_of(slot : Array[Option[Bytes]], parts : Array[String]) -> Bytes {
+  match slot[0] {
+    Some(b) => b
+    None => {
+      let b = decode_b64(parts)
+      slot[0] = Some(b)
+      b
+    }
+  }
+}
+
+///|
+/// The Comma app icon PNG (`brand/comma/icon.png`, 192x192) for `channel` ("prod", "staging", or "dev"; any other
+/// value falls back to "prod"), decoded once and cached.
+pub fn comma_app_icon_png(channel~ : String = "prod") -> Bytes {
+  if channel == "dev" {
+    cached_of(cached_dev, app_icon_dev_b64)
+  } else if channel == "staging" {
+    cached_of(cached_staging, app_icon_staging_b64)
+  } else {
+    cached_of(cached_prod, app_icon_prod_b64)
+  }
+}

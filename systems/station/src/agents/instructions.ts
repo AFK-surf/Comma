@@ -1,6 +1,7 @@
 // What the agent is told about its situation, appended to the runtime's own system prompt, and how messages are put to
 // it. A change to how agents work gets a note in migrations.ts too, for the sessions begun before it.
 import type { MessageRow, PendingMessage, WidgetModel } from "../store/store.ts";
+import { formatMemSize, type MemInfo } from "../ops/oom.ts";
 
 /// The connect and surface of the station's own chats.
 const COMMA_STATION_SURFACE = "ember";
@@ -115,6 +116,13 @@ The volume has a 20 GiB limit and uses JuiceFS backed by R2. Keep SQLite and oth
 A clean shutdown commits a final checkpoint. After host failure, the volume restores the last checkpoint committed to object storage. Checkpoints run on a 60 to 300 second schedule.
 Keep the Station state on the local disk.`;
 
+export function sandboxMemoryInstructions(memInfo: MemInfo | null): string | null {
+  if (!memInfo) return null;
+  return `# Sandbox memory
+
+This sandbox has ${formatMemSize(memInfo.memTotalMiB)} RAM and ${formatMemSize(memInfo.swapTotalMiB)} swap. Agent processes and background jobs run with oom_score_adj=+300 so the Linux OOM killer targets heavy workloads before the station: if a build, test, or subprocess exits with code 137 or SIGKILL during heavy work, it often indicates a guest OOM rather than a transient flake — check memory usage and reduce concurrency before retrying.`;
+}
+
 /// A Session of a Task Salix keeps: it reaches Comma's own tools through the station (tools/salix.ts).
 export const salixToolsInstructions = `# Comma tools
 
@@ -227,9 +235,10 @@ export function formatInbound(messages: PendingMessage[], newThreads: Set<number
     const self = selves.get(p.connect);
     const you = self !== undefined ? ` you="${escapeAttr(self)}"` : "";
     const agent = m.authorKind === "agent";
+    const ember = m.authorKind === "ember";
     const name = names.get(m.author);
-    const from = agent ? (name ?? "another agent") : name !== undefined ? `${name} (${m.author})` : m.author;
-    lines.push(`<message via="${via(p.surface)}" connect="${escapeAttr(p.connect)}"${you} thread="${address}" from="${escapeAttr(from)}"${agent ? " bot" : ""}${clientAttr(m)} ts="${m.ts}">\n${messageForAgent(m)}\n</message>`);
+    const from = agent ? (name ?? "another agent") : ember ? (m.author || "ember") : name !== undefined ? `${name} (${m.author})` : m.author;
+    lines.push(`<message via="${via(p.surface)}" connect="${escapeAttr(p.connect)}"${you} thread="${address}" from="${escapeAttr(from)}"${agent || ember ? " bot" : ""}${clientAttr(m)} ts="${m.ts}">\n${messageForAgent(m)}\n</message>`);
   }
   return lines.join("\n");
 }
@@ -246,7 +255,7 @@ export function formatWidgetModels(models: WidgetModel[]): string {
 export function formatHistory(messages: MessageRow[], surface: string, address: string, selfKey: string, names: Map<string, string>): string {
   return messages
     .map((m) => {
-      const from = m.authorKind === "agent" && m.author === selfKey ? "you" : m.authorKind === "ember" ? "ember" : names.has(m.author) ? `${names.get(m.author)} (${m.author})` : m.author;
+      const from = m.authorKind === "agent" && m.author === selfKey ? "you" : m.authorKind === "ember" ? (m.author || "ember") : names.has(m.author) ? `${names.get(m.author)} (${m.author})` : m.author;
       const bot = m.authorKind !== "person" && from !== "you" ? " bot" : "";
       return `<message via="${via(surface)}" thread="${address}" from="${escapeAttr(from)}"${bot}${clientAttr(m)} ts="${m.ts}">\n${messageForAgent(m)}\n</message>`;
     })

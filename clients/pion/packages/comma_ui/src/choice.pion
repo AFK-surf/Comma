@@ -1,0 +1,258 @@
+// A short list to pick from (choice-list/ChoiceList.tsx, choice-list.css), and the drop overlay over a box that takes
+// files (ai-input/files/AiInputDropOverlay.tsx, ai-input/styles.ts, ai-input-drop-overlay.css) with what takes the
+// files themselves (Invar's `ui::files_onto`).
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// An option of a choice list: its id, its words, what it says under them, a badge's words beside them ("" none), and
+/// whether it alone cannot be picked.
+pub struct ChoiceOption {
+  id : String
+  label : String
+  description : String
+  badge : String
+  disabled : Bool
+}
+
+///|
+/// An option of a choice list.
+pub fn choice_option(id : String, label : String, description~ : String = "", badge~ : String = "", disabled~ : Bool = false) -> ChoiceOption {
+  ChoiceOption::{ id, label, description, badge, disabled }
+}
+
+///|
+/// What picking `id` (`checked` its box now) makes of `value` (ChoiceList.tsx toggle): one alone where not `multiple`;
+/// else the picked ones in the options' order, `id` among them while checked.
+pub fn choice_toggle(options : Array[ChoiceOption], value : Array[String], id : String, checked : Bool, multiple~ : Bool) -> Array[String] {
+  if !multiple {
+    return [id]
+  }
+  let out : Array[String] = []
+  for o in options {
+    if (o.id == id && checked) || (o.id != id && value.contains(o.id)) {
+      out.push(o.id)
+    }
+  }
+  out
+}
+
+// (a row's look, choice-list.css `.comma-choice-list-option`: `grid auto 1fr [auto]`, `column-gap lg`, `p-lg`,
+// `rounded-lg`, `bg-popup-secondary` (`bg-secondary` under the pointer, `bg-quaternary` picked), an inset
+// `border-width-default` `border-primary` ring (a gray focus ring round it while the keys are on it), `opacity 0.6`
+// disabled, `scale 0.99` pressed; its indicator on the first 20px line (`mt-xxs`), its body `gap-xxs` (the label
+// `font-medium` with the badge `gap-sm`, the description `text-tertiary`), its number key (`kbd`: `min-w-2xl h-2xl
+// px-xs rounded-xs bg-secondary`, an inset `border-menu-primary` ring, `text-xs` mono `text-tertiary`) seen while
+// shortcuts are on or the pointer is on the row)
+fn choice_row_look(r : view::View, o : ChoiceOption, index : Int, picked : () -> Bool, off : () -> Bool, shortcuts : () -> Bool, multiple : Bool) -> Unit {
+  let hand = eased_by(r, fn() { lit(r, fn() { !off() }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let pick = eased_by(r, picked, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Start)))
+  .gap(view::Live::Is(comma_tokens::space_lg))
+  .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+  .alpha(view::Live::By(fn() { if off() { 0.6 } else { 1.0 } }))
+  .radius(view::Live::Is(comma_tokens::radius_lg))
+  .ring(view::Live::By(fn() { if r.focus_shown() { (focus_ring_width(), 0.0, focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+  face(r, fn() { comma_tokens::radius_lg }, fn() {
+    let c = colors()
+    mix(c.bg_quaternary, pick.shown(r), mix(c.bg_secondary, hand.shown(r), c.bg_popup_secondary))
+  }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) })
+  press_scale(r, 0.99, on=fn() { !off() })
+  let _ = r.box(fn(ind : view::View) -> Unit {
+    let _ = ind.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).points(view::Live::Is(false))
+    if multiple {
+      check_look(ind, picked, fn() { false }, off, ControlSize::ControlSm)
+    } else {
+      radio_look(ind, picked, off)
+    }
+  })
+  let _ = r.box(fn(body : view::View) -> Unit {
+    let _ = body.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    let _ = body.box(fn(l : view::View) -> Unit {
+      let _ = l.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = l.box(fn(w : view::View) -> Unit {
+        let _ = w.min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(o.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      if o.badge != "" {
+        let _ = badge_node(l, fn() { o.badge }, tone=Tone::Brand, size=BadgeSize::BadgeSm)
+      }
+    })
+    if o.description != "" {
+      let _ = body.box(fn(w : view::View) -> Unit {
+        let _ = w.min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(o.description), look=words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    }
+  })
+  if index < 9 {
+    let key_on = eased_by(r, fn() { shortcuts() || (ui::pointing() == ui::Pointing::Mouse && r.pointed()) }, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
+    let _ = r.box(fn(k : view::View) -> Unit {
+      let _ = k
+      .shrink(view::Live::Is(0.0))
+      .min_width(view::Live::Is(Some(comma_tokens::space_2xl)))
+      .height(view::Live::Is(Some(comma_tokens::space_2xl)))
+      .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { key_on.shown(r) }))
+      .scale(view::Live::By(fn() { 0.92 + 0.08 * key_on.shown(r) }))
+      face(k, fn() { comma_tokens::radius_xs }, fn() { colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, colors().border_menu_primary) })
+      let _ = k.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::Is((index + 1).to_string()), look=words_in(with_line(comma_tokens::type_mini, comma_tokens::type_mini.size))).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    })
+  }
+}
+
+///|
+/// Comma's choice list in `parent` (ChoiceList.tsx: `flex flex-col gap-sm`, a bordered row each, the whole row the
+/// option's target): `options`, `value` the ids picked (one alone unless `multiple`: then checkboxes); a press, Space
+/// or (single) the arrows pick, and the number keys 1–9 pick the option of that number while the list has the keys;
+/// `shortcuts` shows each option's key. Selection changes are instant (no motion but the row's ground). Read out a
+/// radio group (or a group) named `label`. The node.
+pub fn choice_list_node(
+  parent : view::View,
+  options : Array[ChoiceOption],
+  value : signals::Signal[Array[String]],
+  label~ : String = "",
+  multiple~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
+  shortcuts~ : () -> Bool = fn() { false },
+) -> view::View {
+  let set = fn(id : String, checked : Bool) {
+    let now = signals::untracked(fn() { value.get() })
+    value.set(choice_toggle(options, now, id, checked, multiple=multiple))
+  }
+  let off_of = fn(o : ChoiceOption) -> () -> Bool { fn() { disabled() || o.disabled } }
+  let by_number = fn(g : view::View) {
+    let _ = g.on_key(fn(k : view::Key) -> Bool {
+      if k.mods != 0 {
+        return false
+      }
+      let n = k.code - 1049
+      if n >= 0 && n < 9 && n < options.length() {
+        let o = options[n]
+        if !(off_of(o))() {
+          let on = signals::untracked(fn() { value.get() }).contains(o.id)
+          set(o.id, !on || !multiple)
+          return true
+        }
+      }
+      false
+    })
+  }
+  if multiple {
+    parent.box(fn(g : view::View) -> Unit {
+      let _ = g.gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+      by_number(g)
+      let mut i = 0
+      while i < options.length() {
+        let at = i
+        let o = options[at]
+        let picked = fn() { value.get().contains(o.id) }
+        let _ = headless::toggle(g, headless::ToggleKind::Checkbox, fn() { o.label }, picked, fn(v : Bool) { set(o.id, v) }, disabled=off_of(o), fn(r : view::View, _t : headless::Toggle) -> Unit {
+          choice_row_look(r, o, at, picked, off_of(o), shortcuts, true)
+        })
+        i += 1
+      }
+    })
+  } else {
+    // (the number keys on a box round the group: its arrows are the group's own)
+    parent.box(fn(outer : view::View) -> Unit {
+      by_number(outer)
+      let _ = headless::radio_group(outer, fn() { label }, fn() { let v = value.get(); if v.length() > 0 { v[0] } else { "" } }, fn(id : String) { set(id, true) }, axis=headless::GroupAxis::Vertical, disabled=disabled, fn(g : view::View, rg : headless::RadioGroup[String]) -> Unit {
+        let _ = g.gap(view::Live::Is(comma_tokens::space_sm))
+        let mut i = 0
+        while i < options.length() {
+          let at = i
+          let o = options[at]
+          let _ = rg.item(g, fn() { o.id }, fn() { o.label }, disabled=off_of(o), fn(r : view::View, it : headless::RadioItem) -> Unit {
+            choice_row_look(r, o, at, fn() { it.chosen() }, fn() { it.disabled() }, shortcuts, false)
+          })
+          i += 1
+        }
+      })
+    })
+  }
+}
+
+///|
+/// Comma's drop overlay in `parent` (a box that takes files: the composer's shell), held over all of it `inset-md` in
+/// (AiInputDropOverlay.tsx, Figma 1180:11232): a dashed `border-brand` frame on the panel's own fill
+/// (`bg-ai-input-panel-bg-input`, its corner `radius-3xl − spacing-md`), the file, image and video glyphs in
+/// overlapping circles (`p-md rounded-full border-2 border-ai-input-panel-bg-input bg-quaternary
+/// text-ai-input-panel-icon-primary`, each `-ml-[5px]` on the one before), a brand wash over them (`bg-brand-solid` at
+/// 20%), then `title` (`text-sm font-medium text-primary`) and `subtitle` (`text-sm text-tertiary`), `gap-lg`. Always
+/// there and taking no press; seen while `active` (opacity 0 → 1, scale 0.97 → 1 over feedback-out on smooth-out).
+/// Read out a status named `title` while active. The node.
+pub fn drop_overlay_node(parent : view::View, active : () -> Bool, title : () -> String, subtitle : () -> String) -> view::View {
+  parent.box(fn(o : view::View) -> Unit {
+    let e = eased_by(o, active, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+    let corner = comma_tokens::radius_3xl - comma_tokens::space_md
+    let _ = o
+    .over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), Some(comma_tokens::space_md), Some(comma_tokens::space_md), Some(comma_tokens::space_md)))
+    .points(view::Live::Is(false))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    .clips(view::Live::Is(true))
+    .radius(view::Live::Is(corner))
+    .alpha(view::Live::By(fn() { e.shown(o) }))
+    .scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(o) }))
+    .says(view::Live::By(fn() { if active() { Some(view::said(view::Role::Status, label=title())) } else { None } }))
+    let _ = o.ground(view::Live::By(fn() { colors().ai_input_panel_bg_input })).edge(view::Live::By(fn() { (comma_tokens::border_width_default, colors().border_brand) })).edge_dashed(view::Live::Is(true))
+    let _ = o.box(fn(icons : view::View) -> Unit {
+      let _ = icons.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let mut i = 0
+      for g in [comma_icons::outlined_file_bend, comma_icons::outlined_images_1, comma_icons::outlined_video] {
+        let first = i == 0
+        let _ = icons.box(fn(c : view::View) -> Unit {
+          let _ = c
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+          .margin(view::Live::Is((if first { 0.0 } else { -5.0 }, 0.0, 0.0, 0.0)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() { colors().bg_quaternary }))
+          .edge(view::Live::By(fn() { (2.0, colors().ai_input_panel_bg_input) }))
+          let _ = icon_node(c, g, tw(5.0), fn() { colors().ai_input_panel_icon_primary })
+        })
+        i += 1
+      }
+    })
+    // (the wash: over all of the overlay, under its words)
+    let _ = o.box(fn(w : view::View) -> Unit {
+      let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { alpha(colors().bg_brand_solid, 0.2) }))
+    })
+    let _ = o.box(fn(copy : view::View) -> Unit {
+      let _ = copy.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = copy.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::By(title), look=words_in(with_tracking(comma_tokens::type_small, -0.14 / 13.0), weight=comma_tokens::weight_medium, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+      let _ = copy.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::By(subtitle), look=words_in(with_tracking(comma_tokens::type_small, -0.14 / 13.0), wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    })
+  })
+}
+
+///|
+/// Files from outside taken by `v` (Invar's `ui::files_onto`): `held` is true while they are held over it (the drop
+/// overlay's `active`), and `take` is given their reading (a `ui::Pick`, its files told as the host reads them) as they
+/// are let go on it, while `takes`. `v`.
+pub fn file_drop(v : view::View, held : signals::Signal[Bool], take : (ui::Pick) -> Unit, takes~ : () -> Bool = fn() { true }) -> view::View {
+  ui::files_onto(v, held=fn(at : Option[(Double, Double)]) { held.set(at is Some(_) && signals::untracked(takes)) }, take=fn(_x : Double, _y : Double) {
+    held.set(false)
+    if !signals::untracked(takes) {
+      return None
+    }
+    Some(take)
+  })
+}

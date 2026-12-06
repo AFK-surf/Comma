@@ -56,11 +56,24 @@ defmodule Salix.Bindings.MeetingActivationTest do
       do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
 
     def deliver(agent_id, payload, opts) do
+      result =
+        case SystemsRuntime.get_env(:salix_web, :meeting_activation_test_result, {:ok, :created}) do
+          [first | rest] ->
+            SystemsRuntime.put_env(:salix_web, :meeting_activation_test_result, rest)
+            first
+
+          [] ->
+            {:ok, :created}
+
+          other ->
+            other
+        end
+
       if pid = SystemsRuntime.get_env(:salix_web, :meeting_activation_test_pid) do
         SystemsRuntime.Proc.send(pid, {:agent_delivery, agent_id, payload, opts})
       end
 
-      SystemsRuntime.get_env(:salix_web, :meeting_activation_test_result, {:ok, :created})
+      result
     end
 
     @impl true
@@ -604,14 +617,21 @@ defmodule Salix.Bindings.MeetingActivationTest do
   test "committed meeting context survives a temporary consumer failure",
        %{
          state: state,
-         summary: summary
+         summary: summary,
+         router_id: router_id
        } do
-    SystemsRuntime.put_env(:salix_web, :meeting_activation_test_result, {:error, :temporary})
+    SystemsRuntime.put_env(:salix_web, :meeting_activation_test_result, [
+      {:error, :temporary},
+      {:ok, :created}
+    ])
 
     assert :ok = MeetingActivation.handoff(state, summary)
-    settle_receive({:agent_delivery, _router_id, _payload, _opts})
-    SystemsRuntime.put_env(:salix_web, :meeting_activation_test_result, {:ok, :created})
-    settle_receive({:agent_delivery, _router_id, _payload, _opts})
+    settle_receive({:agent_delivery, ^router_id, _payload, opts1})
+    settle_receive({:agent_delivery, ^router_id, _payload, opts2})
+
+    assert opts1[:source_message_id] == "meeting-activation:" <> state["meeting_id"]
+    assert opts2[:source_message_id] == opts1[:source_message_id]
+    assert SystemsRuntime.get_env(:salix_web, :meeting_activation_test_result) == []
   end
 
   describe "resolved_owners_lines/2" do

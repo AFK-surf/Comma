@@ -1,22 +1,27 @@
 defmodule SalixIM.LarkSuiteProgressCard do
   @moduledoc """
-  Best-effort progress card for a Feishu or Lark message the Router works on.
+  Best-effort progress card and `OnIt` reaction for a Feishu or Lark request
+  the Router works on.
 
-  As soon as the Router takes a message that ingress marked as for the bot
-  (`SalixIM.LarkMessageAck.marked?/1`: a person's message of a private chat,
-  one that mentions the bot, or a reply on a conversation the bot takes part
-  in), from a cloud Router or a CMFT machine alike, one interactive card
-  answers that message. It shows
-  how long the Router has worked, the step it runs now, and the steps it
-  finished. When the Router's activation no longer holds the message, the
-  card collapses to one line with the total time if the Router answered in
-  the chat, and is taken back if it stayed silent there.
-  `SalixIM.LarkSuiteProgressCardActor` owns the card;
-  `SalixIM.LarkSuiteProgressCardView` owns its words.
+  A request is a person's message of a private chat, one that mentions the
+  bot, one that answers a question card still open in its chat, or a reply
+  in a group thread where one person alone talks with the bot
+  (`SalixIM.LarkMessageAck.assigned?/4`). Other group talk the Router reads
+  gets neither. As soon as the Router accepts a request, from a cloud Router
+  or a CMFT machine alike, the request gets `OnIt` and one interactive card
+  answers it. The card shows how long the Router has worked, the step it
+  runs now, and the steps it finished. When the Router's activation no
+  longer holds the message, the card collapses to one line with the total
+  time if the Router answered in the chat, and is taken back if it stayed
+  silent there; `OnIt` is removed either way.
+  `SalixIM.LarkSuiteProgressCardActor` owns the card and the reaction;
+  `SalixIM.LarkSuiteProgressCardView` owns its words. With the card turned
+  off (`:lark_suite_progress_card`), the reaction still comes and goes.
 
   The card is presentation only. It runs outside inbound delivery, adds no
   Message, Task or durable identity, and a failure never changes the
-  delivery result. A lost actor loses only the card updates.
+  delivery result. A lost actor loses only the card updates and leaves its
+  reactions.
   """
 
   alias SalixIM.{LarkSuiteProgressCardActor, LarkSuiteProgressCardPlacement, ProviderConnects}
@@ -30,12 +35,12 @@ defmodule SalixIM.LarkSuiteProgressCard do
   def enabled?, do: SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card, true) != false
 
   @doc """
-  Records one accepted Router input. A Feishu or Lark message starts a card
-  when ingress marks it (`SalixIM.LarkMessageAck.marked?/1`): delivery to the
-  Router already decided that it is for the bot.
+  Records one accepted Router input. A Feishu or Lark request
+  (`assigned`, `SalixIM.LarkMessageAck.assigned?/4`) starts a card and gets
+  `OnIt`. An ingress that does not tell (`nil`) counts a person's message.
   """
-  def record_inbound(group_id, metadata, source_id, agent_id, session_id, source_text) do
-    if enabled?() and addressed?(metadata) and str(source_id) != "" and str(agent_id) != "" and
+  def record_inbound(group_id, metadata, source_id, agent_id, session_id, source_text, assigned) do
+    if addressed?(metadata, assigned) and str(source_id) != "" and str(agent_id) != "" and
          str(session_id) != "" do
       source = %{
         "source_id" => str(source_id),
@@ -56,6 +61,61 @@ defmodule SalixIM.LarkSuiteProgressCard do
     _, _ -> :ok
   end
 
+  @doc """
+  Records one request in a Task thread that the Router handed to a Worker
+  (`conversation_id`): it gets `OnIt`, removed when the Worker's turn ends,
+  and no card.
+  """
+  def record_conversation_inbound(group_id, metadata, source_id, conversation_id) do
+    if addressed?(metadata, true) and str(source_id) != "" and str(conversation_id) != "" do
+      source = %{
+        "source_id" => str(source_id),
+        "message_id" => str(metadata["message_id"]),
+        "conversation_id" => str(conversation_id)
+      }
+
+      dispatch(fn -> start_conversation(group_id, metadata, source) end)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp start_conversation(group_id, metadata, source) do
+    target = %{
+      "group_id" => str(group_id),
+      "connect_id" => str(metadata["connect_id"]),
+      "provider" => metadata["provider"],
+      "chat_id" => str(metadata["chat_id"])
+    }
+
+    with {:ok, _connect} <-
+           ProviderConnects.get_active_connect_by_id(
+             target["group_id"],
+             target["connect_id"],
+             target["provider"]
+           ),
+         {:ok, %{"router_agent_id" => router_agent_id}} when is_binary(router_agent_id) <-
+           SalixIM.GroupDirectory.get_group(target["group_id"]),
+         :ok <-
+           LarkSuiteProgressCardPlacement.activate_conversation(router_agent_id, target, source) do
+      :ok
+    else
+      _ -> :dropped
+    end
+  end
+
+  @doc false
+  def activate_conversation_local(agent_id, target, source) do
+    case ensure_local(agent_id, target) do
+      {:ok, pid} -> LarkSuiteProgressCardActor.activate_conversation(pid, source)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   # A message without words, such as one image, reads in the provider's
   # usual language.
   defp locale(text, provider) do
@@ -66,12 +126,17 @@ defmodule SalixIM.LarkSuiteProgressCard do
     end
   end
 
-  defp addressed?(%{"provider" => provider} = metadata) when provider in @providers do
-    SalixIM.LarkMessageAck.marked?(metadata["sender_type"]) and str(metadata["chat_id"]) != "" and
-      str(metadata["message_id"]) != "" and str(metadata["connect_id"]) != ""
+  defp addressed?(%{"provider" => provider} = metadata, assigned) when provider in @providers do
+    request? =
+      if is_boolean(assigned),
+        do: assigned,
+        else: str(metadata["sender_type"]) |> String.trim() != "app"
+
+    request? and str(metadata["chat_id"]) != "" and str(metadata["message_id"]) != "" and
+      str(metadata["connect_id"]) != ""
   end
 
-  defp addressed?(_metadata), do: false
+  defp addressed?(_metadata, _assigned), do: false
 
   defp start(group_id, metadata, source, agent_id, session_id) do
     target = %{

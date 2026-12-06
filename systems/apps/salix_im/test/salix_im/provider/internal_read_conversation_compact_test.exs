@@ -363,6 +363,85 @@ defmodule SalixIM.Provider.InternalReadConversationCompactTest do
     assert byte_size(full) == 40 * 1024
   end
 
+  test "user_chat hides voice provider-input deliveries, preserves non-voice router context, and strips agent_input",
+       ctx do
+    chat = conversation!(ctx)
+
+    assert {:ok, %{"participants" => [router_part | _]}} =
+             Conversations.list_group_conversation_participants(ctx.group, chat)
+
+    first = append!(ctx, chat, "visible first")
+
+    assert {:ok, hidden} =
+             ConversationServer.append_provider_input(
+               ctx.group,
+               chat,
+               router_part["participant_id"],
+               "im_provider:voice:call-1",
+               %{
+                 content:
+                   String.duplicate("<system-reminder>private voice prompt</system-reminder>", 40),
+                 trusted_origin: %{
+                   "provider" => "voice",
+                   "source_actor_type" => "system"
+                 }
+               },
+               %{"provider" => "voice"}
+             )
+
+    assert {:ok, router_notice} =
+             ConversationServer.append_provider_input(
+               ctx.group,
+               chat,
+               router_part["participant_id"],
+               "model-task:1",
+               %{content: "Task context update", role: "user", no_wake: true},
+               %{"provider" => "comma", "event_type" => "model_task"}
+             )
+
+    last = append!(ctx, chat, "visible latest")
+
+    expected_ids = [first["message_id"], router_notice["message_id"], last["message_id"]]
+
+    assert {:ok, page} = read(ctx.router, chat, %{"tail" => 10})
+    assert Enum.map(page["messages"], & &1["message_id"]) == expected_ids
+    assert page["hidden_message_count"] == 1
+    assert Enum.all?(page["messages"], &(not Map.has_key?(&1, "agent_input")))
+    refute Map.has_key?(page, "messages_truncated")
+
+    assert {:ok, compact} = compact_read(ctx.router, chat, %{"tail" => 10})
+    assert Enum.map(compact["messages"], & &1["message_id"]) == expected_ids
+
+    assert {:ok, %{"messages" => [explicit]}} =
+             read(ctx.router, chat, %{"message_id" => hidden["message_id"]})
+
+    assert explicit["message_id"] == hidden["message_id"]
+    refute Map.has_key?(explicit, "agent_input")
+  end
+
+  test "default tail read drops oldest messages first within double-encoded notification budget",
+       ctx do
+    chat = conversation!(ctx)
+    chunk = String.duplicate(~s("quoted"\nline ), 35)
+
+    msgs =
+      for idx <- 1..25 do
+        append!(ctx, chat, "msg-#{idx}-" <> chunk)
+      end
+
+    newest = List.last(msgs)
+
+    assert {:ok, page} = read(ctx.router, chat, %{"tail" => 25})
+    assert page["messages_truncated"] == true
+    assert length(page["messages"]) < 25
+    assert List.last(page["messages"])["message_id"] == newest["message_id"]
+
+    envelope = %{"tool" => @tool, "error" => false, "content" => Jason.encode!(page)}
+
+    assert %{"result" => _} =
+             SalixAgent.AsyncToolResults.notification_result_payload(envelope)
+  end
+
   defp conversation!(ctx) do
     assert {:ok, conversation} =
              ConversationInput.create_group_conversation(ctx.group, %{

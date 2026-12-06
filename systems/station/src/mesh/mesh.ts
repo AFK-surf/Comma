@@ -24,7 +24,7 @@ import { AndroidDevicesService } from "../screens/devices.ts";
 import { avdsOn, emulatorPath, startEmulator } from "../screens/emulator.ts";
 import { SimulatorsService } from "../screens/simulator-agent.ts";
 import { WindowsDesktop, windowsScreenBinary } from "../screens/win-desktop.ts";
-import { LinuxDesktop, hasLinuxDesktop } from "../screens/linux-desktop.ts";
+import { LinuxDesktop, ensureSandboxDisplay, hasLinuxDesktop } from "../screens/linux-desktop.ts";
 import { adbPath } from "./adb.ts";
 import { SalixRelay } from "./salix-relay.ts";
 import { meshPort } from "./native.ts";
@@ -91,18 +91,18 @@ export const MeshLive = Layer.effectDiscard(
       yield* Effect.forkScoped(Effect.promise(() => relay.pump(endpoint)));
       const connections = yield* FiberSet.make();
       const isUp = () => SubscriptionRef.getUnsafe(up);
-      const sources = helperSources(() => helpers.current());
+      const sources = helperSources(() => helpers.current(), helpers);
       // Windows' main display, through comma-desktop-screen (screens/win-desktop.ts): its views end with the endpoint.
       const windowsDesktop = yield* Effect.acquireRelease(
         Effect.sync(() => {
           const binary = windowsScreenBinary();
-          return binary === null ? null : new WindowsDesktop({ binary });
+          return binary === null ? null : new WindowsDesktop({ binary, control: helpers });
         }),
         (desktop) => Effect.promise(() => desktop?.close() ?? Promise.resolve()),
       );
       // A Linux computer's desktop, the station user's X11 session (screens/linux-desktop.ts): likewise.
       const linuxDesktop = yield* Effect.acquireRelease(
-        Effect.sync(() => (hasLinuxDesktop() ? new LinuxDesktop({ data }) : null)),
+        Effect.sync(() => (hasLinuxDesktop() ? new LinuxDesktop({ data, ...(relay.taskScreen ? { ensureDisplay: ensureSandboxDisplay } : {}) }) : null)),
         (desktop) => Effect.promise(() => desktop?.close() ?? Promise.resolve()),
       );
       // Emulators on an adb server of the station's own, and the phones its owner chose, once a listing asks for them

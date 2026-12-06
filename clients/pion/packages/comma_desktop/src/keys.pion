@@ -1,0 +1,85 @@
+// The main window's keys as they go down, before a page or a field takes them (Invar's one window key handler:
+// `ui::set_window_key_handler`), for what the desktop adds to comma_bridge's shortcuts:
+//
+// - every key down is input that makes a press of Quick Chat's modifier a chord (⌘C, ⌘V: quick_chat.pion), even where
+//   the modifier is let go before the key;
+// - ⌘V (Ctrl+V elsewhere), with no other modifier, where a message is being written (Home, a chat, a Task open, a
+//   notification open; not Settings, Drive, Plugins or a dialog over them) reads the clipboard for a picture or files
+//   to attach (comma_host's ClipboardHost); the field still pastes the words itself.
+//
+// Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model (the same steps: the key as
+// the model takes it, taken where the model changed).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Whether a message is being written at `route` with Settings `settings_open` or not: where a pasted picture goes.
+pub fn composes_at(route : comma_app_state::Route, settings_open : Bool) -> Bool {
+  if settings_open {
+    return false
+  }
+  match route {
+    comma_app_state::Route::Home => true
+    comma_app_state::Route::Chat(_) => true
+    comma_app_state::Route::Tasks(_, _, Some(_)) => true
+    comma_app_state::Route::InboxOpen(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `code` with `mods` is the paste key of a system whose primary modifier is `primary` (⌘ on the Mac, Ctrl
+/// elsewhere): V with that modifier and no other.
+pub fn is_paste_key(code : Int, mods : Int, primary : Int) -> Bool {
+  code == 1000 + 118 && mods == primary
+}
+
+///|
+/// The desktop's key-down step: `true` where it took the key (it never takes one: what it does goes beside the
+/// field's and the bridge's own handling).
+pub fn desktop_key_down(bridge : comma_bridge::Bridge, code : Int, mods : Int, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
+  match quick {
+    Some(q) => q.input_at(hostapi::now() / 1000.0)
+    None => ()
+  }
+  if is_paste_key(code, mods, primary) {
+    let m = bridge.model
+    let here = signals::untracked(fn() { composes_at(m.route.get(), m.settings.get() is Some(_)) })
+    match clip {
+      Some(c) => if here { let _ = c.paste() }
+      None => ()
+    }
+  }
+}
+
+///|
+/// The window's keys: the desktop's step, then comma_bridge's shortcuts (set after `comma_bridge::install_keys`, whose
+/// handler this one takes the place of with the same steps).
+pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    desktop_key_down(bridge, code, mods, primary, quick?=quick, clip?=clip)
+    bridge_key(root, bridge, code, mods)
+  })
+}
+
+// (comma_bridge render.pion `handle_window_key`'s steps)
+fn bridge_key(root : view::View, b : comma_bridge::Bridge, code : Int, mods : Int) -> Bool {
+  match comma_bridge::key_press_of(code, mods) {
+    None => false
+    Some(k) => {
+      let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+      let (l0, rs0, k0) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+      let typing = ui::focused_editor_in_node(root)
+      b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
+      let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
+      let (l1, rs1, k1) = signals::untracked(fn() { (b.model.left_rail_open.get(), b.model.right_sidebar_open.get(), b.model.keys.get()) })
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || l0 != l1 || rs0 != rs1 || k0 != k1
+    }
+  }
+}

@@ -129,9 +129,16 @@ final class ConversationPane {
 
     /// What the reply bubble says while a reply is coming: this device's own send waiting, then the agent working.
     var replyActivity: String? {
-        guard !streamingReply, state.reply.pending else { return nil }
+        Self.replyActivity(for: state, streaming: streamingReply, messages: messages)
+    }
+
+    static func replyActivity(for state: ChatViewState, streaming: Bool, messages: [ChatItem]) -> String? {
+        guard !streaming, state.reply.pending else { return nil }
         if state.reply.thinking { return String(localized: "Thinking…") }
         if state.reply.working {
+            if state.participant?.state == "active", state.participant?.loopWake != true, state.participant?.waiting == true {
+                return String(localized: "Waiting for an update")
+            }
             if let summary = state.activity?.summary, state.activity?.summaryClass == "public" { return summary }
             let answered = messages.last.map { !$0.isUser } ?? false
             return answered ? String(localized: "Working…") : String(localized: "Thinking…")

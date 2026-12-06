@@ -10,6 +10,7 @@ import {
   type RightSidebarProps,
   type RightSidebarTab,
 } from "./RightSidebar";
+import { RightSidebarBrowserControlToolbar } from "./RightSidebarBrowserControlToolbar";
 import { RightSidebarBrowserToolbar } from "./RightSidebarBrowserToolbar";
 
 const chatTab: RightSidebarTab = {
@@ -143,6 +144,78 @@ export const BrowserToolbarHistory: Story = {
         onReload={() => undefined}
         onStop={() => undefined}
       />
+    </div>
+  ),
+};
+
+/** The browser control toolbar below the address bar while an agent drives the tab vs after user takeover. */
+export const BrowserToolbarAgentControl: Story = {
+  parameters: { layout: "padded" },
+  render: () => (
+    <div className="flex flex-col gap-md">
+      <div className="w-[440px]">
+        <RightSidebarBrowserToolbar
+          address="https://app.linear.app/comma/inbox"
+          canGoBack
+          canGoForward={false}
+          loading={false}
+          onAddressChange={() => undefined}
+          onAddressSubmit={() => undefined}
+          onBack={() => undefined}
+          onForward={() => undefined}
+          onInspect={() => undefined}
+          onPageMenu={() => undefined}
+          onReload={() => undefined}
+          onStop={() => undefined}
+        />
+        <RightSidebarBrowserControlToolbar
+          agentControl="agent"
+          onReturnControl={() => undefined}
+          onTakeControl={() => undefined}
+        />
+      </div>
+      <div className="w-[440px]">
+        <RightSidebarBrowserToolbar
+          address="https://app.linear.app/comma/inbox"
+          canGoBack
+          canGoForward={false}
+          loading={false}
+          onAddressChange={() => undefined}
+          onAddressSubmit={() => undefined}
+          onBack={() => undefined}
+          onForward={() => undefined}
+          onInspect={() => undefined}
+          onPageMenu={() => undefined}
+          onReload={() => undefined}
+          onStop={() => undefined}
+        />
+        <RightSidebarBrowserControlToolbar
+          agentControl="human"
+          onReturnControl={() => undefined}
+          onTakeControl={() => undefined}
+        />
+      </div>
+      <div className="w-[340px]">
+        <RightSidebarBrowserToolbar
+          address="https://app.linear.app/comma/inbox"
+          canGoBack
+          canGoForward={false}
+          loading={false}
+          onAddressChange={() => undefined}
+          onAddressSubmit={() => undefined}
+          onBack={() => undefined}
+          onForward={() => undefined}
+          onInspect={() => undefined}
+          onPageMenu={() => undefined}
+          onReload={() => undefined}
+          onStop={() => undefined}
+        />
+        <RightSidebarBrowserControlToolbar
+          agentControl="agent"
+          onReturnControl={() => undefined}
+          onTakeControl={() => undefined}
+        />
+      </div>
     </div>
   ),
 };

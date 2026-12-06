@@ -1,0 +1,192 @@
+// The desktop's windows beside the main one, all in this run (Invar's `ui::window_open_spec`, `hostapi::window_front_id`,
+// `window_close_id`, `window_set_title`): a document's own window, a Mini App's (miniapp_host.pion), Quick Chat's
+// floating one. Each is named by what it shows (`<kind>:<id>`): asked again for the same, the open one comes to the
+// front instead of a second (the Electron app's `document-open-in-window` and `screen-window` contract); closed by the
+// person or by the app, it is let go of and its kind told.
+//
+// Invar takes one maker of the trees of the windows beside the first (`ui::set_window_tree`): `window_kind` registers a
+// kind's, the first registration installs the one maker that hands each window to its kind by what it shows.
+//
+// What reaches the system goes through `WindowPorts`, so the tests drive the same book with scripted windows.
+
+import "hostapi"
+import "ui"
+import "view"
+
+///|
+/// How windows reach the system.
+pub struct WindowPorts {
+  // (what it shows, its title, its size and least size: its id, 0 where none opened)
+  open : (String, String, Double, Double, Double, Double) -> Int
+  front : (Int) -> Bool
+  close : (Int) -> Unit
+  title : (Int, String) -> Unit
+}
+
+///|
+/// The system's windows (Invar's window slots), in this run.
+pub fn native_window_ports() -> WindowPorts {
+  WindowPorts::{
+    open: fn(what : String, title : String, w : Double, h : Double, min_w : Double, min_h : Double) -> Int {
+      if !hostapi::windows_in_process() {
+        return 0
+      }
+      ui::window_open_spec(ui::WindowSpec::new(what~, role=kind_of(what), title~, w~, h~, min_w~, min_h~))
+    },
+    front: fn(wid : Int) { hostapi::window_front_id(wid) },
+    // (through Invar's own close, so the window's tree and all it holds are let go of; after the frame or event under
+    // way, as a window may ask to close itself from its own handler)
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    title: fn(wid : Int, t : String) { hostapi::window_set_title(wid, t) },
+  }
+}
+
+///|
+/// The kind of what a window shows: what comes before its first ":".
+pub fn kind_of(what : String) -> String {
+  let at = what.index_of(":")
+  if at < 0 { what } else { what.slice(0, at) }
+}
+
+///|
+/// The windows open beside the main one: what each shows by its id.
+pub struct WindowBook {
+  ports : WindowPorts
+  open_now : Map[Int, String]
+  closed_tell : Array[(String, (Int, String) -> Unit)]
+  // (each open asked, each front instead: what the tests read)
+  pub mut opened : Int
+  pub mut fronted : Int
+}
+
+///|
+/// A book of windows through `ports`.
+pub fn WindowBook::new(ports : WindowPorts) -> WindowBook {
+  WindowBook::{ ports, open_now: Map::new(), closed_tell: [], opened: 0, fronted: 0 }
+}
+
+///|
+/// The window showing `what`: the one open brought to the front, else one opened (`title`, its size). Its id, 0 where
+/// none could be opened.
+pub fn WindowBook::show(self : WindowBook, what : String, title : String, w~ : Double = 960.0, h~ : Double = 720.0, min_w~ : Double = 420.0, min_h~ : Double = 320.0) -> Int {
+  match self.find(what) {
+    Some(wid) =>
+    if (self.ports.front)(wid) {
+      self.fronted = self.fronted + 1
+      return wid
+    } else {
+      // (closed behind the book's back: forgotten, opened again)
+      self.open_now.remove(wid)
+    }
+    None => ()
+  }
+  let wid = (self.ports.open)(what, title, w, h, min_w, min_h)
+  if wid > 0 {
+    self.opened = self.opened + 1
+    self.open_now.set(wid, what)
+    (self.ports.title)(wid, title)
+  }
+  wid
+}
+
+///|
+/// The window showing `what`, where one is open.
+pub fn WindowBook::find(self : WindowBook, what : String) -> Option[Int] {
+  for wid in self.open_now.keys() {
+    if self.open_now.get(wid) == Some(what) {
+      return Some(wid)
+    }
+  }
+  None
+}
+
+///|
+/// What window `wid` shows ("" none of the book's).
+pub fn WindowBook::what(self : WindowBook, wid : Int) -> String {
+  self.open_now.get(wid).unwrap_or("")
+}
+
+///|
+/// The windows open, oldest id first.
+pub fn WindowBook::open_list(self : WindowBook) -> Array[(Int, String)] {
+  let ids : Array[Int] = []
+  for wid in self.open_now.keys() {
+    ids.push(wid)
+  }
+  ids.sort()
+  let out : Array[(Int, String)] = []
+  for wid in ids {
+    out.push((wid, self.open_now.get(wid).unwrap_or("")))
+  }
+  out
+}
+
+///|
+/// Window `wid`'s title, from now on.
+pub fn WindowBook::retitle(self : WindowBook, what : String, title : String) -> Unit {
+  match self.find(what) {
+    Some(wid) => (self.ports.title)(wid, title)
+    None => ()
+  }
+}
+
+///|
+/// The window showing `what` closed by the app.
+pub fn WindowBook::close(self : WindowBook, what : String) -> Unit {
+  match self.find(what) {
+    Some(wid) => {
+      (self.ports.close)(wid)
+      self.closed(wid)
+    }
+    None => ()
+  }
+}
+
+///|
+/// Told when a window of `kind` closes (its id and what it showed).
+pub fn WindowBook::on_closed(self : WindowBook, kind : String, f : (Int, String) -> Unit) -> Unit {
+  self.closed_tell.push((kind, f))
+}
+
+///|
+/// Window `wid` closed (by the person, the system or the app): let go of, its kind told once.
+pub fn WindowBook::closed(self : WindowBook, wid : Int) -> Unit {
+  match self.open_now.get(wid) {
+    Some(what) => {
+      self.open_now.remove(wid)
+      let kind = kind_of(what)
+      for t in self.closed_tell {
+        if t.0 == kind {
+          (t.1)(wid, what)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+// The kinds' makers of their windows' trees, by kind; the one maker Invar is given hands each window to its kind's.
+let window_makers : Map[String, (view::View, Int, String) -> Unit] = Map::new()
+
+///|
+/// Windows of `kind` (what they show begins with `<kind>:`) built by `make` (their root, id and what they show).
+pub fn window_kind(kind : String, make : (view::View, Int, String) -> Unit) -> Unit {
+  window_makers.set(kind, make)
+  // (given each time: a run's start (a Tester's) forgets the maker Invar was given before)
+  ui::set_window_tree(fn(wid : Int, what : String) -> (view::View) -> Unit {
+    fn(root : view::View) {
+      match window_makers.get(kind_of(what)) {
+        Some(f) => f(root, wid, what)
+        None => ()
+      }
+    }
+  })
+}
+
+///|
+/// The book of the system's windows, told as Invar closes one.
+pub fn native_window_book() -> WindowBook {
+  let book = WindowBook::new(native_window_ports())
+  ui::when_window_closed(fn(wid : Int) { book.closed(wid) })
+  book
+}

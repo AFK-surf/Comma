@@ -1,0 +1,177 @@
+// A page of the app's browser signing in with a passkey of this device (the Electron app's `browser-sidebar/passkeys.ts`
+// and `preload/browser-page-webauthn`): the page's request (its relying party, challenge, allowed credentials, user
+// verification) checked against the page's own origin before the system is asked (`hostapi::passkey_get`: Windows
+// Hello, macOS's AuthenticationServices in an app entitled as a browser, Android's CredentialManager), the client data
+// the authenticator signs made as a browser makes it (`webauthn.get`, the challenge, the page's exact origin), and the
+// answer handed back as the JSON a page's `PublicKeyCredential` carries. A relying party that is not the page's host
+// nor a domain above it, a page that is not HTTPS, and a request on a host that asks none are refused without asking.
+
+import "comma_protocol"
+import "hostapi"
+import "json"
+
+///|
+/// A page's request, checked: what the system is asked.
+#derive(Eq)
+pub struct PasskeyAsk {
+  pub origin : String
+  pub rp_id : String
+  pub client_data : String
+  pub allow : Array[String]
+  pub user_verification : String
+}
+
+///|
+/// A page at `page_url` asking to sign `challenge` (base64url) for `rp_id` ("" the page's host) with one of `allow`
+/// (base64url credential ids; none: any of the device's for it): what the system is asked, or why not.
+pub fn passkey_ask(page_url : String, rp_id : String, challenge : String, allow : Array[String], user_verification : String) -> Result[PasskeyAsk, String] {
+  let origin = match https_origin(page_url) {
+    Some(o) => o
+    None => return Err("a passkey is asked only by an HTTPS page")
+  }
+  let mut host = origin.slice(8, origin.length())
+  let colon = host.index_of(":")
+  if colon >= 0 {
+    host = host.slice(0, colon)
+  }
+  let rp = if rp_id == "" { host } else { ascii_lower(rp_id) }
+  if !rp_covers(rp, host) {
+    return Err("the relying party " + rp + " is not this page's site")
+  }
+  if challenge == "" || !is_b64url(challenge) {
+    return Err("the challenge is not base64url")
+  }
+  for id in allow {
+    if !is_b64url(id) {
+      return Err("a credential id is not base64url")
+    }
+  }
+  let uv = if user_verification == "required" || user_verification == "discouraged" { user_verification } else { "preferred" }
+  let client = comma_protocol::encode(comma_protocol::jobj([("type", comma_protocol::jstr("webauthn.get")), ("challenge", comma_protocol::jstr(challenge)), ("origin", comma_protocol::jstr(origin)), ("crossOrigin", json::Json::Bool(false))]))
+  Ok(PasskeyAsk::{ origin, rp_id: rp, client_data: client, allow, user_verification: uv })
+}
+
+///|
+/// Whether relying party `rp` may be asked from `host`: the host itself, or a domain above it with a dot of its own
+/// (never a bare top-level domain).
+pub fn rp_covers(rp : String, host : String) -> Bool {
+  if rp == "" || host == "" {
+    return false
+  }
+  if rp == host {
+    return true
+  }
+  rp.contains(".") && host.ends_with("." + rp) && !rp.starts_with(".")
+}
+
+fn is_b64url(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// `s`'s UTF-8 bytes as base64url, no padding.
+pub fn b64url(s : String) -> String {
+  let b = s.to_bytes()
+  let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  let sb = StringBuilder::new()
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let b0 = b[i].to_int()
+    let b1 = if i + 1 < n { b[i + 1].to_int() } else { 0 }
+    let b2 = if i + 2 < n { b[i + 2].to_int() } else { 0 }
+    let v = b0 * 65536 + b1 * 256 + b2
+    sb.write_string(abc.slice(v / 262144 % 64, v / 262144 % 64 + 1))
+    sb.write_string(abc.slice(v / 4096 % 64, v / 4096 % 64 + 1))
+    if i + 1 < n {
+      sb.write_string(abc.slice(v / 64 % 64, v / 64 % 64 + 1))
+    }
+    if i + 2 < n {
+      sb.write_string(abc.slice(v % 64, v % 64 + 1))
+    }
+    i = i + 3
+  }
+  sb.to_string()
+}
+
+///|
+/// How a signing ended, as the system said it.
+#derive(Eq)
+pub struct PasskeySigned {
+  // 0 signed, 1 refused (the person said no, or no passkey the site takes), -1 none could be asked
+  pub code : Int
+  pub credential : String
+  pub authenticator_data : String
+  pub signature : String
+  pub user_handle : String
+  // (the client data the device signed where it made its own of the one given: macOS)
+  pub client_data : String
+  pub err : String
+}
+
+///|
+/// The answer a page's `navigator.credentials.get` resolves with (the JSON of a `PublicKeyCredential`), or the
+/// DOMException's name it rejects with ("NotAllowedError": refused; "NotSupportedError": none could be asked).
+pub fn passkey_answer(ask : PasskeyAsk, done : PasskeySigned) -> Result[String, String] {
+  if done.code == 1 {
+    return Err("NotAllowedError")
+  }
+  if done.code != 0 {
+    return Err("NotSupportedError")
+  }
+  let client = if done.client_data != "" { done.client_data } else { b64url(ask.client_data) }
+  let response = comma_protocol::jobj([
+    ("clientDataJSON", comma_protocol::jstr(client)),
+    ("authenticatorData", comma_protocol::jstr(done.authenticator_data)),
+    ("signature", comma_protocol::jstr(done.signature)),
+    ("userHandle", if done.user_handle == "" { json::Json::Null } else { comma_protocol::jstr(done.user_handle) }),
+  ])
+  Ok(comma_protocol::encode(comma_protocol::jobj([("id", comma_protocol::jstr(done.credential)), ("rawId", comma_protocol::jstr(done.credential)), ("type", comma_protocol::jstr("public-key")), ("authenticatorAttachment", comma_protocol::jstr("platform")), ("response", response)])))
+}
+
+///|
+/// How the system's authenticator is reached: a signing started (false where it asks none) and its end polled.
+pub struct PasskeyPort {
+  start : (PasskeyAsk) -> Bool
+  poll : () -> Option[PasskeySigned]
+}
+
+///|
+/// This device's (`hostapi::passkey_get`): one signing at a time.
+pub fn native_passkey_port() -> PasskeyPort {
+  let runs : Array[hostapi::PasskeyRun] = []
+  PasskeyPort::{
+    start: fn(a : PasskeyAsk) -> Bool {
+      if runs.length() > 0 || !hostapi::passkeys() {
+        return false
+      }
+      match hostapi::passkey_get(a.rp_id, a.client_data, a.allow, a.user_verification) {
+        Some(r) => {
+          runs.push(r)
+          true
+        }
+        None => false
+      }
+    },
+    poll: fn() -> Option[PasskeySigned] {
+      if runs.length() == 0 {
+        return None
+      }
+      match runs[0].done() {
+        None => None
+        Some(d) => {
+          runs[0].end()
+          runs.clear()
+          Some(PasskeySigned::{ code: d.code, credential: d.credential, authenticator_data: d.authenticator_data, signature: d.signature, user_handle: d.user_handle, client_data: d.client_data, err: d.err })
+        }
+      }
+    },
+  }
+}

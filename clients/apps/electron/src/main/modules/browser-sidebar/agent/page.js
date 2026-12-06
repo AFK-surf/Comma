@@ -571,20 +571,9 @@
     return hit;
   }
 
-  // Scrolls the element into view and returns its click point in top-level
-  // viewport coordinates, or a reason why it cannot be clicked now.
-  async function clickPoint(el) {
-    if (!el.isConnected) return { error: "stale_element" };
-    if (el.localName === "option") {
-      return { error: "invalid_input" };
-    }
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    // Two frames let scroll-driven layout settle. A hidden tab draws no
-    // frames, so a timer ends the wait there.
-    await new Promise((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(resolve));
-      setTimeout(resolve, 100);
-    });
+  // Returns the element's click point in top-level viewport coordinates if it
+  // is currently visible, enabled and unoccluded, or null otherwise.
+  function visibleClickPoint(el) {
     const win = el.ownerDocument.defaultView;
     const rect = el.getBoundingClientRect();
     const left = Math.max(0, rect.left);
@@ -593,10 +582,10 @@
     const bottom = Math.min(win.innerHeight, rect.bottom);
     let x = left + (right - left) / 2;
     let y = top + (bottom - top) / 2;
-    if (!rect.width || !rect.height || right <= left || bottom <= top || el.matches(":disabled")) return { error: "browser_operation_failed" };
+    if (!rect.width || !rect.height || right <= left || bottom <= top || el.matches(":disabled")) return null;
     const hit = hitAt(el.ownerDocument, x, y, el);
     const inside = (node) => node === el || el.contains(node) || Boolean(el.shadowRoot && el.shadowRoot.contains(node));
-    if (!hit || !inside(hit)) return { error: "browser_operation_failed" };
+    if (!hit || !inside(hit)) return null;
     // In a frame, the point must also reach the frame element in every
     // parent document: something drawn over the frame would take the click.
     let frame = win;
@@ -606,10 +595,107 @@
       const frameRect = owner.getBoundingClientRect();
       x += frameRect.left + owner.clientLeft;
       y += frameRect.top + owner.clientTop;
-      if (hitAt(owner.ownerDocument, x, y) !== owner) return { error: "browser_operation_failed" };
+      if (hitAt(owner.ownerDocument, x, y) !== owner) return null;
       frame = frame.parent;
     }
     return { x, y };
+  }
+
+  // Returns an element's top-level viewport centre if on screen, for cursor cues.
+  function centerPoint(el) {
+    if (el.ownerDocument !== document) return null;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (!rect.width || !rect.height || x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+    return { x, y };
+  }
+
+  // Scrolls the element into view only when needed and returns its click point
+  // in top-level viewport coordinates, or a reason why it cannot be clicked now.
+  async function clickPoint(el) {
+    if (!el.isConnected) return { error: "stale_element" };
+    if (el.localName === "option") {
+      return { error: "invalid_input" };
+    }
+    const immediate = visibleClickPoint(el);
+    if (immediate) return immediate;
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    // Two frames let scroll-driven layout settle. A hidden tab draws no
+    // frames, so a timer ends the wait there.
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+      setTimeout(resolve, 100);
+    });
+    return visibleClickPoint(el) || { error: "browser_operation_failed" };
+  }
+
+  // Notes whether the next synthetic mouse press reaches the element's window.
+  function armClick(el) {
+    const win = el.ownerDocument.defaultView;
+    const token = (S.clickToken || 0) + 1;
+    S.clickToken = token;
+    S.pressed = false;
+    const reached = () => { if (S.clickToken === token) S.pressed = true; };
+    for (const type of ["pointerdown", "mousedown", "click"]) {
+      win.addEventListener(type, reached, { capture: true, once: true });
+    }
+    return null;
+  }
+
+  // Fallback click from the page when an off-screen window dropped mouse input.
+  function clickIfMissed(el) {
+    if (S.pressed) return false;
+    el.focus();
+    el.click();
+    return true;
+  }
+
+  // Fused target-resolution + action helpers so drivers execute in one evaluate.
+  async function resolveClick(target, opts, arm) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const point = await clickPoint(el);
+    if (point.error) return { error: point.error, ref: resolved.ref, next: resolved.next };
+    if (arm) armClick(el);
+    return { ref: resolved.ref, next: resolved.next, x: point.x, y: point.y };
+  }
+
+  function resolveFill(target, opts, text) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const reason = numberFill(el, text) || prepareFill(el);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
+  }
+
+  function resolveSelect(target, opts, value) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const point = centerPoint(el);
+    const reason = selectOption(el, value);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point };
+  }
+
+  function resolveFocus(target, opts) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    el.focus();
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
+  }
+
+  function resolveScrollTo(target, opts) {
+    const resolved = resolve(target, opts);
+    if (resolved.error) return resolved;
+    const el = S.refs.get(resolved.ref);
+    const reason = scrollTo(el);
+    if (reason) return { error: reason, ref: resolved.ref, next: resolved.next };
+    return { ref: resolved.ref, next: resolved.next, point: centerPoint(el) };
   }
 
   // Prepares a field for Input.insertText: focus and select its content.
@@ -672,6 +758,9 @@
 
   // Wait conditions. Returns true when the condition holds now.
   function check(condition) {
+    if (condition.urlContains != null && !location.href.includes(condition.urlContains)) {
+      return false;
+    }
     if (condition.text != null) {
       const wanted = norm(condition.text).toLowerCase();
       if (!wanted) return true;
@@ -694,6 +783,9 @@
     return true;
   }
 
-  Object.assign(S, { snapshot, resolve, element, clickPoint, prepareFill, numberFill, selectOption, scrollTo, scrollBy, check, describe });
+  Object.assign(S, {
+    snapshot, resolve, element, clickPoint, prepareFill, numberFill, selectOption, scrollTo, scrollBy, check, describe,
+    armClick, clickIfMissed, resolveClick, resolveFill, resolveSelect, resolveFocus, resolveScrollTo,
+  });
   return true;
 })();

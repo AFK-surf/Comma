@@ -30,6 +30,28 @@ defmodule SalixCluster.LarkSuiteProgressCardPlacement do
     _, _ -> :ok
   end
 
+  # A call, not a cast: an owner of an older version answers an error
+  # instead of taking a message it does not know.
+  def activate_conversation(agent_id, target, source) do
+    owner = SalixCluster.Ring.owner(agent_id)
+
+    if owner == Node.self() do
+      SalixIM.LarkSuiteProgressCard.activate_conversation_local(agent_id, target, source)
+    else
+      :erpc.call(
+        owner,
+        SalixIM.LarkSuiteProgressCard,
+        :activate_conversation_local,
+        [agent_id, target, source],
+        5_000
+      )
+    end
+  rescue
+    _ -> {:error, :owner_unavailable}
+  catch
+    _, _ -> {:error, :owner_unavailable}
+  end
+
   def local_owner?(agent_id) do
     SalixCluster.Ring.owner(agent_id) == Node.self()
   rescue

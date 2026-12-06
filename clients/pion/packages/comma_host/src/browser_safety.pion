@@ -1,0 +1,323 @@
+// The app's browser (the Chat Sidebar's) and what it lets in, the Electron app's rules (`browser-sidebar/index.ts`
+// `normalizeBrowserSidebarUrl`, `isSafeBrowserSidebarUrl`; `security.ts` `isAllowedUrl`):
+//
+// - An address the person types or a link opens is taken only as http or https (a bare host is taken as https); a
+//   `javascript:`, `file:`, `data:` or any other scheme, an address with a user name or password in it (what a phishing
+//   link hides its host behind), a host that is empty or has a space, and an address past `URL_MAX` are refused.
+// - A navigation of the app's own pages leaves only for an origin on their list.
+// - Cookies exported from another browser (a `cookies.txt` in Netscape's format, or the JSON array browser extensions
+//   export) are read, and those of a page's site that a page's own script may set (not HttpOnly, not expired, Secure
+//   only over HTTPS) are put in by a script run before the page's own. An HttpOnly cookie no script can set is said
+//   left out, never claimed imported.
+
+import "json"
+
+///|
+/// The longest address taken.
+pub let URL_MAX : Int = 8192
+
+///|
+/// What the browser goes to for `input`: an http or https address (a bare host taken as https), or why not.
+pub fn browser_url(input : String) -> Result[String, String] {
+  let t = input.trim()
+  if t == "" {
+    return Err("empty")
+  }
+  if t.length() > URL_MAX {
+    return Err("too long")
+  }
+  let lower = ascii_lower(t)
+  let url = if lower.starts_with("https://") || lower.starts_with("http://") {
+    t
+  } else if lower.contains(":") && !looks_like_host_port(lower) {
+    return Err("only http and https addresses open here")
+  } else {
+    "https://" + t
+  }
+  let rest_at = url.index_of("://") + 3
+  let rest = url.slice(rest_at, url.length())
+  let mut end = 0
+  while end < rest.length() {
+    let c = rest.code_unit_at(end)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      break
+    }
+    end = end + 1
+  }
+  let authority = rest.slice(0, end)
+  if authority.contains("@") {
+    return Err("an address with a user name or password in it")
+  }
+  if authority == "" || authority.contains(" ") || authority.starts_with(":") {
+    return Err("no host")
+  }
+  Ok(url)
+}
+
+// (`host:port` typed without a scheme: `localhost:3000`)
+fn looks_like_host_port(s : String) -> Bool {
+  let at = s.index_of(":")
+  if at <= 0 {
+    return false
+  }
+  let after = s.slice(at + 1, s.length())
+  let mut n = 0
+  while n < after.length() && after.code_unit_at(n) >= 0x30 && after.code_unit_at(n) <= 0x39 {
+    n = n + 1
+  }
+  n > 0 && (n == after.length() || after.code_unit_at(n) == 0x2F)
+}
+
+///|
+/// The origin of an http or https address ("scheme://host[:port]", lower case, the scheme's own port left out), ""
+/// for any other.
+pub fn web_origin(url : String) -> String {
+  let lower = ascii_lower(url.trim())
+  let scheme = if lower.starts_with("https://") { "https" } else if lower.starts_with("http://") { "http" } else { return "" }
+  let rest = lower.slice(scheme.length() + 3, lower.length())
+  let mut end = 0
+  while end < rest.length() {
+    let c = rest.code_unit_at(end)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      break
+    }
+    end = end + 1
+  }
+  let mut host = rest.slice(0, end)
+  if host == "" || host.contains("@") {
+    return ""
+  }
+  let default_port = if scheme == "https" { ":443" } else { ":80" }
+  if host.ends_with(default_port) {
+    host = host.slice(0, host.length() - default_port.length())
+  }
+  scheme + "://" + host
+}
+
+///|
+/// Whether a page of the app's own may go to `url`: its origin one of `allowed`.
+pub fn navigation_allowed(url : String, allowed : Array[String]) -> Bool {
+  let o = web_origin(url)
+  o != "" && allowed.contains(o)
+}
+
+///|
+/// A cookie as another browser exported it.
+#derive(Eq)
+pub struct Cookie {
+  pub domain : String
+  // (whether its domain's subdomains share it: a domain written with a leading ".")
+  pub subdomains : Bool
+  pub path : String
+  pub secure : Bool
+  pub http_only : Bool
+  // Seconds since 1970 it ends at; 0: when the browser closes.
+  pub expires : Int64
+  pub name : String
+  pub value : String
+}
+
+///|
+/// The cookies of an export: a `cookies.txt` (Netscape's format: tab-separated domain, subdomains, path, secure,
+/// expiry, name, value; `#HttpOnly_` before an HttpOnly one's domain), or a JSON array of objects with `domain`,
+/// `name`, `value`, `path`, `secure`, `httpOnly`, `expirationDate`. A line or an object that is not a cookie is left
+/// out.
+pub fn parse_cookies(text : String) -> Array[Cookie] {
+  let t = text.trim()
+  if t.starts_with("[") {
+    return parse_cookie_json(t)
+  }
+  let out : Array[Cookie] = []
+  for raw in t.split("\n") {
+    let line0 = if raw.ends_with("\r") { raw.slice(0, raw.length() - 1) } else { raw }
+    let mut http_only = false
+    let mut line = line0
+    if line.starts_with("#HttpOnly_") {
+      http_only = true
+      line = line.slice(10, line.length())
+    } else if line.starts_with("#") || line.trim() == "" {
+      continue
+    }
+    let f : Array[String] = []
+    for part in line.split("\t") {
+      f.push(part)
+    }
+    if f.length() < 7 {
+      continue
+    }
+    let domain = ascii_lower(f[0])
+    let expires = f[4].to_int64().unwrap_or(-1L)
+    if domain == "" || f[5] == "" || expires < 0L {
+      continue
+    }
+    let tail : Array[String] = []
+    for i in 6..<f.length() {
+      tail.push(f[i])
+    }
+    let value = tail.join("\t")
+    out.push(Cookie::{
+      domain: if domain.starts_with(".") { domain.slice(1, domain.length()) } else { domain },
+      subdomains: domain.starts_with(".") || f[1] == "TRUE",
+      path: if f[2] == "" { "/" } else { f[2] },
+      secure: f[3] == "TRUE",
+      http_only,
+      expires,
+      name: f[5],
+      value,
+    })
+  }
+  out
+}
+
+fn parse_cookie_json(text : String) -> Array[Cookie] {
+  let out : Array[Cookie] = []
+  let items = match json::parse(text) {
+    Ok(v) => v.as_array().unwrap_or([])
+    Err(_) => []
+  }
+  for c in items {
+    let domain0 = ascii_lower(c.get_str("domain").unwrap_or(""))
+    let name = c.get_str("name").unwrap_or("")
+    if domain0 == "" || name == "" {
+      continue
+    }
+    let expires = match c.get_f64("expirationDate") {
+      Some(n) => n.to_int64()
+      None => 0L
+    }
+    let flag = fn(k : String) -> Bool { c.get_bool(k).unwrap_or(false) }
+    out.push(Cookie::{
+      domain: if domain0.starts_with(".") { domain0.slice(1, domain0.length()) } else { domain0 },
+      subdomains: domain0.starts_with(".") || !flag("hostOnly"),
+      path: c.get_str("path").unwrap_or("/"),
+      secure: flag("secure"),
+      http_only: flag("httpOnly"),
+      expires,
+      name,
+      value: c.get_str("value").unwrap_or(""),
+    })
+  }
+  out
+}
+
+///|
+/// The cookies of `cookies` a page at `url` gets at `now` (seconds since 1970): its host's (or a parent domain's
+/// shared with it), its path's, not expired, Secure ones only over HTTPS.
+pub fn cookies_for(url : String, cookies : Array[Cookie], now : Int64) -> Array[Cookie] {
+  let o = web_origin(url)
+  if o == "" {
+    return []
+  }
+  let https = o.starts_with("https://")
+  let mut host = o.slice(o.index_of("://") + 3, o.length())
+  let colon = host.index_of(":")
+  if colon >= 0 {
+    host = host.slice(0, colon)
+  }
+  let path = url_path(url)
+  let out : Array[Cookie] = []
+  for c in cookies {
+    let domain_ok = host == c.domain || (c.subdomains && host.ends_with("." + c.domain))
+    let path_ok = path == c.path || path.starts_with(if c.path.ends_with("/") { c.path } else { c.path + "/" })
+    let live = c.expires == 0L || c.expires > now
+    if domain_ok && path_ok && live && (https || !c.secure) {
+      out.push(c)
+    }
+  }
+  out
+}
+
+fn url_path(url : String) -> String {
+  let at = url.index_of("://")
+  if at < 0 {
+    return "/"
+  }
+  let rest = url.slice(at + 3, url.length())
+  let slash = rest.index_of("/")
+  if slash < 0 {
+    return "/"
+  }
+  let p = rest.slice(slash, rest.length())
+  let mut end = 0
+  while end < p.length() && p.code_unit_at(end) != 0x3F && p.code_unit_at(end) != 0x23 {
+    end = end + 1
+  }
+  p.slice(0, end)
+}
+
+///|
+/// The script that sets `cookies` in a page before its own scripts run (each as `document.cookie` takes it), and the
+/// names left out because no script may set them (HttpOnly).
+pub fn cookie_script(cookies : Array[Cookie]) -> (String, Array[String]) {
+  let sb = StringBuilder::new()
+  let skipped : Array[String] = []
+  sb.write_string("(()=>{")
+  for c in cookies {
+    // (HttpOnly: no script may set it; a part that would end its attribute or carry a control character: it would set
+    // other attributes than its own)
+    if c.http_only || !cookie_safe(c.name, true) || !cookie_safe(c.value, false) || !cookie_safe(c.path, false) || !cookie_safe(c.domain, false) {
+      skipped.push(c.name)
+      continue
+    }
+    let mut head = c.name + "=" + c.value + "; path=" + (if c.path == "" { "/" } else { c.path })
+    if c.subdomains {
+      head = head + "; domain=" + c.domain
+    }
+    let tail = if c.secure { "; secure" } else { "" }
+    // (an end time as the seconds left at the moment the script runs)
+    let age = if c.expires > 0L { "+\"; max-age=\"+String(Math.max(0," + c.expires.to_string() + "-Math.floor(Date.now()/1000)))" } else { "" }
+    sb.write_string("try{document.cookie=" + js_string(head) + age + "+" + js_string(tail) + "}catch(e){};")
+  }
+  sb.write_string("})();")
+  (sb.to_string(), skipped)
+}
+
+///|
+/// Whether a cookie's part may be written in `document.cookie` as it is: no `;` (it would end the part and start an
+/// attribute), no control character, and in a name no `=` nor space.
+pub fn cookie_safe(part : String, name : Bool) -> Bool {
+  if name && part == "" {
+    return false
+  }
+  for i in 0..<part.length() {
+    let c = part.code_unit_at(i)
+    if c == 0x3B || c < 0x20 || c == 0x7F || (name && (c == 0x3D || c == 0x20 || c == 0x2C)) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// `s` as a JavaScript string literal (quotes, backslashes, line ends, `<` escaped: safe inside a script element).
+pub fn js_string(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  let mut skip = 0
+  for i in 0..<s.length() {
+    if skip > 0 {
+      skip = skip - 1
+      continue
+    }
+    let c = s.code_unit_at(i)
+    if c == 0x22 {
+      sb.write_string("\\\"")
+    } else if c == 0x5C {
+      sb.write_string("\\\\")
+    } else if c == 0x0A {
+      sb.write_string("\\n")
+    } else if c == 0x0D {
+      sb.write_string("\\r")
+    } else if c == 0x3C {
+      sb.write_string("\\u003c")
+    } else if c == 0xE2 && i + 2 < s.length() && s.code_unit_at(i + 1) == 0x80 && (s.code_unit_at(i + 2) == 0xA8 || s.code_unit_at(i + 2) == 0xA9) {
+      // (U+2028 and U+2029 end a line in a script)
+      sb.write_string(if s.code_unit_at(i + 2) == 0xA8 { "\\u2028" } else { "\\u2029" })
+      skip = 2
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}

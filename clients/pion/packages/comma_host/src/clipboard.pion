@@ -1,0 +1,222 @@
+// The system's clipboard beyond words, through Invar's `hostapi` only (device.pion): a picture or files pasted into the
+// composer (`hostapi::clip_read`: the host reads it off the app's thread, a picture of any kind made a PNG; macOS's
+// Finder files read whole), and a picture copied out of the app (`hostapi::clip_set_png`, `clipboard_set_image`: the
+// pasteboard, Windows' "PNG" format, a Linux desktop's image/png). The Electron app's `clipboard-image` contract: a
+// read with no picture says so rather than inventing one, and bytes that are no picture are refused instead of
+// claimed copied.
+//
+// What reaches the system goes through a `ClipPort`, so the tests drive the same logic with a scripted clipboard.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "ui"
+
+///|
+/// What a read of the clipboard found: its words, its picture as PNG (empty: none), the files on it, and why there is
+/// no picture where one was there but could not be read ("" none).
+pub struct ClipSaid {
+  pub text : String
+  pub png : Bytes
+  pub files : Array[(String, Bytes)]
+  pub picture_problem : String
+}
+
+///|
+/// How the clipboard is reached: a read started (false: this host reads none), its answer polled each frame, and a
+/// picture's PNG put on it.
+pub struct ClipPort {
+  start : () -> Bool
+  poll : () -> Option[ClipSaid]
+  put_picture : (Bytes, String) -> Unit
+}
+
+///|
+/// The system's clipboard (hostapi): one read under way at a time.
+pub fn native_clip_port() -> ClipPort {
+  let reading : Array[hostapi::ClipRead] = []
+  ClipPort::{
+    start: fn() {
+      if reading.length() > 0 {
+        return true
+      }
+      match hostapi::clip_read() {
+        Some(r) => {
+          reading.push(r)
+          true
+        }
+        None => false
+      }
+    },
+    poll: fn() {
+      if reading.length() == 0 {
+        return None
+      }
+      match reading[0].got() {
+        None => None
+        Some(got) => {
+          reading.clear()
+          let problem = if got.picture == hostapi::clip_too_large {
+            "too_large"
+          } else if got.picture == hostapi::clip_unreadable {
+            "unreadable"
+          } else {
+            ""
+          }
+          let png = if got.picture == hostapi::clip_png { got.png } else { Bytes::new(0) }
+          Some(ClipSaid::{ text: got.text, png, files: got.files, picture_problem: problem })
+        }
+      }
+    },
+    put_picture: fn(data : Bytes, kind : String) {
+      // (a PNG as it is, with the app's label; another kind as the image file it is)
+      if kind == "png" {
+        hostapi::clip_set_png(data, "Comma")
+      } else {
+        hostapi::clipboard_set_image(data)
+      }
+    },
+  }
+}
+
+///|
+/// A scripted clipboard for tests: `held` what a read finds (None: the host reads none), `put` what was copied.
+pub fn fake_clip_port(held : Array[ClipSaid], put : Array[Bytes]) -> ClipPort {
+  let next : Array[Int] = [0]
+  ClipPort::{
+    start: fn() { next[0] < held.length() },
+    poll: fn() {
+      if next[0] >= held.length() {
+        None
+      } else {
+        let s = held[next[0]]
+        next[0] = next[0] + 1
+        Some(s)
+      }
+    },
+    put_picture: fn(data : Bytes, _kind : String) { put.push(data) },
+  }
+}
+
+///|
+/// The kind of picture `data` holds, by its first bytes ("" none of the kinds the system's clipboard takes).
+pub fn picture_kind(data : Bytes) -> String {
+  let n = data.length()
+  let at = fn(i : Int) -> Int { if i < n { data[i].to_int() } else { -1 } }
+  if n >= 8 && at(0) == 0x89 && at(1) == 0x50 && at(2) == 0x4E && at(3) == 0x47 && at(4) == 0x0D && at(5) == 0x0A && at(6) == 0x1A && at(7) == 0x0A {
+    "png"
+  } else if n >= 3 && at(0) == 0xFF && at(1) == 0xD8 && at(2) == 0xFF {
+    "jpeg"
+  } else if n >= 6 && at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x38 {
+    "gif"
+  } else if n >= 12 && at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 && at(8) == 0x57 && at(9) == 0x45 && at(10) == 0x42 && at(11) == 0x50 {
+    "webp"
+  } else {
+    ""
+  }
+}
+
+///|
+/// The files a read of the clipboard gives a message: its files, else its picture as "Pasted image.png" (a picture's
+/// icon beside its files is not its picture: the files win). Words alone give none (the field pastes them).
+pub fn clip_files(said : ClipSaid) -> Array[(String, Bytes)] {
+  if said.files.length() > 0 {
+    return said.files
+  }
+  if said.png.length() > 0 {
+    return [("Pasted image.png", said.png)]
+  }
+  []
+}
+
+///|
+/// The clipboard's side of the composer and of a picture copied: `bridge` takes what is pasted.
+pub struct ClipboardHost {
+  bridge : comma_bridge::Bridge
+  port : ClipPort
+  mut waiting : Bool
+  // (how many reads ended with files attached, refused, or nothing: what the smoke test and the tests read)
+  pub mut attached : Int
+  pub mut refused : Int
+}
+
+///|
+/// The host for `bridge` through `port` (the system's: `native_clip_port`). Its reads are followed before each frame.
+pub fn install_clipboard(bridge : comma_bridge::Bridge, port~ : ClipPort = native_clip_port()) -> ClipboardHost {
+  let h = ClipboardHost::{ bridge, port, waiting: false, attached: 0, refused: 0 }
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  h
+}
+
+///|
+/// A paste in the window (⌘V, Ctrl+V): the clipboard read, its picture or files attached to the open composer once it
+/// answers. Whether a read started.
+pub fn ClipboardHost::paste(self : ClipboardHost) -> Bool {
+  if self.waiting {
+    return true
+  }
+  if !(self.port.start)() {
+    return false
+  }
+  self.waiting = true
+  ui::wake_after(50.0)
+  true
+}
+
+///|
+/// The read's answer, once it came.
+pub fn ClipboardHost::pump(self : ClipboardHost) -> Unit {
+  if !self.waiting {
+    return
+  }
+  match (self.port.poll)() {
+    None => ui::wake_after(50.0)
+    Some(said) => {
+      self.waiting = false
+      self.take(said)
+    }
+  }
+}
+
+///|
+/// What a read found, taken: its files admitted onto the composer's message (attachments.pion), the rest said in a
+/// notice.
+pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
+  let m = self.bridge.model
+  if said.picture_problem == "too_large" && said.files.length() == 0 {
+    self.refused = self.refused + 1
+    notify(self.bridge, comma_app::en_zh("The copied picture is larger than 10 MB", "复制的图片超过 10 MB"), comma_app_state::NoticeTone::NoticeFailed)
+    return
+  }
+  let files = clip_files(said)
+  if files.length() == 0 {
+    return
+  }
+  let already = m.attachments_for(m.thread_now()).length()
+  let a = admit_files(already, files)
+  if a.taken.length() > 0 {
+    self.attached = self.attached + 1
+    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+  }
+  if a.refused.length() > 0 {
+    self.refused = self.refused + 1
+    notify(self.bridge, refusal_words(a.refused), comma_app_state::NoticeTone::NoticeFailed)
+  }
+}
+
+///|
+/// A picture copied out of the app (an image in a chat, a page grabbed): put on the clipboard as a PNG where its bytes
+/// are a picture, else refused with why (never claimed copied).
+pub fn ClipboardHost::copy_picture(self : ClipboardHost, data : Bytes) -> Result[Unit, String] {
+  let kind = picture_kind(data)
+  if kind == "" {
+    return Err(comma_app::en_zh("These bytes are not a picture the clipboard takes", "这些数据不是剪贴板能接受的图片"))
+  }
+  (self.port.put_picture)(data, kind)
+  Ok(())
+}
+
+fn notify(bridge : comma_bridge::Bridge, words : String, tone : comma_app_state::NoticeTone) -> Unit {
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", tone)))
+}

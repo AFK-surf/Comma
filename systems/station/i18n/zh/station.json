@@ -158,6 +158,8 @@
   "station.notice.auth": "认证失败，需要管理员检查账号：{error}",
   "station.notice.cannotStart": "无法启动 agent：{error}",
   "station.notice.exited": "agent 进程意外退出，回复可恢复：{error}",
+  "station.notice.exitedOom": "agent 进程可能被沙箱 Linux OOM killer 终止，请降低并发或内存占用后回复重试：{error}",
+  "station.notice.exitedOomWithMemory": "agent 进程可能被沙箱 Linux OOM killer 终止（{memory}），请降低并发或内存占用后回复重试：{error}",
   "station.notice.failed": "这一轮出错：{error}",
   "station.notice.file": "（文件）",
   "station.notice.noResult": "这一轮没有给出结果就停了，回复可继续",

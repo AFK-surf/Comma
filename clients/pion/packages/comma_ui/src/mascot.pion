@@ -1,0 +1,288 @@
+// Comma's mascot (comma-mascot/CommaMascot.tsx, mascotGeometry.ts, eyeMorph.ts, comma-mascot.css): the traced Comma
+// mark as a soft body with two eyes, its expression morphing between poses over icon-swap on generatedMediaSwap, a
+// neutral one blinking, its eyes drifting as the stylesheet's loops move them, and its body breathing. Everything it
+// draws is a function of the time since it was made (`View::cycle`, `Eased`): the same moment draws the same picture,
+// in a test or a shot as in the app. Drawn through Invar's `ui_svg`: the body in the text colour, the eyes over it in
+// the page's ground.
+
+import "comma_tokens"
+import "dmath"
+import "motion"
+import "mbt_compat"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// The mascot's expressions (CommaMascotExpression).
+#derive(Eq, Debug)
+pub enum Mascot {
+  Neutral
+  Happy
+  Squint
+  Squeezed
+  Surprised
+  Sleepy
+  Curious
+  Determined
+  Dizzy
+  Wink
+}
+
+///|
+/// Every expression, in eyeMorph.ts's order.
+pub fn mascot_expressions() -> Array[Mascot] {
+  [Mascot::Neutral, Mascot::Happy, Mascot::Squint, Mascot::Squeezed, Mascot::Surprised, Mascot::Sleepy, Mascot::Curious, Mascot::Determined, Mascot::Dizzy, Mascot::Wink]
+}
+
+// (mascotGeometry.ts: the mark traced at 0.5px, in the 256 view box)
+let core_points : Array[(Double, Double)] = [
+  (175.15, 127.9), (169.55, 126.5), (156.95, 126.5), (148.55, 129.3), (140.85, 134.2), (136.3, 138.75), (130.7, 147.85),
+  (128.6, 154.85), (128.6, 167.45), (130.0, 173.05), (133.5, 180.05), (142.95, 190.2), (150.65, 194.4), (157.3, 196.15),
+  (146.1, 206.65), (146.45, 207.7), (149.95, 207.7), (160.45, 204.9), (172.35, 199.3), (178.65, 195.1), (190.9, 183.55),
+  (196.5, 173.75), (198.6, 165.35), (198.6, 156.95), (195.8, 147.15), (192.3, 140.85), (184.25, 132.8),
+]
+
+let outer_points : Array[(Double, Double)] = [
+  (156.25, 26.4), (140.15, 20.8), (130.35, 19.4), (129.65, 18.7), (123.35, 18.7), (122.65, 18.0), (102.35, 18.7),
+  (101.65, 19.4), (98.15, 19.4), (89.05, 21.5), (80.65, 24.3), (63.85, 32.7), (53.35, 40.4), (37.6, 56.85), (30.6, 67.35),
+  (25.7, 77.15), (20.8, 91.15), (20.8, 93.95), (18.7, 101.65), (18.7, 107.25), (18.0, 107.95), (18.7, 130.35),
+  (19.4, 131.05), (20.8, 140.85), (24.3, 151.35), (30.6, 164.65), (40.4, 178.65), (56.85, 194.4), (67.35, 201.4),
+  (77.15, 206.3), (94.65, 211.9), (101.65, 212.6), (102.35, 213.3), (107.95, 213.3), (108.65, 214.0), (129.65, 213.3),
+  (130.35, 212.6), (133.85, 212.6), (135.6, 210.85), (135.6, 208.75), (126.85, 202.8), (118.8, 194.75), (115.3, 189.85),
+  (111.1, 181.45), (108.3, 172.35), (108.3, 168.85), (107.6, 168.15), (107.6, 154.85), (110.4, 143.65), (113.9, 135.95),
+  (118.1, 129.65), (128.25, 119.5), (135.95, 114.6), (147.15, 110.4), (154.15, 109.7), (154.85, 109.0), (165.35, 109.0),
+  (166.05, 109.7), (173.05, 110.4), (185.65, 115.3), (194.75, 121.6), (200.0, 126.85), (205.6, 134.55), (206.3, 136.65),
+  (208.75, 139.1), (210.85, 138.4), (211.9, 136.65), (212.6, 128.95), (213.3, 128.25), (213.3, 121.95), (214.0, 121.25),
+  (213.3, 103.05), (212.6, 102.35), (212.6, 98.85), (210.5, 89.75), (207.0, 79.25), (200.7, 66.65), (193.7, 56.15),
+  (180.05, 41.8), (166.75, 32.0),
+]
+
+// (a number as the path says it: three decimals at most)
+fn num(v : Double) -> String {
+  let r = (v * 1000.0).round() / 1000.0
+  r.to_string()
+}
+
+///|
+/// A closed curve through `points` (CommaMascot.tsx closedCurvePath: Catmull–Rom as cubic Béziers, straight into and
+/// out of the points `sharp` names), as SVG path data.
+pub fn mascot_curve(points : Array[(Double, Double)], sharp~ : Array[Int] = []) -> String {
+  let n = points.length()
+  if n < 3 {
+    return ""
+  }
+  let out = StringBuilder::new()
+  let (x0, y0) = points[0]
+  out.write_string("M \{num(x0)} \{num(y0)}")
+  for i in 0..<n {
+    let (cx, cy) = points[i]
+    let (nx, ny) = points[(i + 1) % n]
+    let (ax, ay) = points[(i + 2) % n]
+    let (bx, by) = points[(i - 1 + n) % n]
+    if sharp.contains(i) || sharp.contains((i + 1) % n) {
+      out.write_string(" L \{num(nx)} \{num(ny)}")
+    } else {
+      out.write_string(" C \{num(cx + (nx - bx) / 6.0)} \{num(cy + (ny - by) / 6.0)} \{num(nx - (ax - cx) / 6.0)} \{num(ny - (ay - cy) / 6.0)} \{num(nx)} \{num(ny)}")
+    }
+  }
+  out.write_string(" Z")
+  out.to_string()
+}
+
+// (π)
+let mascot_pi : Double = 3.141592653589793
+
+// (eyeMorph.ts: 12 points an eye, so any pose morphs into any other point by point)
+let eye_points : Int = 12
+
+fn ellipse(cx : Double, cy : Double, rx : Double, ry : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for i in 0..<eye_points {
+    let a = mascot_pi * 2.0 * i.to_double() / eye_points.to_double() - mascot_pi / 2.0
+    out.push((cx + dmath::cos(a) * rx, cy + dmath::sin(a) * ry))
+  }
+  out
+}
+
+fn quad(s : (Double, Double), c : (Double, Double), e : (Double, Double), t : Double) -> (Double, Double) {
+  let u = 1.0 - t
+  (u * u * s.0 + 2.0 * u * t * c.0 + t * t * e.0, u * u * s.1 + 2.0 * u * t * c.1 + t * t * e.1)
+}
+
+// (a closed ribbon round a quadratic curve, `thickness` across)
+fn ribbon(s : (Double, Double), c : (Double, Double), e : (Double, Double), thickness : Double) -> Array[(Double, Double)] {
+  let half = thickness / 2.0
+  let a : Array[(Double, Double)] = []
+  let b : Array[(Double, Double)] = []
+  let samples = eye_points / 2
+  for i in 0..<samples {
+    let t = i.to_double() / (samples - 1).to_double()
+    let p = quad(s, c, e, t)
+    let before = quad(s, c, e, if t - 0.01 < 0.0 { 0.0 } else { t - 0.01 })
+    let after = quad(s, c, e, if t + 0.01 > 1.0 { 1.0 } else { t + 0.01 })
+    let tx = after.0 - before.0
+    let ty = after.1 - before.1
+    let len0 = dmath::sqrt(tx * tx + ty * ty)
+    let len = if len0 == 0.0 { 1.0 } else { len0 }
+    let nx = -ty / len
+    let ny = tx / len
+    a.push((p.0 + nx * half, p.1 + ny * half))
+    b.push((p.0 - nx * half, p.1 - ny * half))
+  }
+  let mut j = b.length() - 1
+  while j >= 0 {
+    a.push(b[j])
+    j -= 1
+  }
+  a
+}
+
+fn cross(cx : Double, cy : Double, r : Double, t : Double) -> Array[(Double, Double)] {
+  [
+    (cx - r, cy - r + t), (cx - r + t, cy - r), (cx, cy - t), (cx + r - t, cy - r), (cx + r, cy - r + t), (cx + t, cy),
+    (cx + r, cy + r - t), (cx + r - t, cy + r), (cx, cy + t), (cx - r + t, cy + r), (cx - r, cy + r - t), (cx - t, cy),
+  ]
+}
+
+///|
+/// The eyes of an expression (eyeMorph.ts eyePoses), left then right; `blink` the closed pose.
+pub fn mascot_eyes(e : Mascot, blink~ : Bool = false) -> (Array[(Double, Double)], Array[(Double, Double)]) {
+  if blink {
+    return (ribbon((82.0, 92.0), (91.0, 94.0), (100.0, 92.0), 3.5), ribbon((113.0, 92.0), (122.0, 94.0), (131.0, 92.0), 3.5))
+  }
+  match e {
+    Mascot::Neutral => (ellipse(91.0, 91.0, 6.5, 12.0), ellipse(122.0, 91.0, 6.5, 12.0))
+    Mascot::Happy => (ribbon((81.0, 98.0), (91.0, 84.0), (101.0, 98.0), 6.0), ribbon((112.0, 98.0), (122.0, 84.0), (132.0, 98.0), 6.0))
+    Mascot::Squint => (ribbon((81.0, 94.0), (91.0, 90.0), (101.0, 94.0), 4.5), ribbon((112.0, 94.0), (122.0, 90.0), (132.0, 94.0), 4.5))
+    Mascot::Squeezed => (ribbon((82.0, 85.0), (91.0, 92.0), (100.0, 100.0), 6.0), ribbon((113.0, 100.0), (122.0, 92.0), (131.0, 85.0), 6.0))
+    Mascot::Surprised => (ellipse(91.0, 91.0, 7.0, 16.0), ellipse(122.0, 91.0, 7.0, 16.0))
+    Mascot::Sleepy => (ribbon((81.0, 92.0), (91.0, 101.0), (101.0, 92.0), 5.0), ribbon((112.0, 92.0), (122.0, 101.0), (132.0, 92.0), 5.0))
+    Mascot::Curious => (ellipse(91.0, 93.0, 5.5, 9.5), ellipse(122.0, 89.0, 8.0, 14.0))
+    Mascot::Determined => (ribbon((81.0, 85.0), (91.0, 88.0), (101.0, 95.0), 6.0), ribbon((112.0, 95.0), (122.0, 88.0), (132.0, 85.0), 6.0))
+    Mascot::Dizzy => (cross(91.0, 91.0, 9.0, 3.5), cross(122.0, 91.0, 9.0, 3.5))
+    Mascot::Wink => (ribbon((81.0, 96.0), (91.0, 83.0), (101.0, 96.0), 6.0), ellipse(122.0, 91.0, 6.5, 12.0))
+  }
+}
+
+///|
+/// Eyes `share` of the way from `from` to `to`, point by point (interpolateEyePose).
+pub fn mascot_eyes_between(from : (Array[(Double, Double)], Array[(Double, Double)]), to : (Array[(Double, Double)], Array[(Double, Double)]), share : Double) -> (Array[(Double, Double)], Array[(Double, Double)]) {
+  let mix_eye = fn(a : Array[(Double, Double)], b : Array[(Double, Double)]) -> Array[(Double, Double)] {
+    let out : Array[(Double, Double)] = []
+    for i in 0..<a.length() {
+      let (ax, ay) = a[i]
+      let (bx, by) = b[i]
+      out.push((ax + (bx - ax) * share, ay + (by - ay) * share))
+    }
+    out
+  }
+  (mix_eye(from.0, to.0), mix_eye(from.1, to.1))
+}
+
+///|
+/// The mascot's body as an SVG document in its 256 view box (the outer shape and the core, CommaMascot.tsx's paths
+/// with its sharp points), in currentColor.
+pub fn mascot_body_svg() -> String {
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\"><path d=\"\{mascot_curve(outer_points, sharp=[39, 64])}\" fill=\"currentColor\"/><path d=\"\{mascot_curve(core_points, sharp=[13, 15])}\" fill=\"currentColor\"/></svg>"
+}
+
+///|
+/// `eyes` as an SVG document in the mascot's view box, in currentColor.
+pub fn mascot_eyes_svg(eyes : (Array[(Double, Double)], Array[(Double, Double)])) -> String {
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\"><path d=\"\{mascot_curve(eyes.0)}\" fill=\"currentColor\"/><path d=\"\{mascot_curve(eyes.1)}\" fill=\"currentColor\"/></svg>"
+}
+
+///|
+/// How far a neutral mascot's blink is closed `ms` into its cycle (0 open, 1 closed): it blinks once every
+/// `mascot_blink_every` ms (CommaMascot.tsx waits 2.8–4.6 s at random; here the middle of that, so a moment draws the
+/// same every run), closing over feedback-in and opening over feedback-out.
+pub fn mascot_blink_at(ms : Double) -> Double {
+  let t = ms - (ms / mascot_blink_every).floor() * mascot_blink_every - (mascot_blink_every - comma_tokens::ms_feedback_in - comma_tokens::ms_feedback_out)
+  if t < 0.0 {
+    0.0
+  } else if t < comma_tokens::ms_feedback_in {
+    t / comma_tokens::ms_feedback_in
+  } else {
+    let o = 1.0 - (t - comma_tokens::ms_feedback_in) / comma_tokens::ms_feedback_out
+    if o < 0.0 { 0.0 } else { o }
+  }
+}
+
+///|
+/// How often a neutral mascot blinks (ms): the middle of CommaMascot.tsx's 2,800 + random × 1,800.
+pub let mascot_blink_every : Double = 2800.0 + 1800.0 / 2.0
+
+///|
+/// Where the eyes drift `phase` of the way through their loop (comma-mascot.css keyframes, translate only): neutral,
+/// squint, sleepy, curious and wink's open eye from -1.25px to 1.25px across and back (`alternate`), happy and
+/// surprised a pixel up at the loop's middle, determined swaying a pixel, dizzy and squeezed still (their loops turn
+/// the eyes, which the mark's view box keeps).
+pub fn mascot_drift(e : Mascot, phase : Double) -> (Double, Double) {
+  let tri = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 }
+  match e {
+    Mascot::Neutral | Mascot::Squint | Mascot::Sleepy | Mascot::Curious | Mascot::Wink => (-1.25 + 2.5 * tri, 0.0)
+    Mascot::Happy | Mascot::Surprised => (0.0, -tri)
+    Mascot::Determined => (tri - 0.5, 0.0)
+    _ => (0.0, 0.0)
+  }
+}
+
+///|
+/// How big the body is `phase` of the way through its breath: from whole down to halfway to a tactile press and back,
+/// on a cosine (a soft body at rest).
+pub fn mascot_breath(phase : Double) -> Double {
+  let depth = (1.0 - comma_tokens::motion_scale_tactile_pressed) / 2.0
+  1.0 - depth * (1.0 - dmath::cos(2.0 * mascot_pi * phase)) / 2.0
+}
+
+///|
+/// Comma's mascot in `parent`, `side` across, showing `expression` (a change morphs over icon-swap on
+/// generatedMediaSwap); breathing over two loading-shine cycles and its eyes drifting over one, a neutral one
+/// blinking; still while motion is reduced (CommaMascot.tsx's reduced motion). Its body in `ink` (text-primary), its
+/// eyes in `eye_ink` (bg-primary). Read out an image named `label`. The node.
+pub fn mascot_node(parent : view::View, expression : () -> Mascot, side~ : Double = 64.0, ink~ : () -> Int64 = fn() { colors().text_primary }, eye_ink~ : () -> Int64 = fn() { colors().bg_primary }, label~ : String = "Comma") -> view::View {
+  parent.box(fn(m : view::View) -> Unit {
+    let _ = m.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+    let still = fn() { ui::reduced_motion() }
+    let breath_period = comma_tokens::ms_loading_shine * 2.0
+    let _ = m.scale(view::Live::By(fn() { if still() { 1.0 } else { mascot_breath(m.cycle(breath_period)) } }))
+    let body = ui_svg::svg_node(m, view::Live::Is(mascot_body_svg()), size=side, tint=view::Live::By(ink))
+    let _ = body.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // (the pose morphing from the one before to `expression`)
+    let from : mbt_compat::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = mbt_compat::ref_new(mascot_eyes(signals::untracked(expression)))
+    let to : mbt_compat::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = mbt_compat::ref_new(mascot_eyes(signals::untracked(expression)))
+    let morph = Eased::new(1.0)
+    let morph_ease = curve(comma_tokens::ease_generated_media_swap)
+    m.reacts(expression, fn(e : Mascot) {
+      let s = morph.shown(m)
+      from.v = mascot_eyes_between(from.v, to.v, morph_ease(if s > 1.0 { 1.0 } else { s }))
+      to.v = mascot_eyes(e)
+      if ui::reduced_motion() {
+        morph.inner.put(1.0)
+      } else {
+        morph.inner.go_from(m, 0.0, 1.0, motion::tween_to(duration=comma_tokens::ms_icon_swap, ease=fn(x : Double) { x }))
+      }
+    }, at_start=false)
+    // (a picture a step: the eyes drawn again only as their pose moves a twelfth of the way)
+    let steps = 12.0
+    let eyes = fn() -> String {
+      let s = morph.shown(m)
+      let k = (morph_ease(if s > 1.0 { 1.0 } else if s < 0.0 { 0.0 } else { s }) * steps).round() / steps
+      let pose = mascot_eyes_between(from.v, to.v, k)
+      let blink = if expression() == Mascot::Neutral && !still() { (mascot_blink_at(m.cycle(mascot_blink_every) * mascot_blink_every) * 4.0).round() / 4.0 } else { 0.0 }
+      if blink > 0.0 { mascot_eyes_svg(mascot_eyes_between(pose, mascot_eyes(Mascot::Neutral, blink=true), blink)) } else { mascot_eyes_svg(pose) }
+    }
+    let eye = ui_svg::svg_node(m, view::Live::By(eyes), size=side, tint=view::Live::By(eye_ink))
+    let unit = side / 256.0
+    let _ = eye.over(view::Live::Is(true)).points(view::Live::Is(false)).offset(view::Live::By(fn() {
+      if still() {
+        (0.0, 0.0)
+      } else {
+        let (dx, dy) = mascot_drift(expression(), m.cycle(comma_tokens::ms_loading_shine * 2.0))
+        (dx * unit, dy * unit)
+      }
+    }))
+  })
+}

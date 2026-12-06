@@ -209,13 +209,18 @@ describe("a subscription's sign-in through the desktop's loopback listener", () 
     expect(t.desktop.returns).toBe(1);
   });
 
-  it("is cancelled with its call and can start again; one at a time", async () => {
+  it("is cancelled with its call and replaced by a newer sign-in, one at a time", async () => {
     const t = setup();
-    t.api.on("POST", oauth, {
-      id: "attempt-1",
-      url: providerPage("codex"),
-      expires_at: "2099-01-01T00:00:00Z",
+    let attempt = 0;
+    t.api.on("POST", oauth, () => {
+      attempt += 1;
+      return json(200, {
+        id: `attempt-${attempt}`,
+        url: providerPage(attempt === 2 ? "claude" : "codex", `state-${attempt}`),
+        expires_at: "2099-01-01T00:00:00Z",
+      });
     });
+    t.api.on("POST", `${oauth}/attempt-2`, { ...profile, source: "claude" });
     const cancel = new AbortController();
     const first = t.start(
       "models.signIn.loopback",
@@ -223,25 +228,45 @@ describe("a subscription's sign-in through the desktop's loopback listener", () 
       cancel.signal
     );
     await t.time.pass(100);
+    expect(t.desktop.listening.size).toBe(1);
+
+    // A newer sign-in replaces the waiting one, closing its listener first.
     const second = t.start("models.signIn.loopback", {
       workspace: ws,
-      provider: "codex",
+      provider: "claude",
     });
-    await t.time.pass(100);
-    await second.done;
-    expect(second.outcome.error?.code).toBe("authorization_in_progress");
-    cancel.abort();
     await t.time.pass(100);
     await first.done;
+    expect(first.outcome.error?.code).toBe("cancelled");
+    expect(t.desktop.listening.size).toBe(1);
+    expect(
+      await t.desktop.visit(
+        `${loopbackUrl("localhost", "codex")}?state=state-1&code=old`
+      )
+    ).toBe("closed");
+    expect(
+      await t.desktop.visit(
+        `${loopbackUrl("localhost", "claude")}?state=state-2&code=fresh`
+      )
+    ).toBe("received");
+    await t.time.pass(100);
+    await second.done;
+    expect(second.outcome.value).toMatchObject({ id: "sub_1", source: "claude" });
     expect(t.desktop.listening.size).toBe(0);
-    const third = t.start("models.signIn.loopback", {
-      workspace: ws,
-      provider: "codex",
-    });
+
+    // Explicit cancellation closes the listener so a later call starts cleanly.
+    const thirdCancel = new AbortController();
+    const third = t.start(
+      "models.signIn.loopback",
+      { workspace: ws, provider: "codex" },
+      thirdCancel.signal
+    );
     await t.time.pass(100);
     expect(t.desktop.listening.size).toBe(1);
-    expect(t.desktop.opened).toHaveLength(2);
-    expect(third.outcome).toEqual({});
+    thirdCancel.abort();
+    await t.time.pass(100);
+    await third.done;
+    expect(t.desktop.listening.size).toBe(0);
   });
 
   it("expires after fifteen minutes and closes its listener", async () => {
@@ -391,6 +416,24 @@ describe("TokenDance through the desktop's loopback listener", () => {
       "provider secret"
     );
     expect(t.api.seen("POST", discovery)).toHaveLength(1);
+  });
+
+  it("replaces an earlier waiting TokenDance connection with a newer one", async () => {
+    const t = setup();
+    t.desktop.provider = () => keyAnswer({ key });
+    t.api.on("POST", discovery, listed);
+    t.api.on("POST", accounts, { ...profile, id: "sub_td_2", source: "custom" });
+    const first = await connect(t);
+    const second = await connect(t);
+    await first.connecting.done;
+    expect(first.connecting.outcome.error?.code).toBe("cancelled");
+    expect(t.desktop.listening.size).toBe(1);
+    second.callback.searchParams.set("code", "code-2");
+    expect(await t.desktop.visit(second.callback.href)).toBe("received");
+    await t.time.pass(100);
+    await second.connecting.done;
+    expect(second.connecting.outcome.value).toMatchObject({ id: "sub_td_2" });
+    expect(t.desktop.listening.size).toBe(0);
   });
 
   it("plays again to the same outputs, at the same times", async () => {

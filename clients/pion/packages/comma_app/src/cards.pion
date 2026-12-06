@@ -546,3 +546,220 @@ pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_a
     comma_app_state::Card::Request(_, _, _, _) => request_card(parent, m, c)
   }
 }
+
+// --- Send to collaboration (ForwardToCollaborationDialog.tsx) ---------------------------------------------------------------
+// A message sent on into a Task together: the Tasks it can go to (the workspace's collaborations, each its title and its
+// people's faces), New collaboration, and what came of the send.
+
+let send_to_open : signals::Signal[Bool] = signals::signal(false)
+
+let send_to_message : signals::Signal[String] = signals::signal("")
+
+let send_to_key : signals::Signal[String] = signals::signal("")
+
+let send_to_serial : mbt_compat::Ref[Int] = mbt_compat::ref_new(0)
+
+///|
+/// The dialog opened for the message `id` (the Tasks it can go to read again).
+pub fn open_send_to(m : comma_app_state::AppModel, id : String) -> Unit {
+  send_to_message.set(id)
+  send_to_key.set("")
+  comma_ui::cause(fn() { send_to_open.set(true) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets)))
+}
+
+///|
+/// Send to collaboration in `layer` (one per page that has messages).
+pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
+  comma_ui::dialog_node(layer, send_to_open, fn() { msg("collab_forward_title") }, body=fn(b : view::View) {
+    let _ = b.box(fn(slot : view::View) -> Unit {
+      slot.switch_by(fn() { (m.more.targets.get(), send_to_key.get()) }, fn(l : view::View, key : (Array[comma_app_state::CollabTarget], String)) -> Unit {
+        let (targets, sent) = key
+        let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
+        if targets.length() == 0 {
+          let _ = words_node(l, fn() { msg("collab_forward_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+        for t in targets {
+          let target = t
+          let _ = plain_button(l, fn() { target.title }, fn() {
+            if sent != "" {
+              return
+            }
+            send_to_serial.v = send_to_serial.v + 1
+            let k = "forward-" + signals::untracked(fn() { send_to_message.get() }) + "-" + send_to_serial.v.to_string()
+            comma_ui::cause(fn() { send_to_key.set(k) })
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward(target.group, target.task, signals::untracked(fn() { send_to_message.get() }), k))))
+          }, fn(r : view::View) {
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg))
+            let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = r.ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(r)) }))
+            // (its people's faces, overlapping: at most three)
+            let _ = r.box(fn(faces : view::View) -> Unit {
+              let _ = faces.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+              for i, who in target.people {
+                if i < 3 {
+                  let name = who
+                  let _ = faces.box(fn(f : view::View) -> Unit {
+                    let _ = f.margin(view::Live::Is((if i == 0 { 0.0 } else { -comma_tokens::space_xs }, 0.0, 0.0, 0.0)))
+                    let _ = comma_ui::avatar_node(f, fn() { name }, size=comma_ui::AvatarSize::AvatarXs)
+                  })
+                }
+              }
+            })
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { target.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+              let _ = words_node(w, fn() { target.people.join(", ") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            })
+          })
+        }
+        // (New collaboration: a Task together of its own, the New task panel)
+        let _ = plain_button(l, fn() { msg("collab_forward_new") }, fn() {
+          comma_ui::cause(fn() { send_to_open.set(false) })
+          m.act(comma_app_state::AppAction::OpenNewTask)
+        }, fn(r : view::View) {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+          let _ = comma_ui::icon_node(r, ic("PlusSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+          let _ = words_node(r, fn() { msg("collab_forward_new") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        })
+        // (what came of the send)
+        if sent != "" {
+          let _ = l.box(fn(st : view::View) -> Unit {
+            let _ = st.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, 0.0)))
+            let _ = words_node(st, fn() {
+              let s = m.change_of(sent)
+              if s == "sent" { en_zh("Sent", "已发送") } else if s.starts_with("failed:") { msg("chat_failed") } else { en_zh("Sending…", "发送中…") }
+            }, comma_tokens::type_mini, fn() { let s = m.change_of(sent); if s.starts_with("failed:") { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } })
+          })
+        }
+      })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() { comma_ui::cause(fn() { send_to_open.set(false) }) })
+  })
+}
+
+// --- A public link (TaskShareButton / PublicDocumentShare) ------------------------------------------------------------------
+// The link of a Task (or one of its documents: `file`): read as the dialog opens; Create public link, then the link with
+// Copy and Open, Update link while the Task went on, Reset link and Stop sharing.
+
+let share_open : signals::Signal[Bool] = signals::signal(false)
+
+let share_for : signals::Signal[(String, String, String)] = signals::signal(("", "", ""))
+
+///|
+/// The link dialog opened for `task` (titled `title`; a document of it: `file`).
+pub fn open_share(m : comma_app_state::AppModel, task : String, title : String, file~ : String = "") -> Unit {
+  share_for.set((task, file, title))
+  comma_ui::cause(fn() { share_open.set(true) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadShare(task, file))))
+}
+
+///|
+/// The link dialog in `layer`.
+pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
+  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  let close = fn() { comma_ui::cause(fn() { share_open.set(false) }) }
+  // (TaskShareButton.tsx TaskShareDialog: `w-dialog-preview`, `showCloseButton`; its body `flex flex-col gap-xl`: the
+  // Task's conversation preview, then the link's row)
+  comma_ui::dialog_node(layer, share_open, fn() { msg("task_share_title", args=[("title", share_for.get().2)]) }, description=fn() { if share_for.get().1 == "" { msg("task_share_intro") } else { msg("document_share_intro") } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
+    // (Close, dialogCloseButton: a tertiary-gray md icon button, `absolute top-md right-md` of the panel, its xl padding
+    // in from the body's corner)
+    let _ = b.box(fn(cb : view::View) -> Unit {
+      let _ = cb.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md - comma_tokens::space_xl), Some(comma_tokens::space_md - comma_tokens::space_xl), None))
+      let _ = comma_ui::icon_button_node(cb, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Md)
+    })
+    let _ = b.box(fn(slot : view::View) -> Unit {
+      let _ = slot.gap(view::Live::Is(comma_tokens::space_xl)).min_width(view::Live::Is(Some(0.0)))
+      // (the preview, `h-[min(container-xxs, 100vh - container-xs)]`: TaskConversationPreview `rounded-xl shadow-none`,
+      // `border-0.5 border-primary bg-popup-secondary`, no title; it opens at the thread's foot)
+      let _ = slot.box(fn(pv : view::View) -> Unit {
+        let _ = pv.height(view::Live::Is(Some(comma_tokens::width_xxs))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        comma_ui::face(pv, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary })
+        pv.switch_by(fn() { m.thread_messages(share_for.get().0) }, fn(tv : view::View, msgs : Array[comma_app_state::Message]) -> Unit {
+          let _ = tv.fill()
+          let sc = view::Scroll::new()
+          let _ = thread_node(tv, msgs, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, scroll=sc)
+          tv.reacts(fn() { sc.reach() }, fn(r : Double) { sc.put(r) })
+        })
+        // (its ring drawn over what it holds, as the shell's panel's: a wide card never hides it)
+        let _ = pv.box(fn(ring : view::View) -> Unit {
+          let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+        })
+      })
+      slot.switch_by(fn() { let (t, f, _) = share_for.get(); m.share_of(t, file=f) }, fn(l : view::View, row : Option[comma_app_state::ShareRow]) -> Unit {
+        let _ = l.gap(view::Live::Is(comma_tokens::space_md))
+        let (t, f, _) = signals::untracked(fn() { share_for.get() })
+        let busy = match row { Some(r) => r.busy; None => false }
+        let state = match row { Some(r) => r.state; None => comma_app_state::LinkState::LinkReading }
+        // (a row `flex min-h-4xl items-center justify-between gap-md`: its words, text-sm, then its button, sm `h-8 px-3`)
+        let link_row = fn(words : () -> String, ink : () -> Int64, button : (view::View) -> Unit) {
+          let _ = l.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl)))
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, words, comma_tokens::type_small, ink, wrap=true)
+            })
+            button(r)
+          })
+        }
+        match state {
+          comma_app_state::LinkState::LinkReading => {
+            // (`block h-4xl w-full rounded-md bg-quaternary`, read out Loading)
+            let _ = l.box(fn(k : view::View) -> Unit {
+              let _ = k.height(view::Live::Is(Some(comma_tokens::space_4xl))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("common_loading"))) }))
+            })
+          }
+          comma_app_state::LinkState::LinkNone => {
+            link_row(fn() { msg("task_share_unshared") }, fn() { comma_ui::colors().text_tertiary }, fn(r : view::View) {
+              let _ = comma_ui::button_node(r, fn() { msg("task_share_create") }, fn() { more(comma_app_state::MoreCmd::PublishShare(t, f)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
+            })
+          }
+          comma_app_state::LinkState::LinkShared(url, _, newer) => {
+            let field = ui::Field::new(text=url)
+            let _ = l.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              // (the field takes what the row leaves: its own box grows and shrinks, the field fills it)
+              let _ = r.box(fn(grow_slot : view::View) -> Unit {
+                let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = comma_ui::input_node(grow_slot, field, label=msg("task_share_link_label"), size=comma_ui::ControlSize::ControlSm, leading=ic("ChainLinkIcon"))
+              })
+              let _ = comma_ui::button_node(r, fn() { msg("task_share_copy") }, fn() {
+                ui::clipboard_set(url)
+                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_share_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+            })
+            if newer {
+              let _ = words_node(l, fn() { msg("task_share_newer") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+            }
+            let _ = l.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+              let _ = comma_ui::button_node(r, fn() { msg("task_share_open") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("ArrowUpRightIcon"))
+              let _ = comma_ui::button_node(r, fn() { if newer { msg("task_share_update") } else { msg("task_share_reset") } }, fn() { more(comma_app_state::MoreCmd::ResetShare(t, f)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { busy })
+              let _ = comma_ui::button_node(r, fn() { if busy { msg("task_share_stopping") } else { msg("task_share_stop") } }, fn() { more(comma_app_state::MoreCmd::RevokeShare(t, f)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { busy })
+            })
+          }
+          comma_app_state::LinkState::LinkRefused(_) => {
+            link_row(fn() { msg("task_share_load_failed") }, fn() { comma_ui::colors().text_error_primary }, fn(r : view::View) {
+              let _ = comma_ui::button_node(r, fn() { msg("share_view_retry") }, fn() { more(comma_app_state::MoreCmd::ReadShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            })
+          }
+        }
+      })
+    })
+  }, actions=fn(a : view::View) {
+    // (no footer actions: the empty row takes back the panel's gap)
+    let _ = a.margin(view::Live::Is((0.0, -comma_tokens::space_2xl, 0.0, 0.0)))
+  })
+}
+
+///|
+/// The chat's dialogs closed (a page made again starts with none open).
+pub fn reset_chat_dialogs() -> Unit {
+  if signals::untracked(fn() { send_to_open.get() }) {
+    send_to_open.set(false)
+  }
+  if signals::untracked(fn() { share_open.get() }) {
+    share_open.set(false)
+  }
+}

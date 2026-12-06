@@ -14,10 +14,15 @@ defmodule SalixIM.SlackStatusText do
   @replying "is writing a reply..."
   @waiting "is still working on it..."
   @failed "ran into a problem"
+  @queued "is queued..."
 
   @doc "Generic work: shown when the step may belong to another thread."
   @spec working() :: String.t()
   def working, do: @working
+
+  @doc "A request for the bot that waits behind other work: names no other thread."
+  @spec queued() :: String.t()
+  def queued, do: @queued
 
   @doc """
   The phrase for an activity map (`"state"`, `"status"`, optional `"wait"`).

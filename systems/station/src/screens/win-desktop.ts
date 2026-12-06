@@ -23,6 +23,7 @@ import { log } from "../ops/log.ts";
 import { ScreenRefused } from "./hub.ts";
 import { type HelperPipe, HelperView } from "./screen-pipe.ts";
 import { type AudioFrame, type Clip, type ClipType, type Codec, type Frame, type ScreenCursor, type ScreenInput, type ScreenSource, type ScreenVideo, type ScreenView, type ViewOptions, codecFor } from "./source.ts";
+import type { DesktopScreenControl } from "./helper.ts";
 import { DesktopWinInput } from "./win-input.ts";
 
 export const SCREEN_BINARY = "comma-desktop-screen.exe";
@@ -57,6 +58,8 @@ export type WindowsDesktopOptions = {
   /// Its title (default: the machine's name).
   title?: () => string;
   start?: Start;
+  /// Shared desktop takeover & agent-presence coordinator (ScreenHelpersService).
+  control?: DesktopScreenControl;
 };
 
 /// A status this recent is not asked again (unless forced).
@@ -89,6 +92,21 @@ export class WindowsDesktop implements ScreenSource {
   /// Text and pictures, where the program is (still.fail win-desktop.ts `clipboard`).
   clipboard(): ClipType[] {
     return this.#o.binary === null ? [] : ["text", "png"];
+  }
+
+  get agent(): string | null {
+    return this.#o.control?.agent ?? null;
+  }
+
+  watchAgent(heard: (said: import("./source.ts").AgentSaid) => void): () => void {
+    if (this.#o.control) return this.#o.control.watchAgent(heard);
+    heard({ agent: false });
+    return () => {};
+  }
+
+  hold(): (immediate?: boolean) => void {
+    if (this.#o.control) return this.#o.control.hold();
+    return () => {};
   }
 
   /// The display's size as Windows has it now (at most a moment old, unless `force`).

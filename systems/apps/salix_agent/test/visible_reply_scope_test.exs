@@ -219,4 +219,54 @@ defmodule SalixAgent.VisibleReplyScopeTest do
 
   defp derive_scope(session, ids),
     do: VisibleReplyScope.derive(InternalSession.open(session), ids)
+
+  test "retains an equivalent scope when compacted_through exceeds last_ack while the user message is still live" do
+    first = trusted_user_message(5, @source_id, @message_id)
+    {:ok, derived} = derive_scope(session([first], 4), [@source_id])
+    {:ok, installed} = SalixAgent.TestSupport.PresentationScope.with_identity(derived)
+
+    handed_over_state =
+      session([first], 4)
+      |> Map.merge(%{
+        compacted_through: 5,
+        visible_reply_activation_scope: installed
+      })
+
+    handle = InternalSession.open(handed_over_state)
+
+    assert [@source_id] == InternalSession.query(handle, :current_source_message_ids)
+    assert {:ok, rederived} = VisibleReplyScope.derive(handle, [@source_id])
+    assert rederived == derived
+
+    assert {:ok, ^installed, :clean, :clean, false} =
+             InternalSession.query(handle, :round_presentation)
+
+    second_message_id = "msg1_0000000000000000002"
+    second_source_id = "groupconv:#{@conversation_id}:#{second_message_id}:#{@participant_id}"
+    second = trusted_user_message(6, second_source_id, second_message_id)
+
+    with_followup =
+      handed_over_state
+      |> Map.put(:messages, [first, second])
+      |> InternalSession.open()
+
+    assert {:ok, merged} =
+             VisibleReplyScope.derive(with_followup, [@source_id, second_source_id])
+
+    assert merged["source_message_ids"] == [@source_id, second_source_id]
+
+    assert merged["source_messages"] == [
+             %{"source_message_id" => @source_id, "message_id" => @message_id},
+             %{"source_message_id" => second_source_id, "message_id" => second_message_id}
+           ]
+
+    mismatched_first = trusted_user_message(5, @source_id, "msg1_different")
+
+    tampered =
+      handed_over_state
+      |> Map.put(:messages, [mismatched_first])
+      |> InternalSession.open()
+
+    assert :none = VisibleReplyScope.derive(tampered, [@source_id])
+  end
 end

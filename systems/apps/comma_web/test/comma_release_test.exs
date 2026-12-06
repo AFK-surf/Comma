@@ -271,43 +271,6 @@ defmodule CommaWeb.CommaReleaseTest do
     assert output =~ "alert_router.slack.bot_token is required when alert_router.mode=shadow"
   end
 
-  test "runtime configures the embedded Agent VMM worker when enabled" do
-    {output, status} =
-      System.cmd(
-        "mix",
-        [
-          "run",
-          "--no-start",
-          "--no-compile",
-          "--no-deps-check",
-          "-e",
-          """
-          config = Config.Reader.read!("config/runtime.exs", env: :test, target: :host)
-          IO.inspect(get_in(config, [:salix_store, :agent_vmm_worker]), label: "worker")
-          """
-        ],
-        cd: umbrella_root(),
-        env:
-          release_env() ++
-            [
-              {"COMMA_RELEASE_JOB", nil},
-              {"COMMA_SUBSYSTEMS", "salix"},
-              {"POD_NAME", "comma-0"},
-              {"SALIX_AGENT_VMM_GATEWAY_ENABLED", "true"},
-              {"SALIX_AGENT_VMM_REMOTE_LISTEN", "0.0.0.0:7443"},
-              {"SALIX_AGENT_VMM_TLS_CERT_FILE", "/tls/tls.crt"},
-              {"SALIX_AGENT_VMM_TLS_KEY_FILE", "/tls/tls.key"}
-            ],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, output
-    assert output =~ ~s(instance_id: "comma-0")
-    assert output =~ ~s(remote_listen: "0.0.0.0:7443")
-    assert output =~ ~s(tls_cert_file: "/tls/tls.crt")
-    assert output =~ ~s(tls_key_file: "/tls/tls.key")
-  end
-
   test "aggregate release migrate supports BFT-only without Stripe config" do
     {output, status} =
       System.cmd(

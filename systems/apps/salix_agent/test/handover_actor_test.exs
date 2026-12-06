@@ -298,4 +298,37 @@ defmodule SalixAgent.HandoverActorTest do
     cold = %{facts | "now_ms" => facts["now_ms"] + 10 * 3_600_000}
     assert SalixAgent.Handover.pending_reason(session, cold) == "cold_cache"
   end
+
+  test "a handover generation skips baseline migration notices and runtime guidance replay", %{
+    agent_id: agent_id
+  } do
+    :ok = seed!(agent_id, settled(1_000))
+
+    assert {:ok, %{"status" => "handed_over", "reason" => "manual"}} =
+             SalixAgent.Runtime.handover_session(agent_id, @session, "afresh")
+
+    {:ok, session} = InternalSessionStore.read(agent_id, @session)
+    assert InternalSession.get(session, :context_provider_states) == %{}
+    refute InternalSession.adopted_llm_context?(session)
+
+    session_config = %{
+      tool_disclosure_revision: "rev-current",
+      tool_disclosure: %{
+        "revision" => "rev-current",
+        "tools" => [%{"name" => "im_api.internal.task.list", "callable" => true}]
+      }
+    }
+
+    assert {:delta, delta} =
+             SalixAgent.ContextProviders.prepare_activation_delta(session, session_config)
+
+    types = Enum.map(delta.messages, & &1["runtime_message_type"])
+    refute "migration_notice" in types
+    refute "runtime_guidance" in types
+    assert "time_context" in types
+
+    adopted = SalixAgent.ContextProviders.adopted_provider_state(delta)
+    assert adopted["model_context"] == %{"version" => 1}
+    assert adopted["migration_notice"] == %{"version" => SalixAgent.MigrationNotice.version()}
+  end
 end

@@ -949,27 +949,30 @@ export const ConversationView = memo(function ConversationView({
         sourceFrame?: ChatOutgoingLaunch["sourceFrame"];
       }
     ) => {
+      // An open reply thread names the target; otherwise a widget reply may.
+      // When sending into an open reply thread, the overlay owns the message's
+      // entrance, so skip launching a hidden top-layer flight in the transcript.
+      const replyThread =
+        options.consumeDraft !== false ? replyThreadRef.current : undefined;
       const launchId = nextChatOutgoingLaunchId();
-      const source = options.sourceFrame ?? measureChatComposer(routeRef.current);
       const currentState = stateRef.current;
-      const launch: ChatOutgoingLaunch = {
-        expiresAt: uiClock.now() + 4_000 / outgoingPlaybackRateRef.current,
-        existingTurnKeys: new Set(
-          currentState.messages
-            .filter((message) => message.role === "user")
-            .map(conversationMessageTurnKey)
-        ),
-        id: launchId,
-        sourceFrame: source,
-        // Read only for a launch: it lays out the transcript.
-        transcriptAnchor: text.trim()
-          ? measureOutgoingTranscriptAnchor(routeRef.current)
-          : undefined,
-        motionConfig: outgoingMotionRef.current,
-        playbackRate: outgoingPlaybackRateRef.current,
-        text,
-      };
-      if (text.trim()) {
+      if (text.trim() && !replyThread) {
+        const source = options.sourceFrame ?? measureChatComposer(routeRef.current);
+        const launch: ChatOutgoingLaunch = {
+          expiresAt: uiClock.now() + 4_000 / outgoingPlaybackRateRef.current,
+          existingTurnKeys: new Set(
+            currentState.messages
+              .filter((message) => message.role === "user")
+              .map(conversationMessageTurnKey)
+          ),
+          id: launchId,
+          sourceFrame: source,
+          // Read only for a launch: it lays out the transcript.
+          transcriptAnchor: measureOutgoingTranscriptAnchor(routeRef.current),
+          motionConfig: outgoingMotionRef.current,
+          playbackRate: outgoingPlaybackRateRef.current,
+          text,
+        };
         setOutgoingLaunches((current) => [...current, launch].slice(-4));
       }
 
@@ -977,9 +980,6 @@ export const ConversationView = memo(function ConversationView({
       const finishAnalytics = actions.tracksSendAnalytics
         ? undefined
         : beginCommaMessageSend(variant);
-      // An open reply thread names the target; otherwise a widget reply may.
-      const replyThread =
-        options.consumeDraft !== false ? replyThreadRef.current : undefined;
       const replyToMessageId =
         options.consumeDraft === false
           ? undefined

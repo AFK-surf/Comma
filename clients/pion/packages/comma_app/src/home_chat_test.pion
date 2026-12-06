@@ -40,7 +40,7 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & 
   t.click(view::Role::Button, label=msg("ui_ai_send_message"))
   t.run_shown(150.0)
   debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "draft before live load")), "composer preserved exact draft across empty->thread ChatLoaded")
-  // Live TasksLoaded updates To Decide cards, Running dock, and inline TaskMention/TaskCard in thread
+  // Live TasksLoaded updates To Decide cards, the task panel's running count, and inline TaskMention/TaskCard in thread
   let next_tasks : Array[comma_app_state::TaskItem] = []
   for tk in m.tasks.get() {
     if tk.id == "t-smoke" {
@@ -53,7 +53,7 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & 
   next_tasks.push(w12_custom_task("t-run-new", "Build nightly package", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms + 2000L))
   m.act(comma_app_state::AppAction::TasksLoaded(next_tasks))
   t.run_shown(250.0)
-  debug_assert(shows(t, "Approve release notes") && shows(t, "Build nightly package") && shows(t, "冒烟任务（已更新）"), "To Decide, Running dock, and inline task chips/cards react to live TasksLoaded")
+  debug_assert(shows(t, "Approve release notes") && shows(t, "3 running") && shows(t, "冒烟任务（已更新）"), "To Decide, task panel running count, and inline task chips/cards react to live TasksLoaded")
   // Mark as done hides card from To decide; Undo restores it
   m.act(surface(comma_app_state::SurfaceAct::MarkReviewDone("t-rev-new")))
   t.run_shown(350.0)
@@ -97,12 +97,12 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   debug_assert(shows(t, "old plan and bold link") && shows(t, "arch diagram"), "strike, formatted link, image alt: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "☑") && shows(t, "☐") && shows(t, "Ship release") && shows(t, "Verify logs"), "GFM task list checkboxes: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "Quote line") && shows(t, "rust"), "blockquote and rust code block")
-  // Code block Copy button sets Copied state and resets back after 1.5s
+  // Code block Copy: the button reads "Code copied" with its check (MarkdownStream: no words beside it), back after 1.4 s
   t.click(view::Role::Button, label="Copy code")
   t.run_shown(200.0)
-  debug_assert(shows(t, msg("markdown_copied")), "code copy triggers inline Copied feedback")
+  debug_assert(t.query(view::Role::Button, label=msg("markdown_code_copied")) is Some(_) && !shows(t, msg("markdown_copied")), "copied: the button says so, no inline words")
   t.run_shown(1500.0)
-  debug_assert(!shows(t, msg("markdown_copied")), "Copied feedback resets after 1.5s")
+  debug_assert(t.query(view::Role::Button, label=msg("markdown_copy_code")) is Some(_), "Copy code again after 1.4 s")
   // Highlighter unit checks across Rust, Elixir, Pion, SQL/fallback
   let rs = highlight("pub fn run(n: usize) -> bool { true } // ok", lang_of("rs"))
   debug_assert(rs.length() == 1 && rs[0][0] == ("pub", Tok::Keyword), "rust keyword")
@@ -165,7 +165,7 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   }
   debug_assert(sent_after_refused == 1, "AttachRefused with blank composer must not emit SendMessage")
   m.act(surface(comma_app_state::SurfaceAct::RemoveAttachment(att_id)))
-  t.run_shown(150.0)
+  t.run_shown(300.0)
   debug_assert(!shows(t, "spec.pdf"), "removed attachment chip disappears")
   // Voice toggle & unavailable state
   m.act(surface(comma_app_state::SurfaceAct::ToggleVoice))

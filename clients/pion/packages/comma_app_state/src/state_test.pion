@@ -22,7 +22,7 @@ test "Home's rails fold exactly at 681 and 997, both ways, with no hysteresis" {
 
 test "the desk at 1440 and 1024 keeps its deck; below 681 of route it folds" {
   let wide = AppModel::new(w=1440.0, h=900.0)
-  debug_assert(wide.route_width() == 1440.0 - left_rail_width - 8.0, "route width \{wide.route_width()}")
+  debug_assert(wide.route_width() == 1440.0 - left_rail_width - 4.0, "route width \{wide.route_width()} (4px window gutter)")
   debug_assert(wide.folds.get() == rail_folds_open, "1440: nothing folded")
   let narrow = AppModel::new(w=1024.0, h=700.0)
   debug_assert(narrow.route_width() < home_tasks_fold_width, "1024: \{narrow.route_width()}")
@@ -269,7 +269,7 @@ test "chat sidebar: tabs open it, its width held to 320–720 and to the route's
   let n = AppModel::new(w=1000.0)
   let _ = n.dispatch(AppAction::ResizeSidebar(2000.0))
   debug_assert(n.sidebar_width.get() == 1000.0 - left_rail_width - home_content_min_width, "Home keeps its 425: \{n.sidebar_width.get()}")
-  debug_assert(n.route_width() == 1000.0 - left_rail_width - comma_tokens::space_md, "closed, it takes nothing")
+  debug_assert(n.route_width() == 1000.0 - left_rail_width - 4.0, "closed, it takes nothing (4px window gutter)")
 }
 
 test "cards: a question starts on its recommendation and answers once; a request needs its fields" {

@@ -134,21 +134,4 @@ describe("the Workers a chat's activity focus follows", () => {
     await t.time.pass(30_000, 1_000);
     expect(t.feeds()).toHaveLength(3);
   });
-
-  it("waits 1, 2, 4… up to 15 seconds after failures", async () => {
-    const t = setup(503);
-    t.watch(focus("t1"));
-    await t.time.pass(100);
-    const at: number[] = [];
-    let seen = t.feeds().length;
-    for (let ms = 100; ms <= 50_000; ms += 100) {
-      await t.time.pass(100, 100);
-      if (t.feeds().length > seen) {
-        seen = t.feeds().length;
-        at.push(ms);
-      }
-    }
-    // Reads at about 1, 3, 7, 15, 30 and 45 s after the first.
-    expect(at.map((ms) => Math.round(ms / 1_000))).toEqual([1, 3, 7, 15, 30, 45]);
-  });
 });

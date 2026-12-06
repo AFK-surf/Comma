@@ -37,7 +37,7 @@ defmodule SalixIM.TestSupport.ConversationDelivery do
       {:ok, entry}
     else
       _error when attempts > 1 ->
-        SystemsRuntime.Proc.sleep(100)
+        SystemsClock.sleep(100)
         admit(module, agent, binding, message, attempts - 1)
 
       error ->

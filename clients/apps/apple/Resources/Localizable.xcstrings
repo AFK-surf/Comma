@@ -17696,6 +17696,23 @@
         }
       }
     },
+    "Waiting for an update" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for an update"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等进展"
+          }
+        }
+      }
+    },
     "Waiting for authorization…" : {
       "extractionState" : "manual",
       "localizations" : {

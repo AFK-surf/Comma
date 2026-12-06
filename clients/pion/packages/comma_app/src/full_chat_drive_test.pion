@@ -1,0 +1,267 @@
+// Chat, the Chat Sidebar and Drive over the model's `more` (W12-C2 backlog, ported by outcome): MessageAttachments and
+// ConversationThread.multimodal (a message's pictures read through the workspace, its files), Mermaid diagrams, the
+// task's find bar (TaskFind: Cmd/Ctrl+F, Match n of N, next and previous, close), the composer's `@` and `/` menus
+// (mentions.test, useComposerMentionSources, slackMentionMenu's placement over the composer), dropped files
+// (ComposerDraftVideos' attachments), dictation (useDictation), a failed turn's Retry (chat-failed-turn.spec),
+// chatMessageContextMenu, ForwardToCollaborationDialog, the Chat Sidebar's file tabs (documentWindow,
+// FilePreviewTabs) and browser tools (BrowserInspectionComposer), System Files and Drive's Reveal (useDriveFileReveal).
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn more_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn asked_more(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::More(c))
+}
+
+fn task_with(msgs : Array[comma_app_state::Message]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn said_msg(id : String, words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn agent_msg(id : String, md : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(md)] }
+}
+
+test "chat: a Markdown picture is read through the workspace, Mermaid is drawn, a message's files show" {
+  let (m, fx, t) = task_with([agent_msg("m1", "Here is the plan.\n\n![release chart](/uploads/chart.png)\n\n```mermaid\nflowchart TD\n  A[Draft] --> B[Ship]\n```")])
+  let _ = fx
+  // (a reply is as wide as its widest part: the file cards that come widen it at once)
+  ui::sizes_across_known([("", 8)])
+  debug_assert(md_picture_key("/uploads/chart.png") == Some("file:/uploads/chart.png") && md_picture_key("https://example.com/a.png") == None, "a workspace path is read through the workspace, the web's is not")
+  debug_assert(shows(t, "release chart"), "its words stand in while it is read: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Draft") && shows(t, "Ship"), "the diagram's nodes, not its source: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "flowchart TD"), "no source shown")
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "m1", index: 2, name: "clip.mp4", mime: "video/mp4", kind: "video" },
+    comma_app_state::ChatFile::{ message: "m1", index: 3, name: "report.pdf", mime: "application/pdf", kind: "file" },
+  ]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "report.pdf") && shows(t, "clip.mp4"), "its files: \{joined(drawn_words(t))}")
+  more_fed(m, comma_app_state::MoreFeed::Media("att:m1:2", comma_app_state::MediaState::MediaRefused("forbidden")))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Could not load"), "a refused file says so")
+  t.dispose()
+}
+
+test "chat: a Task opened from a search shows its find in the header, steps through the matches and closes" {
+  let (m, fx, t) = task_with([said_msg("m1", "deploy the app"), agent_msg("m2", "Deploy started.")])
+  debug_assert(is_find_key(view::Key::{ code: 1000 + 102, mods: ui::mod_cmd, at: 0.0 }) && is_find_key(view::Key::{ code: 1000 + 102, mods: ui::mod_ctrl, at: 0.0 }), "Cmd+F and Ctrl+F")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-smoke")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::Search("t-smoke", "deploy")), "searched")
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m1", "m2"], at: 0, status: "ready" })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "deploy") && t.query(view::Role::TextField, label=en_zh("Search in this task", "在此任务中搜索")) is None, "the query in the header, no field: \{joined(drawn_words(t))}")
+  debug_assert(m.search_hit() == Some("m1"), "the first match shown")
+  t.click(view::Role::Button, label=msg("task_find_next"))
+  t.run_shown(200.0)
+  debug_assert(m.search_hit() == Some("m2") && asked_more(fx, comma_app_state::MoreCmd::SearchStep("t-smoke", 1)), "the next one")
+  t.click(view::Role::Button, label=msg("task_find_previous"))
+  t.run_shown(200.0)
+  debug_assert(m.search_hit() == Some("m1"), "the one before")
+  // (an answer for another thread is not taken up)
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-other", query: "x", hits: ["z"], at: 0, status: "ready" })))
+  debug_assert(m.search_hit() == Some("m1"), "a stale answer ignored")
+  t.click(view::Role::Button, label=msg("task_find_close"))
+  t.run_shown(200.0)
+  debug_assert(m.more.search_for.get() == "" && asked_more(fx, comma_app_state::MoreCmd::ClearSearch("t-smoke")), "closed and let go")
+  t.dispose()
+}
+
+test "composer: `@` lists Tasks and Drive files, `/` lists skills, a pick takes the token" {
+  debug_assert(composer_token_of("ask @dep") == ("@", "dep") && composer_token_of("/sta") == ("/", "sta") && composer_token_of("a /b") == ("", ""), "the token the words end in")
+  debug_assert(with_token_taken("ask @dep", "@Deploy") == "ask @Deploy ", "a pick takes the token")
+  let (m, fx, t) = task_with([said_msg("m1", "hello")])
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("ask @dep")
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::Mentions("t-smoke", "dep")), "the list asked for what is typed")
+  more_fed(m, comma_app_state::MoreFeed::Mentions([
+    comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionTask, id: "t-q4", label: "Deploy runbook", detail: "in_progress" },
+    comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f1", label: "deploy.md", detail: "/docs" },
+  ]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Deploy runbook") && shows(t, "deploy.md"), "Tasks and files offered: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="Deploy runbook")
+  t.run_shown(300.0)
+  let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(typed == "ask @Deploy runbook ", "the pick in the words: \{typed}")
+  t.dispose()
+  let (m2, fx2, t2) = task_with([said_msg("m1", "hello")])
+  t2.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t2.type_text("/st")
+  t2.run_shown(200.0)
+  debug_assert(asked_more(fx2, comma_app_state::MoreCmd::OpenSkills), "the skills read")
+  more_fed(m2, comma_app_state::MoreFeed::Skills([comma_app_state::SkillRow::{ id: "standup", name: "Standup", description: "Write the daily standup" }, comma_app_state::SkillRow::{ id: "triage", name: "Triage", description: "" }], false))
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, "Standup") && !shows(t2, "Triage"), "narrowed to what is typed: \{joined(drawn_words(t2))}")
+  t2.dispose()
+}
+
+test "composer: dropped files attach, dictation writes its words, a failed send offers Retry" {
+  let (m, fx, t) = task_with([said_msg("m-user", "ship it")])
+  // (what a drop or a paste of files hands on: each file to the workspace's files, keyed once)
+  attach_files(m, [("notes.txt", "hello".to_bytes())], false)
+  t.run_shown(100.0)
+  let mut dropped = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(files, _)) => if files.length() == 1 && files[0].1 == "notes.txt" { dropped = true }
+      _ => ()
+    }
+  }
+  debug_assert(dropped, "the dropped file goes to the workspace's files")
+  let (a, _) = comma_app_state::Attachments::new().add([("drop-1", "notes.txt", 5L)], false)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(a))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "notes.txt"), "its chip over the composer")
+  t.click(view::Role::Button, label=msg("common_close") + " notes.txt")
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RemoveAttachment("drop-1")) && m.more.attachments.get().items.length() == 0, "taken off again")
+  t.run_shown(200.0)
+  // (dictation: the microphone asks, the host listens, Stop ends it, the words go in the composer)
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::StartDictation) && m.more.dictation.get() == comma_app_state::Dictation::Requesting, "asked")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Heard("check the logs", true))))
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label=msg("ui_ai_voice_recording"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::StopDictation), "stopped")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  t.run_shown(200.0)
+  let words = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(words == "check the logs", "the words in the composer: \{words}")
+  // (a send the server refused: why, and Retry sends the same words again)
+  more_fed(m, comma_app_state::MoreFeed::Change("send:m-user", "failed:network"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("chat_failed")), "the failure said")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RetrySend("t-smoke", "m-user")), "sent again")
+  t.dispose()
+}
+
+test "chat: a message's menu copies, replies and sends it on to a collaboration" {
+  let (m, fx, t) = task_with([agent_msg("m2", "Deploy started.")])
+  let (x, y) = drawn_at(t, "Deploy started.")
+  t.right_click(x + 4.0, y + 4.0)
+  t.run_shown(300.0)
+  debug_assert(found(t, view::Role::MenuItem, msg("common_copy")) && found(t, view::Role::MenuItem, msg("chat_forward_collaboration")), "the menu's rows")
+  t.click(view::Role::MenuItem, label=msg("chat_forward_collaboration"))
+  t.run_shown(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ForwardTargets), "the collaborations read")
+  more_fed(m, comma_app_state::MoreFeed::Targets([comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai", "Mo"], members: 2 }]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Launch room") && shows(t, "Kai, Mo"), "each with its people: \{joined(drawn_words(t))}")
+  t.tap_text("Launch room")
+  t.run_shown(200.0)
+  let mut key = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g2", "c1", "m2", k)) => key = k
+      _ => ()
+    }
+  }
+  debug_assert(key != "", "sent on")
+  more_fed(m, comma_app_state::MoreFeed::Change(key, "sent"))
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Sent"), "what came of it")
+  t.dispose()
+}
+
+test "chat sidebar: a file opens as a tab in the strip; the browser's screenshot and site permissions" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+  t.run_shown(400.0)
+  t.tap_text("smoke-brief.md")
+  t.run_shown(300.0)
+  debug_assert(m.more.preview_tabs.get().active == Some("f-brief"), "opened as a tab")
+  debug_assert(t.query(view::Role::Button, label="smoke-brief.md") is Some(_), "its tab in the strip")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewClose("f-brief")))
+  t.run_shown(200.0)
+  debug_assert(m.more.preview_tabs.get().active == None, "closed: the list again")
+  m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+  m.act(surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com/docs")))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Send screenshot to Agent")
+  t.run_shown(100.0)
+  let mut captured = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::CaptureBrowser(_)) => captured = true
+      _ => ()
+    }
+  }
+  debug_assert(captured, "the page's picture asked for")
+  t.click(view::Role::Button, label="Site permissions")
+  t.run_shown(300.0)
+  t.click(view::Role::Switch, label="Camera")
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SitePermission("https://example.com/docs", "camera", true)), "the site may use the camera")
+  t.dispose()
+}
+
+test "drive: System Files listed, opened, saved under their hash, a conflict offers Reload; a preview's Reveal" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(300.0)
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_shown(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ListSystemFiles("/")), "listed")
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }] }))
+  t.run_shown(200.0)
+  t.tap_text("/memory/notes.md")
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md")), "read")
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }], open: Some(("/memory/notes.md", "# Notes", "h1")) }))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::WriteSystemFile("/memory/notes.md", "# Notes", "h1")), "written under the hash read")
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }], open: Some(("/memory/notes.md", "# Notes", "h1")), conflict: true, failed: "conflict" }))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label="Reload")
+  t.run_shown(100.0)
+  let mut reads = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md")) {
+      reads += 1
+    }
+  }
+  debug_assert(reads == 2, "read again after the conflict")
+  // (a hosted Drive file's preview: Reveal and its own window, under Download (FileActionsMenu))
+  t.tap_text(comma_app_state::fixture_spaces()[0].name)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
+  t.run_shown(400.0)
+  let brief = match comma_app_state::find_file(m.files.get(), "f-brief") { Some(x) => x.name; None => "" }
+  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", brief)]))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_download_reveal_in_finder"))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::Reveal("f-brief")), "revealed")
+  t.dispose()
+}

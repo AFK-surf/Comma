@@ -22,13 +22,18 @@ defmodule BridgeForTeams.Observability.SalixIMSink do
     ],
     evidence_allowlist: [
       "app_id",
+      "author_kind",
       "callback_mode",
       "channel_id",
       "chat_id",
       "chat_type",
       "connect_id",
       "delivery_state",
+      "event_subtype",
       "group_id",
+      "has_files",
+      "has_text",
+      "is_thread_reply",
       "message_id",
       "operation_api",
       "provider",
@@ -114,7 +119,12 @@ defmodule BridgeForTeams.Observability.SalixIMSink do
       :delivery_state,
       :operation_api,
       :retry_num,
-      :retry_reason
+      :retry_reason,
+      :event_subtype,
+      :author_kind,
+      :has_text,
+      :has_files,
+      :is_thread_reply
     ]
   }
 

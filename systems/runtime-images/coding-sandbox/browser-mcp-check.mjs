@@ -2,7 +2,7 @@
 // Playwright MCP server over stdio with the image's configuration, has it open a page, and looks at the display for
 // the window. It passes when the page's text comes back in the tool's answer and the browser's window is over the
 // whole display: the size comma-display.service gives the display and the one browser-mcp.json gives the window agree.
-// Run in the image, with the display up, as a user that is not root (Chromium's sandbox):
+// Run in the image as a user that is not root (Chromium's sandbox):
 //
 //   node browser-mcp-check.mjs
 //
@@ -10,8 +10,6 @@
 import { execFileSync, spawn } from "node:child_process";
 
 const xdotool = (...args) => execFileSync("xdotool", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-const [width, height] = xdotool("getdisplaygeometry").trim().split(" ").map(Number);
-const DISPLAY = { width, height };
 const TITLE = "browser-mcp-check";
 const config = process.env.COMMA_BROWSER_MCP_CONFIG ?? "/etc/comma/browser-mcp.json";
 const server = spawn("playwright-mcp", ["--config", config], { stdio: ["pipe", "pipe", "inherit"] });
@@ -47,9 +45,19 @@ const request = (method, params) =>
 
 await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "browser-mcp-check", version: "0" } });
 send({ method: "notifications/initialized" });
+if (process.env.COMMA_CHECK_COLD_DISPLAY === "1") {
+  let coldUp = false;
+  try {
+    xdotool("getdisplaygeometry");
+    coldUp = true;
+  } catch {}
+  if (coldUp) fail("display started before the first browser tool call");
+}
 const opened = await request("tools/call", { name: "browser_navigate", arguments: { url: `data:text/html,<title>${TITLE}</title><h1>the page is open</h1>` } });
 const said = (opened.content ?? []).map((part) => part.text ?? "").join("\n");
 if (opened.isError || !said.includes("the page is open")) fail(`browser_navigate did not show the page: ${said}`);
+const [width, height] = xdotool("getdisplaygeometry").trim().split(" ").map(Number);
+const DISPLAY = { width, height };
 
 // The browser's window is the one named after the page's title: the root window has the display's size too. The
 // name follows the page a moment later, and the browser makes and removes small windows of its own as it goes.

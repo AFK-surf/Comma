@@ -21,6 +21,10 @@ import {
   LoadingCircleIcon,
 } from "../icons";
 import { copyWithFeedback } from "../toast";
+import {
+  isNativeSurfaceHiding,
+  useNativeSurfaceHiding,
+} from "../native-surface/nativeSurfaceSuppression";
 import { cx } from "../utils";
 import { ChatPanelImageFilmstrip } from "./ChatPanelImageFilmstrip";
 import { type ChatPanelMediaDownloadAction } from "./ChatPanelMediaDownload";
@@ -317,6 +321,10 @@ export const ChatPanelImageGroup = ({
   const copyResetTimerRef = useRef<CancelUiTimer | null>(null);
   const sharedLayerRef = useRef<HTMLDivElement | null>(null);
   const sharedAnimationRef = useRef<Animation | null>(null);
+  const nativeSurfaceHiding = useNativeSurfaceHiding();
+  // The opening flight stays unmounted, with its card visible, until the
+  // native surface is gone: it would otherwise float over scrolling content.
+  const openingFlightWaiting = nativeSurfaceHiding && sharedFlight?.phase === "opening";
   const sharedFlightIdRef = useRef(0);
   const sharedFlightPhaseRef = useRef<SharedElementFlight["phase"] | null>(null);
   const pendingFlightRef = useRef<PendingFlight | null>(null);
@@ -398,6 +406,10 @@ export const ChatPanelImageGroup = ({
 
   useLayoutEffect(() => {
     if (!sharedFlight) return undefined;
+    // A native surface (the browser pane) still composites above the DOM
+    // while the preview waits for it to hide; flying now would slice the
+    // image behind it. Hold at the trigger until the preview is revealed.
+    if (sharedFlight.phase === "opening" && isNativeSurfaceHiding()) return undefined;
     const layer = sharedLayerRef.current;
     const flightId = sharedFlightIdRef.current;
     const toRect =
@@ -461,7 +473,7 @@ export const ChatPanelImageGroup = ({
         animation.cancel();
       }
     };
-  }, [sharedFlight]);
+  }, [sharedFlight, nativeSurfaceHiding]);
 
   const retireActiveFlights = () => {
     pendingFlightRef.current = null;
@@ -730,6 +742,15 @@ export const ChatPanelImageGroup = ({
     sharedAnimationRef.current?.cancel();
     sharedAnimationRef.current = null;
 
+    // Before the preview is revealed it has nothing to fly back from; unmount
+    // it without motion, as native-surface-suppression.css does for exits.
+    if (isNativeSurfaceHiding()) {
+      setPreviewInstantMotion(true);
+      setSharedFlight(null);
+      setPreviewOpen(false);
+      return;
+    }
+
     if (!isReducedMotionEnabled() && !previewInstantMotion) {
       const fromRect = measureActiveFilmstripSlideRect();
       const targetCard = cardElementsRef.current[front];
@@ -825,7 +846,7 @@ export const ChatPanelImageGroup = ({
             // Parked fan cards stay in layout for FLIP, but they must not keep
             // decoded bitmaps (or compositor layers) while opacity is 0.
             const paintsImage = slot !== "hidden-right" && slot !== "hidden-left";
-            const sharedHidden = sharedFlight?.index === index;
+            const sharedHidden = !openingFlightWaiting && sharedFlight?.index === index;
             return (
               <button
                 aria-hidden={interactive ? undefined : true}
@@ -872,7 +893,9 @@ export const ChatPanelImageGroup = ({
           {singleCopyAction ? (
             <div
               className="chat-panel-image-toolbar"
-              data-shared-hidden={sharedFlight?.index === 0 ? "true" : undefined}
+              data-shared-hidden={
+                !openingFlightWaiting && sharedFlight?.index === 0 ? "true" : undefined
+              }
             >
               <button
                 aria-label={copyButtonLabel}
@@ -971,7 +994,7 @@ export const ChatPanelImageGroup = ({
           />
         </ChatPanelMediaPreview>
       ) : null}
-      {sharedFlight && typeof document !== "undefined"
+      {sharedFlight && !openingFlightWaiting && typeof document !== "undefined"
         ? createPortal(
             <div
               aria-hidden="true"

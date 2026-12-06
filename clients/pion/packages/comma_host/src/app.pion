@@ -99,6 +99,12 @@ fn NetApp::step(self : NetApp, input : comma_core::Input) -> Unit {
   (self.after_step)()
 }
 
+// Everything the cache keeps on this device let go (the app reset: comma_desktop desk.pion), on the worker's thread
+// in its order after what the core asked before; the core's own sign-out has already let the account's part go.
+pub fn NetApp::wipe_store(self : NetApp) -> Unit {
+  self.calls.send(comma_net::NetEvent::Call(comma_net::HostCall::StoreDeletePrefix("")))
+}
+
 // Ends the worker (its streams' sockets shut down at once).
 pub fn NetApp::quit(self : NetApp) -> Unit {
   self.calls.send(comma_net::NetEvent::Quit)

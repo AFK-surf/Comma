@@ -1,0 +1,118 @@
+// The pages' side of the core's remaining capabilities through the bridge over the demo core (more_wire.pion): what a
+// page asks (`AppAction::More(MoreAct::Do(..))`) reaches the core as its command, and what the core reads comes back
+// into the model's `more`, UI-shaped (IMessageSettings, InboundApiSettings, TaskShareButton, CodingKeepaliveSection,
+// TeamMembersDirectory, System Files, the composer's `/` menu and the conversation's search).
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn more(r : Run, c : comma_app_state::MoreCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+fn model_now(r : Run) -> comma_app_state::AppModel {
+  r.b.model
+}
+
+test "more wire: channels and the Inbound API come back into the model" {
+  let r = signed_in()
+  let m = model_now(r)
+  more(r, comma_app_state::MoreCmd::OpenChannel("imessage"))
+  more(r, comma_app_state::MoreCmd::StartIMessage(""))
+  r.b.sync()
+  match signals::untracked(fn() { m.channel("imessage") }) {
+    Some(row) => debug_assert(row.state == comma_app_state::ChannelState::ChannelPending && row.code == "CM-4821" && row.detail == "+15550199", "the code and the line: \{row.code}")
+    None => debug_assert(false, "imessage read")
+  }
+  debug_assert(!signals::untracked(fn() { m.more_busy("channel:imessage") }), "not busy once read")
+  more(r, comma_app_state::MoreCmd::OpenChannel("inbound"))
+  more(r, comma_app_state::MoreCmd::CreateKey("CI"))
+  r.b.sync()
+  let feed = signals::untracked(fn() { m.more.channels.get() })
+  match feed.created {
+    Some(k) => debug_assert(k.secret.starts_with("cmk_demo_secret_") && k.name == "CI", "the secret shown once")
+    None => debug_assert(false, "created")
+  }
+  debug_assert(match feed.keys { Some(ks) => ks.length() == 2; None => false }, "the keys read again")
+  more(r, comma_app_state::MoreCmd::ForgetCreatedKey)
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.channels.get() }).created is None, "let go")
+}
+
+test "more wire: a Task's link, its Always-On sandbox, the Team Workspace and System Files" {
+  let r = signed_in()
+  let m = model_now(r)
+  more(r, comma_app_state::MoreCmd::ReadShare("t-smoke", ""))
+  r.b.sync()
+  debug_assert(match signals::untracked(fn() { m.share_of("t-smoke") }) { Some(s) => s.state == comma_app_state::LinkState::LinkNone; None => false }, "not shared yet")
+  more(r, comma_app_state::MoreCmd::PublishShare("t-smoke", ""))
+  r.b.sync()
+  debug_assert(match signals::untracked(fn() { m.share_of("t-smoke") }) { Some(s) => s.state == comma_app_state::LinkState::LinkShared("https://share.example.com/t/demo", 12, false) && !s.busy; None => false }, "published")
+  more(r, comma_app_state::MoreCmd::RevokeShare("t-smoke", ""))
+  r.b.sync()
+  debug_assert(match signals::untracked(fn() { m.share_of("t-smoke") }) { Some(s) => s.state == comma_app_state::LinkState::LinkNone; None => false }, "revoked")
+  more(r, comma_app_state::MoreCmd::SetKeepalive("t-smoke", 7))
+  r.b.sync()
+  match signals::untracked(fn() { m.more.keepalive.get() }) {
+    Some(k) => debug_assert(k.active && k.until == "2030-01-08T00:00:00Z" && k.limit == 2 && k.occupied == 1, "kept on, a seat taken")
+    None => debug_assert(false, "keepalive")
+  }
+  more(r, comma_app_state::MoreCmd::OpenTeam(""))
+  r.b.sync()
+  let t = signals::untracked(fn() { m.more.team.get() })
+  debug_assert(t.name == "Smoke Team" && t.can_manage && t.members.length() == 2 && t.role == "owner", "the directory: \{t.name} \{t.members.length()}")
+  more(r, comma_app_state::MoreCmd::ListSystemFiles("/"))
+  more(r, comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md"))
+  r.b.sync()
+  let s = signals::untracked(fn() { m.more.system_files.get() })
+  debug_assert(s.files.length() == 1 && s.open == Some(("/memory/notes.md", "# Notes\n", "h1")), "listed and opened")
+  more(r, comma_app_state::MoreCmd::WriteSystemFile("/memory/notes.md", "# Notes\nmore", "h1"))
+  r.b.sync()
+  let w = signals::untracked(fn() { m.more.system_files.get() })
+  debug_assert(w.open == Some(("/memory/notes.md", "# Notes\nmore", "h2")) && !w.saving && !w.conflict, "written under the new hash")
+}
+
+test "more wire: skills for `/`, the conversation's search, and the session's values let go at sign-out" {
+  let r = signed_in()
+  let m = model_now(r)
+  more(r, comma_app_state::MoreCmd::OpenSkills)
+  r.b.sync()
+  let sk = signals::untracked(fn() { m.more.skills.get() })
+  debug_assert(sk.length() == 1 && sk[0].name == "Standup", "the workspace's skills")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-smoke")))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  r.b.sync()
+  match signals::untracked(fn() { m.more.search.get() }) {
+    Some(f) => debug_assert(f.hits == ["m2", "m5"] && f.status == "ready", "the matches: \{f.hits.length()}")
+    None => debug_assert(false, "searched")
+  }
+  r.b.sign_out()
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.skills.get() }).length() == 0 && signals::untracked(fn() { m.more.search_for.get() }) == "", "nothing of the session kept")
+}
+
+test "more wire: a Markdown picture's workspace paths, read for the open Task without being asked" {
+  debug_assert(markdown_paths("See ![chart](/uploads/chart.png) and [doc](/uploads/doc.pdf) ![x](https://e.com/a.png) ![t](/task/t1/out.png)") == ["/uploads/chart.png", "/task/t1/out.png"], "pictures' workspace paths only")
+  let r = signed_in()
+  let m = model_now(r)
+  // (People offered on this device: Debug's choice, as a personal workspace needs it)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.team.get() }).name == "Smoke Team", "People reads the Team Workspace's directory as it shows")
+}
+
+test "more wire: a change refused twice the same way ends its wait both times, so it can be tried again" {
+  let r = signed_in()
+  let m = model_now(r)
+  more(r, comma_app_state::MoreCmd::OpenChannel("imessage"))
+  r.b.sync()
+  // (an organization server's edit with no name: refused by the core at once, the same each time)
+  more(r, comma_app_state::MoreCmd::EditMcp("d1", "", "https://wiki.example.com/mcp", "sse"))
+  r.b.sync()
+  debug_assert(!signals::untracked(fn() { m.more_busy("mcp:d1") }) && signals::untracked(fn() { m.more.channels.get() }).failed == Some(("mcp", "invalid")), "refused, the wait over")
+  more(r, comma_app_state::MoreCmd::EditMcp("d1", "", "https://wiki.example.com/mcp", "sse"))
+  r.b.sync()
+  debug_assert(!signals::untracked(fn() { m.more_busy("mcp:d1") }), "refused again the same way: the wait over again, not held for good")
+}

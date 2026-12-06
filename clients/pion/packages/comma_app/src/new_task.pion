@@ -6,14 +6,23 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "headless"
 import "signals"
 import "ui"
 import "view"
 
 ///|
-/// The New task panel in the frame's layer, open while the model's `new_task` is.
+/// The New task panel in the frame's layer, open while the model's `new_task` is: Dialog's compose variant
+/// (`dialogComposeShell`: `w-dialog-compose rounded-2xl border-0.5 border-primary bg-popup-primary px-xl py-lg gap-lg
+/// shadow-md` over the scrim): its breadcrumb row (`h-[3xl+xs] gap-xs`: the Machine chip, a 16 chevron
+/// `text-quaternary`, then the title, a chip while the account works with people; Close at its end), the first message
+/// (a borderless text-sm area three lines tall, "What should it do?"), a refusal under it, then the footer (`gap-md`:
+/// the model chip and Create task, primary xs, at its end).
 pub fn new_task_dialog(f : Frame) -> Unit {
   let m = f.model
+  // (made with the frame, before any page: the frame's layer is the one the chat's floating parts (the composer's
+  // menu on Home too) are made in)
+  set_chat_layer(f.layer)
   let open = signals::signal(false)
   let field = ui::Field::new()
   let _ = f.layer.node().reacts(fn() { m.new_task.get() != None }, fn(on : Bool) -> Unit {
@@ -29,12 +38,8 @@ pub fn new_task_dialog(f : Frame) -> Unit {
       field.set(t)
     }
   }, at_start=false)
-  // (the dialog closed by the scrim or Escape: the model's panel too)
-  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if !on && signals::untracked(fn() { m.new_task.get() }) != None {
-      m.act(comma_app_state::AppAction::CloseNewTask)
-    }
-  }, at_start=false)
+  let typed = signals::signal("")
+  let close = fn() { m.act(comma_app_state::AppAction::CloseNewTask) }
   let starting = fn() {
     match m.new_task.get() {
       Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskStarting
@@ -51,50 +56,172 @@ pub fn new_task_dialog(f : Frame) -> Unit {
       None => ""
     }
   }
+  let together = fn() { match m.new_task.get() { Some(d) => d.collaborator_id != ""; None => false } }
+  // (a repository chosen goes only once it is named)
+  let named = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != ""; _ => true } }
   let create = fn() {
+    if starting() || !signals::untracked(named) {
+      return
+    }
+    match signals::untracked(fn() { target_now(m) }) {
+      comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => remember_repo(o, n)
+      _ => ()
+    }
     m.act(comma_app_state::AppAction::NewTaskType(field.text()))
     m.act(comma_app_state::AppAction::NewTaskSubmit)
   }
-  let title = fn() {
-    match m.new_task.get() {
-      Some(d) => if d.collaborator_id != "" { msg("people_task_together") } else { msg("station_task_new") }
-      None => msg("station_task_new")
-    }
+  let _ = f.layer.node().box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true))
+    h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      comma_ui::escape_closes(s, fn() { open.get() }, close)
+      let e = comma_ui::opening(s, fn() { open.get() }, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
+      let _ = s.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).modal(view::Live::Is(true))
+      // (the scrim: alpha-black-10, dark alpha-black-30; a press on it closes)
+      let _ = headless::button(s, fn() { msg("common_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+        let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } })).alpha(view::Live::By(fn() { e.shown(c) }))
+      })
+      let _ = s.box(fn(p : view::View) -> Unit {
+        let _ = p.width(view::Live::Is(Some(comma_tokens::dialog_width_compose))).max_width(view::Live::Is(Some(comma_tokens::dialog_width_compose)), within=true).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=if together() { msg("people_task_together") } else { msg("station_task_new") })) }))
+        comma_ui::face(p, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+        // (a floating surface shows its ground before its words: presence.pion ground_share, words_share)
+        let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(p) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
+        // (the breadcrumb row, `pr-4xl` beside Close)
+        let _ = p.box(fn(head : view::View) -> Unit {
+          let _ = head.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
+          head.show(fn() { !together() }, fn(slot : view::View) -> Unit {
+            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            machine_chip(slot, f, starting)
+            let _ = comma_ui::icon_node(slot, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
+          })
+          // (the title: what the window makes; a chip as PropertyChip's while the account has people to ask)
+          head.switch_by(fn() { (together(), people_of(m).length() > 0) }, fn(t : view::View, k : (Bool, Bool)) -> Unit {
+            let words = if k.0 { msg("people_task_together") } else { msg("station_task_new") }
+            if k.1 && !k.0 {
+              let _ = property_chip(t, fn() { words }, msg("station_task_kind"), fn() { () }, raised=false)
+            } else {
+              let _ = words_node(t, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+            }
+          })
+          let _ = spring_node(head)
+          head.show(fn() { together() }, fn(c : view::View) -> Unit {
+            let _ = words_node(c, fn() { match m.new_task.get() { Some(d) => d.collaborator_name; None => "" } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+          })
+        })
+        // (Close: the compact xs icon button, its 20 glyph, `top-[lg-xxs] right-md`)
+        let _ = p.box(fn(cb : view::View) -> Unit {
+          let _ = cb.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          let _ = cb.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg - comma_tokens::space_xxs), Some(comma_tokens::space_md), None))
+          let b = comma_ui::icon_button_node(cb, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Xs)
+          let _ = b
+        })
+        // (the first message: no frame of its own, text-sm, `min-h-[calc(text-sm--line-height*3)]` less the row's gap)
+        let _ = p.box(fn(body : view::View) -> Unit {
+          let _ = body.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          let _ = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=2, max_lines=12, enter_sends=false, edited=fn(s : String) {
+            typed.set(s)
+            m.act(comma_app_state::AppAction::NewTaskType(s))
+          }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+        })
+        let _ = p.box(fn(slot : view::View) -> Unit {
+          let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          slot.switch_by(refused, fn(er : view::View, why : String) -> Unit {
+            if why != "" {
+              let _ = words_node(er, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+            }
+          })
+        })
+        // (the footer: the model chip (raised), Create task at the end)
+        let _ = p.box(fn(foot : view::View) -> Unit {
+          let _ = foot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = property_chip(foot, fn() { task_model_words(m) }, msg("station_task_model"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models)) }, raised=true, lead=fn(l : view::View) {
+            let _ = l.box(fn(d : view::View) -> Unit {
+              let _ = d.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              let _ = comma_ui::product_mark_node(d, side=comma_tokens::space_md + comma_tokens::space_xxs, ink=fn() { comma_ui::colors().bg_primary })
+            })
+          })
+          let _ = spring_node(foot)
+          let _ = comma_ui::button_node(foot, fn() { msg("station_task_create") }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { starting() || typed.get().trim(" ").to_string() == "" || !named() })
+        })
+        // (a repository chosen: its picker, under the footer (nothing moves under it as it comes))
+        let _ = p.box(fn(slot : view::View) -> Unit {
+          let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          slot.show(fn() { !together() && match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
+            repo_row(r, f, starting)
+          })
+        })
+      })
+    })
+  })
+}
+
+// (the Task model's name, as the model chip says it: the one Settings › Model & API chose, else Comma's built-in)
+fn task_model_words(m : comma_app_state::AppModel) -> String {
+  match m.settings_feed.get().models {
+    Some(mv) => if mv.task.0 == "" { msg("station_task_builtin_model") } else { mv.task.0 }
+    None => msg("station_task_builtin_model")
   }
-  let collaborator_name = fn() {
-    match m.new_task.get() {
-      Some(d) => d.collaborator_name
-      None => ""
-    }
+}
+
+// (PropertyChip's trigger: a secondary-gray xs Button `h-[3xl+xs] gap-xs rounded-full px-md py-0 text-xs`; raised
+// `border-primary bg-fg-button`, else a 0.5px border and no shadow; its leading glyph and words)
+fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
+  let _ = label
+  plain_button(parent, words, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), if raised { c.fg_button } else { c.button_secondary_bg }) }, edge=fn() { (if raised { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) }, shadow=fn() { if raised { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+    lead(b)
+    let _ = words_node(b, words, comma_tokens::type_mini, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium, max_lines=1)
+  })
+}
+
+// (the Machine chip: where the Task runs, its glyph and name; under it while open, inside the window, the places
+// there are as menu rows (`rounded-xl border-0.5 border-primary bg-popup-secondary py-sm shadow-lg`, a row `h-8 px-sm
+// rounded-md text-sm`), the one chosen ticked)
+fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let now_words = fn() {
+    let devices = m.new_task_devices.get()
+    let choices = target_choices(m, devices)
+    choices[choice_of(choices, target_now(m), devices)].0
   }
-  comma_ui::dialog_node(f.layer, open, title, body=fn(b : view::View) {
-    let _ = b.box(fn(slot : view::View) -> Unit {
-      slot.switch_by(collaborator_name, fn(c : view::View, who : String) -> Unit {
-        if who != "" {
-          let _ = words_node(c, fn() { who }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+  let icon = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"; comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"; _ => "MacbookIcon" } }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = property_chip(slot, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
+      l.switch_by(icon, fn(g : view::View, name : String) -> Unit { let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }) })
+    })
+    slot.show(fn() { open.get() }, fn(menu : view::View) -> Unit {
+      let _ = menu.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_3xl + comma_tokens::space_xs + comma_tokens::space_xs), None, None)).width(view::Live::Is(Some(comma_ui::tw(60.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Menu, label=msg("station_task_machine")))))
+      comma_ui::face(menu, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      menu.switch_by(fn() { let devices = m.new_task_devices.get(); let choices = target_choices(m, devices); (choices, choice_of(choices, target_now(m), devices)) }, fn(list : view::View, k : (Array[(String, String, comma_app_state::NewTaskTarget)], Int)) -> Unit {
+        let (choices, at) = k
+        for i, c in choices {
+          let target = c.2
+          let _ = list.box(fn(g : view::View) -> Unit {
+            let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+            let _ = plain_button(g, fn() { c.0 }, fn() {
+              m.act(comma_app_state::AppAction::NewTaskSetTarget(target))
+              comma_ui::cause(fn() { open.set(false) })
+            }, fn(r : view::View) {
+              let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).radius(view::Live::Is(comma_tokens::radius_md))
+              .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(r)) }))
+              let _ = r.box(fn(w : view::View) -> Unit {
+                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(w, fn() { c.0 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              })
+              if i == at {
+                let _ = comma_ui::icon_node(r, ic("CheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+              }
+            })
+          })
         }
       })
     })
-    // (where it runs (NewStationTaskDialog.tsx, the Machine chip): Comma's cloud, a station of a Monoid workspace (the
-    // one chosen for it before), or a repository; not for a Task together)
-    let _ = b.box(fn(slot : view::View) -> Unit {
-      slot.show(fn() { match m.new_task.get() { Some(d) => d.collaborator_id == ""; None => false } }, fn(r : view::View) -> Unit {
-        target_row(r, f, starting)
-      })
-    })
-    let _ = comma_ui::input_node(b, field, placeholder=msg("station_task_first_message"), label=msg("station_task_first_message"), lines=4, invalid=fn() { refused() != "" }, disabled=starting, edited=fn(s : String) { m.act(comma_app_state::AppAction::NewTaskType(s)) })
-    let _ = b.box(fn(slot : view::View) -> Unit {
-      slot.switch_by(refused, fn(e : view::View, why : String) -> Unit {
-        if why != "" {
-          let _ = words_node(e, fn() { why }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-        }
-      })
-    })
-  }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("auth_captcha_cancel") }, fn() { m.act(comma_app_state::AppAction::CloseNewTask) })
-    // (a repository chosen goes only once it is named)
-    let named = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != ""; _ => true } }
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("station_task_create") }, fn() { if !starting() && signals::untracked(named) { create() } }, hierarchy=comma_ui::Hierarchy::Primary)
   })
 }
 
@@ -185,45 +312,109 @@ fn choice_of(choices : Array[(String, String, comma_app_state::NewTaskTarget)], 
 
 // (the Machine section (NewStationTaskDialog.tsx's machine choice): its name over a radio row per place, the draft's
 // one on; a repository's `owner/name@branch` field under them while a repository is chosen)
-fn target_row(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+// (a repository chosen: its `owner/name@branch`, taken as it is typed once it names one)
+fn repo_row(r : view::View, f : Frame, starting : () -> Bool) -> Unit {
   let m = f.model
-  let _ = parent.gap(view::Live::Is(comma_tokens::space_md))
-  let _ = words_node(parent, fn() { msg("station_task_machine") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-  let _ = parent.box(fn(slot : view::View) -> Unit {
-    slot.switch_by(fn() { m.new_task_devices.get() }, fn(g : view::View, devices : Array[comma_app_state::NewTaskDevice]) -> Unit {
-      let choices = target_choices(m, devices)
-      let chosen = signals::signal(signals::untracked(fn() { choice_of(choices, target_now(m), devices) }))
-      // (the model's place shown as it changes; a row chosen made the draft's place)
-      let _ = g.reacts(fn() { choice_of(choices, target_now(m), devices) }, fn(i : Int) -> Unit {
-        if signals::untracked(fn() { chosen.get() }) != i {
-          chosen.set(i)
-        }
-      }, at_start=false)
-      let _ = g.reacts(fn() { chosen.get() }, fn(i : Int) -> Unit {
-        if i != signals::untracked(fn() { choice_of(choices, target_now(m), devices) }) && !signals::untracked(starting) {
-          m.act(comma_app_state::AppAction::NewTaskSetTarget(choices[i].2))
-        }
-      }, at_start=false)
-      let options : Array[(String, String)] = []
-      for c in choices {
-        options.push((c.0, c.1))
-      }
-      let _ = comma_ui::radio_group_node(g, options, chosen, label=msg("station_task_machine"))
-    })
-  })
-  // (a repository chosen: its `owner/name@branch`, taken as it is typed once it names one)
-  parent.show(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
+  if true {
     let typed = match signals::untracked(fn() { target_now(m) }) {
       comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => if o == "" { "" } else if b == "" { o + "/" + n } else { o + "/" + n + "@" + b }
       _ => ""
     }
     let repo = ui::Field::new(text=typed)
-    // (what does not name one, emptied or malformed, leaves the repository unnamed: Create waits for it)
-    let _ = comma_ui::input_node(r, repo, placeholder="owner/repo@branch", label=msg("coding_repo"), size=comma_ui::ControlSize::ControlSm, leading=ic("BranchIcon"), disabled=starting, edited=fn(s : String) {
-      let t = match parse_repo(s) { Some(t) => t; None => comma_app_state::NewTaskTarget::TargetRepo("", "", "") }
-      if signals::untracked(fn() { target_now(m) }) != t {
-        m.act(comma_app_state::AppAction::NewTaskSetTarget(t))
-      }
+    let _ = r.gap(view::Live::Is(comma_tokens::space_sm))
+    // (what does not name one, emptied or malformed, leaves the repository unnamed: Create waits for it; the owner's
+    // face beside it once it names one (#6540))
+    let _ = r.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      row.switch_by(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, _, _) => o; _ => "" } }, fn(b : view::View, owner : String) -> Unit {
+        if owner != "" {
+          let _ = comma_ui::avatar_node(b, fn() { owner }, size=comma_ui::AvatarSize::AvatarXs, square=true)
+        }
+      })
+      let repo_slot = row.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))) })
+      let _ = comma_ui::input_node(repo_slot, repo, placeholder="owner/repo@branch", label=msg("coding_repo"), size=comma_ui::ControlSize::ControlSm, leading=ic("BranchIcon"), disabled=starting, edited=fn(s : String) {
+        let t = match parse_repo(s) { Some(t) => t; None => comma_app_state::NewTaskTarget::TargetRepo("", "", "") }
+        if signals::untracked(fn() { target_now(m) }) != t {
+          m.act(comma_app_state::AppAction::NewTaskSetTarget(t))
+        }
+      })
     })
+    repo_picker(r, f, repo)
+  }
+}
+
+// --- The repositories chosen before: searched, narrowed to an organization (#6354), each with its owner's face (#6540) ---
+
+let recent_repos : Array[(String, String)] = []
+
+///|
+/// A repository a Task was made in (the newest first, at most 20 kept).
+pub fn remember_repo(owner : String, name : String) -> Unit {
+  if owner == "" || name == "" {
+    return
+  }
+  let kept : Array[(String, String)] = [(owner, name)]
+  for x in recent_repos {
+    if x != (owner, name) && kept.length() < 20 {
+      kept.push(x)
+    }
+  }
+  recent_repos.clear()
+  for x in kept {
+    recent_repos.push(x)
+  }
+}
+
+///|
+/// The repositories `query` and the organization `org` ("" any) let through, from `repos`.
+pub fn repos_matching(repos : Array[(String, String)], query : String, org : String) -> Array[(String, String)] {
+  let q = query.trim(" ").to_string()
+  let out : Array[(String, String)] = []
+  for x in repos {
+    if (org == "" || x.0 == org) && (q == "" || comma_app_state::title_matches(q, [x.0 + "/" + x.1, x.1])) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (the picker under the field: its search, its organization filter, and a row per repository (its owner's face and
+// `owner/name`), a row chosen naming it in the field)
+fn repo_picker(parent : view::View, f : Frame, repo : ui::Field) -> Unit {
+  let m = f.model
+  if recent_repos.length() == 0 {
+    return
+  }
+  let query = signals::signal("")
+  let orgs : Array[String] = [en_zh("All organizations", "全部组织")]
+  for x in recent_repos {
+    if !orgs.contains(x.0) {
+      orgs.push(x.0)
+    }
+  }
+  let org = signals::signal(0)
+  let search = ui::Field::new()
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+    // (the field takes what the row leaves: its own box grows and shrinks, the field fills it)
+    let _ = bar.box(fn(grow_slot : view::View) -> Unit {
+      let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = comma_ui::input_node(grow_slot, search, placeholder=en_zh("Search repositories", "搜索仓库"), label=en_zh("Search repositories", "搜索仓库"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(s : String) { comma_ui::cause(fn() { query.set(s) }) })
+    })
+    let _ = comma_ui::dropdown_node(bar, f.layer, orgs, org, size=comma_ui::ControlSize::ControlSm)
+  })
+  parent.switch_by(fn() { repos_matching(recent_repos, query.get(), if org.get() == 0 { "" } else { orgs[org.get()] }) }, fn(l : view::View, rows : Array[(String, String)]) -> Unit {
+    let _ = l.gap(view::Live::Is(comma_tokens::space_xxs))
+    for x in rows {
+      let (owner, name) = x
+      let _ = plain_button(l, fn() { owner + "/" + name }, fn() {
+        repo.set(owner + "/" + name)
+        m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(owner, name, "")))
+      }, fn(r : view::View) {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
+        let _ = comma_ui::avatar_node(r, fn() { owner }, size=comma_ui::AvatarSize::AvatarXs, square=true)
+        let _ = words_node(r, fn() { owner + "/" + name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+      })
+    }
   })
 }

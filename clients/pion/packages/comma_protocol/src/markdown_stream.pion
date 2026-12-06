@@ -38,8 +38,10 @@ pub fn IncrementalMarkdown::parsed_bytes(self : IncrementalMarkdown) -> Int {
   self.parsed_bytes
 }
 
+// (MarkdownStream's markstream parser: GFM, emphasis by CJK-friendly flanking, so `**做什么：**它是模型。` is bold as the
+// React client streams it; comma_ui's `markdown_options` reads a whole document the same way)
 fn options() -> markdown::Options {
-  markdown::Options::gfm()
+  markdown::Options::{ ..markdown::Options::gfm(), cjk_friendly: true }
 }
 
 // Splits a parse into root blocks: (start, end, events), depth counted by Start/End.

@@ -3,7 +3,10 @@
 // sandbox, or wherever there is no Main, it calls Salix through the station's own MCP endpoint of the session it runs
 // in (tools, describe, call: the salix_tools and salix_call tools, tools/salix.ts), with the session's token and URL
 // from the agent process's environment; the HTTP side is the StationMcp service.
+import { readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import { Context, Duration, Effect, Layer } from "effect";
+import { runBrowserCodeAct } from "./code-act.ts";
 import { SALIX_TOOL_CALL_TIMEOUT } from "./config.ts";
 
 export const COMMA_CLIENT_CONTROL_URL_ENV = "COMMA_CLIENT_CONTROL_URL";
@@ -36,7 +39,7 @@ export class StationMcp extends Context.Service<
 >()("station/StationMcp") {}
 
 const usage = [
-  "usage (Comma desktop): comma modules | comma describe <module> | comma call <module> <api> [--json '<object>']",
+  "usage (Comma desktop): comma modules | comma describe <module> | comma call <module> <api> [--json '<object>'] | comma run [--code '<js>' | - | <file.js>] [--timeout <ms>]",
   "usage (Salix, from a sandbox): comma tools | comma describe <tool> | comma call <tool> [--json '<object>'] | comma exec --credential <provider>/<alias>[:client_id]=<ENV_VAR> [--env <NAME>=<value>] [--timeout <seconds>] -- <command> [args...]",
 ].join("\n");
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -98,7 +101,7 @@ export function liveStationMcp() {
   });
 }
 
-type CliIo = { stdout: (text: string) => void; stderr?: (text: string) => void; exit?: (code: number) => void; cwd?: string };
+type CliIo = { stdout: (text: string) => void; stderr?: (text: string) => void; exit?: (code: number) => void; cwd?: string; readStdin?: () => Promise<string> };
 
 export function runCommaClientCli(
   args: string[],
@@ -191,8 +194,54 @@ function parsedExec(text: string): { stdout: string; stderr: string; exitCode: n
   }
 }
 
+const RUN_USAGE = "usage: comma run [--code '<js>' | - | <file.js>] [--timeout <ms>]";
+
+/// Parses `comma run` arguments and loads the JS source from `--code`, stdin (`-`), or a local file path.
+function parseRunArgs(
+  args: string[],
+  readStdin?: () => Promise<string>,
+  cwd?: string,
+): Effect.Effect<{ code: string; timeoutMs?: number }, Error> {
+  return Effect.gen(function* () {
+    let code: string | undefined;
+    let fromStdin = false;
+    let filePath: string | undefined;
+    let timeoutMs: number | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--code" || arg === "-e") {
+        if (i + 1 >= args.length) return yield* Effect.fail(new Error(RUN_USAGE));
+        code = args[++i];
+      } else if (arg === "--timeout") {
+        if (i + 1 >= args.length) return yield* Effect.fail(new Error(RUN_USAGE));
+        const parsed = Number(args[++i]);
+        if (!Number.isFinite(parsed) || parsed <= 0) return yield* Effect.fail(new Error("--timeout must be a positive number of milliseconds"));
+        timeoutMs = parsed;
+      } else if (arg === "-") {
+        fromStdin = true;
+      } else if (!arg.startsWith("-") && filePath === undefined && code === undefined) {
+        filePath = arg;
+      } else {
+        return yield* Effect.fail(new Error(RUN_USAGE));
+      }
+    }
+    if (code !== undefined) return { code, timeoutMs };
+    if (fromStdin) {
+      if (!readStdin) return yield* Effect.fail(new Error("stdin is unavailable for `comma run -`"));
+      const stdinCode = yield* Effect.tryPromise({ try: () => readStdin(), catch: toError });
+      return { code: stdinCode, timeoutMs };
+    }
+    if (filePath !== undefined) {
+      const resolvedPath = resolvePath(cwd ?? process.cwd(), filePath);
+      const fileCode = yield* Effect.try({ try: () => readFileSync(resolvedPath, "utf8"), catch: toError });
+      return { code: fileCode, timeoutMs };
+    }
+    return yield* Effect.fail(new Error(RUN_USAGE));
+  });
+}
+
 /// The desktop's commands, to Main's declarative API.
-function mainCommands(args: string[], token: string, io: { stdout: (text: string) => void }): Effect.Effect<void, Error, ClientControl> {
+function mainCommands(args: string[], token: string, io: CliIo): Effect.Effect<void, Error, ClientControl> {
   return Effect.gen(function* () {
     const control = yield* ClientControl;
     const print = (value: unknown) => io.stdout(`${JSON.stringify(value)}\n`);
@@ -210,6 +259,23 @@ function mainCommands(args: string[], token: string, io: { stdout: (text: string
         if (args.length < 3) return yield* Effect.fail(new Error(callUsage));
         const object = yield* jsonOption(args, 3, callUsage);
         return print(yield* control.call(token, { module: args[1], api: args[2], input: object }));
+      }
+      case "run": {
+        const { code, timeoutMs } = yield* parseRunArgs(args.slice(1), io.readStdin, io.cwd);
+        const outcome = yield* Effect.tryPromise({
+          try: (signal) =>
+            runBrowserCodeAct({
+              code,
+              timeoutMs,
+              signal,
+              invoke: (module, api, input, rpcSignal) =>
+                Effect.runPromise(control.call(token, { module, api, input }), { signal: rpcSignal }),
+            }),
+          catch: toError,
+        });
+        print(outcome);
+        if (!outcome.ok) io.exit?.(1);
+        return;
       }
       default:
         return yield* Effect.fail(new Error(`unknown comma command "${args[0]}"`));

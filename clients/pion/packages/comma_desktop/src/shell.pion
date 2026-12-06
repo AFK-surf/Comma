@@ -20,6 +20,13 @@
 // - The security check's page in a web view of the app's own (`ui::NativeView::site`): a frame round the API's page
 //   whose token comes back as `CoreCmd::AnswerCaptcha` (comma_app_state `captcha_frame_html`, `captcha_answer`).
 // - A running Mini App in a web view of its own (miniapp_host.pion).
+// - A PDF previewed in Drive drawn natively page by page (comma_host's `pdf_view`: the system's PDF renderer through
+//   Invar, no web view), the system's PDF viewer in a web view where this host draws none; "Open Preview in Window"
+//   (the menu bar's Window menu) shows it in a window of its own (comma_host's WindowBook: asked again, that window
+//   comes to the front).
+// - The menu bar's (tray's) menu also lists the In progress Tasks (tray_tasks.pion), Quick Chat (quick_chat.pion),
+//   keeping the computer awake while Tasks run, the last download shown in its folder, and Reset Comma (desk.pion).
+// - Voice: the composer's microphone records through the native capture (audio_host.pion) where a desk is attached.
 
 import "comma_app"
 import "comma_app_state"
@@ -153,24 +160,54 @@ pub struct Shell {
   picks : Array[comma_host::PickWait]
   // The Mini Apps' web views (miniapp_host.pion).
   mini : comma_host::MiniAppHost
+  // A document's native view waiting on bytes the core has not read yet: the file and the box it fills.
+  docs_native : Array[(String, view::View)]
+  // What the desktop adds once it is up (attach): its desk, Quick Chat, its microphone.
+  mut desk : Option[DeskHost]
+  mut quick : Option[QuickChat]
+  mut audio : Option[AudioHost]
+  // Where Downloads is (the last saved file is kept from it); "" none known.
+  mut downloads : String
 }
 
 ///|
 /// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, Edit and Window menus; with
 /// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language.
-pub fn menus_json(mac : Bool, icon : Bool) -> String {
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], extras~ : Array[(String, String)] = [], quick_chat~ : Bool = false) -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
   let sep = "{\"separator\":true}"
   let name = [("productName", "Comma")]
   let menus : Array[String] = []
   if mac {
-    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + item(comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
     menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
-    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
+    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::en_zh("Open Preview in Window", "在窗口中打开预览"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
   }
   if icon {
-    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"macos\":true,\"tooltip\":\"Comma\",\"items\":[" + role(comma_app::msg("electron_tray_open", args=name), "show") + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    // (Open and Quick Chat; the In progress Tasks, newest first; Settings and updates; the desk's items; Quit)
+    let rows : Array[String] = [role(comma_app::msg("electron_tray_open", args=name), "show")]
+    if quick_chat {
+      rows.push(item(comma_app::msg("electron_tray_quick_chat"), "quick_chat"))
+    }
+    if tasks.length() > 0 {
+      rows.push(sep)
+      for t in tasks {
+        rows.push(item(t.label, tray_task_action(t.id)))
+      }
+    }
+    rows.push(sep)
+    rows.push(item(comma_app::msg("electron_tray_settings"), "settings"))
+    rows.push(item(comma_app::msg("electron_tray_check_updates"), "check_updates"))
+    if extras.length() > 0 {
+      rows.push(sep)
+      for e in extras {
+        rows.push(item(e.0, e.1))
+      }
+    }
+    rows.push(sep)
+    rows.push(role(comma_app::msg("electron_tray_quit", args=name), "quit"))
+    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"macos\":true,\"tooltip\":\"Comma\",\"items\":[" + rows.join(",") + "]}")
   }
   "[" + menus.join(",") + "]"
 }
@@ -185,7 +222,7 @@ fn window_to_front() -> Unit {
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects.
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost) -> Shell {
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, downloads: "" }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: true }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -211,6 +248,12 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   ui::on_message(hotkey_channel, fn(json : String, _b : Option[Bytes]) {
     if json.contains("\"" + hotkey_open + "\"") {
       window_to_front()
+    } else {
+      // (the channel has one listener: Quick Chat's chord is handed on from here)
+      match sh.quick {
+        Some(q) => { let _ = q.hotkey_said(json) }
+        None => ()
+      }
     }
   })
   // (the updates' answers; a notification opened; the download's progress)
@@ -224,7 +267,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     if sh.fetching != "" {
       sh.download_state()
     }
-    if sh.docs_waiting.length() > 0 {
+    if sh.docs_waiting.length() > 0 || sh.docs_native.length() > 0 {
       sh.answer_documents()
     }
   })
@@ -232,9 +275,65 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   bridge.captcha_in_view = true
   comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool { sh.mount(slot, what) }))
   // (the surfaces: the file picker, saving to Downloads, the sidebar's browser)
-  install_surfaces(bridge, sh.picks)
+  install_surfaces(bridge, sh.picks, saved=fn(name : String) { sh.saved(name) })
+  // (a document's own window: the file's preview, natively)
+  comma_host::window_kind("document", fn(root : view::View, _wid : Int, what : String) { sh.document_window_tree(root, what) })
   sh.say_menus()
   sh
+}
+
+///|
+/// What the desktop adds once its parts are up: the desk (its windows, preferences, reset), Quick Chat, the
+/// microphone, and where Downloads is.
+pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, downloads~ : String = "") -> Unit {
+  self.desk = Some(desk)
+  self.quick = quick
+  self.audio = audio
+  self.downloads = downloads
+  // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's)
+  let can : Array[String] = ["reset"]
+  if audio is Some(_) {
+    can.push("meeting")
+  }
+  self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
+  // (the document windows' book is the desk's)
+  self.say_menus()
+}
+
+fn Shell::saved(self : Shell, name : String) -> Unit {
+  match self.desk {
+    Some(d) => d.saved_download(self.downloads, name)
+    None => ()
+  }
+}
+
+let DOCUMENT_PREFIX : String = "document:"
+
+///|
+/// The file previewed in Drive shown in a window of its own (one per file: asked again, that window comes to the
+/// front). Whether a window shows it.
+pub fn Shell::open_document_window(self : Shell, id : String) -> Bool {
+  let book = match self.desk {
+    Some(d) => d.book
+    None => return false
+  }
+  let name = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+    Some(f) => f.name
+    None => return false
+  }
+  book.show(DOCUMENT_PREFIX + id, name, w=900.0, h=1000.0, min_w=420.0, min_h=360.0) > 0
+}
+
+fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -> Unit {
+  if !what.starts_with(DOCUMENT_PREFIX) {
+    return
+  }
+  let id = what.slice(DOCUMENT_PREFIX.length(), what.length())
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  let _ = root.box(fn(slot : view::View) {
+    let _ = slot.fill()
+    let _ = self.mount(slot, comma_app::WebSlot::DocumentSlot(id))
+  })
 }
 
 ///|
@@ -244,11 +343,52 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale()) }, fn(_x : (Bool, comma_i18n::Locale)) { self.say_menus() }, at_start=false)
   root.reacts(fn() { m.inbox_unread.get().length() }, fn(n : Int) { hostapi::set_badge(n) })
+  // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
+  root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
+  match self.desk {
+    Some(d) => {
+      root.reacts(fn() { (d.prefs.get(), d.last_download.get()) }, fn(_x : (DeskPrefs, String)) { self.say_menus() }, at_start=false)
+      let recording = match self.audio {
+        Some(a) => fn() { a.phase.get() != RecPhase::RecIdle }
+        None => fn() { false }
+      }
+      root.reacts(fn() {
+        let running = tray_tasks(m.tasks.get()).length() > 0 && m.route.get() != comma_app_state::Route::Login
+        (running, recording(), d.prefs.get().awake_while_working)
+      }, fn(x : (Bool, Bool, Bool)) { d.follow_work(x.0, x.1) })
+      // (what the system opened the app with: its files attached)
+      let _ = ui::on_before_frame(fn() {
+        let said = hostapi::shared_in()
+        if said != "" {
+          let _ = take_shared_in(self.bridge, said, fn(i : Int) { hostapi::shared_in_file(i) })
+        }
+      })
+    }
+    None => ()
+  }
+  match self.quick {
+    Some(q) => q.follow(root)
+    None => ()
+  }
 }
 
 fn Shell::say_menus(self : Shell) -> Unit {
   let m = self.bridge.model
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }))
+  let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
+  let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
+  let extras : Array[(String, String)] = []
+  match self.desk {
+    Some(d) => {
+      extras.push((awake_item_words(signals::untracked(fn() { d.prefs.get() }).awake_while_working), "keep_awake"))
+      let last = signals::untracked(fn() { d.last_download.get() })
+      if last != "" && hostapi::reveals_files() {
+        extras.push((comma_app::en_zh("Show Last Download in Folder", "在文件夹中显示最近下载"), "reveal_download"))
+      }
+      extras.push((comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app"))
+    }
+    None => ()
+  }
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, extras~, quick_chat=self.quick is Some(_) && signed_in)
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -256,7 +396,45 @@ fn Shell::say_menus(self : Shell) -> Unit {
 }
 
 fn Shell::menu(self : Shell, action : String) -> Unit {
+  let task = task_of_action(action)
+  if action == "quick_chat" {
+    match self.quick {
+      Some(q) => q.open()
+      None => window_to_front()
+    }
+    return
+  }
   window_to_front()
+  if task != "" {
+    // (the Task at the route the ⌘K palette opens it at: the board, the Task beside it)
+    self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+    self.bridge.act(comma_app_state::AppAction::SelectTask(Some(task)))
+    return
+  }
+  match self.desk {
+    Some(d) =>
+    if action == "keep_awake" {
+      d.set_awake_while_working(!signals::untracked(fn() { d.prefs.get() }).awake_while_working)
+      return
+    } else if action == "reveal_download" {
+      if !d.reveal_download() {
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("The file is no longer in Downloads", "该文件已不在“下载”中"), "", comma_app_state::NoticeTone::NoticeFailed)))
+      }
+      return
+    } else if action == "reset_app" {
+      let _ = d.reset(done=fn() {
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
+      })
+      return
+    } else if action == "document_window" {
+      match signals::untracked(fn() { self.bridge.model.drive.get() }).preview {
+        Some(id) => { let _ = self.open_document_window(id) }
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
   if action == "settings" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   } else if action == "check_updates" {
@@ -297,7 +475,18 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     if m.notices_allowed(true) && !ui::app_focused() {
       hostapi::notice_show(channel="Comma", tag=comma_app_state::ROUTER_NOTICE, title="Comma", body=words, opens=comma_app_state::ROUTER_NOTICE)
     }
-    comma_app_state::Effect::Surface(fx) => surface_effect(self.bridge, self.picks, fx)
+    comma_app_state::Effect::Surface(fx) =>
+    match (fx, self.audio) {
+      // (the composer's microphone: a dictation recorded natively, its file attached once it stops)
+      (comma_app_state::SurfaceFx::StartVoice, Some(a)) =>
+      if !a.start(dictation=true) {
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceIdle)))
+      }
+      (comma_app_state::SurfaceFx::StopVoice, Some(a)) => a.stop()
+      _ => surface_effect(self.bridge, self.picks, fx)
+    }
+    // (the pages' asks of the host: more_host.pion)
+    comma_app_state::Effect::More(c) => self.more_effect(c)
     _ => ()
   }
 }
@@ -390,16 +579,13 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
       if !pdf {
         return false
       }
-      let page = ui::NativeView::site("/document", fn(_req : ui::SiteRequest, reply : ui::SiteReply) {
-        // (answered once the core has read the file: at once, or on a frame after)
-        self.docs_waiting.push((id, reply))
-        self.answer_documents()
-      }, leave=fn(u : String) { (self.bridge.ports.open_url)(u) })
-      if !page.here() {
-        page.close()
-        return false
-      }
-      let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill().fills_across(view::Live::Is(true))
+      // (natively, page by page, as soon as the core has read its bytes; a host that draws no PDF falls back to the
+      // system's viewer in a web view: answer_documents)
+      let _ = slot.box(fn(holder : view::View) {
+        let _ = holder.fill()
+        self.docs_native.push((id, holder))
+      })
+      self.answer_documents()
       true
     }
     comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)
@@ -408,6 +594,43 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
 
 // (the documents' web views waiting on bytes the core has now read, or failed to)
 fn Shell::answer_documents(self : Shell) -> Unit {
+  // (the native views: each drawn once its bytes are here; a host that draws none falls back to its web view)
+  let wait_native : Array[(String, view::View)] = []
+  for n in self.docs_native {
+    let (id, holder) = n
+    if !holder.alive() {
+      continue
+    }
+    match self.bridge.document(id) {
+      Some(Ok((bytes, _media))) => {
+        let shown = comma_host::pdf_view(holder, bytes)
+        if shown.pages <= 0 {
+          let _ = holder.box(fn(slot : view::View) {
+            let _ = slot.fill()
+            let page = ui::NativeView::site("/document", fn(_req : ui::SiteRequest, reply : ui::SiteReply) {
+              self.docs_waiting.push((id, reply))
+              self.answer_documents()
+            }, leave=fn(u : String) { (self.bridge.ports.open_url)(u) })
+            if page.here() {
+              let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill().fills_across(view::Live::Is(true))
+            } else {
+              page.close()
+              let _ = slot.words(view::Live::Is(comma_app::en_zh("This system cannot show PDF files", "此系统无法显示 PDF 文件")), look=view::words_plain)
+            }
+          })
+        }
+      }
+      Some(Err(why)) => {
+        let _ = holder.words(view::Live::Is(why), look=view::words_plain)
+      }
+      None => wait_native.push(n)
+    }
+  }
+  self.docs_native.clear()
+  self.docs_native.extend(wait_native)
+  if wait_native.length() > 0 {
+    ui::wake_after(100.0)
+  }
   let keep : Array[(String, ui::SiteReply)] = []
   for w in self.docs_waiting {
     let (id, reply) = w

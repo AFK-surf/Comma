@@ -1,0 +1,511 @@
+// comma_ui's parts held to the React component tests they port, each test naming its case: Dialog's Enter shortcut
+// and keycaps (dialog/test/Dialog.test.tsx), a disabled primary action, a controlled dialog not dismissable, menus by
+// the keys (menu/test/MenuKeyboard.test.tsx), the image group's deck and row (chat-panel/test/
+// ChatPanelImageGroup.test.tsx) and the lightbox's ends, its overlay and its download.
+
+import "comma_tokens"
+import "mbt_compat"
+import "signals"
+import "ui"
+import "view"
+
+fn rename_dialog(open : signals::Signal[Bool], saved : mbt_compat::Ref[Int], cancelled : mbt_compat::Ref[Int], save_disabled~ : signals::Signal[Bool] = signals::signal(false), save_shortcut~ : Bool = true) -> ui::Tester {
+  layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Rename chat" }, description=fn() { "Keep it short and recognizable" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { cancelled.v = cancelled.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
+      if save_shortcut {
+        let _ = dialog_action_node(f, fn() { "Save" }, fn() { saved.v = saved.v + 1 }, hierarchy=Hierarchy::Primary, disabled=fn() { save_disabled.get() })
+      } else {
+        let _ = dialog_action_node(f, fn() { "Save" }, fn() { saved.v = saved.v + 1 }, hierarchy=Hierarchy::Primary, shortcut=None)
+      }
+    })
+  })
+}
+
+fn focus_on(t : ui::Tester, label : String) -> Bool {
+  for _i in 0..<8 {
+    if t.focus_said().contains(label) {
+      return true
+    }
+    t.tab()
+    t.run_shown(50.0)
+  }
+  t.focus_said().contains(label)
+}
+
+// React: Dialog.test.tsx:194 "runs the primary action on Enter and leaves opted-out footers alone"
+test "dialog: Enter runs the action wearing the return keycap, once a press" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let cancelled = mbt_compat::ref_new(0)
+  let t = rename_dialog(open, saved, cancelled)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label="Rename chat") is Some(_), "open")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 1 && cancelled.v == 0, "Enter saves once: \{saved.v}")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 2, "each Enter one press")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:194 (the second half: `shortcut: false` leaves Enter alone)
+test "dialog: an action opted out of its keycap is not run by Enter" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let cancelled = mbt_compat::ref_new(0)
+  let t = rename_dialog(open, saved, cancelled, save_shortcut=false)
+  t.run_shown(400.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 0 && cancelled.v == 0, "nothing runs: \{saved.v}")
+  let mut on_primary_keycap = false
+  for d in t.drawn() {
+    if d.ground == colors().dialog_shortcut_on_primary_bg {
+      on_primary_keycap = true
+    }
+  }
+  debug_assert(!on_primary_keycap, "and Save wears no keycap")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:235 "leaves Enter to the control that already owns it"
+test "dialog: Enter on the focused Cancel presses Cancel, not the primary action" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let cancelled = mbt_compat::ref_new(0)
+  let t = rename_dialog(open, saved, cancelled)
+  t.run_shown(400.0)
+  debug_assert(focus_on(t, "Cancel"), "the keys reach Cancel: \{t.focus_said()}")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(cancelled.v == 1 && saved.v == 0, "Cancel pressed, Save not: \{cancelled.v} \{saved.v}")
+  t.dispose()
+}
+
+// React: DialogActions (`isDisabled`) through Dialog.test.tsx:194: a disabled primary runs neither by Enter nor press
+test "dialog: a disabled primary action is said disabled and runs by neither Enter nor a press, until enabled" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let cancelled = mbt_compat::ref_new(0)
+  let off = signals::signal(true)
+  let t = rename_dialog(open, saved, cancelled, save_disabled=off)
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::Button, label="Save").disabled, "said disabled")
+  t.key(ui::key_enter)
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::Button, "Save")
+  t.tap(sx + sw / 2.0, sy + sh / 2.0)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 0 && open.get(), "nothing ran, still open")
+  cause(fn() { off.set(false) })
+  t.run_shown(200.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 1, "enabled, Enter saves")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:168 "badges Cancel with ESC and the primary action with the return keycap"
+test "dialog: Cancel wears ESC on bg-quaternary, the primary the return keycap on its overlay" {
+  let open = signals::signal(true)
+  let t = rename_dialog(open, mbt_compat::ref_new(0), mbt_compat::ref_new(0))
+  t.run_shown(400.0)
+  let (cx, cy, cw, ch) = rect_of(t, view::Role::Button, "Cancel")
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::Button, "Save")
+  let mut esc_in_cancel = false
+  let mut quaternary_cap = false
+  let mut primary_cap = false
+  for d in t.drawn() {
+    let inside = fn(x : Double, y : Double, w : Double, h : Double) { d.x >= x - 0.5 && d.x + d.w <= x + w + 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 }
+    if d.words == "ESC" && inside(cx, cy, cw, ch) {
+      esc_in_cancel = true
+    }
+    if d.ground == colors().bg_quaternary && (d.w - comma_tokens::space_3xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && inside(cx, cy, cw, ch) {
+      quaternary_cap = true
+    }
+    if d.ground == colors().dialog_shortcut_on_primary_bg && (d.w - comma_tokens::space_3xl).abs() < 0.5 && inside(sx, sy, sw, sh) {
+      primary_cap = true
+    }
+  }
+  debug_assert(esc_in_cancel && quaternary_cap, "ESC on bg-quaternary in Cancel")
+  debug_assert(primary_cap, "the return keycap on the primary's overlay")
+  debug_assert(t.find("Keep it short and recognizable") is Some(_), "its description")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:324 "supports controlled open state without a trigger" (and `isDismissable={false}`)
+test "dialog: opened by its state alone; not dismissable, Escape and the scrim leave it open, its action closes it" {
+  let open = signals::signal(false)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Workspace unavailable" }, dismissable=false, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Reload" }, fn() { cause(fn() { open.set(false) }) }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  debug_assert(t.query(view::Role::Dialog, label="Workspace unavailable") is None, "closed at first")
+  cause(fn() { open.set(true) })
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label="Workspace unavailable") is Some(_), "the state opens it")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  t.tap(10.0, 10.0)
+  t.run_shown(300.0)
+  debug_assert(open.get(), "neither Escape nor the scrim closes it")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && t.query(view::Role::Dialog, label="Workspace unavailable") is None, "its own action (Enter) closes it")
+  t.dispose()
+}
+
+// React: MenuKeyboard.test.tsx:16 "runs a menu action from the keyboard and returns focus to its trigger"
+test "menu: opened, stepped and run from the keys, the keys back on its trigger" {
+  let open = signals::signal(false)
+  let picked = mbt_compat::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Row actions" }, fn() { cause(fn() { open.set(true) }) })
+    menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { picked.v = "rename" }), menu_item("Duplicate", fn() { picked.v = "duplicate" })] }, label="Actions")
+  })
+  debug_assert(focus_on(t, "Row actions"), "the trigger has the keys")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(open.get(), "Enter opens it")
+  debug_assert(t.focus_said().contains("Rename"), "opened from the keys, its first row has them: \{t.focus_said()}")
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(picked.v == "duplicate" && !open.get(), "↓ then Enter runs Duplicate and closes: \{picked.v}")
+  debug_assert(t.focus_said().contains("Row actions"), "the keys back on the trigger: \{t.focus_said()}")
+  t.dispose()
+}
+
+// React: MenuKeyboard.test.tsx:62 "keeps focus and the active path through connected submenus from the keyboard"
+test "context menu: → opens a submenu with its first row taking the keys, ← goes back, Enter runs a row of it" {
+  let cm = ContextMenu::new()
+  let did = mbt_compat::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Row"))))
+      let _ = context_menu_on(a, cm)
+      context_menu_node(layer, a, cm, fn() {
+        [context_row(menu_item("Copy", fn() { did.v = "copy" })), context_submenu("Move to", [menu_item("Backlog", fn() { did.v = "backlog" }), menu_item("Done", fn() { did.v = "done" })], icon="FolderIcon")]
+      }, label="Row menu")
+    })
+  })
+  let (ax, ay, _, _) = rect_of(t, view::Role::Region, "Row")
+  t.right_click(ax + 50.0, ay + 50.0)
+  t.run_shown(400.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(t.focus_said().contains("Move to"), "↓ to the submenu's row: \{t.focus_said()}")
+  t.key(ui::key_code_right)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Backlog") is Some(_) && t.focus_said().contains("Backlog"), "→ opens it, its first row has the keys: \{t.focus_said()}")
+  t.key(ui::key_code_left)
+  t.run_shown(400.0)
+  debug_assert(t.focus_said().contains("Move to") && cm.open.get(), "← back to its row, the menu still open: \{t.focus_said()}")
+  t.key(ui::key_code_right)
+  t.run_shown(400.0)
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(did.v == "done" && !cm.open.get(), "Enter on Done runs it and closes all: \{did.v}")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:145 "renders nothing without images"
+test "image group: no pictures, no card, no pill and nothing read out" {
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = image_group_node(p, [])
+  })
+  debug_assert(t.query(view::Role::Group, label="0 images") is None, "no 0 images figure")
+  debug_assert(t.query(view::Role::Button, label="0 images") is None && t.query(view::Role::Button, label="Next image") is None, "no pill, no chevrons")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:150 "lays out three or fewer images as a plain row without controls"
+test "image group: three pictures are a plain row, every card pressable, no pill and no chevrons" {
+  let imgs = [group_image("a", "One"), group_image("b", "Two"), group_image("c", "Three")]
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = image_group_node(p, imgs)
+  })
+  let (x1, y1, _, _) = rect_of(t, view::Role::Button, "One")
+  let (x2, y2, _, _) = rect_of(t, view::Role::Button, "Two")
+  let (x3, _, _, _) = rect_of(t, view::Role::Button, "Three")
+  debug_assert((y1 - y2).abs() < 0.5 && x1 < x2 && x2 < x3, "side by side in order")
+  debug_assert((x2 - x1 - image_card_width - comma_tokens::space_md).abs() < 0.5, "gap-md between cards: \{x2 - x1}")
+  debug_assert(t.query(view::Role::Button, label="3 images") is None && t.query(view::Role::Button, label="Next image") is None, "no controls")
+  t.dispose()
+}
+
+fn deck(count : Int, opened : mbt_compat::Ref[Int], start~ : Bool = false) -> ui::Tester {
+  let imgs : Array[GroupImage] = []
+  for i in 0..<count {
+    imgs.push(group_image("p\{i}", "Photo \{i + 1}"))
+  }
+  layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(800.0))).lines_up(view::Live::Is(Some(if start { view::Along::Start } else { view::Along::End })))
+      let _ = image_group_node(row, imgs, open=fn(i : Int) { opened.v = i }, start~)
+    })
+  })
+}
+
+// React: ChatPanelImageGroup.test.tsx:261 "rotates infinitely and wraps back to the first image"
+test "image group: the deck turns past its last picture back to the first" {
+  let opened = mbt_compat::ref_new(-1)
+  let t = deck(4, opened)
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Photo 1")
+  t.move_to(dx + dw / 2.0, dy + dh / 2.0)
+  t.run_shown(300.0)
+  for n in 1..<5 {
+    t.click(view::Role::Button, label="Next image")
+    t.run_shown(400.0)
+    let want = n % 4
+    debug_assert(t.query(view::Role::Button, label="Photo \{want + 1}") is Some(_), "after \{n} turns Photo \{want + 1} is in front")
+  }
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Button, "Photo 1")
+  t.tap(fx + fw / 2.0, fy + fh / 2.0)
+  debug_assert(opened.v == 0, "wrapped to the first, which opens: \{opened.v}")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:283 "rotates backward from the previous button and wraps to the last image"
+test "image group: Previous image from the first card brings the last to the front" {
+  let opened = mbt_compat::ref_new(-1)
+  let t = deck(5, opened)
+  let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Photo 1")
+  t.move_to(dx + dw / 2.0, dy + dh / 2.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Previous image")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Photo 1") is None, "the first left the front")
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Button, "Photo 5")
+  t.tap(fx + fw / 2.0, fy + fh / 2.0)
+  debug_assert(opened.v == 4, "the last is in front and opens: \{opened.v}")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:220 "expands into a row and collapses back into the stack"
+test "image group: the pill lays the deck out as a row of every card, Hide gathers it again" {
+  let opened = mbt_compat::ref_new(-1)
+  let t = deck(4, opened)
+  debug_assert(t.query(view::Role::Button, label="Photo 2") is None, "in the deck only the front card is pressable")
+  t.click(view::Role::Button, label="4 images")
+  t.run_shown(400.0)
+  for i in 1..<5 {
+    debug_assert(t.query(view::Role::Button, label="Photo \{i}") is Some(_), "Photo \{i} laid out")
+  }
+  t.click(view::Role::Button, label="Photo 3")
+  debug_assert(opened.v == 2, "a laid-out card opens its own index")
+  t.click(view::Role::Button, label="Hide")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label="Photo 2") is None && t.query(view::Role::Button, label="4 images") is Some(_), "gathered into the deck")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:473 "defaults to end alignment and supports start alignment for agent images"
+test "image group: a person's pictures line up at the end, an agent's at the start" {
+  let opened = mbt_compat::ref_new(-1)
+  let e = deck(2, opened)
+  let (ex, _, _, _) = rect_of(e, view::Role::Button, "Photo 1")
+  e.dispose()
+  let s = deck(2, opened, start=true)
+  let (sx, _, _, _) = rect_of(s, view::Role::Button, "Photo 1")
+  s.dispose()
+  debug_assert(sx < 60.0 && ex > 400.0, "start at the left, end at the right: \{sx} \{ex}")
+}
+
+fn lightbox_case(open : signals::Signal[Bool], index : signals::Signal[Int], downloaded : mbt_compat::Ref[Int]) -> ui::Tester {
+  let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third")]
+  layered(fn(p : view::View, layer : Layer) {
+    let _ = image_group_node(p, imgs, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photos", download=fn(i : Int) { downloaded.v = i })
+  })
+}
+
+// React: ChatPanelImageGroup.test.tsx:401 "keeps viewer focus on an available navigation control at the boundaries"
+test "lightbox: at the first picture Previous is disabled, at the last Next is" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let t = lightbox_case(open, index, mbt_compat::ref_new(-1))
+  t.click(view::Role::Button, label="First")
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::Button, label="Previous image").disabled && !t.get(view::Role::Button, label="Next image").disabled, "at the start")
+  t.click(view::Role::Button, label="Next image")
+  t.click(view::Role::Button, label="Next image")
+  t.run_shown(200.0)
+  debug_assert(index.get() == 2 && t.get(view::Role::Button, label="Next image").disabled && !t.get(view::Role::Button, label="Previous image").disabled, "at the end")
+  t.click(view::Role::Button, label="Next image")
+  debug_assert(index.get() == 2, "a disabled Next does nothing")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:335 "downloads whichever preview image is currently active"
+test "lightbox: Download takes the picture shown after moving with the keys" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let downloaded = mbt_compat::ref_new(-1)
+  let t = lightbox_case(open, index, downloaded)
+  t.click(view::Role::Button, label="Second")
+  t.run_shown(400.0)
+  t.key(ui::key_code_left)
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label="Download image")
+  debug_assert(downloaded.v == 0, "the first, now shown: \{downloaded.v}")
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_right)
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label="Download image")
+  debug_assert(downloaded.v == 2, "the third: \{downloaded.v}")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:315 "removes the visible indicator and dismisses from preview whitespace"
+test "lightbox: a press on the overlay's margin closes it, and its dialog goes" {
+  let open = signals::signal(false)
+  let index = signals::signal(0)
+  let t = lightbox_case(open, index, mbt_compat::ref_new(-1))
+  t.click(view::Role::Button, label="Third")
+  t.run_shown(400.0)
+  debug_assert(t.find("Photos  3 / 3") is Some(_), "its place")
+  t.tap(8.0, 350.0)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && t.query(view::Role::Dialog, label="Photos") is None, "closed by the overlay")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:256 "ignores composing Enter but retains ordinary Enter" (a dialog's input: Enter saves)
+test "dialog: Enter in the dialog's own input runs its primary action; an input with an Enter of its own keeps it" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let searched = mbt_compat::ref_new("")
+  let name = ui::Field::new()
+  let query = ui::Field::new()
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Rename chat" }, body=fn(b : view::View) {
+      let _ = input_node(b, name, label="Chat name")
+      let _ = input_node(b, query, label="Find", submitted=fn(s : String) { searched.v = s })
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Save" }, fn() { saved.v = saved.v + 1 }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label="Chat name")
+  t.type_text("Launch")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 1, "Enter in the name saves: \{saved.v}")
+  t.click(view::Role::TextField, label="Find")
+  t.type_text("plan")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(searched.v == "plan" && saved.v == 1, "the search keeps its Enter: \{searched.v} \{saved.v}")
+  t.dispose()
+}
+
+// React: SelectionBar (its count follows the selection as it changes; a pill acts on what is selected now)
+test "selection bar: its count follows the selection while shown, and goes with the last one cleared" {
+  let n = signals::signal(1)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(list : view::View) -> Unit {
+      let _ = list.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(400.0)))
+      selection_bar_node(list, fn() { n.get() > 0 }, fn() { "\{n.get()} selected" }, fn() { n.set(0) }, label="Selected files")
+    })
+  })
+  t.run_shown(300.0)
+  debug_assert(t.find("1 selected") is Some(_), "one")
+  cause(fn() { n.set(4) })
+  t.run_shown(200.0)
+  debug_assert(t.find("4 selected") is Some(_) && t.find("1 selected") is None, "four, in place")
+  cause(fn() { n.set(0) })
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Toolbar, label="Selected files") is None, "gone with none")
+  t.dispose()
+}
+
+// React: ChatPanelImageGroup.test.tsx:164 "lets a lone image keep its own ratio" (and its preview: no place, no sides)
+test "lightbox: a lone picture shows its title alone, without a place or Previous and Next" {
+  let open = signals::signal(true)
+  let index = signals::signal(0)
+  let imgs = [group_image("a", "Only", width=800.0, height=600.0)]
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    lightbox_node(layer, fn() { imgs }, open, index, title="Photo")
+  })
+  t.run_shown(400.0)
+  debug_assert(t.find("Photo") is Some(_) && t.find("1 / 1") is None, "the title alone")
+  debug_assert(t.query(view::Role::Button, label="Previous image") is None && t.query(view::Role::Button, label="Next image") is None, "no sides")
+  t.key(ui::key_code_right)
+  t.run_shown(100.0)
+  debug_assert(index.get() == 0, "→ goes nowhere")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape closes")
+  t.dispose()
+}
+
+// React: Dialog.test.tsx:149 "closes when the close button is pressed" (dismissed, no action of its own runs)
+test "dialog: dismissed by Escape, it closes running none of its actions, and Enter after does nothing" {
+  let open = signals::signal(true)
+  let saved = mbt_compat::ref_new(0)
+  let cancelled = mbt_compat::ref_new(0)
+  let t = rename_dialog(open, saved, cancelled)
+  t.run_shown(400.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && saved.v == 0 && cancelled.v == 0, "closed, nothing run")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(saved.v == 0, "a closed dialog takes no Enter")
+  t.dispose()
+}
+
+// React: Menu.test.tsx:331 "anchors a selection-aligned popover on the checked row" (a dropdown opened from the keys:
+// its chosen option has them, and Enter keeps it)
+test "dropdown: opened from the keys, its chosen option has them; ↓ Enter picks the next" {
+  let chosen = signals::signal(1)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = dropdown_node(p, layer, ["Light", "Dark", "System"], chosen, label="Theme", width=200.0)
+  })
+  for _i in 0..<6 {
+    if !t.focus_said().contains("Theme") {
+      t.tab()
+      t.run_shown(50.0)
+    }
+  }
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(t.focus_said().contains("Dark") && !t.focus_said().contains("Theme"), "the chosen option has the keys: \{t.focus_said()}")
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == 2, "System picked: \{chosen.get()}")
+  t.dispose()
+}
+
+// React: MenuKeyboard.test.tsx:16 (a row whose act opens a dialog: the focus goes into the dialog, not back to the
+// menu's trigger, and back to the trigger once the dialog closes)
+test "menu: a row opened from the keys that opens a dialog leaves the focus in the dialog, then back on the trigger" {
+  let open = signals::signal(false)
+  let dialog = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Row actions" }, fn() { cause(fn() { open.set(true) }) })
+    menu_node(layer, a, open, fn() { [menu_item("Rename…", fn() { cause(fn() { dialog.set(true) }) })] }, label="Actions")
+    dialog_node(layer, dialog, fn() { "Rename row" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { cause(fn() { dialog.set(false) }) })
+    })
+  })
+  debug_assert(focus_on(t, "Row actions"), "the trigger has the keys")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(dialog.get() && !open.get(), "the dialog open, the menu closed")
+  debug_assert(!t.focus_said().contains("Row actions"), "the focus not taken back by the trigger: \{t.focus_said()}")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!dialog.get() && t.focus_said().contains("Row actions"), "closed, the keys back on the trigger: \{t.focus_said()}")
+  t.dispose()
+}

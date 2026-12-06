@@ -9,8 +9,8 @@
 # (in the docker group, which sbx-firstboot adds where it exists), with the
 # secrets the sandbox was created with. Chromium, with fonts for Latin, CJK
 # (from the station base) and emoji text, lets the agent open the page it
-# builds; an Xvfb display (:99, comma-display.service) is there for a browser
-# or program that needs a window. fuse3 and the locked JuiceFS client let L4ES's sbx-persist mount the sandbox's
+# builds; an on-demand Xvfb display (:99, comma-display.service) starts when a
+# headed browser or screen view needs a window. fuse3 and the locked JuiceFS client let L4ES's sbx-persist mount the sandbox's
 # persistent volume at /persist.
 # The base is Debian trixie (build.sh).
 # build.sh exports it as the EROFS image Salix adds to each L4ES workspace
@@ -58,7 +58,7 @@ RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery
 # A terminal's login shell does not start from the station: give it the browser and the display that the
 # station's programs have (comma-station.service).
 RUN printf '%s\n' 'PATH="$HOME/.comma/station/bin:$PATH"' \
-      'export CHROMIUM_BIN=/usr/bin/chromium DISPLAY="${DISPLAY:-:99}"' > /etc/profile.d/comma.sh
+      'export CHROMIUM_BIN=/usr/local/bin/comma-chromium DISPLAY="${DISPLAY:-:99}"' > /etc/profile.d/comma.sh
 
 # Copy only the language toolchains, without the source image's operating system.
 COPY --from=beam /usr/local/lib/erlang /usr/local/lib/erlang
@@ -126,6 +126,8 @@ RUN install -d -m 1777 -o root -g root /tmp \
     && systemctl enable tmp.mount
 
 COPY systems/runtime-images/coding-sandbox/comma-display.service /etc/systemd/system/comma-display.service
+COPY systems/runtime-images/coding-sandbox/comma-ensure-display /usr/local/bin/comma-ensure-display
+COPY systems/runtime-images/coding-sandbox/comma-chromium /usr/local/bin/comma-chromium
 COPY systems/runtime-images/coding-sandbox/comma-station.service /etc/systemd/system/comma-station.service
 COPY systems/runtime-images/coding-sandbox/comma-station-start /usr/local/bin/comma-station-start
 COPY systems/runtime-images/coding-sandbox/cmft-station.service /etc/systemd/system/cmft-station.service
@@ -188,8 +190,8 @@ RUN --mount=type=cache,target=/var/cache/comma-downloads,sharing=locked set -eu;
     && /usr/local/bin/juicefs --version | grep -F "version ${JUICEFS_VERSION}" \
     && test -x /bin/fusermount3
 
-RUN chmod 0755 /usr/local/bin/comma-station-start /usr/local/bin/cmft-station-start \
-    && systemctl enable comma-display.service comma-station.service cmft-station.service
+RUN chmod 0755 /usr/local/bin/comma-station-start /usr/local/bin/cmft-station-start /usr/local/bin/comma-ensure-display /usr/local/bin/comma-chromium \
+    && systemctl enable comma-station.service cmft-station.service
 
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT []

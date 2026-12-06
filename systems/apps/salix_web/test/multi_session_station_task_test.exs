@@ -12907,6 +12907,89 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     end)
   end
 
+  test "sandbox_notice in a dual-worker Task delivers to both primary and secondary slots", ctx do
+    {:ok, _} =
+      FakeConversations.start_link(
+        participants: [
+          %{
+            "actor_type" => "agent",
+            "agent_id" => ctx.agent,
+            "participant_id" => "ptc_lead_primary",
+            "role_label" => "worker",
+            "target_key" => nil,
+            "state" => "active"
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => ctx.agent,
+            "participant_id" => "ptc_reviewer_only",
+            "role_label" => "worker",
+            "target_key" => "reviewer",
+            "state" => "active"
+          }
+        ],
+        messages: [
+          %{
+            "seq" => 1,
+            "message_id" => "msg_sandbox_recovery",
+            "actor_type" => "agent",
+            "agent_id" => ctx.agent,
+            "content" => "[Sandbox Recovery] Previous sandbox run ended (lost: kernel OOM).",
+            "created_at" => 1000,
+            "metadata" => %{
+              "kind" => "sandbox_notice",
+              "wake_targets" => ["ptc_reviewer_only"]
+            }
+          }
+        ]
+      )
+
+    SystemsRuntime.put_env(:salix_web, :station_tasks,
+      connector: FakeConnector,
+      conversations: FakeConversations
+    )
+
+    register_device(ctx, "sandbox_notice_dual", %{"tasks" => 2, "multi_session_tasks" => true})
+
+    :ok =
+      StationTaskSessions.join(%{
+        tenant_id: ctx.tenant,
+        group_id: ctx.group,
+        conversation_id: ctx.conv,
+        device_id: ctx.device,
+        session: "ses_lead_notice",
+        agent_id: ctx.agent,
+        start: %{"slot" => "lead", "is_primary" => true}
+      })
+
+    :ok =
+      StationTaskSessions.join(%{
+        tenant_id: ctx.tenant,
+        group_id: ctx.group,
+        conversation_id: ctx.conv,
+        device_id: ctx.device,
+        session: "ses_reviewer_notice",
+        agent_id: ctx.agent,
+        start: %{"slot" => "reviewer", "is_primary" => false}
+      })
+
+    FakeConnector.on("task.put", fn _ -> {:ok, %{"through" => 1}} end)
+    :ok = StationTasks.give(ctx.group, ctx.conv, ctx.device)
+    settle_until(fn -> Enum.any?(FakeConnector.requests(), &(elem(&1, 1) == "task.put")) end)
+
+    {_, "task.put", put_params} =
+      Enum.find(FakeConnector.requests(), &(elem(&1, 1) == "task.put"))
+
+    assert [
+             %{
+               "author" => %{"kind" => "ember", "id" => "salix"},
+               "deliver_to_slots" => slots
+             }
+           ] = put_params["messages"]
+
+    assert Enum.sort(slots) == ["lead", "reviewer"]
+  end
+
   defp stop_if_alive(pid) when is_pid(pid) do
     GenServer.stop(pid)
   catch

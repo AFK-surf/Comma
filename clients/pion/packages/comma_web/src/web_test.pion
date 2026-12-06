@@ -43,14 +43,23 @@ test "every start page lays out over the demo core, light and dark" {
 }
 
 test "the address names the page: route, and Settings open on Appearance" {
-  for page in ["login", "home", "chat", "tasks", "inbox", "drive", "plugins", "apps", "people"] {
+  for page in ["login", "home", "chat", "tasks", "inbox", "drive", "plugins", "apps"] {
     let b = start_app(page, Some(false), false)
     let got = route_name(b.model.route.get())
     debug_assert(got == page, page + ": route " + got)
     debug_assert(b.model.settings.get().is_none(), page + ": no Settings over it")
   }
+  // (People is a Team Workspace's: the demo's personal workspace lands on Home, as activeWorkspace.ts's does)
+  let p = start_app("people", Some(false), false)
+  debug_assert(route_name(p.model.route.get()) == "home", "people in a personal workspace: Home")
   let s = start_app("settings", Some(false), false)
   debug_assert(s.model.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "settings: Appearance open")
   let u = start_app("nowhere", None, false)
   debug_assert(route_name(u.model.route.get()) == "login", "an unknown page: sign-in")
+  debug_assert(u.model.app_channel() == "staging", "web demo channel comes from HostInfo::Staging via Bridge")
+  for pair in [(comma_protocol::CommaChannel::Dev, "dev"), (comma_protocol::CommaChannel::Staging, "staging"), (comma_protocol::CommaChannel::Prod, "prod")] {
+    let app = comma_bridge::DemoApp::new(host_info(pair.0, 7L), comma_bridge::apply_settings)
+    let br = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+    debug_assert(br.model.app_channel() == pair.1, "Bridge feeds CommaChannel \{pair.1} to AppModel::app_channel")
+  }
 }

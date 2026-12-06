@@ -50,16 +50,23 @@ export function useSubscriptionSignIn(
     nativeRequest.current = undefined;
   }, []);
 
-  const reset = useCallback(() => {
+  const clear = useCallback(() => {
     generation.current += 1;
-    cancelNative();
+    nativeRequest.current = undefined;
     setAttempt(undefined);
     setBusy(false);
     setError(undefined);
     setCode("");
-  }, [cancelNative]);
+  }, []);
 
-  useEffect(() => reset, [reset, workspace]);
+  const reset = useCallback(() => {
+    cancelNative();
+    clear();
+  }, [cancelNative, clear]);
+
+  // Leaving Model & API or closing Settings clears the form without aborting an in-flight
+  // desktop loopback sign-in, so a browser returning from OAuth still completes it.
+  useEffect(() => clear, [clear, workspace]);
 
   const finish = useCallback(
     async (current: number, account: ModelProfile | undefined) => {

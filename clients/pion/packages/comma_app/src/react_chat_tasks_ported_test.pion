@@ -1,0 +1,335 @@
+// Chat and Tasks held to the React tests they port, each test naming its case: the Tasks page's view kept and its
+// three tiles (TasksRoute.test.tsx), the filter's Status and Dates sections and the Filtered pill, the selection bar's
+// Ask Comma and Archive, the Always-On notice only while a lease holds, the composer's `/` and `@` menus by section
+// (useComposerMentionSources, mentions), a model chosen through its vendor, and the task find's place.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ct_tasks(v : comma_app_state::TasksView) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None))
+  let fx = effects_of(m)
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn ct_view_of(m : comma_app_state::AppModel) -> Option[comma_app_state::TasksView] {
+  match m.route.get() {
+    comma_app_state::Route::Tasks(v, _, _) => Some(v)
+    _ => None
+  }
+}
+
+fn ct_task(id : String, title : String, state : comma_app_state::TaskState, ago_days : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - ago_days * 86400000L - 1000L, report: "" }
+}
+
+// React: TasksRoute.test.tsx:1370 "keeps the chosen view after the user opens a Task and returns to Tasks"
+test "tasks: the view chosen in its picker is kept through a Task opened and a trip to Home" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("tasks_view")) is Some(_), "the view's panel")
+  t.click(view::Role::Button, label=msg("tasks_list"))
+  t.run_shown(300.0)
+  debug_assert(ct_view_of(m) == Some(comma_app_state::TasksView::List) && t.query(view::Role::Dialog, label=msg("tasks_view")) is None, "List chosen, the panel closed")
+  t.tap_text("冒烟任务")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-smoke")), "the Task opened in the List")
+  t.click(view::Role::Button, label=msg("nav_home"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("nav_tasks"))
+  t.run_shown(300.0)
+  debug_assert(ct_view_of(m) == Some(comma_app_state::TasksView::List), "back on Tasks in the List")
+  t.dispose()
+}
+
+// React: TasksRoute.test.tsx:1394 "stays on Task Feed …" (the picker's three tiles: Board, List, Feed)
+test "tasks: the view picker offers Board, List and Feed; Feed chosen is the page's view" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_shown(300.0)
+  for name in ["tasks_board", "tasks_list", "tasks_feed"] {
+    debug_assert(t.query(view::Role::Button, label=msg(name)) is Some(_), "tile \{name}")
+  }
+  t.click(view::Role::Button, label=msg("tasks_feed"))
+  t.run_shown(300.0)
+  debug_assert(ct_view_of(m) == Some(comma_app_state::TasksView::Feed) && m.tasks_view.get() == comma_app_state::TasksView::Feed, "Feed")
+  debug_assert(shows(t, "冒烟任务") && !shows(t, msg("tasks_needs_review")), "listed, not in board columns: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// React: TasksRoute.test.tsx:784 "opens, changes … and clears a specific rule" (Status: its section, a status chosen,
+// the Filtered pill, All tasks clears it)
+test "tasks: Filter tasks › Status narrows to one status, the pill says Filtered, All tasks clears it" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::List)
+  debug_assert(shows(t, msg("tasks_all")), "the pill says All at first")
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter")) is Some(_), "the filter's menu")
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_status"))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=comma_ui::TaskStatus::NeedsReview.label(locale()))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::NeedsReview), None), "narrowed")
+  debug_assert(shows(t, "冒烟任务") && !shows(t, "整理 Q4 季度报告"), "only the one to review: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("tasks_filtered")), "the pill says Filtered")
+  m.act(comma_app_state::AppAction::SetTaskFilter(None))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "整理 Q4 季度报告") && shows(t, msg("tasks_all")), "All again")
+  t.dispose()
+}
+
+// React: TasksRoute.test.tsx:1187 "narrows by how recently Tasks were … updated through the Dates menu"
+test "tasks: Filter tasks › Dates keeps the Tasks changed within the window, All brings back the rest" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::List)
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    ct_task("t-new", "昨天改过的任务", comma_app_state::TaskState::InProgress, 1L),
+    ct_task("t-old", "十天前的任务", comma_app_state::TaskState::InProgress, 10L),
+  ]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "昨天改过的任务") && shows(t, "十天前的任务"), "both at first: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_dates"))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_date_3d"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "昨天改过的任务") && !shows(t, "十天前的任务"), "within 3 days: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_dates"))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("tasks_all"))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "十天前的任务"), "All brings it back")
+  t.dispose()
+}
+
+// React: SelectionBar in TasksRoute (Ask Comma: the checked Tasks mentioned in a new chat on Home)
+test "tasks: the selection bar's Ask Comma takes the checked Tasks to Home's composer and clears the selection" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="冒烟任务")
+  t.click(view::Role::Button, label="整理 Q4 季度报告")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is Some(_), "the selection bar")
+  t.click(view::Role::Button, label=msg("tasks_ask_comma"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Home")
+  let words = match t.query(view::Role::TextField, label=msg("chat_composer_placeholder")) {
+    Some(f) => f.value + m.ui.draft.get().1
+    None => m.ui.draft.get().1
+  }
+  debug_assert(words.contains("@冒烟任务") && words.contains("@整理 Q4 季度报告"), "both mentioned in Home's composer: \{words}")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "the selection cleared")
+  t.dispose()
+}
+
+// React: SelectionBar in TasksRoute (Archive: blocked while a checked Task runs; else each archived)
+test "tasks: Archive is disabled while a checked Task runs, and archives each checked one otherwise" {
+  let (_m, fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  t.hold_mods(ui::mod_shift_key)
+  t.click(view::Role::Button, label="整理 Q4 季度报告")
+  t.hold_mods(0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_archive_selected"))
+  t.run_shown(200.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("t-q4"))), "a running Task blocks Archive")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is Some(_), "and the selection stays")
+  t.click(view::Role::Button, label="冒烟任务")
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label="整理 Q4 季度报告")
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_selected_count", args=[("count", "1")])), "one checked: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("tasks_archive_selected"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("t-smoke"))), "archived")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("tasks_selection_toolbar")) is None, "the selection cleared")
+  t.dispose()
+}
+
+// React: SandboxKeepaliveNotice.test.tsx:40 "shows nothing while no lease holds the sandbox"
+test "tasks: the Always-On notice is not shown without a lease, nor for one no longer active" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(None))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_renew")) is None && t.query(view::Role::Button, label=msg("sandbox_keepalive_stop")) is None, "no lease, no notice")
+  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", active: false, until: "2030-01-08", eligible: true, limit: 2, occupied: 0, busy: false })))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_stop")) is None, "an ended lease, no notice")
+  more_fed(m, comma_app_state::MoreFeed::KeepaliveRead(Some(comma_app_state::Keepalive::{ task: "t-smoke", active: true, until: "2030-01-08", eligible: true, limit: 2, occupied: 1, busy: false })))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("sandbox_keepalive_stop")) is Some(_), "an active one shows")
+  t.dispose()
+}
+
+// React: TaskSequenceNavigator.test.tsx:136 "leaves K and M to an open menu or dialog"
+test "tasks: M does not step to the next Task while the New task dialog is open" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+  let t = page(m)
+  t.run_shown(300.0)
+  let before = m.route.get()
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  t.type_text("m")
+  t.run_shown(200.0)
+  debug_assert(m.route.get() == before, "the open dialog keeps M")
+  t.dispose()
+}
+
+// React: useComposerMentionSources / ConversationView `/` (Agent commands, then Skills, narrowed as typed)
+test "composer: `/` lists Agent commands with what each does, then Skills; words narrow both" {
+  let (m, fx, t) = task_with([said_msg("m1", "hello")])
+  let _ = fx
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("/")
+  t.run_shown(200.0)
+  more_fed(m, comma_app_state::MoreFeed::Skills([comma_app_state::SkillRow::{ id: "standup", name: "Standup", description: "Write the daily standup" }], false))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::List, label=msg("chat_command_menu")) is Some(_), "the command menu")
+  debug_assert(shows(t, msg("chat_control_commands_group")) && shows(t, msg("chat_skill_menu_group")), "both sections: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "/status") && shows(t, msg("chat_command_status")) && shows(t, "/compact"), "the commands and what they do")
+  t.type_text("comp")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "/compact") && !shows(t, "/status") && !shows(t, "Standup"), "narrowed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="/compact")
+  t.run_shown(200.0)
+  let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(typed == "/compact ", "the command taken: \{typed}")
+  t.dispose()
+}
+
+// React: mentions.test.ts / ConversationView `@` (Add, the models by vendor, Tasks; a vendor steps into its models)
+test "composer: `@` offers Add, the models by vendor and recent Tasks; a vendor steps in, its model is taken" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [said_msg("m1", "hello")])])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "", profiles: [comma_app_state::ProfileRow::{ id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
+  })))
+  let t = page(m)
+  ui::words_over_known([("", 8)])
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::List, label=msg("chat_mention_menu")) is Some(_), "the mention menu")
+  for g in ["chat_menu_add_group", "chat_menu_models_group", "chat_menu_tasks_group"] {
+    debug_assert(shows(t, msg(g)), "section \{g}: \{joined(drawn_words(t))}")
+  }
+  debug_assert(shows(t, msg("chat_menu_add_files_or_folders")) && shows(t, "Anthropic") && shows(t, "冒烟任务"), "its rows")
+  t.click(view::Role::Button, label="Anthropic")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Claude Opus 4") && !shows(t, msg("chat_menu_add_files_or_folders")), "the vendor's models alone: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="Claude Opus 4")
+  t.run_shown(200.0)
+  let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(typed == "@Claude Opus 4 ", "the model taken: \{typed}")
+  t.dispose()
+}
+
+// React: ConversationView find (TaskMessageFind: the header's compact part, its place "n of N" as it steps)
+test "chat: the task find in the header shows its place, 1 of 2 then 2 of 2, with no field of its own" {
+  let (m, _fx, t) = task_with([said_msg("m1", "deploy the app"), agent_msg("m2", "Deploy started.")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-smoke")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m1", "m2"], at: 0, status: "ready" })))
+  t.run_shown(300.0)
+  let words = joined(drawn_words(t))
+  debug_assert(words.contains("1") && words.contains("2"), "its place drawn: \{words}")
+  debug_assert(t.query(view::Role::Text, label=msg("task_find_position", args=[("index", "1"), ("total", "2")])) is Some(_), "read out Match 1 of 2")
+  t.click(view::Role::Button, label=msg("task_find_next"))
+  t.run_shown(200.0)
+  debug_assert(m.search_hit() == Some("m2"), "the second")
+  debug_assert(t.query(view::Role::TextField, label=en_zh("Search in this task", "在此任务中搜索")) is None, "no field")
+  t.dispose()
+}
+
+// React: TasksRoute.test.tsx:215/236 "offers New task …" (the New task panel: its model chip, Create waits for words)
+test "new task: the panel names Comma's built-in model, Create waits for the first message, the chip opens Model & API" {
+  let (m, fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  t.click(view::Role::Button, label=msg("tasks_create_new"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("station_task_new")) is Some(_), "the panel")
+  debug_assert(shows(t, msg("station_task_builtin_model")), "the built-in model: \{joined(drawn_words(t))}")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "nothing typed: Create disabled")
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("   ")
+  t.run_shown(100.0)
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "blank: still disabled")
+  t.type_text("Draft the launch notes")
+  t.run_shown(100.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "words: enabled")
+  let _ = fx
+  t.click(view::Role::Button, label=msg("station_task_builtin_model"))
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "the chip opens Model & API")
+  t.dispose()
+}
+
+// React: TasksRoute board columns (each status's column with its count)
+test "tasks: the board's columns say their counts as the Tasks change" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Board)
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    ct_task("a1", "第一个进行中", comma_app_state::TaskState::InProgress, 0L),
+    ct_task("a2", "第二个进行中", comma_app_state::TaskState::InProgress, 0L),
+    ct_task("a3", "第三个进行中", comma_app_state::TaskState::InProgress, 0L),
+    ct_task("r1", "待审阅的任务", comma_app_state::TaskState::NeedsReview, 0L),
+  ]))
+  t.run_shown(300.0)
+  let ip = drawn_at(t, msg("tasks_in_progress"))
+  let mut three_beside = false
+  for d in t.drawn() {
+    if d.words == "3" && (d.y - ip.1).abs() < 4.0 && d.x > ip.0 {
+      three_beside = true
+    }
+  }
+  debug_assert(three_beside, "In progress 3")
+  m.act(comma_app_state::AppAction::TasksLoaded([ct_task("r1", "待审阅的任务", comma_app_state::TaskState::NeedsReview, 0L)]))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, "第一个进行中") && shows(t, "待审阅的任务"), "the board follows the list: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// React: mentions.test.ts (`/` words that match no command and no skill: no menu)
+test "composer: `/` with words matching nothing shows no menu, and Escape-free typing goes on" {
+  let (_m, _fx, t) = task_with([said_msg("m1", "hello")])
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("/zzz")
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("chat_control_commands_group")) && !shows(t, "/status"), "nothing offered: \{joined(drawn_words(t))}")
+  let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(typed == "/zzz", "the words kept: \{typed}")
+  t.dispose()
+}
+
+// React: useComposerMentionSources (`@` words narrow the Tasks by title)
+test "composer: `@` words narrow the recent Tasks to those whose title holds them" {
+  let (_m, _fx, t) = task_with([said_msg("m1", "hello")])
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@Q4")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "整理 Q4 季度报告") && !shows(t, "预订下周上海出差行程"), "narrowed: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("chat_menu_add_files_or_folders")), "Add is the empty token's alone")
+  t.click(view::Role::Button, label="整理 Q4 季度报告")
+  t.run_shown(200.0)
+  let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+  debug_assert(typed == "@整理 Q4 季度报告 ", "taken: \{typed}")
+  t.dispose()
+}
+
+// React: TasksRoute.test.tsx:1394 "stays on Task Feed …" (the Feed lists the Tasks and a row opens its Task in the Feed)
+test "tasks: in the Feed a row opens its Task and the Feed stays the view" {
+  let (m, _fx, t) = ct_tasks(comma_app_state::TasksView::Feed)
+  debug_assert(shows(t, "整理 Q4 季度报告") && shows(t, "冒烟任务"), "listed: \{joined(drawn_words(t))}")
+  t.tap_text("整理 Q4 季度报告")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some("t-q4")), "opened in the Feed")
+  t.dispose()
+}

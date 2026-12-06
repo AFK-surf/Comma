@@ -1,6 +1,8 @@
 defmodule SalixAnalytics.SessionHistoryIndex do
   @moduledoc "Cold Session history. Inserts and confirmation use the same bounded HTTP read route."
 
+  require Logger
+
   def transfer(agent, session, documents) do
     rows =
       Enum.map(documents, fn doc ->
@@ -156,15 +158,86 @@ defmodule SalixAnalytics.SessionHistoryIndex do
                  else: {:cont, {req, %{resp | body: body}}}
              end
            ) do
-        {:ok, %{status: 200, body: body}} when is_binary(body) -> {:ok, body}
-        _ -> {:error, :cold_unavailable}
+        {:ok, %{status: 200, body: body}} when is_binary(body) ->
+          {:ok, body}
+
+        {:ok, %{status: 200}} ->
+          Logger.warning("session history clickhouse request failed reason=non_binary_body")
+          {:error, :cold_unavailable}
+
+        {:ok, %{status: status} = resp} ->
+          Logger.warning(
+            "session history clickhouse request failed status=#{status} code=#{exception_code(Map.get(resp, :headers))} body_bytes=#{body_bytes(Map.get(resp, :body))}"
+          )
+
+          {:error, :cold_unavailable}
+
+        {:error, reason} ->
+          Logger.warning(
+            "session history clickhouse transport error reason=#{safe_error_reason(reason)}"
+          )
+
+          {:error, :cold_unavailable}
       end
     else
+      if is_binary(cfg[:base_url]) and cfg[:base_url] != "" do
+        Logger.warning("session history clickhouse unavailable reason=invalid_database")
+      end
+
       {:error, :cold_unavailable}
     end
   rescue
-    _ -> {:error, :cold_unavailable}
+    exception ->
+      Logger.warning(
+        "session history clickhouse raised exception=#{inspect(exception.__struct__)}"
+      )
+
+      {:error, :cold_unavailable}
   catch
-    _, _ -> {:error, :cold_unavailable}
+    kind, _reason ->
+      Logger.warning("session history clickhouse caught kind=#{inspect(kind)}")
+      {:error, :cold_unavailable}
   end
+
+  defp exception_code(headers) when is_map(headers) do
+    headers
+    |> Enum.find_value("none", fn {key, value} ->
+      if String.downcase(to_string(key)) == "x-clickhouse-exception-code",
+        do: normalize_exception_code(value)
+    end)
+  end
+
+  defp exception_code(headers) when is_list(headers) do
+    headers
+    |> Enum.find_value("none", fn
+      {key, value} ->
+        if String.downcase(to_string(key)) == "x-clickhouse-exception-code",
+          do: normalize_exception_code(value)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp exception_code(_headers), do: "none"
+
+  defp normalize_exception_code([first | _]), do: normalize_exception_code(first)
+
+  defp normalize_exception_code(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    if Regex.match?(~r/\A\d{1,6}\z/, trimmed), do: trimmed, else: "none"
+  end
+
+  defp normalize_exception_code(value) when is_integer(value), do: Integer.to_string(value)
+  defp normalize_exception_code(_value), do: "none"
+
+  defp body_bytes(body) when is_binary(body), do: byte_size(body)
+  defp body_bytes(_body), do: 0
+
+  defp safe_error_reason(%{__struct__: mod, reason: reason}) when is_atom(reason),
+    do: "#{inspect(mod)}:#{reason}"
+
+  defp safe_error_reason(%{__struct__: mod}), do: inspect(mod)
+  defp safe_error_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp safe_error_reason(_reason), do: "unknown"
 end

@@ -25,6 +25,8 @@ export type ChatPanelPreviewCardProps = {
    * is an image keeps its own edge.
    */
   fades?: boolean | undefined;
+  /** Its button when a press does something other than open it beside the chat: the word on it and its name. */
+  action?: { label: string; name: string } | undefined;
   /** Opens it: from the Open button for everyone, and from a press anywhere else on the card for a pointer. */
   onOpen: () => void;
   /**
@@ -43,6 +45,7 @@ export type ChatPanelPreviewCardProps = {
  * picture of it. One shape for every kind, so a reader learns once where the sidebar's content comes from.
  */
 export const ChatPanelPreviewCard = ({
+  action,
   cardRef,
   children,
   className,
@@ -55,7 +58,8 @@ export const ChatPanelPreviewCard = ({
   title,
 }: ChatPanelPreviewCardProps) => {
   const messages = useCommaMessages();
-  const openName = `${messages.common_open()} ${title}`;
+  const openLabel = action?.label ?? messages.common_open();
+  const openName = action?.name ?? `${openLabel} ${title}`;
   return (
     // The whole card opens it for a pointer; the Open button is the same action for everyone.
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions, jsx-a11y/click-events-have-key-events
@@ -94,7 +98,7 @@ export const ChatPanelPreviewCard = ({
             <ChatPanelFileOpenInMenu
               action={openIn}
               primary={{
-                label: messages.common_open(),
+                label: openLabel,
                 name: openName,
                 onPress: onOpen,
               }}
@@ -106,7 +110,7 @@ export const ChatPanelPreviewCard = ({
               className={cx(secondaryActionTreatment, "px-lg")}
               onPress={onOpen}
             >
-              {messages.common_open()}
+              {openLabel}
             </Button>
           )}
         </div>

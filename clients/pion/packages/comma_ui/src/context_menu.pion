@@ -1,0 +1,251 @@
+// Comma's context menu (menu/Menu.tsx's MenuPopover opened at the pointer: getMenuPointerOffsets, `placement="right
+// top"`; menu/styles.ts menuCompactClasses), with submenus over Invar's headless `Submenu` (its aiming corridor is
+// submenuSafeArea.ts's safe triangle: `headless::submenu_in_aim_corridor`), and the menus Comma opens on a right press:
+// Copy (CopyContextMenu.tsx), Link (LinkContextMenu.tsx), Media (MediaContextMenu.tsx) and text editing
+// (TextEditContextMenu.tsx). Placed beside the pointer, flipped and moved to stay inside the window (Invar's
+// `place_beside`: the same flip-then-shift React Aria's popover does).
+
+import "comma_icons"
+import "comma_tokens"
+import "headless"
+import "mbt_compat"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// An entry of a context menu: a row, or a row that opens a submenu of `rows` (`divided`: a separator before it).
+pub enum ContextEntry {
+  Row(MenuRow)
+  Sub(String, Array[MenuRow], Bool, Option[comma_icons::Icon])
+}
+
+///|
+/// A row of a context menu.
+pub fn context_row(row : MenuRow) -> ContextEntry {
+  ContextEntry::Row(row)
+}
+
+///|
+/// A row of a context menu that opens `rows` beside it; `icon` (an icon registry name, e.g. "CalendarIcon") its
+/// leading glyph, as a row's.
+pub fn context_submenu(label : String, rows : Array[MenuRow], divided~ : Bool = false, icon~ : String = "") -> ContextEntry {
+  ContextEntry::Sub(label, rows, divided, if icon == "" { None } else { comma_icons::icon_named(icon) })
+}
+
+///|
+/// Where a context menu is open: whether it is, and at which point of its anchor (in the anchor's own terms) it was
+/// asked for.
+pub struct ContextMenu {
+  open : signals::Signal[Bool]
+  at : signals::Signal[(Double, Double)]
+}
+
+///|
+/// A context menu, closed.
+pub fn ContextMenu::new() -> ContextMenu {
+  ContextMenu::{ open: signals::signal(false), at: signals::signal((0.0, 0.0)) }
+}
+
+///|
+/// Opened at (`x`, `y`) of its anchor, as a person's act.
+pub fn ContextMenu::open_at(self : ContextMenu, x : Double, y : Double) -> Unit {
+  cause(fn() {
+    self.at.set((x, y))
+    self.open.set(true)
+  })
+}
+
+///|
+/// Closed, as a person's act.
+pub fn ContextMenu::close(self : ContextMenu) -> Unit {
+  cause(fn() { self.open.set(false) })
+}
+
+///|
+/// Whether it is open.
+pub fn ContextMenu::is_open(self : ContextMenu) -> Bool {
+  self.open.get()
+}
+
+///|
+/// `anchor` opens `cm` where its secondary button is pressed on it (a finger's long press, as Invar bridges it), and at
+/// its foot's start from the keys (Shift+F10, the menu key) while its focus is on it. `anchor`.
+pub fn context_menu_on(anchor : view::View, cm : ContextMenu) -> view::View {
+  let _ = anchor.on_menu(fn(m : view::Menu) { cm.open_at(m.x, m.y) })
+  anchor.on_key(fn(k : view::Key) -> Bool {
+    if (k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0) {
+      let (_, h) = anchor.laid_size()
+      cm.open_at(0.0, h)
+      true
+    } else {
+      false
+    }
+  })
+}
+
+// (a row of a context menu, as the menu's: its gutter `px-sm`, the row's look)
+fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, first~ : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None), subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+  for e in entries {
+    match e {
+      ContextEntry::Row(item) => {
+        if item.divided {
+          let _ = divider_node(m, inset=comma_tokens::space_xs)
+        }
+        let _ = m.box(fn(g : view::View) -> Unit {
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+          let row = menu.item(g, fn() { item.label }, fn(_v : view::View) {
+            if !item.disabled {
+              (item.press)()
+              close()
+            }
+          }, fn(r : view::View, it : headless::MenuItem) -> Unit { menu_row_look(r, it, item) }, disabled=fn() { item.disabled })
+          if first.v is None && !item.disabled {
+            first.v = Some(row)
+          }
+        })
+      }
+      ContextEntry::Sub(label, rows, divided, glyph) => {
+        if divided {
+          let _ = divider_node(m, inset=comma_tokens::space_xs)
+        }
+        let sub_open : signals::Signal[Bool] = signals::signal(false)
+        subs.push(sub_open)
+        let sub = headless::Submenu::new(fn() { sub_open.get() }, fn(v : Bool) { cause(fn() { sub_open.set(v) }) }, open_delay_ms=comma_tokens::ms_submenu_open_delay, close_delay_ms=comma_tokens::ms_submenu_close_delay)
+        let _ = m.box(fn(g : view::View) -> Unit {
+          let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+          let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph }, chevron=true)
+          })
+          let h = layer.holder(trigger)
+          h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
+            let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+            // (a submenu's panel beside its row, its first row level with it: the panel's `py-sm` above it)
+            let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_sm)
+            let _ = p.min_width(view::Live::Is(Some(tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+            panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { sub_open.get() })
+            let _ = sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
+              let sub_rows : Array[ContextEntry] = []
+              for r in rows {
+                sub_rows.push(ContextEntry::Row(r))
+              }
+              context_rows(sv, sm, layer, sub_rows, close, subs~)
+            }, label=fn() { label })
+          })
+        })
+      }
+    }
+  }
+}
+
+///|
+/// Comma's context menu of `anchor` in `layer`, open while `cm` says (menuCompactClasses: `w-fit min-w-44 py-sm
+/// rounded-xl border-0-5 border-primary bg-popup-secondary shadow-lg`; not `compact`, menuClasses' `w-60`): its top
+/// left `spacing.xs` right of the point it was asked at (MenuPopover `placement="right top"`, getMenuPointerOffsets),
+/// flipped to its left and moved up to stay in the window where it has not the room; entering over menu-enter from
+/// `--motion-scale-menu-enter`, leaving over menu-exit to `--motion-scale-menu-exit`. Its first row takes the keys
+/// (`autoFocus="first"`); the arrows move between rows skipping disabled ones, → opens a submenu, Escape or a press
+/// outside closes it. Read out a menu named `label`; `min_width` a compact menu's least width (`min-w-44` by default).
+pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, entries : () -> Array[ContextEntry], label~ : String = "Context menu", compact~ : Bool = true, min_width~ : Double = tw(44.0)) -> Unit {
+  let close = fn() { cm.close() }
+  let h = layer.holder(anchor)
+  // (its submenus close with it, however it closes)
+  let subs : Array[signals::Signal[Bool]] = []
+  h.reacts(fn() { cm.open.get() }, fn(o : Bool) {
+    if !o {
+      for sb in subs {
+        sb.set(false)
+      }
+    }
+  }, at_start=false)
+  escape_closes(h, fn() { cm.open.get() }, close)
+  h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, "Close " + label) })
+  h.show(fn() { cm.open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
+    let e = opening(m, fn() { cm.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+    let _ = m.beside(anchor.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_xs, piece=fn(_aw : Double, _ah : Double) {
+      let (x, y) = signals::untracked(fn() { cm.at.get() })
+      Some((x, y, 0.0, 0.0))
+    })
+    if compact {
+      let _ = m.min_width(view::Live::Is(Some(min_width)))
+    } else {
+      let _ = m.width(view::Live::Is(Some(tw(60.0))))
+    }
+    let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
+    let first : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+    mbt_compat::arr_truncate(subs, 0)
+    let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+      context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~)
+    })
+    // (`autoFocus="first"`: the first row that can act has the keys as it opens)
+    match first.v {
+      Some(r) => { let _ = r.ask_focus() }
+      None => ()
+    }
+  })
+}
+
+///|
+/// What a preset context menu's row does: its id ("copy", "reply", …) told to `act`.
+fn preset_row(id : String, label : String, act : (String) -> Unit, disabled : (String) -> Bool, divided~ : Bool = false) -> ContextEntry {
+  ContextEntry::Row(menu_item(label, fn() { act(id) }, disabled=disabled(id), divided=divided))
+}
+
+///|
+/// The Copy menu (CopyContextMenu.tsx): Reply (where `reply` names it), Copy, then after a separator Forward (where
+/// `forward` names it); ids "reply", "copy", "forward".
+pub fn copy_menu_entries(act : (String) -> Unit, copy~ : String = "Copy", reply~ : String = "", forward~ : String = "", disabled~ : (String) -> Bool = fn(_id : String) { false }) -> Array[ContextEntry] {
+  let out : Array[ContextEntry] = []
+  if reply != "" {
+    out.push(preset_row("reply", reply, act, disabled))
+  }
+  out.push(preset_row("copy", copy, act, disabled))
+  if forward != "" {
+    out.push(preset_row("forward", forward, act, disabled, divided=true))
+  }
+  out
+}
+
+///|
+/// The Link menu (LinkContextMenu.tsx): Open in browser, Open in Comma, then after a separator Copy link and (where
+/// `copy_message` names it) Copy message; ids "open-external-browser", "open-in-comma", "copy-link", "copy-message".
+pub fn link_menu_entries(act : (String) -> Unit, open_external~ : String = "Open in browser", open_in_comma~ : String = "Open in Comma", copy_link~ : String = "Copy link", copy_message~ : String = "", disabled~ : (String) -> Bool = fn(_id : String) { false }) -> Array[ContextEntry] {
+  let out : Array[ContextEntry] = [
+    preset_row("open-external-browser", open_external, act, disabled),
+    preset_row("open-in-comma", open_in_comma, act, disabled),
+    preset_row("copy-link", copy_link, act, disabled, divided=true),
+  ]
+  if copy_message != "" {
+    out.push(preset_row("copy-message", copy_message, act, disabled))
+  }
+  out
+}
+
+///|
+/// The Media menu (MediaContextMenu.tsx): Add to context (while `can_attach`), then after a separator Copy (while
+/// `can_copy`), Copy frame (where `copy_frame` names it, while `can_copy_frame`) and Save; ids "add-to-context",
+/// "copy", "copy-frame", "save".
+pub fn media_menu_entries(act : (String) -> Unit, can_attach~ : Bool = true, can_copy~ : Bool = true, can_copy_frame~ : Bool = false, add_to_context~ : String = "Add to context", copy~ : String = "Copy", copy_frame~ : String = "", save~ : String = "Save") -> Array[ContextEntry] {
+  let off = fn(id : String) -> Bool {
+    (id == "add-to-context" && !can_attach) || (id == "copy" && !can_copy) || (id == "copy-frame" && !can_copy_frame)
+  }
+  let out : Array[ContextEntry] = [preset_row("add-to-context", add_to_context, act, off), preset_row("copy", copy, act, off, divided=true)]
+  if copy_frame != "" {
+    out.push(preset_row("copy-frame", copy_frame, act, off))
+  }
+  out.push(preset_row("save", save, act, off))
+  out
+}
+
+///|
+/// The text editing menu (TextEditContextMenu.tsx): Copy, Paste, Cut, then after a separator Select all; ids "copy",
+/// "paste", "cut", "select-all".
+pub fn text_edit_menu_entries(act : (String) -> Unit, copy~ : String = "Copy", paste~ : String = "Paste", cut~ : String = "Cut", select_all~ : String = "Select all", disabled~ : (String) -> Bool = fn(_id : String) { false }) -> Array[ContextEntry] {
+  [
+    preset_row("copy", copy, act, disabled),
+    preset_row("paste", paste, act, disabled),
+    preset_row("cut", cut, act, disabled),
+    preset_row("select-all", select_all, act, disabled, divided=true),
+  ]
+}

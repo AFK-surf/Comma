@@ -202,6 +202,24 @@ defmodule SalixAgent.ToolsPeersTest do
         do: {:ok, %{"ok" => false, "error" => "daemon exploded"}}
 
     def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
+          "action" => "script"
+        }),
+        do:
+          {:ok,
+           %{
+             "ok" => false,
+             "error" => "cua.click failed: elementNotFound 9",
+             "text" =>
+               Jason.encode!(%{
+                 "ok" => false,
+                 "error" => "cua.click failed: elementNotFound 9",
+                 "logs" => ["step 1 done"],
+                 "calls" => 2,
+                 "last_snapshot_id" => "s2"
+               })
+           }}
+
+    def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
           "action" => "start"
         }),
         do:
@@ -994,6 +1012,14 @@ defmodule SalixAgent.ToolsPeersTest do
     assert_raise RuntimeError, ~r/daemon exploded/, fn ->
       Peers.computer_use(
         %{"device_id" => "device-laptop", "environment" => "laptop", "action" => "boom"},
+        ctx
+      )
+    end
+
+    # mid-script failure preserves structured summary (logs, calls, last_snapshot_id)
+    assert_raise RuntimeError, ~r/elementNotFound 9.*"last_snapshot_id":"s2"/s, fn ->
+      Peers.computer_use(
+        %{"device_id" => "device-laptop", "environment" => "laptop", "action" => "script"},
         ctx
       )
     end

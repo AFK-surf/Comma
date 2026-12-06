@@ -165,6 +165,7 @@ export type NativeCapabilityHandlerTypeMap = {
   "browserSidebar.close": BrowserSidebarProvider["close"];
   "browserSidebar.inspect": BrowserSidebarProvider["inspect"];
   "browserSidebar.dismissPasskey": BrowserSidebarProvider["dismissPasskey"];
+  "browserSidebar.setAgentControl": BrowserSidebarProvider["setAgentControl"];
   "browserSidebar.showPermissions": BrowserSidebarProvider["showPermissions"];
   "browserSidebar.listImportProfiles": BrowserSidebarProvider["listImportProfiles"];
   "browserSidebar.importCookies": BrowserSidebarProvider["importCookies"];
@@ -359,6 +360,8 @@ export function registerGeneratedNativeMainBindings({
     "browserSidebar.inspect": async (input) => providers.browserSidebar.inspect(input),
     "browserSidebar.dismissPasskey": async (input) =>
       providers.browserSidebar.dismissPasskey(input),
+    "browserSidebar.setAgentControl": async (input) =>
+      providers.browserSidebar.setAgentControl(input),
     "browserSidebar.showPermissions": async (input) =>
       providers.browserSidebar.showPermissions(input),
     "browserSidebar.listImportProfiles": async (input) =>

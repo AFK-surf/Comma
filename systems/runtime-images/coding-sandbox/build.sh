@@ -21,7 +21,7 @@ trap 'rm -rf -- "$context"' EXIT
 mkdir -p "$context/systems/runtime-images/station" "$context/systems/runtime-images/coding-sandbox"
 cp systems/runtime-images/station/{apt-package-recovery.mjs,entrypoint.sh,initialize-access.mjs,silk2wav,file-tools-packages,file-tools-requirements.txt} "$context/systems/runtime-images/station/"
 cp -R systems/runtime-images/station/npm-tar "$context/systems/runtime-images/station/npm-tar"
-cp systems/runtime-images/coding-sandbox/{comma-display.service,comma-station.service,comma-station-start,cmft-station.service,cmft-station-start,tmp.mount,docker-daemon.json,native-build-packages,browser-mcp.json} "$context/systems/runtime-images/coding-sandbox/"
+cp systems/runtime-images/coding-sandbox/{comma-display.service,comma-ensure-display,comma-chromium,comma-station.service,comma-station-start,cmft-station.service,cmft-station-start,tmp.mount,docker-daemon.json,native-build-packages,browser-mcp.json} "$context/systems/runtime-images/coding-sandbox/"
 
 args=()
 for pair in \

@@ -16,6 +16,7 @@ import {
 import { join, sep } from "node:path";
 import { Clock, Effect, Exit, FiberSet, Schedule, Scope } from "effect";
 import { log } from "../ops/log.ts";
+import { formatMemSummary, getOomReader, oomKillDelta, type OomReader } from "../ops/oom.ts";
 import { startLasting } from "../ops/processes.ts";
 import { platform } from "../platform/index.ts";
 import { linkSync } from "../ops/links.ts";
@@ -49,7 +50,7 @@ export const NOTIFY_BODY_LIMIT = 64 * 1024;
 
 /// How a job's command runs: under a shell that writes its exit code to a file when it ends, so a station that did not
 /// start it (it outlived the one that did) still learns how it ended.
-export const WRAPPER = `/bin/sh -c "$1"; code=$?; printf '%s' "$code" > "$2"; exit "$code"`;
+export const WRAPPER = `[ -w /proc/self/oom_score_adj ] && printf 300 > /proc/self/oom_score_adj 2>/dev/null || true; /bin/sh -c "$1"; code=$?; printf '%s' "$code" > "$2"; exit "$code"`;
 
 /// What `comma-job` is, in each job's PATH: `comma-job notify <words>` (or the words on stdin) tells the agent.
 /// `ember-job`, its name before the rename, is a link to it; a job started then has only the EMBER_JOB_* variables.
@@ -83,12 +84,16 @@ export type JobsOptions = {
   link: Link;
   /// The clock its timers run on (a TestClock in tests).
   clock?: Clock.Clock;
+  /// Optional OOM reader override (defaults to Linux /proc reader).
+  oom?: OomReader;
 };
 
 type Running = {
   pgid: number;
   /// Stopped by request: its end is not news, nor restarted.
   stopping: boolean;
+  /// /proc/vmstat oom_kill snapshot at spawn/follow time.
+  oomKillsAtStart: number | null;
   /// Its leader (the wrapper shell) is gone.
   gone: Promise<void>;
   /// Its end is taken in (off `running`, its record written).
@@ -161,6 +166,7 @@ export class Jobs {
   readonly dir: string;
   private notify: Notify;
   private link: Link;
+  private oom?: OomReader;
   /// Where `comma-job notify` posts (the MCP endpoint's /jobs/notify).
   private notifyUrl = "";
   private running = new Map<string, Running>();
@@ -179,6 +185,7 @@ export class Jobs {
     this.store = options.store;
     this.notify = options.notify;
     this.link = options.link;
+    this.oom = options.oom;
     const dir = join(options.data, "jobs");
     this.dir = dir;
     for (const sub of ["logs", "bin", "exit"]) mkdirSync(join(dir, sub), { recursive: true });
@@ -288,10 +295,14 @@ export class Jobs {
     return join(this.dir, "exit", id);
   }
 
-  private track(id: string, pgid: number, gone: Promise<void>): Running {
+  private oomReader(): OomReader {
+    return this.oom ?? getOomReader();
+  }
+
+  private track(id: string, pgid: number, gone: Promise<void>, oomKillsAtStart: number | null): Running {
     let settle = () => {};
     const settled = new Promise<void>((resolve) => (settle = resolve));
-    const running: Running = { pgid, stopping: false, gone, settled, settle };
+    const running: Running = { pgid, stopping: false, oomKillsAtStart, gone, settled, settle };
     this.running.set(id, running);
     return running;
   }
@@ -313,6 +324,7 @@ export class Jobs {
     // A group of its own (detached: pgid = its pid; on Windows the job of the runner it runs under), not ended with the
     // station. The shell appends to the log itself: Git's sh on Windows cannot write to a file Node opened for
     // appending (its handle may only append).
+    const oomKillsAtStart = this.oomReader().readOomKillCount();
     const child = startLasting(platform.posixShell(env), ["-c", `exec >>"$3" 2>&1; ${WRAPPER}`, JOB_COMMAND_NAME, job.command, exit, job.log], {
       cwd: job.cwd, env, stdio: "ignore",
     });
@@ -321,12 +333,16 @@ export class Jobs {
     if (pgid === undefined) throw new Error("the job ended before it started");
     this.store.recordProcess(pgid, this.store.now(), "job", `job: ${job.name}`);
     this.store.jobStarted(job.id, pgid, restarted);
-    const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
-    const running = this.track(job.id, pgid, exited.then(() => undefined));
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      child.once("exit", (code, signal) => resolve({ code, signal })),
+    );
+    const running = this.track(job.id, pgid, exited.then(() => undefined), oomKillsAtStart);
     const began = this.store.now();
     void this.run(
       Effect.promise(() => exited).pipe(
-        Effect.flatMap((code) => Effect.sync(() => this.ended(job.id, pgid, code, running.stopping, this.store.now() - began))),
+        Effect.flatMap(({ code, signal }) =>
+          Effect.sync(() => this.ended(job.id, pgid, code, signal, running.stopping, this.store.now() - began, running.oomKillsAtStart)),
+        ),
       ),
     ).catch(() => undefined);
   }
@@ -375,7 +391,8 @@ export class Jobs {
   private follow(job: JobRow, pgid: number): void {
     let heard = () => {};
     const gone = new Promise<void>((resolve) => (heard = resolve));
-    const running = this.track(job.id, pgid, gone);
+    const oomKillsAtStart = this.oomReader().readOomKillCount();
+    const running = this.track(job.id, pgid, gone, oomKillsAtStart);
     const began = this.store.now() - Math.max(0, this.store.now() - job.startedAt);
     const id = job.id;
     void this.run(
@@ -384,7 +401,7 @@ export class Jobs {
           Effect.sync(() => {
             heard();
             // What its shell wrote, if it did.
-            this.ended(id, pgid, readExit(this.exitFile(id)), running.stopping, this.store.now() - began);
+            this.ended(id, pgid, readExit(this.exitFile(id)), null, running.stopping, this.store.now() - began, running.oomKillsAtStart);
           }),
         ),
       ),
@@ -393,19 +410,35 @@ export class Jobs {
 
   /// A job's command ended: said to its agent, and a service started again. `pgid`: its group, when it ended just now
   /// (what it started itself goes with it).
-  private ended(id: string, pgid: number | null, code: number | null, stopped: boolean, ranMs: number): void {
+  private ended(
+    id: string,
+    pgid: number | null,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stopped: boolean,
+    ranMs: number,
+    oomKillsAtStart: number | null = null,
+  ): void {
     // The station stopping: left as it is on record, for the next one to find it ended (its exit file says how).
     if (this.closing) return;
     const running = this.running.get(id);
     this.running.delete(id);
     try {
-      this.endedRecord(id, pgid, code, stopped, ranMs);
+      this.endedRecord(id, pgid, code, signal, stopped, ranMs, oomKillsAtStart);
     } finally {
       running?.settle();
     }
   }
 
-  private endedRecord(id: string, pgid: number | null, code: number | null, stopped: boolean, ranMs: number): void {
+  private endedRecord(
+    id: string,
+    pgid: number | null,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stopped: boolean,
+    ranMs: number,
+    oomKillsAtStart: number | null,
+  ): void {
     if (pgid !== null) {
       this.store.forgetProcess(pgid);
       // What it started itself (a server forked off) goes with it.
@@ -417,18 +450,28 @@ export class Jobs {
       this.store.jobEnded(id, "stopped", code);
       return;
     }
-    const said = code !== null ? `exit code ${code}` : "a signal";
+    const said = code !== null ? `exit code ${code}` : signal ? `signal ${signal}` : "a signal";
+    let oomNote = "";
+    if (code === 137 || signal === "SIGKILL") {
+      const reader = this.oomReader();
+      if (oomKillDelta(oomKillsAtStart, reader.readOomKillCount()) > 0) {
+        const mem = formatMemSummary(reader.readMemInfo());
+        oomNote = mem === ""
+          ? " (likely terminated by the sandbox Linux OOM killer; reduce concurrency or memory usage)"
+          : ` (likely terminated by the sandbox Linux OOM killer; sandbox ${mem}; reduce concurrency or memory usage)`;
+      }
+    }
     const lines = tail(job.log, 20);
     const last = lines === "" ? "" : `\nIts last lines:\n\`\`\`\n${lines}\n\`\`\``;
     if (job.port === null) {
       this.store.jobEnded(id, "exited", code);
-      this.tell(job, `${named(job)} ended with ${said}.${last}`);
+      this.tell(job, `${named(job)} ended with ${said}${oomNote}.${last}`);
       return;
     }
     // A service is kept up: at once after a steady run, else after a pause that grows with each quick end.
     const pause = restartPause(job.restarts, ranMs);
     this.store.jobEnded(id, "exited", code);
-    this.tell(job, `${named(job)} ended with ${said}; the station starts it again${pause === 0 ? "" : ` in ${pause / 1000} s`}.${last}`);
+    this.tell(job, `${named(job)} ended with ${said}${oomNote}; the station starts it again${pause === 0 ? "" : ` in ${pause / 1000} s`}.${last}`);
     void this.run(
       Effect.sleep(pause).pipe(
         Effect.andThen(
@@ -565,7 +608,7 @@ export class Jobs {
           // It ended while no station was running: as if it had just ended.
           const ran = Math.max(0, this.store.now() - job.startedAt);
           const id = job.id;
-          void this.run(Effect.sync(() => this.ended(id, null, code, false, ran))).catch(() => undefined);
+          void this.run(Effect.sync(() => this.ended(id, null, code, null, false, ran))).catch(() => undefined);
           continue;
         }
       }

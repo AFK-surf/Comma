@@ -4,12 +4,11 @@
 // ChatPanelImageGroup.test.tsx) and the lightbox's ends, its overlay and its download.
 
 import "comma_tokens"
-import "mbt_compat"
 import "signals"
 import "ui"
 import "view"
 
-fn rename_dialog(open : signals::Signal[Bool], saved : mbt_compat::Ref[Int], cancelled : mbt_compat::Ref[Int], save_disabled~ : signals::Signal[Bool] = signals::signal(false), save_shortcut~ : Bool = true) -> ui::Tester {
+fn rename_dialog(open : signals::Signal[Bool], saved : signals::Ref[Int], cancelled : signals::Ref[Int], save_disabled~ : signals::Signal[Bool] = signals::signal(false), save_shortcut~ : Bool = true) -> ui::Tester {
   layered(fn(_p : view::View, layer : Layer) {
     dialog_node(layer, open, fn() { "Rename chat" }, description=fn() { "Keep it short and recognizable" }, actions=fn(f : view::View) {
       let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { cancelled.v = cancelled.v + 1 }, hierarchy=Hierarchy::SecondaryGray)
@@ -36,8 +35,8 @@ fn focus_on(t : ui::Tester, label : String) -> Bool {
 // React: Dialog.test.tsx:194 "runs the primary action on Enter and leaves opted-out footers alone"
 test "dialog: Enter runs the action wearing the return keycap, once a press" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let cancelled = mbt_compat::ref_new(0)
+  let saved = signals::ref_new(0)
+  let cancelled = signals::ref_new(0)
   let t = rename_dialog(open, saved, cancelled)
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label="Rename chat") is Some(_), "open")
@@ -53,8 +52,8 @@ test "dialog: Enter runs the action wearing the return keycap, once a press" {
 // React: Dialog.test.tsx:194 (the second half: `shortcut: false` leaves Enter alone)
 test "dialog: an action opted out of its keycap is not run by Enter" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let cancelled = mbt_compat::ref_new(0)
+  let saved = signals::ref_new(0)
+  let cancelled = signals::ref_new(0)
   let t = rename_dialog(open, saved, cancelled, save_shortcut=false)
   t.run_shown(400.0)
   t.key(ui::key_enter)
@@ -73,8 +72,8 @@ test "dialog: an action opted out of its keycap is not run by Enter" {
 // React: Dialog.test.tsx:235 "leaves Enter to the control that already owns it"
 test "dialog: Enter on the focused Cancel presses Cancel, not the primary action" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let cancelled = mbt_compat::ref_new(0)
+  let saved = signals::ref_new(0)
+  let cancelled = signals::ref_new(0)
   let t = rename_dialog(open, saved, cancelled)
   t.run_shown(400.0)
   debug_assert(focus_on(t, "Cancel"), "the keys reach Cancel: \{t.focus_said()}")
@@ -87,8 +86,8 @@ test "dialog: Enter on the focused Cancel presses Cancel, not the primary action
 // React: DialogActions (`isDisabled`) through Dialog.test.tsx:194: a disabled primary runs neither by Enter nor press
 test "dialog: a disabled primary action is said disabled and runs by neither Enter nor a press, until enabled" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let cancelled = mbt_compat::ref_new(0)
+  let saved = signals::ref_new(0)
+  let cancelled = signals::ref_new(0)
   let off = signals::signal(true)
   let t = rename_dialog(open, saved, cancelled, save_disabled=off)
   t.run_shown(400.0)
@@ -109,7 +108,7 @@ test "dialog: a disabled primary action is said disabled and runs by neither Ent
 // React: Dialog.test.tsx:168 "badges Cancel with ESC and the primary action with the return keycap"
 test "dialog: Cancel wears ESC on bg-quaternary, the primary the return keycap on its overlay" {
   let open = signals::signal(true)
-  let t = rename_dialog(open, mbt_compat::ref_new(0), mbt_compat::ref_new(0))
+  let t = rename_dialog(open, signals::ref_new(0), signals::ref_new(0))
   t.run_shown(400.0)
   let (cx, cy, cw, ch) = rect_of(t, view::Role::Button, "Cancel")
   let (sx, sy, sw, sh) = rect_of(t, view::Role::Button, "Save")
@@ -160,7 +159,7 @@ test "dialog: opened by its state alone; not dismissable, Escape and the scrim l
 // React: MenuKeyboard.test.tsx:16 "runs a menu action from the keyboard and returns focus to its trigger"
 test "menu: opened, stepped and run from the keys, the keys back on its trigger" {
   let open = signals::signal(false)
-  let picked = mbt_compat::ref_new("")
+  let picked = signals::ref_new("")
   let t = layered(fn(p : view::View, layer : Layer) {
     let a = button_node(p, fn() { "Row actions" }, fn() { cause(fn() { open.set(true) }) })
     menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { picked.v = "rename" }), menu_item("Duplicate", fn() { picked.v = "duplicate" })] }, label="Actions")
@@ -182,7 +181,7 @@ test "menu: opened, stepped and run from the keys, the keys back on its trigger"
 // React: MenuKeyboard.test.tsx:62 "keeps focus and the active path through connected submenus from the keyboard"
 test "context menu: → opens a submenu with its first row taking the keys, ← goes back, Enter runs a row of it" {
   let cm = ContextMenu::new()
-  let did = mbt_compat::ref_new("")
+  let did = signals::ref_new("")
   let t = layered(fn(p : view::View, layer : Layer) {
     let _ = p.box(fn(a : view::View) -> Unit {
       let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Row"))))
@@ -239,7 +238,7 @@ test "image group: three pictures are a plain row, every card pressable, no pill
   t.dispose()
 }
 
-fn deck(count : Int, opened : mbt_compat::Ref[Int], start~ : Bool = false) -> ui::Tester {
+fn deck(count : Int, opened : signals::Ref[Int], start~ : Bool = false) -> ui::Tester {
   let imgs : Array[GroupImage] = []
   for i in 0..<count {
     imgs.push(group_image("p\{i}", "Photo \{i + 1}"))
@@ -254,7 +253,7 @@ fn deck(count : Int, opened : mbt_compat::Ref[Int], start~ : Bool = false) -> ui
 
 // React: ChatPanelImageGroup.test.tsx:261 "rotates infinitely and wraps back to the first image"
 test "image group: the deck turns past its last picture back to the first" {
-  let opened = mbt_compat::ref_new(-1)
+  let opened = signals::ref_new(-1)
   let t = deck(4, opened)
   let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Photo 1")
   t.move_to(dx + dw / 2.0, dy + dh / 2.0)
@@ -273,7 +272,7 @@ test "image group: the deck turns past its last picture back to the first" {
 
 // React: ChatPanelImageGroup.test.tsx:283 "rotates backward from the previous button and wraps to the last image"
 test "image group: Previous image from the first card brings the last to the front" {
-  let opened = mbt_compat::ref_new(-1)
+  let opened = signals::ref_new(-1)
   let t = deck(5, opened)
   let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "Photo 1")
   t.move_to(dx + dw / 2.0, dy + dh / 2.0)
@@ -289,7 +288,7 @@ test "image group: Previous image from the first card brings the last to the fro
 
 // React: ChatPanelImageGroup.test.tsx:220 "expands into a row and collapses back into the stack"
 test "image group: the pill lays the deck out as a row of every card, Hide gathers it again" {
-  let opened = mbt_compat::ref_new(-1)
+  let opened = signals::ref_new(-1)
   let t = deck(4, opened)
   debug_assert(t.query(view::Role::Button, label="Photo 2") is None, "in the deck only the front card is pressable")
   t.click(view::Role::Button, label="4 images")
@@ -307,7 +306,7 @@ test "image group: the pill lays the deck out as a row of every card, Hide gathe
 
 // React: ChatPanelImageGroup.test.tsx:473 "defaults to end alignment and supports start alignment for agent images"
 test "image group: a person's pictures line up at the end, an agent's at the start" {
-  let opened = mbt_compat::ref_new(-1)
+  let opened = signals::ref_new(-1)
   let e = deck(2, opened)
   let (ex, _, _, _) = rect_of(e, view::Role::Button, "Photo 1")
   e.dispose()
@@ -317,7 +316,7 @@ test "image group: a person's pictures line up at the end, an agent's at the sta
   debug_assert(sx < 60.0 && ex > 400.0, "start at the left, end at the right: \{sx} \{ex}")
 }
 
-fn lightbox_case(open : signals::Signal[Bool], index : signals::Signal[Int], downloaded : mbt_compat::Ref[Int]) -> ui::Tester {
+fn lightbox_case(open : signals::Signal[Bool], index : signals::Signal[Int], downloaded : signals::Ref[Int]) -> ui::Tester {
   let imgs = [group_image("a", "First"), group_image("b", "Second"), group_image("c", "Third")]
   layered(fn(p : view::View, layer : Layer) {
     let _ = image_group_node(p, imgs, open=fn(i : Int) { cause(fn() { index.set(i); open.set(true) }) })
@@ -329,7 +328,7 @@ fn lightbox_case(open : signals::Signal[Bool], index : signals::Signal[Int], dow
 test "lightbox: at the first picture Previous is disabled, at the last Next is" {
   let open = signals::signal(false)
   let index = signals::signal(0)
-  let t = lightbox_case(open, index, mbt_compat::ref_new(-1))
+  let t = lightbox_case(open, index, signals::ref_new(-1))
   t.click(view::Role::Button, label="First")
   t.run_shown(400.0)
   debug_assert(t.get(view::Role::Button, label="Previous image").disabled && !t.get(view::Role::Button, label="Next image").disabled, "at the start")
@@ -346,7 +345,7 @@ test "lightbox: at the first picture Previous is disabled, at the last Next is" 
 test "lightbox: Download takes the picture shown after moving with the keys" {
   let open = signals::signal(false)
   let index = signals::signal(0)
-  let downloaded = mbt_compat::ref_new(-1)
+  let downloaded = signals::ref_new(-1)
   let t = lightbox_case(open, index, downloaded)
   t.click(view::Role::Button, label="Second")
   t.run_shown(400.0)
@@ -366,7 +365,7 @@ test "lightbox: Download takes the picture shown after moving with the keys" {
 test "lightbox: a press on the overlay's margin closes it, and its dialog goes" {
   let open = signals::signal(false)
   let index = signals::signal(0)
-  let t = lightbox_case(open, index, mbt_compat::ref_new(-1))
+  let t = lightbox_case(open, index, signals::ref_new(-1))
   t.click(view::Role::Button, label="Third")
   t.run_shown(400.0)
   debug_assert(t.find("Photos  3 / 3") is Some(_), "its place")
@@ -379,8 +378,8 @@ test "lightbox: a press on the overlay's margin closes it, and its dialog goes" 
 // React: Dialog.test.tsx:256 "ignores composing Enter but retains ordinary Enter" (a dialog's input: Enter saves)
 test "dialog: Enter in the dialog's own input runs its primary action; an input with an Enter of its own keeps it" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let searched = mbt_compat::ref_new("")
+  let saved = signals::ref_new(0)
+  let searched = signals::ref_new("")
   let name = ui::Field::new()
   let query = ui::Field::new()
   let t = layered(fn(_p : view::View, layer : Layer) {
@@ -448,8 +447,8 @@ test "lightbox: a lone picture shows its title alone, without a place or Previou
 // React: Dialog.test.tsx:149 "closes when the close button is pressed" (dismissed, no action of its own runs)
 test "dialog: dismissed by Escape, it closes running none of its actions, and Enter after does nothing" {
   let open = signals::signal(true)
-  let saved = mbt_compat::ref_new(0)
-  let cancelled = mbt_compat::ref_new(0)
+  let saved = signals::ref_new(0)
+  let cancelled = signals::ref_new(0)
   let t = rename_dialog(open, saved, cancelled)
   t.run_shown(400.0)
   t.key(ui::key_escape)

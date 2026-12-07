@@ -226,12 +226,22 @@ pub fn button_node(
   icon_only~ : Bool = false,
   dot~ : Bool = false,
   disabled~ : () -> Bool = fn() { false },
+  full_width~ : Bool = false,
   adornment~ : (view::View) -> Unit = fn(_v : view::View) { () },
 ) -> view::View {
   let live = fn() { !disabled() }
   let link = is_link(hierarchy)
   let corner = if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md }
-  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+  let out : Array[view::View] = []
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.shrink(view::Live::Is(0.0))
+    if full_width {
+      let _ = wrap.fills_across(view::Live::Is(true))
+    }
+    let btn = headless::button(wrap, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
+    if full_width {
+      let _ = v.fills_across(view::Live::Is(true))
+    }
     let hand = eased_by(v, fn() { lit(v, live) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let off = eased_by(v, disabled, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let now = fn() -> (Int64, Int64, Int64) {
@@ -249,6 +259,7 @@ pub fn button_node(
     .lies_along(view::Live::Is(view::Lies::Middle))
     .gap(view::Live::Is(if icon_only { 0.0 } else { tw(1.0) }))
     .shrink(view::Live::Is(0.0))
+    .cursor(view::Live::By(fn() { if link { link_cursor(disabled~) } else { interactive_cursor(disabled~) } }))
     // (`:active` / `[data-pressed]`: the tactile surface settles flush into the plane)
     let held = fn() { live() && v.pressed() }
     if !link {
@@ -317,7 +328,11 @@ pub fn button_node(
       adornment(v)
     }
     ring_node(v, ink=hierarchy.ring())
+    })
+    out.push(btn)
+    disabled_cursor_overlay(wrap, disabled)
   })
+  out[0]
 }
 
 ///|
@@ -369,6 +384,7 @@ pub fn button_group_node(parent : view::View, labels : Array[String], chosen : s
           .gap(view::Live::Is(tw(2.0)))
           .min_height(view::Live::Is(Some(tw(10.0))))
           .padding(view::Live::Is((tw(4.0), tw(2.0), tw(4.0), tw(2.0))))
+          .cursor(view::Live::By(fn() { interactive_cursor() }))
           .ground(view::Live::By(fn() {
             let c = colors()
             if on() { c.bg_secondary } else { mix(c.bg_secondary, hand.shown(b), c.bg_primary) }

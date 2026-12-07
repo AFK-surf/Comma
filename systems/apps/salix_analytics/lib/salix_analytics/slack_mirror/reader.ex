@@ -185,15 +185,18 @@ defmodule SalixAnalytics.SlackMirror.Reader do
 
   def read_channel(scope, window, opts) when is_map(scope) and is_map(window) and is_list(opts) do
     with :ok <- validate_scope(scope),
-         {:ok, limit, max_bytes} <- validate_thread_options(opts),
+         {:ok, limit, max_bytes, trim_background?} <- validate_channel_options(opts),
          {:ok, oldest, latest, roots} <- validate_channel_window(window),
-         {:ok, index} <- read_channel_index(scope, oldest, latest, roots, limit),
-         {:ok, selected, truncated} <- select_thread_index(index, limit, max_bytes),
+         {:ok, index} <-
+           read_channel_index(scope, oldest, latest, roots, limit, trim_background?),
+         {:ok, selected, truncated} <-
+           select_channel_index(index, limit, max_bytes, trim_background?),
          {:ok, rows} <- read_thread_messages(scope, selected),
          true <- Enum.all?(rows, &channel_window_member?(&1, oldest, latest, roots)) do
-      case truncated do
-        nil -> complete_thread(scope, rows, max_bytes)
-        reason -> {:ok, incomplete_thread(live_messages(rows), reason)}
+      case {truncated, trim_background?} do
+        {nil, true} -> complete_channel(scope, rows, roots, latest, max_bytes)
+        {nil, false} -> complete_thread(scope, rows, max_bytes)
+        {reason, _trim} -> {:ok, incomplete_thread(live_messages(rows), reason)}
       end
     else
       false -> {:error, :invalid_slack_mirror_row}
@@ -227,7 +230,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     row["message_ts_us"] >= oldest or row["thread_ts"] in roots or row["message_ts"] in roots
   end
 
-  defp read_channel_index(scope, oldest, _latest, roots, limit) do
+  defp read_channel_index(scope, oldest, _latest, roots, limit, false) do
     binds = [
       tenant_id: scope["tenant_id"],
       workspace_id: scope["workspace_id"],
@@ -238,7 +241,7 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     ]
 
     with {:ok, rows} <-
-           ClickHouseRead.run(&channel_index_sql/1, binds, query: "slack_mirror_channel"),
+           ClickHouseRead.run(&strict_channel_index_sql/1, binds, query: "slack_mirror_channel"),
          true <- valid_thread_index?(rows) do
       {:ok, rows}
     else
@@ -247,7 +250,28 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     end
   end
 
-  defp channel_index_sql(database) do
+  defp read_channel_index(scope, oldest, latest, roots, limit, true) do
+    binds = [
+      tenant_id: scope["tenant_id"],
+      workspace_id: scope["workspace_id"],
+      channel_id: scope["channel_id"],
+      oldest_ts_us: oldest,
+      latest_ts_us: latest,
+      roots: "[" <> Enum.map_join(roots, ",", &"'#{&1}'") <> "]",
+      limit: limit + 1
+    ]
+
+    with {:ok, rows} <-
+           ClickHouseRead.run(&channel_index_sql/1, binds, query: "slack_mirror_channel"),
+         true <- valid_channel_index?(rows, latest) do
+      {:ok, rows}
+    else
+      false -> {:error, :invalid_slack_mirror_row}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp strict_channel_index_sql(database) do
     """
     SELECT message_ts_us, length(payload) AS payload_bytes, length(text) AS text_bytes
     FROM #{database}.slack_messages FINAL
@@ -257,6 +281,25 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       AND (message_ts_us >= {oldest_ts_us:UInt64}
         OR thread_ts IN {roots:Array(String)} OR message_ts IN {roots:Array(String)})
     ORDER BY message_ts_us ASC
+    LIMIT {limit:UInt32}
+    FORMAT JSONEachRow
+    """
+  end
+
+  defp channel_index_sql(database) do
+    """
+    SELECT message_ts_us, length(payload) AS payload_bytes, length(text) AS text_bytes,
+           (thread_ts IN {roots:Array(String)} OR message_ts IN {roots:Array(String)}) AS in_target
+    FROM #{database}.slack_messages FINAL
+    WHERE tenant_id = {tenant_id:String}
+      AND workspace_id = {workspace_id:String}
+      AND channel_id = {channel_id:String}
+      AND (message_ts_us >= {oldest_ts_us:UInt64}
+        OR thread_ts IN {roots:Array(String)} OR message_ts IN {roots:Array(String)})
+    ORDER BY in_target DESC,
+             if(in_target, message_ts_us, 0) ASC,
+             if(message_ts_us >= {latest_ts_us:UInt64}, message_ts_us - {latest_ts_us:UInt64}, {latest_ts_us:UInt64} - message_ts_us) ASC,
+             message_ts_us DESC
     LIMIT {limit:UInt32}
     FORMAT JSONEachRow
     """
@@ -717,6 +760,84 @@ defmodule SalixAnalytics.SlackMirror.Reader do
     end
   end
 
+  defp select_channel_index(index, limit, max_bytes, false),
+    do: select_thread_index(index, limit, max_bytes)
+
+  defp select_channel_index(index, limit, max_bytes, true) do
+    {target_rows, bg_rows} = Enum.split_with(index, &target_index_row?/1)
+
+    case select_thread_index(target_rows, limit, max_bytes) do
+      {:ok, selected, nil} ->
+        used_bytes =
+          Enum.reduce(selected, 0, fn row, acc ->
+            acc + row["payload_bytes"] + row["text_bytes"]
+          end)
+
+        remaining_count = max(0, limit - length(selected))
+        remaining_bytes = max(0, max_bytes - used_bytes)
+        bg_selected = take_fitting_background(bg_rows, remaining_count, remaining_bytes)
+
+        {:ok, Enum.sort_by(selected ++ bg_selected, & &1["message_ts_us"]), nil}
+
+      {:ok, selected, reason} ->
+        {:ok, selected, reason}
+    end
+  end
+
+  defp take_fitting_background(_rows, 0, _remaining_bytes), do: []
+
+  defp take_fitting_background(rows, remaining_count, remaining_bytes) do
+    rows
+    |> Enum.reduce_while({[], 0, 0}, fn row, {acc, count, used} ->
+      size = row["payload_bytes"] + row["text_bytes"]
+
+      cond do
+        count >= remaining_count ->
+          {:halt, {acc, count, used}}
+
+        used + size <= remaining_bytes ->
+          {:cont, {[row | acc], count + 1, used + size}}
+
+        true ->
+          {:cont, {acc, count, used}}
+      end
+    end)
+    |> elem(0)
+  end
+
+  defp target_index_row?(%{"in_target" => value}), do: value in [1, true]
+  defp target_index_row?(_legacy_row), do: true
+
+  defp valid_channel_index?(rows, latest) when is_list(rows) do
+    if Enum.all?(rows, &(not Map.has_key?(&1, "in_target"))) do
+      valid_thread_index?(rows)
+    else
+      channel_keys = @index_keys ++ ["in_target"]
+
+      valid_rows? =
+        Enum.all?(rows, fn row ->
+          is_map(row) and exact_keys?(row, channel_keys) and
+            valid_uint?(row["message_ts_us"]) and
+            valid_uint?(row["payload_bytes"]) and
+            valid_uint?(row["text_bytes"]) and
+            row["in_target"] in [0, 1, false, true]
+        end)
+
+      {target_rows, bg_rows} = Enum.split_while(rows, &target_index_row?/1)
+
+      valid_rows? and
+        Enum.all?(bg_rows, &(not target_index_row?(&1))) and
+        target_rows == Enum.sort_by(target_rows, & &1["message_ts_us"]) and
+        bg_rows ==
+          Enum.sort_by(bg_rows, fn row ->
+            {abs(row["message_ts_us"] - latest), -row["message_ts_us"]}
+          end) and
+        length(rows) == length(Enum.uniq_by(rows, & &1["message_ts_us"]))
+    end
+  end
+
+  defp valid_channel_index?(_rows, _latest), do: false
+
   defp select_thread_index(index, limit, max_bytes) do
     page = Enum.take(index, limit)
     over_count? = length(index) > limit
@@ -766,6 +887,79 @@ defmodule SalixAnalytics.SlackMirror.Reader do
       false -> {:error, :invalid_slack_mirror_row}
       {:error, _reason} = error -> error
     end
+  end
+
+  defp complete_channel(scope, rows, roots, latest, max_bytes) do
+    used = Enum.reduce(rows, 0, &(message_bytes(&1) + &2))
+
+    with {:ok, reactions} <- read_reactions(scope, rows) do
+      if used + reaction_bytes(reactions) <= max_bytes do
+        {:ok,
+         %{
+           messages: live_messages(rows),
+           reactions: reactions,
+           complete?: true,
+           truncated_reason: nil
+         }}
+      else
+        trim_channel_background(rows, reactions, roots, latest, max_bytes)
+      end
+    end
+  end
+
+  defp trim_channel_background(rows, reactions, roots, latest, max_bytes) do
+    {target_rows, bg_rows} =
+      Enum.split_with(rows, fn row ->
+        row["thread_ts"] in roots or row["message_ts"] in roots
+      end)
+
+    if bg_rows == [] do
+      {:ok, incomplete_thread(live_messages(rows), :bytes)}
+    else
+      reactions_by_ts = Enum.group_by(reactions, & &1["message_ts_us"])
+      target_bytes = rows_and_reactions_bytes(target_rows, reactions_by_ts)
+
+      if target_bytes > max_bytes do
+        {:ok, incomplete_thread(live_messages(target_rows), :bytes)}
+      else
+        bg_kept =
+          bg_rows
+          |> Enum.sort_by(fn row ->
+            {abs(row["message_ts_us"] - latest), -row["message_ts_us"]}
+          end)
+          |> Enum.reduce_while({[], target_bytes}, fn row, {acc, used} ->
+            row_bytes =
+              message_bytes(row) +
+                reaction_bytes(Map.get(reactions_by_ts, row["message_ts_us"], []))
+
+            if used + row_bytes <= max_bytes do
+              {:cont, {[row | acc], used + row_bytes}}
+            else
+              {:cont, {acc, used}}
+            end
+          end)
+          |> elem(0)
+
+        kept_rows = Enum.sort_by(target_rows ++ bg_kept, & &1["message_ts_us"])
+        kept_keys = MapSet.new(kept_rows, & &1["message_ts_us"])
+        kept_reactions = Enum.filter(reactions, &MapSet.member?(kept_keys, &1["message_ts_us"]))
+
+        {:ok,
+         %{
+           messages: live_messages(kept_rows),
+           reactions: kept_reactions,
+           complete?: true,
+           truncated_reason: nil
+         }}
+      end
+    end
+  end
+
+  defp rows_and_reactions_bytes(rows, reactions_by_ts) do
+    Enum.reduce(rows, 0, fn row, acc ->
+      acc + message_bytes(row) +
+        reaction_bytes(Map.get(reactions_by_ts, row["message_ts_us"], []))
+    end)
   end
 
   defp complete_thread(scope, rows, max_bytes) do
@@ -848,6 +1042,20 @@ defmodule SalixAnalytics.SlackMirror.Reader do
         end)
 
     if valid?, do: :ok, else: {:error, :invalid_slack_mirror_row}
+  end
+
+  defp validate_channel_options(opts) do
+    keys = Keyword.keys(opts)
+    trim_background? = Keyword.get(opts, :trim_background, false)
+
+    with true <- Keyword.keyword?(opts) and length(keys) == length(Enum.uniq(keys)),
+         true <- is_boolean(trim_background?),
+         {:ok, limit, max_bytes} <-
+           validate_thread_options(Keyword.delete(opts, :trim_background)) do
+      {:ok, limit, max_bytes, trim_background?}
+    else
+      _invalid -> {:error, :invalid_slack_mirror_read}
+    end
   end
 
   defp validate_thread_options(opts) do

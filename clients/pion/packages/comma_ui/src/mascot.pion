@@ -8,7 +8,6 @@
 import "comma_tokens"
 import "dmath"
 import "motion"
-import "mbt_compat"
 import "signals"
 import "ui"
 import "ui_svg"
@@ -251,8 +250,8 @@ pub fn mascot_node(parent : view::View, expression : () -> Mascot, side~ : Doubl
     let body = ui_svg::svg_node(m, view::Live::Is(mascot_body_svg()), size=side, tint=view::Live::By(ink))
     let _ = body.over(view::Live::Is(true)).points(view::Live::Is(false))
     // (the pose morphing from the one before to `expression`)
-    let from : mbt_compat::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = mbt_compat::ref_new(mascot_eyes(signals::untracked(expression)))
-    let to : mbt_compat::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = mbt_compat::ref_new(mascot_eyes(signals::untracked(expression)))
+    let from : signals::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = signals::ref_new(mascot_eyes(signals::untracked(expression)))
+    let to : signals::Ref[(Array[(Double, Double)], Array[(Double, Double)])] = signals::ref_new(mascot_eyes(signals::untracked(expression)))
     let morph = Eased::new(1.0)
     let morph_ease = curve(comma_tokens::ease_generated_media_swap)
     m.reacts(expression, fn(e : Mascot) {

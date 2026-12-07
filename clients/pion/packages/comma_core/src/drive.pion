@@ -3,6 +3,9 @@
 // the files Agents attached to its Tasks, one folder per Task. A read takes the file's bytes: the hosted Drive's
 // (`/drive/file?path=`, at most 10 MB) or the Task file's message attachment.
 //
+// A file read is kept until the listing says the file changed (its modified time or size moved: an Agent wrote it
+// again) or the read failed: the next preview or save of it reads it again, never the old bytes nor a past failure.
+//
 // Bounds: one load at a time (a newer one makes an older one's answers stale); the Task files in at most 5 pages of
 // 200; one read in flight per file.
 
@@ -116,16 +119,19 @@ fn Core::on_drive_tree(self : Core, epoch : Int, r : Result[json::Json, String])
             source: DriveSource::Hosted(e.path),
           })
         }
+        forget_changed_reads(d.reads, d.hosted, files)
         d.hosted = files
         d.truncated = tree.truncated
       }
       Err(e) => {
+        forget_changed_reads(d.reads, d.hosted, [])
         d.hosted = []
         d.error = Some("bad_response: " + e.to_string())
       }
     }
     Err(code) => {
       // A failed listing shows nothing of the hosted Drive (drive/index.ts:1131).
+      forget_changed_reads(d.reads, d.hosted, [])
       d.hosted = []
       d.error = Some(code)
     }
@@ -162,13 +168,31 @@ fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Js
           None => ()
         }
         d.loading_tasks = false
-        d.tasks = task_drive_files(d.task_rows)
+        let tasks = task_drive_files(d.task_rows)
+        forget_changed_reads(d.reads, d.tasks, tasks)
+        d.tasks = tasks
       }
       Err(e) => fail("bad_response: " + e.to_string())
     }
     Err(code) => fail(code)
   }
   self.bump_drive()
+}
+
+// The reads of the files listed `before` that `after` lists changed (another modified time or size) or no more: let
+// go, so the next preview or save reads the file as it is now. One in flight is let go too: its late answer is dropped
+// (`on_drive_read` takes only what it still waits on).
+fn forget_changed_reads(reads : Map[String, DriveRead], before : Array[DriveFile], after : Array[DriveFile]) -> Unit {
+  let now : Map[String, (Int64, Int64)] = Map::new()
+  for f in after {
+    now.set(f.id, (f.modified_at, f.size))
+  }
+  for f in before {
+    match now.get(f.id) {
+      Some(stamp) => if stamp != (f.modified_at, f.size) { reads.remove(f.id) }
+      None => reads.remove(f.id)
+    }
+  }
 }
 
 // `taskFileFor` (drive/task-files.ts:65).

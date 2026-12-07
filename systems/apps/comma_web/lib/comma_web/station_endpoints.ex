@@ -268,23 +268,22 @@ defmodule CommaWeb.StationEndpoints do
           conn =
             conn
             |> put_resp_header("cache-control", "no-cache")
-            |> put_resp_header("x-accel-buffering", "no")
-            |> put_resp_content_type("text/event-stream")
-            |> send_chunked(200)
 
-          case chunk(conn, ": connected\n\n") do
-            {:ok, conn} ->
-              SystemsClock.send_after(
-                SystemsRuntime.Proc.self(),
-                :station_events_tick,
-                heartbeat_ms()
-              )
+          SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+            case chunk(conn, ": connected\n\n") do
+              {:ok, conn} ->
+                SystemsClock.send_after(
+                  SystemsRuntime.Proc.self(),
+                  :station_events_tick,
+                  heartbeat_ms()
+                )
 
-              events_loop(conn, user, session, {workspace.id, group_id})
+                events_loop(conn, user, session, {workspace.id, group_id})
 
-            {:error, _} ->
-              conn
-          end
+              {:error, _} ->
+                conn
+            end
+          end)
 
         error ->
           error(conn, error)
@@ -295,6 +294,12 @@ defmodule CommaWeb.StationEndpoints do
   # `scope` is the Workspace the caller named and its Group, which the events are of.
   defp events_loop(conn, user, session, {workspace_id, group_id} = scope) do
     SystemsRuntime.Proc.receive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:comma_station_presence, station_id} ->
         case station_event(group_id, station_id) do
           nil -> events_loop(conn, user, session, scope)

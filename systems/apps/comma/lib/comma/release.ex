@@ -1178,24 +1178,24 @@ defmodule Comma.Release do
         sync_billing_catalog(provider_sync: false)
 
       "alert-router-" <> version = id ->
-        run_ecto_migration(AlertRouter.Repo, :alert_router, version, step_timeout_ms(steps, id))
+        run_ecto_migration(AlertRouter.Repo, :alert_router, version, step_execution(steps, id))
 
       "comma-" <> version = id ->
-        run_ecto_migration(Comma.Repo, :comma_core, version, step_timeout_ms(steps, id))
+        run_ecto_migration(Comma.Repo, :comma_core, version, step_execution(steps, id))
 
       "billing-" <> version = id ->
-        run_ecto_migration(BillingCore.Repo, :billing_core, version, step_timeout_ms(steps, id))
+        run_ecto_migration(BillingCore.Repo, :billing_core, version, step_execution(steps, id))
 
       "bridge-" <> version = id ->
         run_ecto_migration(
           BridgeForTeams.Repo,
           :bridge_for_teams_core,
           version,
-          step_timeout_ms(steps, id)
+          step_execution(steps, id)
         )
 
       "salix-" <> version = id ->
-        run_ecto_migration(SalixStore.Repo, :salix_store, version, step_timeout_ms(steps, id))
+        run_ecto_migration(SalixStore.Repo, :salix_store, version, step_execution(steps, id))
 
       "analytics-" <> _ ->
         :ok
@@ -1235,7 +1235,7 @@ defmodule Comma.Release do
     :ok
   end
 
-  defp run_ecto_migration(repo, app, version_text, timeout_ms) do
+  defp run_ecto_migration(repo, app, version_text, step) do
     version = String.to_integer(version_text)
     source = SystemsRuntime.get_env(:comma, :release_ecto_sources, %{}) |> Map.get(app, [])
     repo = Keyword.get(source, :repo, repo)
@@ -1277,7 +1277,7 @@ defmodule Comma.Release do
           # checksums, pending drift, and the declared repair/postcondition
           # contract provide the fail-closed authorization and diagnosis
           # boundary instead.
-          with_step_repo(started, timeout_ms, fn step_repo ->
+          with_step_repo(started, step, fn step_repo ->
             apply(migrator, :up, [
               started,
               version,
@@ -1298,30 +1298,77 @@ defmodule Comma.Release do
     :ok
   end
 
-  # The manifest's `execution.timeoutSeconds` is the deadline of each
-  # statement in the step. The step runs on its own pool started with that
-  # `:timeout`, so it also bounds a migration's direct `repo().query!` calls
-  # (Ecto's own DDL commands run with `:infinity`). The Repo default is shorter
-  # (120 s for Salix in a release Job): a concurrent index build that passes it
-  # is cancelled and leaves an invalid index. Only test plans name steps that
-  # are not in the compiled manifest; those keep the Repo default.
-  defp step_timeout_ms(steps, step_id) do
+  # Each manifest step runs on its own two-connection pool whose Postgres
+  # session carries the step's execution facts, so the server enforces them
+  # even when the release Pod dies:
+  #
+  #   * `statement_timeout` is `execution.timeoutSeconds`, the deadline of each
+  #     statement in the step, Ecto's own DDL (run with client `:infinity`)
+  #     and a migration's direct `repo().query!` calls included. The client
+  #     pool deadline is a little longer, so the server cancel arrives as
+  #     `query_canceled` and Postgrex never silently re-sends the statement on
+  #     a new connection.
+  #   * `client_connection_check_interval` ends a running statement soon after
+  #     its client socket closes (Pod killed, Job deleted or past its deadline).
+  #   * `lock_timeout` is `execution.lockBudgetSeconds` only for a
+  #     transactional step. A non-transactional step is mostly `CREATE/DROP
+  #     INDEX CONCURRENTLY`, which waits as lock waits for every older
+  #     transaction to finish. A short lock budget would cancel the build on
+  #     any ordinary long transaction and leave an invalid index, so such a
+  #     step runs with `lock_timeout = 0` and only `statement_timeout` bounds it.
+  #   * `application_name` is `comma-release:<step id>`, to find and cancel the
+  #     step's backend in `pg_stat_activity`.
+  #
+  # Only test plans name steps that are not in the compiled manifest; those
+  # keep the Repo default.
+  @step_client_grace_ms 5_000
+  @step_client_check_interval_ms 10_000
+
+  defp step_execution(steps, step_id) do
     Enum.find_value(steps, fn
-      %{"id" => ^step_id, "execution" => %{"timeoutSeconds" => seconds}} -> seconds * 1_000
-      _step -> nil
+      %{"id" => ^step_id, "execution" => %{"timeoutSeconds" => _seconds} = execution} ->
+        Map.put(execution, "id", step_id)
+
+      _step ->
+        nil
     end)
+  end
+
+  defp step_session_parameters(%{"id" => id, "timeoutSeconds" => seconds} = execution) do
+    lock_timeout_ms =
+      case execution do
+        %{"transactional" => true, "lockBudgetSeconds" => budget} -> budget * 1_000
+        _execution -> 0
+      end
+
+    # Postgres keeps at most 63 bytes (NAMEDATALEN - 1) of application_name.
+    application_name = "comma-release:" <> id
+
+    [
+      application_name: binary_part(application_name, 0, min(byte_size(application_name), 63)),
+      statement_timeout: Integer.to_string(seconds * 1_000),
+      lock_timeout: Integer.to_string(lock_timeout_ms),
+      client_connection_check_interval: Integer.to_string(@step_client_check_interval_ms)
+    ]
   end
 
   defp with_step_repo(repo, nil, fun), do: fun.(apply(repo, :get_dynamic_repo, []))
 
-  defp with_step_repo(repo, timeout_ms, fun) do
+  defp with_step_repo(repo, %{"timeoutSeconds" => seconds} = execution, fun) do
+    parameters =
+      Keyword.merge(
+        Keyword.get(apply(repo, :config, []), :parameters, []),
+        step_session_parameters(execution)
+      )
+
     {:ok, step_repo} =
       apply(repo, :start_link, [
         [
           name: nil,
           pool: DBConnection.ConnectionPool,
           pool_size: 2,
-          timeout: timeout_ms
+          timeout: seconds * 1_000 + @step_client_grace_ms,
+          parameters: parameters
         ]
       ])
 

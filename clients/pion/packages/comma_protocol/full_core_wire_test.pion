@@ -17,7 +17,7 @@ fn fj(s : String) -> json::Json {
 }
 
 fn sk(id : String, name : String, d : String) -> Skill {
-  Skill::{ skill_id: id, name, description: Some(d), location: "/.runtime/skills/" + id + "/SKILL.md", source: None }
+  Skill::{ skill_id: id, name, description: Some(d), location: "/.runtime/skills/" + id + "/SKILL.md", source: None, activation: None }
 }
 
 test "mentions: a slash trigger only at a token boundary; ranked, excluded and capped; inserted; each skill derived once" {
@@ -211,6 +211,25 @@ test "team: slugs as the server makes them, the create body, member and cap bodi
     Err(e) => debug_assert(false, e.to_string())
   }
   debug_assert(document_share_named_path("g", "c", "a b.md", "/reset") == "/v1/comma/groups/g/conversations/c/document-share/reset?file_name=a%20b.md", "by its name")
+  let ov_json = "{\"workspace_id\":\"ws1\",\"general\":{\"org_id\":\"o1\",\"name\":\"Acme\",\"slug\":\"acme\",\"my_role\":\"owner\",\"member_count\":3,\"seat_limit\":10,\"cft_dashboard_url\":\"https://cft.example.test/org/acme\"},\"permissions\":{\"capabilities\":{\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":false,\"is_sole_owner\":true}},\"security\":{\"sso_enabled\":true,\"provider\":\"Okta\",\"allowed_domains\":[\"acme.test\",\"corp.test\"],\"default_role\":\"admin\",\"client_secret_configured\":true,\"last_verified_at\":\"2026-12-01T10:00:00Z\",\"cft_security_url\":\"https://cft.example.test/org/acme/security\"},\"usage\":{\"pool\":{\"status\":\"active\",\"period_start\":\"2026-12-01\",\"period_end\":\"2026-12-31\",\"remaining_credits\":25000,\"expiring_credits\":4000,\"prepaid_credits\":21000,\"default_member_cap_credits\":10000},\"me\":{\"cap_credits\":5000,\"cap_is_custom\":true,\"monthly_used_credits\":1250,\"remaining_credits\":3750}}}"
+  match decode_team_overview(fj(ov_json), "$") {
+    Ok(ov) => {
+      debug_assert(ov.sso_enabled && ov.security.sso_enabled, "sso_enabled decoded")
+      debug_assert(ov.security.provider == Some("Okta") && ov.security.allowed_domains == ["acme.test", "corp.test"], "sso provider & domains decoded")
+      debug_assert(ov.security.default_role == Some("admin") && ov.security.client_secret_configured, "sso default role & secret decoded")
+      debug_assert(ov.security.last_verified_at == Some("2026-12-01T10:00:00Z") && ov.security.cft_security_url == Some("https://cft.example.test/org/acme/security"), "sso verified & url decoded")
+      debug_assert(ov.cft_dashboard_url == Some("https://cft.example.test/org/acme"), "dashboard url decoded")
+      match ov.usage_pool {
+        Some(p) => debug_assert(p.remaining_credits == Some(25000L) && p.expiring_credits == Some(4000L) && p.prepaid_credits == Some(21000L) && p.period_start == Some("2026-12-01"), "pool usage decoded")
+        None => debug_assert(false, "expected usage_pool")
+      }
+      match ov.usage_me {
+        Some(me) => debug_assert(me.monthly_used_credits == 1250L && me.cap_credits == Some(5000L) && me.cap_is_custom, "my usage decoded")
+        None => debug_assert(false, "expected usage_me")
+      }
+    }
+    Err(e) => debug_assert(false, "decode_team_overview failed: " + e.to_string())
+  }
 }
 
 fn enc_ok(r : Result[json::Json, String]) -> String {

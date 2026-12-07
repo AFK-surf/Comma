@@ -386,7 +386,8 @@ defmodule SalixIM.TaskCardProjection do
 
   defp normalize_recent_message(_message), do: nil
 
-  defp model_line(payload) do
+  @doc "The `Model: <label>` line, or an empty string."
+  def model_line(payload) do
     case str(payload["model_label"]) do
       "" -> ""
       label -> "Model: " <> label

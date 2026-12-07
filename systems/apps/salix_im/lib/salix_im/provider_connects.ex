@@ -14,6 +14,7 @@ defmodule SalixIM.ProviderConnects do
   alias SalixIM.Provider.Slack
   alias SalixIM.Provider.Slack.API, as: SlackAPI
   alias SalixIM.Provider.Slack.ConversationIngress, as: SlackConversationIngress
+  alias SalixIM.Provider.Slack.Permalink, as: SlackPermalink
   alias SalixIM.Triage.ExpressionContext
 
   alias SalixIM.{
@@ -56,7 +57,7 @@ defmodule SalixIM.ProviderConnects do
     triage_enabled
   )
   @slack_connect_snapshot_non_authority_keys ~w(
-    approved_channel_name bot_username workspace_name slack_commands
+    approved_channel_name bot_username workspace_name workspace_url slack_commands
   )
   @slack_projected_connect_snapshot_compatibility_keys ~w(approved_channel_id)
 
@@ -2664,6 +2665,7 @@ defmodule SalixIM.ProviderConnects do
             |> Map.put("bot_username", oauth["bot_username"])
             |> Map.put("workspace_id", oauth["workspace_id"])
             |> Map.put("workspace_name", oauth["workspace_name"])
+            |> put_optional_slack_workspace_url(oauth["workspace_url"])
             |> Map.put("enterprise_id", oauth["enterprise_id"])
             |> Map.put("owner_user_id", oauth["owner_user_id"])
             # `oauth_completed_at` is a Triage-authority member and every captured
@@ -3192,7 +3194,13 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  def put_slack_bot_identity(connect, bot_id, bot_user_id, bot_username \\ "") do
+  def put_slack_bot_identity(
+        connect,
+        bot_id,
+        bot_user_id,
+        bot_username \\ "",
+        workspace_url \\ nil
+      ) do
     bot_id = trim(bot_id)
     bot_user_id = trim(bot_user_id)
     bot_username = trim(bot_username)
@@ -3226,6 +3234,7 @@ defmodule SalixIM.ProviderConnects do
             |> Map.put("bot_id", bot_id)
             |> Map.put("bot_user_id", bot_user_id)
             |> maybe_put_nonblank("bot_username", bot_username)
+            |> maybe_put_slack_workspace_url(workspace_url)
             |> Map.put("bot_identity_resolved_at", now)
             |> Map.put("updated_at", now)
           else
@@ -5350,11 +5359,26 @@ defmodule SalixIM.ProviderConnects do
       "bot_username",
       "workspace_id",
       "workspace_name",
+      "workspace_url",
       "enterprise_id",
       "owner_user_id",
       "granted_bot_scopes",
       "granted_bot_scopes_generation"
     ])
+  end
+
+  defp put_optional_slack_workspace_url(rec, raw_url) do
+    case SlackPermalink.normalize_workspace_url(raw_url) do
+      url when is_binary(url) -> Map.put(rec, "workspace_url", url)
+      nil -> Map.delete(rec, "workspace_url")
+    end
+  end
+
+  defp maybe_put_slack_workspace_url(rec, raw_url) do
+    case SlackPermalink.normalize_workspace_url(raw_url) do
+      url when is_binary(url) -> Map.put(rec, "workspace_url", url)
+      nil -> rec
+    end
   end
 
   defp put_slack_scope_snapshot(rec, oauth) do

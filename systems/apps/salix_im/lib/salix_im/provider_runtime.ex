@@ -29,7 +29,7 @@ defmodule SalixIM.ProviderRuntime do
 
   @default_interval_ms 5_000
   @default_telegram_timeout_s 0
-  @telegram_updates ~w(message edited_message channel_post edited_channel_post callback_query my_chat_member)
+  @telegram_updates ~w(message edited_message channel_post edited_channel_post callback_query my_chat_member message_reaction)
   @default_receive_timeout_ms 15_000
   @default_task_timeout_ms 20_000
   @default_max_concurrency 32

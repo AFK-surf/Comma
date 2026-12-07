@@ -25,6 +25,7 @@ defmodule Comma.OauthIdp.HashedAccessTokens do
 
   import Boruta.Config, only: [repo: 0]
   import Ecto.Changeset, only: [get_change: 2, put_change: 3]
+  import Ecto.Query, only: [from: 2]
 
   alias Boruta.Ecto
   alias Boruta.Ecto.OauthMapper
@@ -90,5 +91,64 @@ defmodule Comma.OauthIdp.HashedAccessTokens do
   @impl Boruta.Oauth.AccessTokens
   def revoke_refresh_token(%Oauth.Token{} = token) do
     Ecto.AccessTokens.revoke_refresh_token(token)
+  end
+
+  @doc """
+  Revokes every active OAuth access token and authorization code issued for
+  `user_id` (`sub`). Returns the revoked tokens so the caller can invalidate
+  cached entries post-commit via `invalidate_tokens/1`.
+  """
+  @spec revoke_all_for_user(String.t(), keyword()) :: [Oauth.Token.t()]
+  def revoke_all_for_user(user_id, opts \\ []) when is_binary(user_id) and user_id != "" do
+    target_repo = Keyword.get(opts, :repo, repo())
+    now = Keyword.get(opts, :now, SystemsClock.timestamp(:utc_datetime_usec))
+
+    {_count, rows} =
+      from(t in Ecto.Token,
+        where: t.sub == ^user_id and is_nil(t.revoked_at),
+        select: {t.type, t.value, t.refresh_token}
+      )
+      |> target_repo.update_all(set: [revoked_at: now, updated_at: now])
+
+    Enum.map(rows, fn {type, value, refresh_token} ->
+      %Oauth.Token{type: type, value: value, refresh_token: refresh_token}
+    end)
+  end
+
+  @doc """
+  Hard-deletes every OAuth access token and authorization code row issued for
+  `user_id` (`sub`), returning minimal `%Boruta.Oauth.Token{}` structs so the
+  caller can invalidate cached entries post-commit via `invalidate_tokens/1`.
+  """
+  @spec delete_all_for_user(String.t(), keyword()) :: [Oauth.Token.t()]
+  def delete_all_for_user(user_id, opts \\ []) when is_binary(user_id) and user_id != "" do
+    target_repo = Keyword.get(opts, :repo, repo())
+
+    {_count, rows} =
+      from(t in Ecto.Token,
+        where: t.sub == ^user_id,
+        select: {t.type, t.value, t.refresh_token}
+      )
+      |> target_repo.delete_all()
+
+    Enum.map(rows, fn {type, value, refresh_token} ->
+      %Oauth.Token{type: type, value: value, refresh_token: refresh_token}
+    end)
+  end
+
+  @doc "Best-effort invalidation of revoked tokens in the Boruta token cache."
+  @spec invalidate_tokens([Oauth.Token.t()]) :: :ok
+  def invalidate_tokens(tokens) when is_list(tokens) do
+    Enum.each(tokens, fn %Oauth.Token{} = token ->
+      try do
+        _ = TokenStore.invalidate(token)
+      rescue
+        _ -> :ok
+      catch
+        :exit, _ -> :ok
+      end
+    end)
+
+    :ok
   end
 end

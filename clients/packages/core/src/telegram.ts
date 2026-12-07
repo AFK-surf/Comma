@@ -129,20 +129,26 @@ export class Telegram {
 
   /** Which workspace: the account's only one (Comma v1 has one per account; anything else is shown as a failure). */
   #workspace(): Effect.Effect<string, CoreError> {
-    return this.#workspaces.refresh(Priority.shown).pipe(
-      Effect.andThen(this.#account()),
-      Effect.flatMap((account) => {
-        const list = this.#workspaces.list(account) ?? [];
-        const standards = list.filter((w) => (w.kind ?? "standard") === "standard");
-        return standards.length === 1
-          ? Effect.succeed(standards[0]!.id)
-          : Effect.fail(
-              new CoreError(
-                "workspace_unavailable",
-                "Telegram needs exactly one workspace."
-              )
-            );
-      }),
+    return this.#account().pipe(
+      Effect.flatMap((account) =>
+        (this.#workspaces.list(account)
+          ? Effect.void
+          : this.#workspaces.refresh(Priority.shown)
+        ).pipe(
+          Effect.flatMap(() => {
+            const list = this.#workspaces.list(account) ?? [];
+            const standards = list.filter((w) => (w.kind ?? "standard") === "standard");
+            return standards.length === 1
+              ? Effect.succeed(standards[0]!.id)
+              : Effect.fail(
+                  new CoreError(
+                    "workspace_unavailable",
+                    "Telegram needs exactly one workspace."
+                  )
+                );
+          })
+        )
+      ),
       Effect.tap((workspace) => Effect.sync(() => this.#set({ workspace })))
     );
   }

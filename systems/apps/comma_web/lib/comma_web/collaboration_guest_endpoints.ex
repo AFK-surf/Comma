@@ -198,7 +198,15 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
                 "client_request_id" => request_id,
                 "metadata" => metadata
               }
-              |> then(&if(display_name, do: Map.put(&1, "author_name", display_name), else: &1))
+              |> then(
+                &if(display_name,
+                  do:
+                    &1
+                    |> Map.put("author_name", display_name)
+                    |> Map.put("user_name", display_name),
+                  else: &1
+                )
+              )
 
             with {:ok, _participant} <-
                    Comma.Salix.Client.impl().ensure_group_conversation_user_participant(
@@ -455,26 +463,25 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
       |> put_public_headers()
       |> put_resp_header("cache-control", "no-cache")
       |> put_resp_header("connection", "keep-alive")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> put_resp_content_type("text/event-stream")
-      |> send_chunked(200)
 
-    resync = %{
-      "type" => "task_resync_required",
-      "group_id" => collab.group_id,
-      "conversation_id" => collab.conversation_id,
-      "version" => subscription["version"] || "0"
-    }
+    SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+      resync = %{
+        "type" => "task_resync_required",
+        "group_id" => collab.group_id,
+        "conversation_id" => collab.conversation_id,
+        "version" => subscription["version"] || "0"
+      }
 
-    case chunk_sse(conn, "resync", resync) do
-      {:ok, conn} ->
-        now_ms = SystemsClock.monotonic_time(:millisecond)
-        deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
-        guest_sse_loop(conn, collab, owner_ref, deadline_ms, now_ms + @sse_heartbeat_ms)
+      case chunk_sse(conn, "resync", resync) do
+        {:ok, conn} ->
+          now_ms = SystemsClock.monotonic_time(:millisecond)
+          deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
+          guest_sse_loop(conn, collab, owner_ref, deadline_ms, now_ms + @sse_heartbeat_ms)
 
-      _ ->
-        conn
-    end
+        _ ->
+          conn
+      end
+    end)
   end
 
   defp guest_sse_loop(conn, collab, owner_ref, deadline_ms, heartbeat_at_ms) do
@@ -500,6 +507,12 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
             else: heartbeat_at_ms - now_ms
 
         SystemsClock.vreceive do
+          {SalixWeb.EventStream, :draining} ->
+            conn
+
+          {:EXIT, _parent, :shutdown} = exit_message ->
+            SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
           :guest_revoked ->
             _ = chunk_sse(conn, "revoked", %{"reason" => "removed"})
             conn

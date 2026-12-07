@@ -1,0 +1,300 @@
+// The Apps page and a running app through the bridge, over a `FakeHost` whose answers the test gives: the list's
+// loading, failure and empty states (P1-185), what a press runs or opens (P1-186), covers and icons read near the view
+// (P1-083), an entry's More menu (P1-084), why an app does not run (P1-188), a confirm's detail and its cancel
+// (P1-189, P1-002), and Comma's tokens in an app's page (P1-001).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+let AG_LIST : String = "/v1/comma/workspaces/ws_1/apps"
+
+fn ag_app(id : String, name : String, ws~ : String = "ws_1", status~ : String = "active", live~ : String = "2", latest~ : String = "2", cover~ : Bool = false, icon~ : Bool = false, caps~ : String = "[\"identity.basic\"]") -> String {
+  "{\"id\":\"" + id + "\",\"slug\":\"" + id + "\",\"workspace_id\":\"" + ws + "\",\"name\":\"" + name + "\",\"description\":\"About " + name + "\",\"visibility\":\"workspace\",\"status\":\"" + status + "\",\"live_version\":" + live + ",\"latest_version\":" + latest +
+  ",\"icon_url\":" + (if icon { "\"/v1/comma/apps/" + id + "/icon?v=2\"" } else { "null" }) + ",\"cover_url\":" + (if cover { "\"/v1/comma/apps/" + id + "/cover?v=2\"" } else { "null" }) +
+  ",\"author\":{\"name\":\"Lin\"},\"capabilities\":" + caps + ",\"grants\":[\"identity.basic\"],\"storage\":[],\"has_backend\":false}"
+}
+
+fn ag_list(apps : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i, a in apps {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(a)
+  }
+  "{\"data\":[" + sb.to_string() + "]}"
+}
+
+// Signed in at Apps, its list asked for and not answered; the page drawn.
+fn ag_run(h~ : Double = 900.0) -> (PcbRun, ui::Tester) {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  (r.settle)()
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=h, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  (r, t)
+}
+
+fn ag_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(words) && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+fn ag_png() -> Bytes {
+  let b = Bytes::new(8)
+  for i, x in [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn ag_asks(r : PcbRun, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in r.h.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ag_header(r : PcbRun, path : String, name : String) -> String {
+  for s in r.h.sent {
+    if s.req.path.starts_with(path) {
+      return comma_protocol::header_value(s.req.headers, name).unwrap_or("")
+    }
+  }
+  ""
+}
+
+fn ag_image(r : PcbRun, path : String) -> Bool {
+  match r.h.find("GET", path) {
+    Some(q) => {
+      r.h.answer_id(q.id, 200, [("content-type", "image/png")], ag_png())
+      (r.settle)()
+      true
+    }
+    None => false
+  }
+}
+
+test "apps P1-185: while read only the loader; not read: why and Retry; none: the empty state without search or views" {
+  let (r, t) = ag_run()
+  debug_assert(t.query(view::Role::Status, label=comma_app::msg("mini_apps_loading")) is Some(_), "the loader")
+  debug_assert(!ag_shows(t, comma_app::msg("mini_apps_empty")) && !ag_shows(t, comma_app::msg("mini_apps_load_failed")), "nothing else")
+  r.answer("GET", AG_LIST, 500, "{\"error\":\"boom\"}")
+  t.run_shown(300.0)
+  debug_assert(ag_shows(t, comma_app::msg("mini_apps_load_failed")), "not read")
+  let asks = r.asks("GET", AG_LIST)
+  t.click(view::Role::Button, label=comma_app::msg("mini_apps_retry"))
+  (r.settle)()
+  debug_assert(r.asks("GET", AG_LIST) == asks + 1, "Retry reads it again")
+  r.answer("GET", AG_LIST, 200, "{\"data\":[]}")
+  t.run_shown(300.0)
+  debug_assert(ag_shows(t, comma_app::msg("mini_apps_empty_title")) && ag_shows(t, comma_app::msg("mini_apps_empty")), "the empty state")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_apps_new")) is Some(_), "New app")
+  debug_assert(t.query(view::Role::TextField, label=comma_app::msg("mini_apps_search")) is None, "no search")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_apps_view_gallery")) is None && t.query(view::Role::Button, label=comma_app::msg("mini_apps_view_list")) is None, "no view switch")
+  t.dispose()
+}
+
+test "apps P1-186: a disabled app or another Workspace's preview opens its settings; this Workspace's preview runs" {
+  let (r, t) = ag_run()
+  r.answer("GET", AG_LIST, 200, ag_list([
+    ag_app("a_off", "Off", status="disabled"),
+    ag_app("a_draft", "Draft", live="null", latest="3"),
+    ag_app("a_other", "Other", ws="ws_2", live="null", latest="3"),
+  ]))
+  t.run_shown(300.0)
+  let apps = r.b.model.apps.get()
+  debug_assert(apps.length() == 3 && !apps[0].runnable && apps[1].runnable && !apps[2].runnable, "runnable as AppsRoute's")
+  t.click(view::Role::Button, label="Draft")
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/apps/a_draft/open") == 1, "its preview runs")
+  t.run_shown(300.0)
+  let opens = ag_asks(r, "POST", "/v1/comma/apps/")
+  t.click(view::Role::Button, label="Off")
+  (r.settle)()
+  t.run_shown(300.0)
+  debug_assert(ag_asks(r, "POST", "/v1/comma/apps/") == opens, "no session opened")
+  debug_assert(t.query(view::Role::Group, label="mini-app-settings:a_off") is Some(_), "its settings")
+  debug_assert(r.asks("GET", AG_LIST + "/a_off") >= 1, "its settings read")
+  t.dispose()
+}
+
+test "apps P1-083: a card shows its cover, else its icon, else the glyph; covers are read only near the view" {
+  let (r, t) = ag_run()
+  let apps : Array[String] = [ag_app("a_cover", "Cover", cover=true, icon=true), ag_app("a_icon", "Icon", icon=true), ag_app("a_none", "None")]
+  for i in 0..<40 {
+    apps.push(ag_app("a_far" + i.to_string(), "Far " + i.to_string(), cover=true))
+  }
+  r.answer("GET", AG_LIST, 200, ag_list(apps))
+  t.run_shown(300.0)
+  debug_assert(ag_image(r, "/v1/comma/apps/a_cover/cover?v=2"), "the cover read")
+  debug_assert(ag_header(r, "/v1/comma/apps/a_cover/cover", "x-comma-app-via") == "workspace/ws_1", "with the access path")
+  debug_assert(ag_image(r, "/v1/comma/apps/a_icon/icon?v=2"), "the icon read")
+  let _ = ag_image(r, "/v1/comma/apps/a_cover/icon?v=2")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="apps-card-cover:a_cover") is Some(_), "the cover in its sheet")
+  debug_assert(t.query(view::Role::Group, label="apps-icon:a_icon") is Some(_), "no cover: the icon")
+  debug_assert(t.query(view::Role::Group, label="apps-card-cover:a_none") is None && t.query(view::Role::Group, label="apps-icon:a_none") is None, "neither: the glyph")
+  let covers = ag_asks(r, "GET", "/v1/comma/apps/a_far")
+  debug_assert(covers > 0 && covers < 40, "only the covers near the view read")
+  debug_assert(ag_asks(r, "GET", "/v1/comma/apps/a_far39/cover") == 0, "the last card's not")
+  t.dispose()
+}
+
+test "apps P1-084: an entry's More shows under the pointer and the keys, its menu opens the app in a window" {
+  let (r, t) = ag_run()
+  let windowed : Array[String] = []
+  r.b.on_app_window(Some(fn(id : String) { windowed.push(id) }))
+  r.answer("GET", AG_LIST, 200, ag_list([ag_app("a_one", "One")]))
+  t.run_shown(300.0)
+  let more = comma_app::msg("mini_app_actions")
+  debug_assert(t.query(view::Role::Button, label=more) is None, "hidden at rest")
+  let card = t.get(view::Role::Group, label="apps-card:a_one").rect
+  t.move_to(card.0 + card.2 / 2.0, card.1 + 40.0)
+  t.run_shown(200.0)
+  let b = t.get(view::Role::Button, label=more).rect
+  debug_assert((card.0 + card.2 - (b.0 + b.2) - comma_tokens::space_sm).abs() < 1.0 && (b.1 - card.1 - comma_tokens::space_sm).abs() < 1.0, "at the top right, 6 in")
+  t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=more) is Some(_), "still shown over it")
+  t.click(view::Role::Button, label=more)
+  t.run_shown(300.0)
+  for k in ["mini_app_open", "mini_app_open_in_window", "mini_app_settings"] {
+    debug_assert(t.query(view::Role::MenuItem, label=comma_app::msg(k)) is Some(_), "the menu: " + k)
+  }
+  t.click(view::Role::MenuItem, label=comma_app::msg("mini_app_open_in_window"))
+  (r.settle)()
+  debug_assert(windowed == ["a_one"] && r.asks("POST", "/v1/comma/apps/a_one/open") == 1, "in a window of its own, running")
+  t.dispose()
+  // (the keys: a card focused shows it; a list row has one too)
+  let (r2, t2) = ag_run()
+  r2.answer("GET", AG_LIST, 200, ag_list([ag_app("a_one", "One")]))
+  t2.run_shown(300.0)
+  let mut n = 0
+  while t2.query(view::Role::Button, label=more) is None && n < 40 {
+    t2.tab()
+    t2.run_shown(50.0)
+    n = n + 1
+  }
+  debug_assert(t2.query(view::Role::Button, label=more) is Some(_), "shown with the keys")
+  r2.b.act(comma_app_state::AppAction::SetAppsView(comma_app_state::AppsView::AppsList))
+  t2.run_shown(300.0)
+  let row = t2.get(view::Role::Group, label="apps-row:a_one").rect
+  t2.move_to(row.0 + 40.0, row.1 + row.3 / 2.0)
+  t2.run_shown(200.0)
+  debug_assert(t2.query(view::Role::Button, label=more) is Some(_), "a row's More")
+  t2.dispose()
+}
+
+// (an app run from the page: its session asked for, not answered; the web views counted)
+fn ag_running(caps~ : String = "[\"identity.basic\"]") -> (PcbRun, ui::Tester, Array[String]) {
+  let (r, t) = ag_run()
+  let mounted : Array[String] = []
+  comma_app::set_web_views(Some(fn(_s : view::View, what : comma_app::WebSlot) {
+    match what {
+      comma_app::WebSlot::MiniAppSlot(id) => mounted.push(id)
+      _ => ()
+    }
+    false
+  }))
+  r.answer("GET", AG_LIST, 200, ag_list([ag_app("a_one", "One", caps=caps)]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="One")
+  (r.settle)()
+  t.run_shown(300.0)
+  (r, t, mounted)
+}
+
+test "apps P1-188: a paused app says so with Reload and no web view; a gone one says so without" {
+  let (r, t, mounted) = ag_running()
+  r.answer("POST", "/v1/comma/apps/a_one/open", 402, "{\"error\":\"app_paused\"}")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label="mini-app-notice:a_one") is Some(_), "the notice")
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_paused_title")) && ag_shows(t, comma_app::msg("mini_app_paused_description")), "paused, and why")
+  debug_assert(mounted.length() == 0, "no web view")
+  let opens = r.asks("POST", "/v1/comma/apps/a_one/open")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_reload"), within=t.get(view::Role::Status, label="mini-app-notice:a_one"))
+  (r.settle)()
+  debug_assert(r.asks("POST", "/v1/comma/apps/a_one/open") == opens + 1, "Reload opens it again")
+  r.answer("POST", "/v1/comma/apps/a_one/open", 404, "{\"error\":\"not_found\"}")
+  t.run_shown(300.0)
+  debug_assert(ag_shows(t, comma_app::msg("mini_app_unavailable_title")), "gone")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_reload"), within=t.get(view::Role::Status, label="mini-app-notice:a_one")) is None, "no Reload")
+  debug_assert(mounted.length() == 0, "still no web view")
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+fn ag_open_running(r : PcbRun, t : ui::Tester, caps : String) -> String {
+  r.answer("POST", "/v1/comma/apps/a_one/open", 200, "{\"app\":" + ag_app("a_one", "One", caps=caps) + ",\"version\":2,\"digest\":\"sha256:one2\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}")
+  debug_assert(r.h.respond_bytes("GET", "/v1/comma/workspaces/ws_1/apps/a_one/versions/2/bundle", 200, comma_protocol::mini_app_pack([("index.html", "<p>One</p>")])), "the bundle read")
+  (r.settle)()
+  t.run_shown(300.0)
+  r.b.mini_app_key("a_one").unwrap_or("")
+}
+
+test "apps P1-189, P1-002: a link's confirm shows the whole URL and Cancel answers opened false; a Task's shows its words" {
+  let (r, t, mounted) = ag_running(caps="[\"identity.basic\",\"links.open\",\"tasks.create\"]")
+  let key = ag_open_running(r, t, "[\"identity.basic\",\"links.open\",\"tasks.create\"]")
+  debug_assert(key != "" && mounted == ["a_one"], "running in its web view")
+  r.b.mini_app_invoke(key, "1", "links.open", "{\"url\":\"https://evil.example/x\"}")
+  let _ = r.b.mini_app_take(key)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Group, label="mini-app-confirm-detail") is Some(_) && ag_shows(t, "https://evil.example/x"), "the whole link")
+  t.click(view::Role::Button, label=comma_app::msg("mini_app_cancel"))
+  let got = r.b.mini_app_take(key)
+  debug_assert(got.length() == 1 && got[0].1.get_str("status") == Some("done") && comma_protocol::encode(got[0].1.get("value").unwrap_or(json::Json::Null)) == "{\"opened\":false}", "opened false")
+  debug_assert(r.opened.length() == 0, "nothing opened")
+  r.b.mini_app_invoke(key, "2", "tasks.propose", "{\"text\":\"第一行\\n第二行\"}")
+  let _ = r.b.mini_app_take(key)
+  t.run_shown(300.0)
+  let mut words = ""
+  for d in t.drawn() {
+    if d.words.contains("第一行") {
+      words = d.words
+    }
+  }
+  debug_assert(words.contains("第一行\n第二行") && !words.contains("{") && !words.contains("\\n"), "two lines of plain words: " + words)
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "apps P1-001: an app's page gets Comma's tokens for the theme, and again as it changes" {
+  let r = pcb_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  r.answer("GET", AG_LIST, 200, ag_list([ag_app("a_one", "One")]))
+  r.b.act(comma_app_state::AppAction::RunApp(Some("a_one")))
+  (r.settle)()
+  r.answer("POST", "/v1/comma/apps/a_one/open", 200, "{\"app\":" + ag_app("a_one", "One") + ",\"version\":2,\"digest\":\"sha256:one2\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}")
+  let key = r.b.mini_app_key("a_one").unwrap_or("")
+  comma_ui::set_dark(Some(true))
+  let tokens = match json::parse(r.b.mini_app_init(key, true, fn(_c : String) { true })) {
+    Ok(v) => v.get("tokens").unwrap_or(json::Json::Null)
+    Err(_) => json::Json::Null
+  }
+  let dark_bg = mini_app_css_color(comma_ui::colors().bg_primary)
+  debug_assert(tokens.get_str("--comma-background") == Some(dark_bg), "the dark background")
+  debug_assert(tokens.get_str("--comma-text-sm") == Some("13px") && tokens.get_str("--comma-text-sm-leading") == Some("20px"), "the type's size")
+  debug_assert(tokens.get_str("--comma-radius-lg") == Some("10px") && tokens.get_str("--comma-font").unwrap_or("") != "", "radii and the font")
+  comma_ui::set_dark(Some(false))
+  let light = mini_app_tokens()
+  debug_assert(light.get_str("--comma-background") == Some(mini_app_css_color(comma_ui::colors().bg_primary)) && light.get_str("--comma-background") != Some(dark_bg), "light now")
+  comma_ui::set_dark(None)
+}

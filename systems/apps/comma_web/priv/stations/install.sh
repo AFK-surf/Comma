@@ -29,6 +29,8 @@ if [ -z "$token" ] && [ ! -f "$data/mesh/cloud.json" ]; then
   echo "Get a token from \"Add station\" in Comma. Without one, only an enrolled station is updated." >&2
   exit 2
 fi
+move_station=""
+[ "${2:-}" = "--move-station" ] && move_station=yes
 # A station enrolled elsewhere (still.fail cloud, or another Comma) is left alone: updating it from here would
 # replace its release with Comma's, and enrolling it would move it out of its workspace. Moving it needs
 # --move-station after the token. A cloud.json without a provider is a Comma one.
@@ -38,15 +40,15 @@ if [ -f "$cloud" ]; then
   enrolled_origin=$(sed -n 's/.*"origin" *: *"\([^"]*\)".*/\1/p' "$cloud" | head -1)
   if [ "${enrolled_provider:-stillfail}" != comma ] || [ "$enrolled_origin" != "$origin" ]; then
     if [ -z "$token" ]; then
-      echo "The station in $data is enrolled with ${enrolled_provider:-stillfail} at ${enrolled_origin:-an unknown origin}, not this Comma ($origin)." >&2
-      echo "Update it from where it is enrolled. Nothing was changed." >&2
+      echo "Error: the station in $data is enrolled with ${enrolled_provider:-stillfail} at ${enrolled_origin:-an unknown origin}, not this Comma ($origin)." >&2
+      echo "Aborted: update it from where it is enrolled. Nothing was changed." >&2
       exit 3
     fi
-    if [ "${2:-}" != "--move-station" ]; then
-      echo "The station in $data is enrolled with ${enrolled_provider:-stillfail} at ${enrolled_origin:-an unknown origin}." >&2
+    if [ -z "$move_station" ]; then
+      echo "Error: the station in $data is enrolled with ${enrolled_provider:-stillfail} at ${enrolled_origin:-an unknown origin}." >&2
       echo "Enrolling it here moves it to Comma and replaces its release. To do that, run:" >&2
       echo "  curl -fsSL $origin/stations/install.sh | sh -s -- $token --move-station" >&2
-      echo "Nothing was changed." >&2
+      echo "Aborted: station was not enrolled. Nothing was changed." >&2
       exit 3
     fi
   fi
@@ -175,14 +177,27 @@ fi
 # What the running station says of itself (run/station.json): its pid, when it started, what it can do.
 station_json="$data/run/station.json"
 said() { sed -n "s/.*\"$1\": *\([0-9]*\).*/\1/p" "$station_json" 2>/dev/null | head -1; }
-pid=""
-if [ -z "$token" ] && [ -f "$station_json" ]; then
-  pid=$(said pid)
-  case "$(ps -p "${pid:-0}" -o command= 2>/dev/null)" in
-    *comma-station*|*stillfail-station*) ;;
-    *) pid="" ;;
+prev_started=""
+prev_pid=""
+if [ -f "$station_json" ]; then
+  prev_started=$(said startedAt)
+  cand_pid=$(said pid)
+  case "$(ps -p "${cand_pid:-0}" -o command= 2>/dev/null)" in
+    *comma-station*|*stillfail-station*) prev_pid="$cand_pid" ;;
   esac
 fi
+pid=""
+[ -z "$token" ] && pid="$prev_pid"
+stop_pid() {
+  sp_pid="$1"
+  [ -n "$sp_pid" ] && kill -0 "$sp_pid" 2>/dev/null || return 0
+  kill "$sp_pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$sp_pid" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -9 "$sp_pid" 2>/dev/null || true
+}
 without_path() { sed -e 's#<key>PATH</key><string>[^<]*</string>##' -e '/^Environment=PATH=/d' "$1"; }
 same_service() { [ -z "$service_file" ] || { [ -f "$service_file" ] && [ "$(without_path "$tmp/service")" = "$(without_path "$service_file")" ]; }; }
 inside_station() {
@@ -256,27 +271,40 @@ step restart
 if [ "$os" = Darwin ]; then
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break; sleep 1; done
-  if [ "$data" != "$final_data" ]; then
-    launchctl bootout "gui/$(id -u)/$former_label" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/$former_label" >/dev/null 2>&1 || break; sleep 1; done
-    rm -f "$HOME/Library/LaunchAgents/$former_label.plist"
+  if [ "$data" != "$final_data" ] || [ -n "$move_station" ]; then
+    for old_label in "$former_label" org.3720.ember.station build.monoid.station; do
+      old_plist="$HOME/Library/LaunchAgents/$old_label.plist"
+      # Stop fail.still.station unconditionally when migrating ~/.stillfail; stop other plists only when they target $data.
+      if { [ "$data" != "$final_data" ] && [ "$old_label" = "$former_label" ]; } || { [ -f "$old_plist" ] && grep -Fq "$data" "$old_plist" 2>/dev/null; }; then
+        launchctl bootout "gui/$(id -u)/$old_label" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/$old_label" >/dev/null 2>&1 || break; sleep 1; done
+        rm -f "$old_plist"
+      fi
+    done
   fi
+  [ -n "$prev_pid" ] && stop_pid "$prev_pid"
 else
   if user_systemd; then
     systemctl --user stop "$unit" 2>/dev/null || true
-    if [ "$data" != "$final_data" ]; then
-      systemctl --user disable --now stillfail-station.service 2>/dev/null || true
-      rm -f "$unit_dir/stillfail-station.service"
+    if [ "$data" != "$final_data" ] || [ -n "$move_station" ]; then
+      for old_unit in stillfail-station.service monoid-station.service; do
+        old_unit_file="$unit_dir/$old_unit"
+        if { [ "$data" != "$final_data" ] && [ "$old_unit" = "stillfail-station.service" ]; } || { [ -f "$old_unit_file" ] && grep -Fq "$data" "$old_unit_file" 2>/dev/null; }; then
+          systemctl --user disable --now "$old_unit" 2>/dev/null || true
+          rm -f "$old_unit_file"
+        fi
+      done
     fi
   fi
-  if [ "$data" != "$final_data" ] && [ -f "$data/stillfail.pid" ]; then
-    kill "$(cat "$data/stillfail.pid")" 2>/dev/null || true
+  if { [ "$data" != "$final_data" ] || [ -n "$move_station" ]; } && [ -f "$data/stillfail.pid" ]; then
+    stop_pid "$(cat "$data/stillfail.pid" 2>/dev/null || true)"
     rm -f "$data/stillfail.pid"
   fi
   if [ -f "$data/station.pid" ]; then
-    kill "$(cat "$data/station.pid")" 2>/dev/null || true
+    stop_pid "$(cat "$data/station.pid" 2>/dev/null || true)"
     rm -f "$data/station.pid"
   fi
+  [ -n "$prev_pid" ] && stop_pid "$prev_pid"
 fi
 [ -n "$swapped" ] || swap_app
 rm -rf "$app.old"
@@ -288,6 +316,7 @@ if [ "$data" != "$final_data" ]; then
   rm -f "$HOME/.local/bin/stillfail"
   data="$final_data"
   app="$data/app"
+  station_json="$data/run/station.json"
 fi
 fi
 mkdir -p "$HOME/.local/bin"
@@ -295,20 +324,91 @@ ln -sf "$app/bin/comma-station" "$HOME/.local/bin/comma-station"
 
 if [ -n "$token" ]; then
   echo "Enrolling this station in Comma..."
-  "$app/bin/comma-station" station enroll "$origin" "$token" --provider comma
+  enroll_err="$tmp/enroll.err"
+  if ! "$app/bin/comma-station" station enroll "$origin" "$token" --provider comma 2>"$enroll_err"; then
+    cat "$enroll_err" >&2
+    if grep -Eq 'token_expired_or_used|answered (405|410):' "$enroll_err" 2>/dev/null && ! grep -Eqi 'generate a (new|fresh)|重新生成' "$enroll_err" 2>/dev/null; then
+      echo "Enrollment tokens are single-use and expire. Generate a fresh install command in Comma (Settings > My devices) and run it again." >&2
+    fi
+    exit 1
+  fi
 fi
+
+# Wait until the station service is actually running (fresh run/station.json pid or verified service state).
+wait_station_ready() {
+  ws_mode="$1"
+  ws_wait="${COMMA_STATION_START_WAIT:-15}"
+  [ "$ws_wait" = "0" ] && return 0
+  ws_kicked=""
+  ws_i=0
+  while [ "$ws_i" -lt "$ws_wait" ]; do
+    ws_i=$((ws_i + 1))
+    cur_started=$(said startedAt)
+    cur_pid=$(said pid)
+    if [ -n "$cur_started" ] && [ "$cur_started" != "$prev_started" ] && [ -n "$cur_pid" ] && kill -0 "$cur_pid" 2>/dev/null; then
+      return 0
+    fi
+    case "$ws_mode" in
+      launchd)
+        lp=$(launchctl print "gui/$(id -u)/$label" 2>/dev/null || true)
+        case "$lp" in
+          *"state = running"*)
+            lp_pid=$(printf '%s\n' "$lp" | sed -n 's/.*pid = \([0-9][0-9]*\).*/\1/p' | head -1)
+            if [ -z "$lp_pid" ] || kill -0 "$lp_pid" 2>/dev/null; then
+              return 0
+            fi
+            ;;
+          *"last exit code = (never exited)"*|*"last exit code = 0"*) ;;
+          *"last exit code = "*) return 1 ;;
+        esac
+        if [ -z "$ws_kicked" ] && [ "$ws_i" -ge 2 ]; then
+          ws_kicked=yes
+          launchctl kickstart -k "gui/$(id -u)/$label" 2>/dev/null || true
+        fi
+        ;;
+      systemd)
+        unit_state=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null || true)
+        unit_sub=$(systemctl --user show -p SubState --value "$unit" 2>/dev/null || true)
+        if [ "$unit_state" = active ] && { [ -z "$unit_sub" ] || [ "$unit_sub" = running ]; }; then
+          return 0
+        fi
+        if [ "$unit_state" = failed ]; then
+          return 1
+        fi
+        ;;
+      nohup)
+        if [ -n "${new_pid:-}" ]; then
+          if ! kill -0 "$new_pid" 2>/dev/null; then
+            return 1
+          fi
+          [ "$ws_i" -ge 2 ] && return 0
+        fi
+        ;;
+    esac
+    sleep 1
+  done
+  return 1
+}
 
 if [ -n "$handed" ]; then
   :
 elif [ "$os" = Darwin ]; then
   mkdir -p "$(dirname "$plist")"
   cp "$tmp/service" "$plist"
+  # Re-enable in case the service was previously disabled; otherwise bootstrap loads it without running it.
+  launchctl enable "gui/$(id -u)/$label" 2>/dev/null || true
   started=""
   for _ in 1 2 3 4 5; do
     launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && { started=yes; break; }
     sleep 2
   done
-  [ -n "$started" ] || { echo "The station service did not start: launchctl bootstrap gui/$(id -u) $plist" >&2; exit 1; }
+  [ -n "$started" ] || { echo "Error: the station service did not load: launchctl bootstrap gui/$(id -u) $plist" >&2; echo "  Log: $data/station.log" >&2; exit 1; }
+  if ! wait_station_ready launchd; then
+    echo "Error: the station service ($label) is loaded but not running." >&2
+    echo "  Log: $data/station.log" >&2
+    echo "  Inspect: launchctl print gui/$(id -u)/$label" >&2
+    exit 1
+  fi
 else
   if user_systemd; then
     mkdir -p "$unit_dir"
@@ -316,10 +416,23 @@ else
     systemctl --user daemon-reload
     systemctl --user enable "$unit" >/dev/null 2>&1
     systemctl --user restart "$unit"
+    if ! wait_station_ready systemd; then
+      unit_state=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null || true)
+      echo "Error: the station service ($unit) did not start (state: ${unit_state:-unknown})." >&2
+      echo "  Log: $data/station.log" >&2
+      echo "  Inspect: systemctl --user status $unit" >&2
+      exit 1
+    fi
     loginctl enable-linger "$(id -un)" 2>/dev/null || lingering="no"
   else
     nohup env PATH="$agent_path" COMMA_STATION_DATA="$data" "$app/bin/comma-station" start >> "$data/station.log" 2>&1 &
-    echo $! > "$data/station.pid"
+    new_pid=$!
+    echo "$new_pid" > "$data/station.pid"
+    if ! wait_station_ready nohup; then
+      echo "Error: the station process exited immediately after start." >&2
+      echo "  Log: $data/station.log" >&2
+      exit 1
+    fi
     no_service="yes"
   fi
 fi
@@ -332,6 +445,7 @@ else
 fi
 echo "  App: $app"
 echo "  Data: $data"
+echo "  Log: $data/station.log"
 echo "  Status: comma-station status"
 [ "$os" = Linux ] && [ -z "${no_service:-}" ] && echo "  Service: systemctl --user status $unit"
 [ -n "${lingering:-}" ] && echo "  To keep it running while signed out: sudo loginctl enable-linger $(id -un)"

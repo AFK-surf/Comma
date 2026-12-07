@@ -244,7 +244,9 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       :release_workload
     )
 
+    get("/orgs/:org/schedules", DashboardAPIController, :org_schedules)
     get("/orgs/:org/group-coverage/chats", DashboardAPIController, :group_coverage_chats)
+    get("/orgs/:org/usage", DashboardAPIController, :org_usage)
     post("/orgs/:org/group-coverage/refresh", DashboardAPIController, :group_coverage_refresh)
     # The first-run checklist on the Overview.
     get("/orgs/:org/onboarding", DashboardAPIController, :onboarding)
@@ -309,6 +311,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # Settings with Access.
     scope "/orgs/:org/projects/:id" do
       # The swarm's still.fail link: how it stands, its usage, connecting it.
+      get("/usage", DashboardAPIController, :project_usage)
       get("/stillfail", DashboardAPIController, :project_stillfail)
       post("/stillfail/line", DashboardAPIController, :connect_project_stillfail)
       delete("/stillfail/stations", DashboardAPIController, :disconnect_project_stillfail)
@@ -545,7 +548,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       )
 
       get("/schedules", DashboardAPIController, :project_schedules)
+      get("/schedules/preview", DashboardAPIController, :preview_project_schedule)
+      put("/schedules/:schedule_id", DashboardAPIController, :update_project_schedule)
       delete("/schedules/:schedule_id", DashboardAPIController, :delete_project_schedule)
+      post("/schedules/:schedule_id/pause", DashboardAPIController, :pause_project_schedule)
+      post("/schedules/:schedule_id/resume", DashboardAPIController, :resume_project_schedule)
+      post("/loops/:loop_id/pause", DashboardAPIController, :pause_project_loop)
+      post("/loops/:loop_id/resume", DashboardAPIController, :resume_project_loop)
+      post("/loops/:loop_id/end", DashboardAPIController, :end_project_loop)
       get("/settings", DashboardAPIController, :project_settings)
       patch("/settings", DashboardAPIController, :update_project_settings)
       put("/settings/department", DashboardAPIController, :put_project_department)
@@ -599,6 +609,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       "/orgs/:org/data-policy/:project_id/connects/:connect_id/people",
       DashboardAPIController,
       :data_policy_people
+    )
+
+    get(
+      "/orgs/:org/data-policy/:project_id/connects/:connect_id/departments",
+      DashboardAPIController,
+      :data_policy_departments
     )
 
     # Cross-Swarm asks to one Swarm: its leads and org owners only; anyone else
@@ -1160,6 +1176,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs", SPAController, :index)
     get("/orgs/:org", SPAController, :index)
     get("/orgs/:org/group-coverage", SPAController, :index)
+    get("/orgs/:org/usage", SPAController, :index)
+    get("/orgs/:org/schedules", SPAController, :index)
     get("/orgs/:org/projects", SPAController, :index)
     get("/orgs/:org/projects/:id", SPAController, :index)
     # Agent Swarm pages: Agents (an agent's address opens it in the detail
@@ -1167,7 +1185,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # retired Schedules page is its Scheduled view), Connections (the retired
     # Integrations page is its messaging section), Settings (Access is a
     # section of it), and the retired Websites page, which opens the Overview.
-    for page <- ~w(agents devices plugins skills tasks schedules settings access websites) do
+    for page <- ~w(agents devices plugins skills usage tasks schedules settings access websites) do
       get("/orgs/:org/projects/:id/#{page}", SPAController, :index)
     end
 

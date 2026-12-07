@@ -107,6 +107,7 @@ defmodule SalixWeb.OAuthFlow do
             "comma_member" => Keyword.get(opts, :comma_member),
             "bft_member" => Keyword.get(opts, :bft_member),
             "app_source" => Keyword.get(opts, :app_source),
+            "owner" => Keyword.get(opts, :owner),
             # Who connects the account (product code only, never HTTP
             # params): strict Swarm governance uses it (`SalixAgent.SwarmGovernance`).
             "authorized_by" => Keyword.get(opts, :authorized_by),
@@ -1152,6 +1153,9 @@ defmodule SalixWeb.OAuthFlow do
 
   # The open_id the organization's app gives the member's email, read with
   # that app's own tenant token (scope `contact:user.id:readonly`).
+  # `batch_get_id` matches `email` only and ignores `enterprise_email`, so an
+  # empty result falls back to the app's Contacts directory walk for an exact
+  # `email` or `enterprise_email` match.
   defp member_owner(tenant_id, provider, app, email) do
     email = if is_binary(email), do: email |> String.trim() |> String.downcase(), else: ""
 
@@ -1163,6 +1167,11 @@ defmodule SalixWeb.OAuthFlow do
     }
 
     api = if provider == "lark", do: SalixIM.Provider.Lark.API, else: SalixIM.Provider.Feishu.API
+
+    directory =
+      if provider == "lark",
+        do: SalixIM.Provider.Lark.Directory,
+        else: SalixIM.Provider.Feishu.Directory
 
     with true <- email != "" || {:error, {:device_refused, "member_email_missing"}},
          {:ok, data} <-
@@ -1177,8 +1186,17 @@ defmodule SalixWeb.OAuthFlow do
             do: open_id
 
       case Enum.uniq(found) do
-        [open_id] -> {:ok, Map.put(app, "owner_open_id", open_id)}
-        _none -> {:error, {:device_refused, "member_not_in_directory"}}
+        [open_id] ->
+          {:ok, Map.put(app, "owner_open_id", open_id)}
+
+        [] ->
+          case directory.find_open_id_by_email(connect, email) do
+            {:ok, open_id} -> {:ok, Map.put(app, "owner_open_id", open_id)}
+            :none -> {:error, {:device_refused, "member_not_in_directory"}}
+          end
+
+        _multiple ->
+          {:error, {:device_refused, "member_not_in_directory"}}
       end
     end
   end

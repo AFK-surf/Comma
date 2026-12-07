@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getDmgArtifactName,
+  getDmgFormat,
   normalizeReleaseArtifactNames,
   validateReleaseArtifacts,
   writeWindowsInstallerPointer,
@@ -60,6 +61,14 @@ describe("getDmgArtifactName", () => {
 
     expect(name).toBe("Comma-1.2.3-staging.abcdef0.dmg");
     expect(name).not.toMatch(/[a-f0-9]{64}\.dmg$/);
+  });
+});
+
+describe("getDmgFormat", () => {
+  it("keeps LZMA for production and uses lzfse for staging", () => {
+    expect(getDmgFormat("prod")).toBe("ULMO");
+    expect(getDmgFormat("staging")).toBe("ULFO");
+    expect(getDmgFormat(undefined)).toBe("ULMO");
   });
 });
 

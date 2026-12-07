@@ -46,7 +46,9 @@ defmodule BridgeForTeams.MemoryWriters do
   @doc """
   Says who may reach a `"standard"` project's Router through its Feishu and
   Lark connects. While `restricted` is false anyone may; while it is true only
-  the people in `members` and the project's lead principals. Each entry names
+  the people in `members` and the project's lead principals. Optional
+  `deny_external: true` blocks actors from external tenants before the
+  whitelist runs (omitting it preserves the current setting). Each entry names
   one of this Group's connects and a provider user id in it. The list is kept
   when the switch is off. A `"cxo"` project's is
   `{:error, :inbound_whitelist_locked}`.
@@ -56,27 +58,115 @@ defmodule BridgeForTeams.MemoryWriters do
           Ecto.UUID.t(),
           String.t(),
           term(),
-          term()
+          term(),
+          keyword()
         ) :: result()
-  def set_inbound_whitelist(org, user_id, project_id, restricted, members)
-      when is_boolean(restricted) and is_list(members) do
+  def set_inbound_whitelist(org, user_id, project_id, restricted, members, opts \\ [])
+
+  def set_inbound_whitelist(org, user_id, project_id, restricted, members, opts)
+      when is_boolean(restricted) and is_list(members) and is_list(opts) do
     with {:ok, tenant_id, project} <- project_scope(org, user_id, project_id),
          :ok <- whitelist_editable(project),
          {:ok, overview} <- client().memory_writers_overview(tenant_id, project.salix_group_id),
+         {:ok, deny_external} <- resolve_deny_external(opts, overview),
          connects = MapSet.new(overview["connects"] || [], & &1["connect_id"]),
+         lark_connects = lark_suite_connect_ids(overview["connects"] || []),
+         {:ok, departments} <- resolve_departments(opts, overview, lark_connects),
          {:ok, keys} <- writer_keys(members, connects) do
-      # A Swarm from before the whitelist has never had its leads written:
-      # the sync is queued before the switch can shut them out.
-      if restricted, do: sync_leads(project)
+      # A Swarm from before the whitelist has never had its leads written, and
+      # changing department rules must recompile `department_principals`.
+      if restricted or Keyword.has_key?(opts, :departments) or departments != [],
+        do: sync_leads(project)
+
+      payload =
+        %{"restricted" => restricted, "members" => keys}
+        |> then(&if(deny_external, do: Map.put(&1, "deny_external", true), else: &1))
+        |> then(&if(departments == [], do: &1, else: Map.put(&1, "departments", departments)))
 
       client().update_group(project.salix_group_id, tenant_id, %{
-        "inbound_whitelist" => %{"restricted" => restricted, "members" => keys}
+        "inbound_whitelist" => payload
       })
     end
   end
 
-  def set_inbound_whitelist(_org, _user_id, _project_id, _restricted, _members),
+  def set_inbound_whitelist(_org, _user_id, _project_id, _restricted, _members, _opts),
     do: {:error, :invalid_principal}
+
+  defp resolve_deny_external(opts, overview) do
+    case Keyword.fetch(opts, :deny_external) do
+      :error ->
+        {:ok, get_in(overview, ["inbound_whitelist", "deny_external"]) == true}
+
+      {:ok, value} when is_boolean(value) ->
+        {:ok, value}
+
+      {:ok, _invalid} ->
+        {:error, {:bad_request, "inbound_whitelist.deny_external must be a boolean"}}
+    end
+  end
+
+  defp resolve_departments(opts, overview, lark_connects) do
+    case Keyword.fetch(opts, :departments) do
+      :error ->
+        existing =
+          case get_in(overview, ["inbound_whitelist", "departments"]) do
+            list when is_list(list) -> Enum.filter(list, &is_map/1)
+            _other -> []
+          end
+
+        {:ok, existing}
+
+      {:ok, list} when is_list(list) ->
+        department_rules(list, lark_connects)
+
+      {:ok, _invalid} ->
+        {:error, {:bad_request, "inbound_whitelist.departments must be a list"}}
+    end
+  end
+
+  defp department_rules(list, lark_connects) do
+    list
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, acc} ->
+      with %{} <- entry,
+           {:ok, connect_id} <- present(entry["connect_id"], :invalid_department_rule),
+           true <- MapSet.member?(lark_connects, connect_id),
+           {:ok, department_id} <- present(entry["department_id"], :invalid_department_rule),
+           include_children = Map.get(entry, "include_children", true),
+           true <- is_boolean(include_children) do
+        rule = %{
+          "connect_id" => connect_id,
+          "department_id" => department_id,
+          "include_children" => include_children
+        }
+
+        {:cont, {:ok, [rule | acc]}}
+      else
+        _invalid ->
+          {:halt, {:error, {:bad_request, "invalid inbound_whitelist.departments entry"}}}
+      end
+    end)
+    |> case do
+      {:ok, rules} ->
+        unique =
+          rules
+          |> Enum.reverse()
+          |> Enum.uniq_by(&{&1["connect_id"], &1["department_id"]})
+
+        if length(unique) <= 50,
+          do: {:ok, unique},
+          else: {:error, {:bad_request, "at most 50 department rules"}}
+
+      error ->
+        error
+    end
+  end
+
+  defp lark_suite_connect_ids(connects) do
+    for %{"connect_id" => id, "provider" => provider} <- connects,
+        is_binary(id) and id != "" and provider in ["feishu", "lark"],
+        into: MapSet.new(),
+        do: id
+  end
 
   @doc """
   Says who may make the assistant change its memory. While `restricted` is
@@ -135,6 +225,14 @@ defmodule BridgeForTeams.MemoryWriters do
     with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
          {:ok, connect_id} <- present(connect_id, :connect_not_found) do
       client().data_policy_describe_people(tenant_id, group_id, connect_id, Enum.take(ids, 50))
+    end
+  end
+
+  @doc "Departments visible in one Feishu or Lark connect's Contacts data range."
+  def departments(org, user_id, project_id, connect_id) do
+    with {:ok, tenant_id, group_id} <- scope(org, user_id, project_id),
+         {:ok, connect_id} <- present(connect_id, :connect_not_found) do
+      Client.call_optional(:data_policy_departments, [tenant_id, group_id, connect_id])
     end
   end
 

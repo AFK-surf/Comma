@@ -1,0 +1,253 @@
+// An install's sign-in in the browser over `FakeHost` (P1-245, 246): checked every 2 s with the server's own attempt
+// until it is done, refused or given up, and never after the page is left, the plugin taken out, the workspace switched
+// or the session ended. What an install or uninstall ended with, as it is told. Answers that come out of order.
+
+import "comma_protocol"
+
+let PS_INSTALL : String = "/v1/comma/workspaces/ws_1/plugins/github/install"
+
+fn ps_answer(installed : Bool, authorization : String) -> String {
+  "{\"plugin\":" + lv_plugin("github", installed) + ",\"authorization\":" + authorization + "}"
+}
+
+fn ps_catalog(github : Bool) -> String {
+  "{\"data\":[" + lv_plugin("github", github) + "," + lv_plugin("linear", true) + "]}"
+}
+
+fn ps_host() -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(false)), "the catalog")
+  h
+}
+
+// (an install answered with its page: the sign-in is waited on)
+fn ps_waiting() -> FakeHost {
+  let h = ps_host()
+  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")), "installed at the server")
+  debug_assert(h.core.plugins().authorization == Some(("github", "https://github.example/auth")) && ps_activity(h) == "authorizing", "waits on the page")
+  h
+}
+
+fn ps_activity(h : FakeHost) -> String {
+  h.core.plugins().plugins[0].activity
+}
+
+fn ps_asks(h : FakeHost) -> Int {
+  lv_count(h, "POST", PS_INSTALL)
+}
+
+// (the server says the sign-in is still waited on, as `pending_install_result` does: the state alone, no page)
+fn ps_pending(h : FakeHost) -> Bool {
+  h.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"state\":\"st_1\"}"))
+}
+
+fn ps_kinds(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for n in h.core.take_plugin_notices() {
+    out.push(n.kind + ":" + n.plugin + ":" + n.reason)
+  }
+  out.join(",")
+}
+
+test "plugins sign-in: checked within 2 s with its state, again while it is waited on; done, the plugin is connected" {
+  let h = ps_waiting()
+  h.advance(1999L)
+  debug_assert(ps_asks(h) == 1, "not before 2 s")
+  h.advance(1L)
+  debug_assert(ps_asks(h) == 2, "checked at 2 s")
+  let body = lv_body(h, "POST", PS_INSTALL)
+  debug_assert(body == "{\"contract\":\"unified_v1\",\"authorization_state\":\"st_1\",\"verify_only\":true}", body)
+  // (one check in flight, however long it takes)
+  h.advance(6000L)
+  debug_assert(ps_asks(h) == 2, "one at a time")
+  debug_assert(ps_pending(h) && ps_activity(h) == "authorizing", "still waited on")
+  debug_assert(h.core.plugins().authorization == Some(("github", "https://github.example/auth")), "its page the same")
+  h.advance(2000L)
+  // (a check that fails ends nothing)
+  debug_assert(h.fail("POST", PS_INSTALL, "offline") && ps_activity(h) == "authorizing", "a lost check")
+  h.advance(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 503, "{\"error\":\"plugins_unavailable\"}") && ps_activity(h) == "authorizing", "a refused check")
+  h.advance(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "done")
+  let v = h.core.plugins()
+  debug_assert(v.plugins[0].plugin.installed && v.plugins[0].activity == "idle" && v.authorization.is_none(), "connected, nothing waited on")
+  let asks = ps_asks(h)
+  h.advance(200000L)
+  debug_assert(ps_asks(h) == asks && ps_kinds(h) == "", "and nothing more asked or said")
+}
+
+test "plugins sign-in: given up after 120 s and at most 60 checks, and said once" {
+  let h = ps_waiting()
+  let mut at = 0L
+  while at < 118000L {
+    h.advance(2000L)
+    at += 2000L
+    let _ = ps_pending(h)
+  }
+  debug_assert(ps_activity(h) == "authorizing", "waited on until its end")
+  h.advance(2000L)
+  let asks = ps_asks(h)
+  debug_assert(asks <= 61, "the install and at most 60 checks: " + asks.to_string())
+  debug_assert(h.core.plugins().authorization.is_none() && ps_activity(h) == "idle", "given up at 120 s")
+  debug_assert(ps_kinds(h) == "authorization_timed_out:github:", "said")
+  h.advance(300000L)
+  debug_assert(ps_asks(h) == asks && ps_kinds(h) == "", "once, and nothing more asked")
+  // (a server that does not answer holds it no longer)
+  let g = ps_waiting()
+  g.advance(121000L)
+  debug_assert(g.core.plugins().authorization.is_none() && ps_kinds(g) == "authorization_timed_out:github:", "given up all the same")
+}
+
+test "plugins sign-in: left, its timer stops; shown again it is checked at once, past its end too, then given up" {
+  let h = ps_waiting()
+  let timers = h.timer_count()
+  h.cmd(CoreCmd::PluginsShown(false))
+  debug_assert(h.timer_count() == timers - 1, "its timer stopped")
+  h.advance(60000L)
+  debug_assert(ps_asks(h) == 1 && ps_activity(h) == "authorizing", "nothing asked while away; the sign-in kept")
+  h.cmd(CoreCmd::PluginsShown(true))
+  debug_assert(ps_asks(h) == 2, "checked at once")
+  debug_assert(ps_pending(h), "still waited on")
+  h.advance(2000L)
+  debug_assert(ps_asks(h) == 3, "and every 2 s again")
+  // (left with a check in flight: its answer counts, no other follows)
+  h.cmd(CoreCmd::PluginsShown(false))
+  debug_assert(ps_pending(h), "answered")
+  h.advance(200000L)
+  debug_assert(ps_asks(h) == 3, "none follows")
+  h.cmd(CoreCmd::PluginsShown(true))
+  debug_assert(ps_asks(h) == 4, "past its end: one check, for what was done in the browser meanwhile")
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")) && h.core.plugins().plugins[0].plugin.installed && ps_kinds(h) == "", "which finishes it")
+  // (not done: given up then)
+  let g = ps_waiting()
+  g.cmd(CoreCmd::PluginsShown(false))
+  g.advance(200000L)
+  g.cmd(CoreCmd::PluginsShown(true))
+  debug_assert(ps_pending(g) && g.core.plugins().authorization.is_none() && ps_kinds(g) == "authorization_timed_out:github:", "given up")
+  g.advance(60000L)
+  debug_assert(ps_asks(g) == 2, "with no other check")
+}
+
+test "plugins sign-in: an uninstall, another workspace or a sign-out ends it, and a check answered late changes nothing" {
+  // Let go before it was installed: there is nothing at the server to take out.
+  let h = ps_waiting()
+  h.advance(2000L)
+  h.cmd(CoreCmd::SetPluginEnabled("github", false))
+  debug_assert(lv_count(h, "DELETE", "/v1/comma/workspaces/ws_1/plugins/github") == 0 && h.core.plugins().authorization.is_none() && ps_activity(h) == "idle", "let go")
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "the check, late")
+  debug_assert(!h.core.plugins().plugins[0].plugin.installed, "the late check is not its state")
+  h.advance(200000L)
+  debug_assert(ps_asks(h) == 2 && ps_kinds(h) == "", "no other check")
+  // An installed plugin taken out while its reconnect is waited on.
+  let u = ps_host()
+  let at = "/v1/comma/workspaces/ws_1/plugins/linear"
+  u.cmd(CoreCmd::ReauthorizePluginSource("linear", "conn_1", None))
+  debug_assert(u.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/auth\",\"state\":\"ra_1\"}}"), "its page")
+  u.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  debug_assert(u.core.plugins().authorization.is_none() && u.respond("DELETE", at, 200, lv_plugin("linear", false)), "taken out")
+  u.advance(200000L)
+  debug_assert(lv_count(u, "POST", at + "/reauthorize") == 1 && ps_kinds(u) == "", "not checked")
+  // Another workspace: told by the pages, or found by the timer itself.
+  for told in [true, false] {
+    let w = ps_waiting()
+    w.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    if told {
+      w.cmd(CoreCmd::PluginsShown(true))
+      debug_assert(w.core.plugins().authorization.is_none(), "let go at once")
+    }
+    w.advance(200000L)
+    debug_assert(ps_asks(w) == 1 && w.core.plugins().authorization.is_none() && ps_kinds(w) == "", "nothing asked for the one left")
+  }
+  // Signed out.
+  let s = ps_waiting()
+  s.cmd(CoreCmd::SignOut)
+  s.advance(200000L)
+  debug_assert(ps_asks(s) == 1 && s.core.plugins().authorization.is_none() && ps_kinds(s) == "", "gone with the session")
+}
+
+test "plugins sign-in: the next account's page follows with its own time; a reconnect is checked at its own route" {
+  let h = ps_waiting()
+  h.advance(2000L)
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/second\",\"state\":\"st_2\"}")), "another page")
+  debug_assert(h.core.plugins().authorization == Some(("github", "https://github.example/second")), "opened next")
+  h.advance(2000L)
+  debug_assert(lv_body(h, "POST", PS_INSTALL).contains("\"authorization_state\":\"st_2\""), "checked by its own state")
+  // A reconnect of an installed plugin: it stays installed, and its connections are read again once done.
+  let g = ps_host()
+  let at = "/v1/comma/workspaces/ws_1/plugins/linear"
+  g.cmd(CoreCmd::ReauthorizePluginSource("linear", "conn_1", None))
+  debug_assert(g.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/auth\",\"state\":\"ra_1\"}}"), "its page")
+  debug_assert(g.core.plugins().plugins[1].activity == "idle" && g.core.plugins().authorization == Some(("linear", "https://linear.example/auth")), "an installed plugin, its page opened")
+  g.advance(2000L)
+  let body = lv_body(g, "POST", at + "/reauthorize")
+  debug_assert(body == "{\"connection_id\":\"conn_1\",\"authorization_state\":\"ra_1\",\"verify_only\":true}", body)
+  let reads = lv_count(g, "GET", at + "/personal-sources")
+  debug_assert(g.respond("POST", at + "/reauthorize", 200, "{\"plugin\":" + lv_plugin("linear", true) + ",\"authorization\":null}"), "done")
+  debug_assert(g.core.plugins().authorization.is_none() && lv_count(g, "GET", at + "/personal-sources") == reads + 1, "its connections read again")
+}
+
+test "plugins: why an install or an uninstall failed is told once, by the server's code, else its status" {
+  let h = ps_host()
+  let refused = fn(status : Int, code : String) -> String {
+    h.cmd(CoreCmd::SetPluginEnabled("github", true))
+    debug_assert(h.respond("POST", PS_INSTALL, status, "{\"error\":\"" + code + "\"}"), "answered")
+    debug_assert(ps_activity(h) == "idle", "at rest again")
+    ps_kinds(h)
+  }
+  debug_assert(refused(403, "plugin_forbidden") == "install_failed:github:forbidden", "403")
+  debug_assert(refused(403, "forbidden") == "install_failed:github:forbidden", "forbidden")
+  debug_assert(refused(404, "not_found") == "install_failed:github:not_found", "404")
+  debug_assert(refused(409, "too_many_stillfail_stations") == "install_failed:github:busy", "409")
+  debug_assert(refused(412, "missing") == "install_failed:github:not_configured", "412")
+  debug_assert(refused(503, "plugins_unavailable") == "install_failed:github:unavailable", "503")
+  debug_assert(refused(422, "plugin_credential_rejected") == "install_failed:github:credential_rejected", "the credential")
+  debug_assert(refused(500, "boom") == "install_failed:github:generic", "anything else")
+  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  h.advance(31000L)
+  debug_assert(ps_kinds(h) == "install_timed_out:github:", "no answer in 30 s")
+  h.cmd(CoreCmd::SetPluginEnabled("linear", false))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/linear", 500, ""), "answered")
+  let told = h.core.take_plugin_notices()
+  debug_assert(told.length() == 1 && told[0].kind == "uninstall_failed" && told[0].plugin == "linear", "the uninstall")
+  debug_assert(told[0].message.starts_with("DELETE /v1/comma/workspaces/") && told[0].message.ends_with(" answered 500") && !told[0].message.contains("ws_1"), told[0].message)
+  debug_assert(h.core.plugins().plugins[1].plugin.installed && ps_kinds(h) == "", "still installed, said once")
+}
+
+test "plugins: a catalog asked for before an install was answered does not undo it, nor does an answer of a workspace left" {
+  let h = ps_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  h.cmd(CoreCmd::SetPluginEnabled("github", true))
+  debug_assert(h.respond("POST", PS_INSTALL, 200, ps_answer(true, "null")), "installed")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(false)), "the read from before it")
+  debug_assert(h.core.plugins().plugins[0].plugin.installed, "still installed")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, ps_catalog(true)) && h.core.plugins().plugins[0].plugin.installed, "read again")
+  // ws_1 left with an install in flight and come back to: its answer is not this visit's.
+  let g = ps_host()
+  g.cmd(CoreCmd::SetPluginEnabled("github", true))
+  g.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  g.cmd(CoreCmd::OpenPlugins)
+  g.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  g.cmd(CoreCmd::OpenPlugins)
+  debug_assert(g.respond("POST", PS_INSTALL, 200, ps_answer(false, "{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}")), "late")
+  debug_assert(g.core.plugins().authorization.is_none(), "no page opened for it")
+}
+
+test "plugins: the catalog's failure shows until it is read; asked again by hand, one retry is waited on, never two" {
+  let h = lv_host()
+  let path = "/v1/comma/workspaces/ws_1/plugins"
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(!h.core.plugins().loaded && h.core.plugins().error.is_none(), "being read")
+  debug_assert(h.respond("GET", path, 500, ""), "refused")
+  debug_assert(!h.core.plugins().loaded && h.core.plugins().error == Some("http_500"), "failed")
+  h.advance(5000L)
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", path, 500, "") && h.core.plugins().error.is_some(), "asked by hand, refused again")
+  h.advance(5000L)
+  debug_assert(!h.has_request("GET", path), "the retry set by the first failure is gone")
+  h.advance(5000L)
+  debug_assert(h.respond("GET", path, 200, ps_catalog(true)) && h.core.plugins().loaded && h.core.plugins().error.is_none(), "read 10 s after the second")
+  h.advance(60000L)
+  debug_assert(!h.has_request("GET", path), "and not asked again")
+}

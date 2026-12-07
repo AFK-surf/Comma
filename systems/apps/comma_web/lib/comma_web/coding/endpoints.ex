@@ -721,10 +721,11 @@ defmodule CommaWeb.Coding.Endpoints do
   (`SalixWeb.CodingSandboxes.Keepalive.status/3`): `active` while the
   sandbox runs and an active Task holds an unexpired lease, `until` (ISO
   8601, the latest expiry), how many Tasks hold one (`task_count`) and the
-  first 200 of them (`task_ids`). Also includes `eligible` (true only for an
-  active Team Workspace when the caller manages its stations), `quota`
-  (`%{limit, occupied}` via `canonical_quota_tenant` when eligible, else
-  nil), and optional member monthly cap reference.
+  first 200 of them (`task_ids`). Also includes `eligible` (true for an active
+  Team Workspace or an admin-enabled personal `standard` Workspace with
+  `limit > 0` or `occupied > 0`, when the caller manages its stations),
+  `quota` (`%{limit, occupied}` via `canonical_quota_tenant` when eligible,
+  else nil), and optional member monthly cap reference (Team Workspaces only).
   """
   def keepalive(conn, workspace_id) do
     with_workspace(conn, workspace_id, :read, fn workspace, user ->
@@ -866,11 +867,27 @@ defmodule CommaWeb.Coding.Endpoints do
 
     with {:ok, quota_tenant} <- SalixStore.StationMembers.canonical_quota_tenant(tenant, group),
          true <- SalixStore.StationMembers.manager?(tenant, group, user["id"]) do
-      {cap_credits, remaining_credits} = read_member_cap(workspace.id)
+      quota = read_always_on_quota(quota_tenant)
+
+      eligible =
+        case workspace.kind do
+          "team" ->
+            true
+
+          "standard" ->
+            match?(%{limit: limit} when is_integer(limit) and limit > 0, quota) or
+              match?(%{occupied: occupied} when is_integer(occupied) and occupied > 0, quota)
+
+          _ ->
+            false
+        end
+
+      {cap_credits, remaining_credits} =
+        if workspace.kind == "team", do: read_member_cap(workspace.id), else: {nil, nil}
 
       %{
-        eligible: true,
-        quota: read_always_on_quota(quota_tenant),
+        eligible: eligible,
+        quota: if(eligible, do: quota, else: nil),
         member_cap_credits: cap_credits,
         member_remaining_credits: remaining_credits
       }

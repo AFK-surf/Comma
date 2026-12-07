@@ -3,13 +3,23 @@
 // - what a page asks goes to the core as its command (`Bridge::connector`, `Bridge::chat_more`, `Bridge::team`);
 // - a sign-in page the core answers (Telegram, Linear, an MCP server) opens once (`BridgePorts::open_url`);
 // - the workspace worked in gone from the account becomes the Lost Workspace notice, its action selects the one offered;
-// - a paste's or a drop's files become the composer's attachments, each sent once into the workspace's files through
-//   the core's `UploadGroupFile`, their state following the core's;
+// - a paste's or a drop's files become the attachments of the composer they were given to (each thread's apart), each
+//   sent once into the workspace's files through the core's `UploadGroupFile`, their state following the core's;
+// - the bytes of every file a composer holds (pasted, dropped or picked) are kept while it holds it: what a failed one
+//   is sent again from, and the pictures' tiles and preview;
 // - the demo answers each of these routes with made-up data (`DemoMore`).
 
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "signals"
+
+// A file a composer holds, as it was given: its upload's key, name, bytes.
+struct KeptFile {
+  key : String
+  name : String
+  bytes : Bytes
+}
 
 struct MoreLink {
   // The sign-in pages opened while their sign-in is under way (each once).
@@ -19,12 +29,15 @@ struct MoreLink {
   // (the notice is worked out once per change).
   mut lost : comma_app_state::LostWorkspace
   mut ws_seen : String
-  // The composer's attachments.
-  mut attachments : comma_app_state::Attachments
+  // The composers' attachments, each thread's.
+  mut attachments : comma_app_state::ThreadAttachments
+  // The files the composers hold, let go as they are; the keys of the pictures among them last given the model.
+  mut kept : Array[KeptFile]
+  mut pictures_seen : Array[String]
 }
 
 fn MoreLink::new() -> MoreLink {
-  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::Attachments::new() }
+  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [] }
 }
 
 // Another account (or none): nothing of the one before is kept.
@@ -33,7 +46,9 @@ fn MoreLink::forget(self : MoreLink) -> Unit {
   self.conn_ver = -1
   self.lost = comma_app_state::LostWorkspace::Clear
   self.ws_seen = ""
-  self.attachments = comma_app_state::Attachments::new()
+  self.attachments = comma_app_state::ThreadAttachments::new()
+  self.kept = []
+  self.pictures_seen = []
 }
 
 ///|
@@ -90,6 +105,7 @@ fn Bridge::more_from_core(self : Bridge) -> Unit {
     self.lost_from_core()
   }
   self.attachments_from_core()
+  self.keep_files()
 }
 
 // The core's lost workspace as the notice: the workspace offered instead the person's own, else the first left.
@@ -123,20 +139,79 @@ fn choice_of_lost(l : comma_core::LostWorkspaceInfo) -> comma_app_state::Workspa
 fn Bridge::attachments_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let x = self.more
-  let a = x.attachments
-  let mut next = a
-  for it in a.items {
-    match it.status {
-      comma_app_state::AttachmentStatus::Uploading =>
-        match core.group_upload(it.key) {
-          Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
-          Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
-          _ => ()
-        }
-      _ => ()
+  let mut all = x.attachments
+  for t in x.attachments.by {
+    let mut next = t.1
+    for it in t.1.items {
+      match it.status {
+        comma_app_state::AttachmentStatus::Uploading =>
+          match core.group_upload(it.key) {
+            Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
+            Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+    if next != t.1 {
+      all = all.with(t.0, next)
     }
   }
-  x.attachments = next
+  x.attachments = all
+}
+
+// The bytes of the files the composers hold now: those just picked taken while the pick has them (`Bridge::picked`
+// lists them in the model and keeps their bytes only until it is done), those no composer holds any more let go, and
+// the pictures among them given the model.
+fn Bridge::keep_files(self : Bridge) -> Unit {
+  let x = self.more
+  let picked = signals::untracked(fn() { self.model.ui.attachments.get() })
+  let taken : Array[Int] = []
+  for a in picked {
+    let key = comma_app_state::picked_key(a.id)
+    if x.file_kept(key) is Some(_) {
+      continue
+    }
+    for i, f in self.surf.waiting {
+      if !taken.contains(i) && f.0 == a.name && f.1.length().to_int64() == a.size {
+        taken.push(i)
+        x.kept.push(KeptFile::{ key, name: f.0, bytes: f.1 })
+        break
+      }
+    }
+  }
+  let held : Array[KeptFile] = []
+  let pictures : Array[(String, Bytes)] = []
+  let keys : Array[String] = []
+  for f in x.kept {
+    let mut on = x.attachments.thread_of(f.key) is Some(_)
+    for a in picked {
+      if comma_app_state::picked_key(a.id) == f.key {
+        on = true
+      }
+    }
+    if on {
+      held.push(f)
+      if comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage {
+        keys.push(f.key)
+        pictures.push((f.key, f.bytes))
+      }
+    }
+  }
+  x.kept = held
+  if keys != x.pictures_seen {
+    x.pictures_seen = keys
+    self.fed(comma_app_state::MoreFeed::AttachPictures(pictures))
+  }
+}
+
+fn MoreLink::file_kept(self : MoreLink, key : String) -> Option[KeptFile] {
+  for f in self.kept {
+    if f.key == key {
+      return Some(f)
+    }
+  }
+  None
 }
 
 ///|
@@ -162,36 +237,71 @@ pub fn Bridge::lost_workspace_act(self : Bridge) -> Unit {
 }
 
 ///|
-/// The composer's attachments as they stand.
-pub fn Bridge::attachments(self : Bridge) -> comma_app_state::Attachments {
+/// The composers' attachments as they stand, each thread's.
+pub fn Bridge::attachments(self : Bridge) -> comma_app_state::ThreadAttachments {
   self.more.attachments
 }
 
 ///|
-/// Files pasted (an image from the clipboard) or dropped: each one the bounds let in is sent into the workspace's files
-/// at once (key, name, bytes each).
-pub fn Bridge::attach(self : Bridge, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
+/// Files pasted (an image from the clipboard) or dropped on `thread`'s composer: each one the bounds let in is sent into
+/// the workspace's files at once (key, name, bytes each). They go with `thread`'s next message only.
+pub fn Bridge::attach(self : Bridge, thread : String, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
+  self.attach_now(thread, files, pasted)
+  self.sync()
+}
+
+// (`attach` within a sync: the files taken in and their uploads asked for, the model told on this sync)
+fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
   let sizes : Array[(String, String, Int64)] = []
   for f in files {
     sizes.push((f.0, f.1, f.2.length().to_int64()))
   }
-  let (next, start) = self.more.attachments.add(sizes, pasted)
-  self.more.attachments = next
+  let all = self.more.attachments
+  // (a key another thread already holds is that thread's)
+  let fresh : Array[(String, String, Int64)] = []
+  for f in sizes {
+    match all.thread_of(f.0) {
+      Some(t) if t != thread => ()
+      _ => fresh.push(f)
+    }
+  }
+  let (next, start) = all.of(thread).add(fresh, pasted)
+  self.more.attachments = all.with(thread, next)
   for f in files {
     if start.contains(f.0) {
+      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2 })
       (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
     }
   }
-  self.sync()
 }
 
 ///|
-/// A failed attachment sent again with its bytes.
-pub fn Bridge::retry_attachment(self : Bridge, key : String, name : String, data : Bytes) -> Unit {
-  let (next, go) = self.more.attachments.retry(key)
-  self.more.attachments = next
-  if go {
-    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(data)))
+/// The composer's file `key` whose upload failed (pasted or dropped, or picked: `comma_app_state::picked_key`) sent
+/// again from the bytes kept: uploading from now. One not failed, or no longer held, is left as it is.
+pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
+  let all = self.more.attachments
+  match (self.more.file_kept(key), all.thread_of(key)) {
+    (Some(f), Some(t)) => {
+      let (next, go) = all.of(t).retry(key)
+      self.more.attachments = all.with(t, next)
+      if go {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+      }
+    }
+    (Some(f), None) => {
+      for a in signals::untracked(fn() { self.model.ui.attachments.get() }) {
+        match a.stage {
+          comma_app_state::AttachStage::AttachRefused(_) =>
+            if comma_app_state::picked_key(a.id) == key {
+              self.surf.sent.set(a.id, key)
+              self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::Attaching)))
+              (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
   }
   self.sync()
 }
@@ -201,9 +311,9 @@ pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
 }
 
 ///|
-/// The message sent: the attachments are let go.
+/// Every composer's attachments let go (another workspace or account).
 pub fn Bridge::clear_attachments(self : Bridge) -> Unit {
-  self.more.attachments = comma_app_state::Attachments::new()
+  self.more.attachments = comma_app_state::ThreadAttachments::new()
 }
 
 // --- The demo's answers ---------------------------------------------------------------------------------------------------
@@ -360,5 +470,8 @@ pub fn DemoMore::settle(self : DemoMore, h : comma_core::FakeHost, g : String, w
   // Skills, search in a Task, and the Tasks a message can mention.
   answer("GET", ws + "/skills", "{\"data\":[{\"skill_id\":\"standup\",\"name\":\"Standup\",\"description\":\"Write the daily standup\",\"location\":\"/skills/standup\"}],\"has_more\":false,\"next_cursor\":null}")
   answer("GET", g + "/conversations/t-smoke/search?", "{\"data\":[{\"message_id\":\"m2\"},{\"message_id\":\"m5\"}]}")
+  // (the command palette's search: the smoke Task by a Message's words, a file its Agents attached)
+  answer("GET", g + "/conversations/search?", "{\"data\":[{\"conversation_id\":\"t-smoke\",\"title\":\"冒烟任务\",\"snippet\":\"Deploy the smoke build\",\"matched_field\":\"content\",\"highlights\":[{\"start\":0,\"end\":6}],\"message_id\":\"m2\",\"message_seq\":2}]}")
+  answer("GET", g + "/task-files?limit=20&q=", "{\"data\":[{\"conversation_id\":\"t-smoke\",\"task_title\":\"冒烟任务\",\"message_id\":\"m2\",\"seq\":2,\"index\":0,\"type\":\"file\",\"file_name\":\"deploy-notes.md\",\"mime_type\":\"text/markdown\",\"size\":120,\"created_at\":1700000000}],\"next_cursor\":null}")
   moved[0]
 }

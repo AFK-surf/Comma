@@ -1,5 +1,6 @@
 defmodule SalixIM.Triage.ProductEffectWorkerTest do
-  use SystemsClock.Case, async: true
+  use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixIM.Triage.{AuditSink, ProductEffectWorker}
 
@@ -115,6 +116,144 @@ defmodule SalixIM.Triage.ProductEffectWorkerTest do
     # Any other retryable failure still stops at the limit.
     assert {:ok, %{failed: 1}} = run.(__MODULE__.FailingAdapter)
     assert_received {:settled, %{outcome: :failed, retry: false}}
+  end
+
+  test "notify wakes an idle worker immediately and drains a full batch without waiting interval_ms" do
+    parent = SystemsRuntime.Proc.self()
+    counter = :atomics.new(1, [])
+
+    claim_fun = fn _holder, opts ->
+      n = :atomics.add_get(counter, 1, 1)
+      SystemsRuntime.Proc.send(parent, {:claim_call, n, opts})
+
+      case n do
+        1 -> {:ok, [claim("silence", 1), claim("silence", 1)]}
+        2 -> {:ok, [claim("silence", 1)]}
+        _ -> {:ok, []}
+      end
+    end
+
+    settle_fun = fn _claim, _effect ->
+      {:ok, %{status: :settled, state: :applied, result: %{}}}
+    end
+
+    worker =
+      start_supervised!(
+        {ProductEffectWorker,
+         name: nil,
+         adapter: AuditSink,
+         holder: "wake-pod",
+         batch_size: 2,
+         initial_delay_ms: 60_000,
+         interval_ms: 60_000,
+         claim_fun: claim_fun,
+         settle_fun: settle_fun}
+      )
+
+    started_at = SystemsClock.monotonic_time(:millisecond)
+    assert :ok = ProductEffectWorker.notify(worker)
+    settle_receive({:claim_call, 1, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+
+    # Full batch (2 == batch_size) triggers an immediate fresh-only follow-up pass without waiting 60s.
+    settle_receive({:claim_call, 2, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 1_000
+    settle_refute_receive({:claim_call, 3, _})
+  end
+
+  test "wake passes only claim fresh obligations and do not starve or amplify periodic retries" do
+    parent = SystemsRuntime.Proc.self()
+    counter = :atomics.new(1, [])
+
+    claim_fun = fn _holder, opts ->
+      n = :atomics.add_get(counter, 1, 1)
+      SystemsRuntime.Proc.send(parent, {:retry_claim_call, n, opts})
+
+      if Keyword.get(opts, :fresh_only, false) do
+        # Only fresh (attempts == 0) rows exist on the first wake; retried rows stay out of fresh_only.
+        if n == 1, do: {:ok, [claim("reply", 1), claim("reply", 1)]}, else: {:ok, []}
+      else
+        {:ok, [claim("reply", 2)]}
+      end
+    end
+
+    settle_fun = fn _claim, _effect ->
+      {:ok, %{status: :settled, state: :pending, result: %{}}}
+    end
+
+    worker =
+      start_supervised!(
+        {ProductEffectWorker,
+         name: nil,
+         adapter: __MODULE__.VoiceUnavailableAdapter,
+         holder: "retry-pod",
+         batch_size: 2,
+         initial_delay_ms: 60_000,
+         interval_ms: 60_000,
+         claim_fun: claim_fun,
+         settle_fun: settle_fun}
+      )
+
+    started_at = SystemsClock.monotonic_time(:millisecond)
+    assert :ok = ProductEffectWorker.notify(worker)
+    settle_receive({:retry_claim_call, 1, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+    # Follow-up drain checks fresh_only once more and stops when empty.
+    settle_receive({:retry_claim_call, 2, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 1_000
+
+    # Subsequent wakes during the 60s window only pass fresh_only: true and never postpone the 60s periodic tick.
+    assert :ok = ProductEffectWorker.notify(worker)
+    settle_receive({:retry_claim_call, 3, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+
+    settle_after(60_000)
+    assert_received {:retry_claim_call, 4, [limit: 2, lease_ms: 30_000]}
+  end
+
+  test "periodic tick does not swallow a queued wake behind it when the periodic batch retries" do
+    parent = SystemsRuntime.Proc.self()
+
+    claim_fun = fn _holder, opts ->
+      fresh_only? = Keyword.get(opts, :fresh_only, false)
+      SystemsRuntime.Proc.send(parent, {:ordered_claim, fresh_only?, opts})
+
+      if fresh_only? do
+        {:ok, [claim("silence", 1)]}
+      else
+        {:ok, [claim("reply", 1), claim("reply", 1)]}
+      end
+    end
+
+    settle_fun = fn claim, _effect ->
+      state =
+        if get_in(claim, [:payload, "communication", "kind"]) == "silence",
+          do: :applied,
+          else: :pending
+
+      {:ok, %{status: :settled, state: state, result: %{}}}
+    end
+
+    worker =
+      start_supervised!(
+        {ProductEffectWorker,
+         name: nil,
+         adapter: __MODULE__.VoiceUnavailableAdapter,
+         holder: "order-pod",
+         batch_size: 2,
+         initial_delay_ms: 60_000,
+         interval_ms: 60_000,
+         claim_fun: claim_fun,
+         settle_fun: settle_fun}
+      )
+
+    # Queue [:tick, :wake] in exact order before the worker processes either.
+    :sys.suspend(worker)
+    SystemsRuntime.Proc.send(worker, :tick)
+    SystemsRuntime.Proc.send(worker, :wake)
+    :sys.resume(worker)
+
+    started_at = SystemsClock.monotonic_time(:millisecond)
+    settle_receive({:ordered_claim, false, [limit: 2, lease_ms: 30_000]})
+    settle_receive({:ordered_claim, true, [limit: 2, lease_ms: 30_000, fresh_only: true]})
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 1_000
   end
 
   defmodule VoiceUnavailableAdapter do

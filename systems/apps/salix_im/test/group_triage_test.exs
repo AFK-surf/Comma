@@ -617,5 +617,134 @@ defmodule SalixIM.GroupTriageTest do
       assert_received {:evaluated, request2, _identity}
       assert request2["recent_context"] == []
     end
+
+    test "#{provider}: observes org custom emojis from reaction events and history sampling, preserving exact casing",
+         %{connects: connects} do
+      connect = connects[@provider]
+      Platform.route("/im/v1/messages/om_custom_1/reactions", %{"reaction_id" => "r_custom"})
+
+      # Bot's own reaction (operator_type: app or user_id == bot) is ignored.
+      bot_reaction_event = %{
+        "schema" => "2.0",
+        "header" => %{
+          "event_id" => "ev_react_bot",
+          "event_type" => "im.message.reaction.created_v1",
+          "tenant_key" => "tk",
+          "app_id" => connect["app_id"]
+        },
+        "event" => %{
+          "message_id" => "om_prev_1",
+          "operator_type" => "app",
+          "reaction_type" => %{"emoji_type" => "BotOnlyEmoji"}
+        }
+      }
+
+      human_reaction_event = %{
+        "schema" => "2.0",
+        "header" => %{
+          "event_id" => "ev_react_human",
+          "event_type" => "im.message.reaction.created_v1",
+          "tenant_key" => "tk",
+          "app_id" => connect["app_id"]
+        },
+        "event" => %{
+          "message_id" => "om_prev_1",
+          "operator_type" => "user",
+          "user_id" => %{"open_id" => "ou_alice"},
+          "reaction_type" => %{"emoji_type" => "ShipIt"}
+        }
+      }
+
+      assert {:ok, _ack} = deliver(@provider, connect, bot_reaction_event)
+      assert {:ok, _ack} = deliver(@provider, connect, human_reaction_event)
+
+      # Evaluator receives expanded standard palette + observed org custom emoji.
+      decide(fn request, _identity ->
+        ctx = request["expression_context"]
+        assert "JIAYI" in ctx["standard_emojis"]
+        assert "FIRE" in ctx["standard_emojis"]
+        assert "ShipIt" in ctx["custom_emojis"]
+        refute "BotOnlyEmoji" in ctx["custom_emojis"]
+        assert "ShipIt" in request["allowed_emoji"]
+        assert Enum.any?(ctx["observed_reactions"], &(&1["emoji"] == "ShipIt"))
+        # Case-insensitive input resolves to exact stored casing "ShipIt".
+        {:ok, %{"kind" => "reaction", "emoji_type" => "shipit"}}
+      end)
+
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_custom_1", text: "发布成功"))
+      assert [{_id, "applied"}] = run()
+
+      assert [%{body: %{"reaction_type" => %{"emoji_type" => "ShipIt"}}}] =
+               Platform.requests("/im/v1/messages/om_custom_1/reactions")
+
+      # Unobserved emoji is rejected by validation and writes nothing.
+      decide(fn _request, _identity ->
+        {:ok, %{"kind" => "reaction", "emoji_type" => "ImaginaryOrgEmoji"}}
+      end)
+
+      writes_before = length(Platform.writes())
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_custom_2", text: "测试"))
+      assert [{_id, "failed"}] = run()
+      assert length(Platform.writes()) == writes_before
+
+      # Bounded lazy list_reactions sampling discovers org emojis from recent history
+      # and caches the sample timestamp so the next batch within TTL does not re-poll.
+      owner = SystemsRuntime.Proc.self()
+
+      sampling_call = fn _prov, _agent_id, _conn, op, params ->
+        case op do
+          "get_chat_history" ->
+            {:ok,
+             %{
+               "messages" => [
+                 %{
+                   "message_id" => "om_hist_react",
+                   "create_time" => "1795079500000",
+                   "sender" => %{"name" => "同事", "sender_type" => "user"},
+                   "text" => "上线啦"
+                 }
+               ]
+             }}
+
+          "list_reactions" ->
+            SystemsRuntime.Proc.send(owner, {:sampled_reactions, params["message_id"]})
+
+            {:ok,
+             %{
+               "reactions" => [
+                 %{
+                   "reaction_type" => %{"emoji_type" => "TeamRocket"},
+                   "operator" => %{"operator_type" => "user", "operator_id" => "ou_alice"}
+                 },
+                 %{
+                   "reaction_type" => %{"emoji_type" => "BotSampleIgnored"},
+                   "operator" => %{"operator_type" => "app", "operator_id" => @bot}
+                 }
+               ]
+             }}
+
+          "get_user" ->
+            {:ok, %{"user" => %{"name" => "王小明"}}}
+
+          _ ->
+            {:error, :unexpected}
+        end
+      end
+
+      decide(fn request, _identity ->
+        assert "TeamRocket" in request["expression_context"]["custom_emojis"]
+        refute "BotSampleIgnored" in request["expression_context"]["custom_emojis"]
+        {:ok, %{"kind" => "silence", "reason_code" => "ambient_chatter"}}
+      end)
+
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_sample_1", text: "第一批"))
+      assert [{_id, "applied"}] = run(provider_call: sampling_call)
+      assert_received {:sampled_reactions, "om_hist_react"}
+
+      # Second batch within sample TTL uses cached custom emojis without calling list_reactions again.
+      assert {:ok, _ack} = deliver(@provider, connect, envelope("om_sample_2", text: "第二批"))
+      assert [{_id, "applied"}] = run(provider_call: sampling_call)
+      refute_received {:sampled_reactions, _}
+    end
   end
 end

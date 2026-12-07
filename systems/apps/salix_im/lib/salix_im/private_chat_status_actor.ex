@@ -73,7 +73,7 @@ defmodule SalixIM.PrivateChatStatusActor do
        target:
          Map.take(
            Keyword.fetch!(opts, :metadata),
-           ~w(chat_id chat_type message_thread_id wechat_id)
+           ~w(chat_id chat_type message_thread_id wechat_id message_transport)
          ),
        sources: [],
        subscribed?: false,

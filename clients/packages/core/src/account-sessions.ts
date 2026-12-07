@@ -17,6 +17,7 @@ import type { AccountSession, AccountSessionsValue } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 
 const PAGES = 5;
+const SESSIONS_DOC = "accountSessions";
 const currentSchema = lazySchema(() => z.object({ session_id: z.string() }));
 const watchPairingSchema = lazySchema(() =>
   z.object({
@@ -55,9 +56,15 @@ export class AccountSessions {
     this.#live = new Live(ctx.runner);
     const { kernel } = ctx;
     kernel.source("accountSessions", {
-      start: (topic) => this.#live.run(topic, this.#quietRead(Priority.shown)),
+      start: (topic) => {
+        this.#hydrateFromDoc();
+        this.#live.run(topic, this.#quietRead(Priority.shown));
+      },
       stop: (topic) => this.#live.stop(topic),
-      compute: (): Value => ({ ok: this.#value }),
+      compute: (): Value => {
+        if (this.#value.status === "loading") this.#hydrateFromDoc();
+        return { ok: this.#value };
+      },
     });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
@@ -182,7 +189,20 @@ export class AccountSessions {
           this.#set({ ...this.#value, sessions: without(this.#value.sessions) })
         )
       ),
-      Effect.flatMap(send),
+      Effect.flatMap((account) =>
+        send(account).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (!account.closed)
+                account.updateDoc<AccountSession[]>(
+                  SESSIONS_DOC,
+                  without,
+                  this.#ctx.now()
+                );
+            })
+          )
+        )
+      ),
       Effect.ensuring(this.#quietRead(Priority.asked))
     );
   }
@@ -198,17 +218,27 @@ export class AccountSessions {
       if (Option.isNone(account)) return;
       const key = ctx.session.accountKey();
       const read = Effect.gen({ self: this }, function* () {
-        const current = yield* ctx.api.request(
-          account.value,
-          "GET",
-          "/v1/comma/auth/session",
-          currentSchema
+        const [current, firstPage] = yield* Effect.all(
+          [
+            ctx.api.request(
+              account.value,
+              "GET",
+              "/v1/comma/auth/session",
+              currentSchema
+            ),
+            ctx.api.request(
+              account.value,
+              "GET",
+              "/v1/comma/auth/sessions?limit=100",
+              pageSchema
+            ),
+          ],
+          { concurrency: "unbounded" }
         );
-        const rows: z.output<typeof pageSchema>["data"] = [];
-        let cursor: string | null | undefined;
-        for (let page = 0; page < PAGES; page++) {
-          const query = new URLSearchParams({ limit: "100" });
-          if (cursor) query.set("cursor", cursor);
+        const rows: z.output<typeof pageSchema>["data"] = [...firstPage.data];
+        let cursor = firstPage.has_more ? firstPage.next_cursor : null;
+        for (let page = 1; page < PAGES && cursor; page++) {
+          const query = new URLSearchParams({ limit: "100", cursor });
           const answer = yield* ctx.api.request(
             account.value,
             "GET",
@@ -216,13 +246,15 @@ export class AccountSessions {
             pageSchema
           );
           rows.push(...answer.data);
-          cursor = answer.next_cursor;
-          if (!answer.has_more || !cursor) break;
+          cursor = answer.has_more ? answer.next_cursor : null;
         }
         if (ctx.session.accountKey() !== key) return;
+        const sessions = openSessions(rows, current.session_id, ctx.now() / 1000);
+        if (!account.value.closed)
+          account.value.putDoc(SESSIONS_DOC, sessions, ctx.now());
         this.#set({
           status: "ready",
-          sessions: openSessions(rows, current.session_id, ctx.now() / 1000),
+          sessions,
         });
       });
       yield* ctx.scheduler
@@ -236,6 +268,13 @@ export class AccountSessions {
           )
         );
     });
+  }
+  #hydrateFromDoc(): void {
+    const account = this.#ctx.session.current();
+    if (!account) return;
+    const saved = account.doc<AccountSession[]>(SESSIONS_DOC)?.value;
+    if (!saved) return;
+    this.#value = share(this.#value, { status: "ready", sessions: saved });
   }
 }
 

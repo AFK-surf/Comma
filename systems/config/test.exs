@@ -415,7 +415,8 @@ config :salix_web,
   group_triage_worker: false,
   cloud_vm_archive_gc: false,
   coding_sandboxes: false,
-  l4es_recent: false
+  l4es_recent: false,
+  llm_usage_rollup: false
 
 config :salix_agent,
   subscription_quota_worker: false,

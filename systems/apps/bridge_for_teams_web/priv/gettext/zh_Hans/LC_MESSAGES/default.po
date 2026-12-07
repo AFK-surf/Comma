@@ -3205,3 +3205,87 @@ msgstr "组织共享池正在续期，请稍后重试。"
 
 msgid "Could not update or read always-on sandbox leases. Try again shortly."
 msgstr "无法读取或更新沙箱常驻租约，请稍后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
+msgid "Only owners and admins can see usage."
+msgstr "只有所有者和管理员可以查看用量。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
+msgid "Only admins can see usage by person or account."
+msgstr "只有管理员可以按成员或账号查看用量。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
+msgid "The usage query is not valid."
+msgstr "用量查询参数无效。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_usage.ex
+msgid "Too much usage to show at once."
+msgstr "用量数据太多，无法一次显示。"
+
+#: lib/bridge_for_teams_web/dashboard/schedule_presentation.ex
+msgid "Once"
+msgstr "一次"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Its agent is archived. Unarchive the agent to resume this schedule."
+msgstr "它的 Agent 已归档。取消归档该 Agent 后，这个计划会自动恢复。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Could not change the schedule."
+msgstr "无法修改该计划任务。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Only Agent Swarm admins can manage Loops."
+msgstr "只有 Agent Swarm 管理员才能管理 Loop。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "That Loop no longer exists."
+msgstr "该 Loop 已不存在。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This Loop has ended."
+msgstr "该 Loop 已结束。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This Loop has not started yet."
+msgstr "该 Loop 尚未开始。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This Loop is already running."
+msgstr "该 Loop 已在运行。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "The agent of this Loop is archived. Restore the agent to resume it."
+msgstr "该 Loop 的 Agent 已归档。请先恢复 Agent 再继续运行。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "The limit of active Loops is reached. Pause or end another Loop first."
+msgstr "运行中的 Loop 已达上限。请先暂停或结束其他 Loop。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "Could not update the Loop."
+msgstr "无法更新该 Loop。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "When its program decides"
+msgstr "由它的程序决定何时运行"
+
+#: lib/bridge_for_teams_web/dashboard/schedule_presentation.ex
+msgid "Once at %{time} (%{zone})"
+msgstr "%{time}（%{zone}）运行一次"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "That time has passed. Pick a time still to come."
+msgstr "这个时间已经过去了，请选一个还没到的时间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Pick a date and a time that exist in that time zone."
+msgstr "请选一个在该时区里存在的日期和时间。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Pick a time zone from the list."
+msgstr "请从列表里选一个时区。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "Check the repeat: a cron needs five fields and an interval a whole number."
+msgstr "请检查重复规则：cron 需要五个字段，间隔需要是整数。"

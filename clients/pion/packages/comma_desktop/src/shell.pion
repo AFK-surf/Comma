@@ -224,7 +224,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost) -> Shell {
   let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, audio: None, downloads: "" }
   let m = bridge.model
-  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: true }))
+  let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: true, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
   bridge.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
   // (links, the menus' items)
@@ -290,10 +290,14 @@ pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? 
   self.quick = quick
   self.audio = audio
   self.downloads = downloads
-  // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's)
-  let can : Array[String] = ["reset"]
+  // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's, the
+  // application menu whose commands the palette offers the window's)
+  let can : Array[String] = ["reset", comma_app_state::app_menu]
   if audio is Some(_) {
     can.push("meeting")
+  }
+  if quick is Some(_) {
+    can.push("quick_chat")
   }
   self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
   // (the document windows' book is the desk's)
@@ -438,7 +442,7 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   if action == "settings" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   } else if action == "check_updates" {
-    self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
     self.bridge.act(comma_app_state::AppAction::CheckUpdates)
   }
 }

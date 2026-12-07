@@ -12,11 +12,15 @@ defmodule Comma.Analytics.Export do
   defdelegate attempt(fun), to: ProductAnalytics
 
   # The existing User primary key bounds both the scan and each restart page.
+  # Deleted accounts are skipped so the daily profile sweep never resurrects a
+  # deleted PostHog person; when PostHog person deletion is not configured,
+  # `AccountDeletion` still sends a one-shot anonymized `:profile` through
+  # `entries/1` to overwrite the email with its placeholder.
   def page(after_id \\ "") do
     users =
       Repo.all(
         from(u in User,
-          where: u.id > ^after_id,
+          where: u.id > ^after_id and u.status != "deleted",
           order_by: u.id,
           limit: @page_size,
           select: struct(u, @user_fields)
@@ -88,6 +92,7 @@ defmodule Comma.Analytics.Export do
           %User{} = user ->
             cond do
               not eligible?(user) -> []
+              user.status == "deleted" and Analytics.person_deletion_configured?() -> []
               entry.event == :profile -> profile_events(user, plans)
               entry.event == :registration -> registration_events(user, entry, plans)
               user.status != "active" -> []

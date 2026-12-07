@@ -171,6 +171,61 @@ defmodule SalixWeb.ApplicationTest do
     assert SalixMeet.RuntimeDriver.configured?()
   end
 
+  test "native_triage_children defaults to 30s/120s batching and 8 concurrent evaluations with safe overrides" do
+    prev_enabled = SystemsRuntime.get_env(:salix_web, :native_triage)
+    prev_debounce = SystemsRuntime.get_env(:salix_web, :native_triage_debounce_ms)
+    prev_max_wait = SystemsRuntime.get_env(:salix_web, :native_triage_max_wait_ms)
+
+    prev_max_concurrent =
+      SystemsRuntime.get_env(:salix_web, :native_triage_max_concurrent_evaluations)
+
+    on_exit(fn ->
+      restore_env(:salix_web, :native_triage, prev_enabled)
+      restore_env(:salix_web, :native_triage_debounce_ms, prev_debounce)
+      restore_env(:salix_web, :native_triage_max_wait_ms, prev_max_wait)
+
+      restore_env(
+        :salix_web,
+        :native_triage_max_concurrent_evaluations,
+        prev_max_concurrent
+      )
+    end)
+
+    SystemsRuntime.put_env(:salix_web, :native_triage, true)
+    SystemsRuntime.delete_env(:salix_web, :native_triage_debounce_ms)
+    SystemsRuntime.delete_env(:salix_web, :native_triage_max_wait_ms)
+    SystemsRuntime.delete_env(:salix_web, :native_triage_max_concurrent_evaluations)
+
+    runtime_opts = fn ->
+      [%{start: {SalixIM.Triage.Runtime, :start_link, [opts]}} | _] =
+        SalixWeb.Application.native_triage_children()
+
+      opts
+    end
+
+    default_opts = runtime_opts.()
+    assert default_opts[:debounce_ms] == 30_000
+    assert default_opts[:max_wait_ms] == 120_000
+    assert default_opts[:max_concurrent_evaluations] == 8
+
+    SystemsRuntime.put_env(:salix_web, :native_triage_debounce_ms, 3_000)
+    SystemsRuntime.put_env(:salix_web, :native_triage_max_wait_ms, 30_000)
+    SystemsRuntime.put_env(:salix_web, :native_triage_max_concurrent_evaluations, 4)
+    tuned_opts = runtime_opts.()
+    assert tuned_opts[:debounce_ms] == 3_000
+    assert tuned_opts[:max_wait_ms] == 30_000
+    assert tuned_opts[:max_concurrent_evaluations] == 4
+
+    # Invalid bounds fall back safely instead of crashing startup.
+    SystemsRuntime.put_env(:salix_web, :native_triage_debounce_ms, 150_000)
+    SystemsRuntime.put_env(:salix_web, :native_triage_max_wait_ms, 10_000)
+    SystemsRuntime.put_env(:salix_web, :native_triage_max_concurrent_evaluations, 0)
+    clamped_opts = runtime_opts.()
+    assert clamped_opts[:debounce_ms] == 150_000
+    assert clamped_opts[:max_wait_ms] == 150_000
+    assert clamped_opts[:max_concurrent_evaluations] == 8
+  end
+
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 

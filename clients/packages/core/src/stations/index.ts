@@ -133,6 +133,13 @@ const accessSchema = lazySchema(() =>
 
 type Link = { state: StationLinkState; message?: string; via?: StationVia };
 
+type OwnComputer = {
+  id: string;
+  name?: string;
+  deviceId?: string;
+  connected: boolean;
+};
+
 type Shown = {
   /**
    * Who keeps it shown (the `stations` topic, or another view of the workspace's stations), with the stations each
@@ -147,7 +154,7 @@ type Shown = {
   /** The relay socket's fiber, while some station is listed. */
   relayed: Scoped | null;
   /** The stations of the person's own computers, linked with the listed ones (`ownComputers`). */
-  ownComputers: readonly string[];
+  ownComputers: readonly OwnComputer[];
 };
 
 type Mesh = {
@@ -171,6 +178,11 @@ const ownComputersSchema = lazySchema(() =>
             .string()
             .regex(/^[0-9a-f]{64}$/)
             .nullish(),
+          device_id: z.string().min(1).max(256).nullish(),
+          name: z.string().max(256).nullish(),
+          alias: z.string().max(256).nullish(),
+          status: z.string().max(64).nullish(),
+          device_kind: z.string().max(64).nullish(),
         })
       )
       .max(50),
@@ -233,7 +245,14 @@ const stationRow = madeOnce(
   })
 );
 
-const ownComputer = madeOnce((link: Link, id: string) => ({ id, link }));
+const ownComputer = madeOnce(
+  (link: Link, id: string, name: string | undefined, deviceId: string | undefined) => ({
+    id,
+    ...(name !== undefined ? { name } : {}),
+    ...(deviceId !== undefined ? { deviceId } : {}),
+    link,
+  })
+);
 
 export class Stations {
   readonly #ctx: Ctx;
@@ -550,12 +569,25 @@ export class Stations {
   named(workspace: string): StationNamed[] {
     const kept =
       this.#ctx.session.current()?.stationList<ListedStation>(workspace) ?? [];
-    return kept.map((s) => ({
+    const listed = kept.map((s) => ({
       id: s.id,
       name: s.name || s.id,
       online:
         s.online || this.#links.get(stationLink(workspace, s.id))?.state === "online",
     }));
+    const shown = this.#shown.get(workspace);
+    if (!shown || shown.ownComputers.length === 0) return listed;
+    const seen = new Set(listed.map((s) => s.id));
+    for (const c of shown.ownComputers) {
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
+      listed.push({
+        id: c.id,
+        name: c.name || c.id,
+        online: this.#links.get(stationLink(workspace, c.id))?.state === "online",
+      });
+    }
+    return listed;
   }
 
   /** This device's connection to `station`, as it stands. */
@@ -587,8 +619,14 @@ export class Stations {
       ),
       ...(shown && shown.ownComputers.length > 0
         ? {
-            ownComputers: shown.ownComputers.map((id) =>
-              ownComputer(this.#links.get(stationLink(workspace, id)) ?? CONNECTING, id)
+            ownComputers: shown.ownComputers.map((c) =>
+              ownComputer(
+                this.#links.get(stationLink(workspace, c.id)) ??
+                  (c.connected ? CONNECTING : OFFLINE),
+                c.id,
+                c.name,
+                c.deviceId
+              )
             ),
           }
         : {}),
@@ -606,14 +644,23 @@ export class Stations {
           account.putStationList(workspace, stations, this.#ctx.now());
           const shown = this.#shown.get(workspace);
           if (shown) {
-            shown.loading = false;
             shown.error = undefined;
+            if (!this.#ctx.host.stationMesh?.ownComputers) shown.loading = false;
           }
           this.#follow(workspace, stations);
           this.#changed(workspace);
         })
       ),
       Effect.tap(() => this.#readOwnComputers(account, workspace)),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          const shown = this.#shown.get(workspace);
+          if (shown && shown.loading) {
+            shown.loading = false;
+            this.#changed(workspace);
+          }
+        })
+      ),
       Effect.asVoid
     );
   }
@@ -665,8 +712,14 @@ export class Stations {
   linkOwnComputer(workspace: string, station: string): void {
     const shown = this.#shown.get(workspace);
     const account = this.#ctx.session.current();
-    if (!shown || !account || shown.ownComputers.includes(station)) return;
-    shown.ownComputers = [...shown.ownComputers, station];
+    if (!shown || !account) return;
+    const existing = shown.ownComputers.find((c) => c.id === station);
+    if (existing?.connected) return;
+    shown.ownComputers = existing
+      ? shown.ownComputers.map((c) =>
+          c.id === station ? { ...c, connected: true } : c
+        )
+      : [...shown.ownComputers, { id: station, connected: true }];
     this.#follow(workspace, account.stationList<ListedStation>(workspace) ?? []);
     this.#changed(workspace);
   }
@@ -681,9 +734,24 @@ export class Stations {
           Effect.sync(() => {
             const shown = this.#shown.get(workspace);
             if (!shown || account.closed) return;
-            shown.ownComputers = devices.flatMap((d) =>
-              d.station_id ? [d.station_id] : []
-            );
+            const byId = new Map<string, OwnComputer>();
+            for (const d of devices) {
+              if (!d.station_id || d.device_kind === "stillfail") continue;
+              const connected =
+                d.status === undefined || d.status === null || d.status === "connected";
+              const name = d.alias?.trim() || d.name?.trim() || undefined;
+              const deviceId = d.device_id || undefined;
+              const prev = byId.get(d.station_id);
+              if (!prev || (!prev.connected && connected)) {
+                byId.set(d.station_id, {
+                  id: d.station_id,
+                  ...(name ? { name } : {}),
+                  ...(deviceId ? { deviceId } : {}),
+                  connected,
+                });
+              }
+            }
+            shown.ownComputers = [...byId.values()];
             this.#follow(
               workspace,
               account.stationList<ListedStation>(workspace) ?? []
@@ -765,7 +833,7 @@ export class Stations {
       ...stations
         .filter((s) => s.online && (wanted === null || wanted.has(s.id)))
         .map((s) => s.id),
-      ...shown.ownComputers,
+      ...shown.ownComputers.filter((c) => c.connected).map((c) => c.id),
       ...(this.#held.get(workspace)?.keys() ?? []),
     ]);
     for (const [id, scoped] of shown.linked) {
@@ -1114,7 +1182,7 @@ export class Stations {
       // sandbox): each keeps to each of the control plane's relays.
       const own =
         !listed &&
-        (this.#shown.get(workspace)?.ownComputers.includes(station) ||
+        (this.#shown.get(workspace)?.ownComputers.some((c) => c.id === station) ||
           this.#held.get(workspace)?.has(station));
       links.reach(link, {
         relayUrl:

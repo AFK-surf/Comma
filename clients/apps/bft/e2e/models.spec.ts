@@ -106,7 +106,9 @@ test("an import reads the pasted credentials as JSON before sending them", async
         : undefined,
     []
   );
-  await expect(page.getByText("No organization accounts yet.")).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Ways to add an account" })
+  ).toBeVisible();
   await page.getByRole("button", { name: "Add account" }).click();
   await page.getByRole("menuitem", { name: "Import credentials" }).click();
   const json = page.getByRole("textbox", { name: "Or paste credential JSON" });
@@ -414,13 +416,16 @@ test("a selected model stays selected when an account change stops serving it", 
     return request.method === "PUT" ? ok(current) : undefined;
   });
 
-  await page.getByText("Only the models I select").click();
+  // Narrowing the list keeps the served model checked.
   // The styled box covers the input and takes the click, like a user's.
-  await page.getByRole("checkbox", { name: "Claude Sonnet" }).check({ force: true });
-  await page.getByRole("button", { name: /Default Task model$/ }).click();
   await page
-    .getByRole("option", { name: /Claude Sonnet · Pay-per-use: Custom/ })
-    .click();
+    .getByRole("checkbox", { name: "Allow new models automatically" })
+    .uncheck({ force: true });
+  await page.getByRole("button", { name: "Show Anthropic models" }).click();
+  await expect(page.getByRole("checkbox", { name: "Claude Sonnet" })).toBeChecked();
+  await page.getByRole("button", { name: /Default Task model$/ }).click();
+  await page.getByRole("menuitem", { name: "Anthropic" }).click();
+  await page.getByRole("menuitem", { name: /Claude Sonnet/ }).click();
   await expect(page.getByRole("button", { name: /Default Task model$/ })).toContainText(
     "Pay-per-use: Custom"
   );
@@ -434,9 +439,7 @@ test("a selected model stays selected when an account change stops serving it", 
   await toggleFor(page, "Enable Team gateway").click();
   await page.getByRole("button", { name: "Disable", exact: true }).click();
   await reread;
-  await expect(
-    page.getByRole("button", { name: "Hide No account serves these" })
-  ).toBeVisible();
+  await expect(page.locator(".bft-vendor-list")).toContainText("Add an account to use");
 
   // The unsaved choice keeps its data: listed as served by no account, still
   // selected, and saved as it was rather than widening to every model.
@@ -496,14 +499,16 @@ test("a default model no enabled account serves says so until another is chosen"
   );
 
   const field = page.getByRole("button", { name: /Default Task model$/ });
-  await expect(field).toContainText("Claude Opus 5.5 · No account serves it");
+  await expect(field).toContainText("Claude Opus 5.5");
+  await expect(field).toContainText("No account serves it");
   const note = page.getByText(
     "No enabled account serves this model, so a Task that names no model cannot run."
   );
   await expect(note).toBeVisible();
 
   await field.click();
-  await page.getByRole("option", { name: /GPT-5.5/ }).click();
+  await page.getByRole("menuitem", { name: "OpenAI" }).click();
+  await page.getByRole("menuitem", { name: /GPT-5.5/ }).click();
   await expect(note).toHaveCount(0);
 });
 

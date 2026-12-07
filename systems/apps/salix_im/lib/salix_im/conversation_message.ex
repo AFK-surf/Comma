@@ -590,6 +590,7 @@ defmodule SalixIM.ConversationMessage do
       "source_participant_id" => message["participant_id"],
       "source_actor_type" => message["actor_type"],
       "source_user_id" => message["user_id"],
+      "source_user_name" => source_user_name(message),
       "source_agent_id" => message["agent_id"],
       "source_role_label" => message["role_label"],
       "message_content" => message["content"],
@@ -977,6 +978,27 @@ defmodule SalixIM.ConversationMessage do
 
   defp reject_empty(map),
     do: Map.reject(map, fn {_key, value} -> value in [nil, "", %{}] end)
+
+  defp source_user_name(message) when is_map(message) do
+    Enum.find_value(
+      [
+        message["user_name"],
+        message["display_name"],
+        get_in(message, ["metadata", "author_name"]),
+        get_in(message, ["metadata", "sender_name"])
+      ],
+      fn
+        value when is_binary(value) ->
+          case String.trim(value) do
+            "" -> nil
+            trimmed -> trimmed
+          end
+
+        _ ->
+          nil
+      end
+    )
+  end
 
   defp trim(nil), do: ""
   defp trim(value) when is_binary(value), do: String.trim(value)

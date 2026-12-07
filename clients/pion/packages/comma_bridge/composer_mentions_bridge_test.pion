@@ -1,0 +1,58 @@
+// The composer's picks end to end over the demo core (comma_core's `FakeHost` and the scripted API), as the Electron
+// client sends them: a skill named with `/<skill id>` goes in the message's `skills` (`[{location}]`, http.ts:595, read
+// by skill_mentions.ex:40-43); a Drive file named with `@` is read and sent into the workspace's files, then listed in
+// the message (Composer.tsx:679-695); a Task together is known to the composer's `@` menu (its Worker alone).
+
+import "comma_app_state"
+import "comma_core"
+
+let SKILLS_JSON : String = "{\"data\":[{\"skill_id\":\"release-notes\",\"name\":\"Release Notes\",\"description\":\"Draft release notes\",\"location\":\"/.runtime/skills/release-notes/SKILL.md\"},{\"skill_id\":\"standup\",\"name\":\"Standup\",\"location\":\"/skills/standup\",\"activation\":\"per-message\"}],\"has_more\":false,\"next_cursor\":null}"
+
+test "skills: `/release-notes` in a message sends `skills: [{location}]` with that skill's location; words without one send none" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenSkills)))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills", 200, SKILLS_JSON), "the catalog read")
+  hold.on = false
+  r.app.settle()
+  let offered : Array[String] = []
+  for k in m.more.skills.get() {
+    offered.push(k.id)
+  }
+  debug_assert(offered == ["release-notes"], "the `/` menu offers the skill, never one activated on each message: " + offered.join(","))
+  r.b.act(comma_app_state::AppAction::Send("/release-notes draft the v2 notes"))
+  let bodies = posted(r, "r-demo")
+  debug_assert(bodies.length() == 1, "sent: " + bodies.length().to_string())
+  debug_assert(bodies[0].contains("\"skills\":[{\"location\":\"/.runtime/skills/release-notes/SKILL.md\"}]"), "the skill's location in `skills` (old behavior: no `skills`): " + bodies[0])
+  debug_assert(bodies[0].contains("\"text\":\"/release-notes draft the v2 notes\""), "the words as written: " + bodies[0])
+  r.b.act(comma_app_state::AppAction::Send("no skill here, /unknown too"))
+  let again = posted(r, "r-demo")
+  debug_assert(again.length() == 2 && !again[1].contains("\"skills\""), "none named: no `skills`: " + again[1])
+}
+
+test "mentions: a Drive file named with `@` is read, sent into the workspace's files and listed in the message" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let file = "synch:comma-drive:smoke-brief.md"
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", file, "smoke-brief.md"))))
+  debug_assert(sent(r, "ReadDriveFile") == 1, "read")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/files") == 1, "sent into the workspace's files (old behavior: \"@smoke-brief.md\" written, nothing attached)")
+  let held = m.pasted_for("home").items
+  debug_assert(held.length() == 1 && held[0].name == "smoke-brief.md" && held[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/demo-plan.txt"), "the composer's attachment, uploaded")
+}
+
+test "mentions: the workspace's Tasks together reach the composer, so their chat offers the Worker alone" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=["{\"group_id\":\"g_demo\",\"id\":\"t-together\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Launch together\",\"updated_at\":1719999990,\"together\":[\"usr_kai\"]}"])
+  let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(b.model.is_together("t-together") && !b.model.is_together("t-q4"), "the Task together known, the others not: " + b.model.more.together.get().join(","))
+}

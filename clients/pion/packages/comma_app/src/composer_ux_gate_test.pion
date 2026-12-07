@@ -1,0 +1,422 @@
+// Composer gates (Wave E-5 H), each by what a person does to the composer and what is then drawn, typed or asked: its
+// files are tiles in it (P1-004), it grows with its words (P1-005), its menus work from the keyboard (P1-034), a failed
+// file is sent again and a picture opened large (P1-091), an Agent command goes as the Agent reads it (P1-200); a
+// running Task's card in Home's chat turns.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+// The composer's shell as drawn: the one face on its ground.
+fn cg_shell(t : ui::Tester) -> (Double, Double, Double, Double) {
+  let ground = comma_ui::colors().ai_input_panel_bg_input
+  let (ax, ay, _, _) = t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+  for d in t.drawn() {
+    if d.ground == ground && d.w > 200.0 && d.x <= ax && d.y <= ay && d.y + d.h >= ay + 30.0 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "the composer's shell is drawn")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn cg_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() <= 0.5
+}
+
+fn cg_field(t : ui::Tester) -> ui::SemNode {
+  t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+}
+
+fn cg_home(chat~ : Array[comma_app_state::Message] = [said_msg("m1", "hello")]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(chat~)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_shown(100.0)
+  (m, fx, t)
+}
+
+fn cg_sends(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, w) => out.push(w)
+      _ => ()
+    }
+  }
+  out
+}
+
+// `names` pasted in Home's composer as the bridge answers them: uploaded, their pictures here.
+fn cg_pasted(m : comma_app_state::AppModel, names : Array[String], failed~ : Array[String] = []) -> Unit {
+  let files : Array[(String, String, Int64)] = []
+  let pictures : Array[(String, Bytes)] = []
+  for n in names {
+    files.push(("k-" + n, n, 2048L))
+    if comma_app_state::kind_of_name(n) == comma_app_state::FileKind::KindImage {
+      pictures.push(("k-" + n, ("PNG " + n).to_bytes()))
+    }
+  }
+  let (a0, _) = comma_app_state::Attachments::new().add(files, true)
+  let mut a = a0
+  for n in names {
+    a = a.uploaded("k-" + n, if failed.contains(n) { Err("http_500") } else { Ok("/uploads/" + n) })
+  }
+  more_fed(m, comma_app_state::MoreFeed::AttachPictures(pictures))
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a)))
+}
+
+// The most any box within (x, y, w, h) and no bigger is drawn at.
+fn cg_seen(t : ui::Tester, r : (Double, Double, Double, Double)) -> Double {
+  let (x, y, w, h) = r
+  let mut most = 0.0
+  for d in t.drawn() {
+    if d.x >= x - 0.5 && d.y >= y - 0.5 && d.x + d.w <= x + w + 0.5 && d.y + d.h <= y + h + 0.5 && d.w > 0.0 && d.alpha > most {
+      most = d.alpha
+    }
+  }
+  most
+}
+
+// The label of the menu's row lit now ("" none, "many" more than one).
+fn cg_lit(t : ui::Tester, menu : String) -> String {
+  let ground = comma_ui::colors().sidebar_bg_item
+  let (mx, my, mw, mh) = t.get(view::Role::List, label=menu).rect
+  let mut out = ""
+  for b in t.all(view::Role::Button) {
+    let (x, y, w, h) = b.rect
+    if x < mx || y < my || x + w > mx + mw || y + h > my + mh {
+      continue
+    }
+    for d in t.drawn() {
+      if d.ground == ground && cg_near(d.x, x) && cg_near(d.y, y) && cg_near(d.w, w) && cg_near(d.h, h) {
+        out = if out == "" { b.label } else { "many" }
+      }
+    }
+  }
+  out
+}
+
+test "P1-004: a pasted picture is an 80 × 80 tile in the composer, 5 in from its corner; ten files keep its height and scroll; × only under the pointer" {
+  let (m, _fx, t) = cg_home()
+  let bare = cg_shell(t)
+  cg_pasted(m, ["shot.png"])
+  t.run_shown(500.0)
+  let (sx, sy, sw, sh) = cg_shell(t)
+  let tile = t.get(view::Role::Button, label=msg("ui_ai_preview_attachment", args=[("name", "shot.png")])).rect
+  debug_assert(cg_near(tile.0 - sx, 5.0) && cg_near(tile.1 - sy, 5.0), "5/5 in from the shell's corner: \{tile.0 - sx}/\{tile.1 - sy}")
+  debug_assert(cg_near(tile.2, 80.0) && cg_near(tile.3, 80.0), "80 × 80: \{tile.2} × \{tile.3}")
+  let mut pictured = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains("k-shot.png") && cg_near(d.w, 80.0) && cg_near(d.h, 80.0) && d.image_cover {
+      pictured = true
+    }
+  }
+  debug_assert(pictured, "its own picture fills it")
+  debug_assert(cg_near(sh, 130.0) && cg_near(sw, bare.2) && cg_near(sy + sh, bare.1 + bare.3), "grown upwards by the row (4 + 80 + 8): \{bare.3} to \{sh}")
+  // (the remove button: there for the keyboard and the press, seen only under the pointer)
+  let x = t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "shot.png")])).rect
+  t.move_to(sx + sw / 2.0, sy - 200.0)
+  t.run_shown(300.0)
+  debug_assert(cg_seen(t, x) == 0.0, "unpointed the × is not drawn: \{cg_seen(t, x)}")
+  t.move_to(tile.0 + 20.0, tile.1 + 60.0)
+  t.run_shown(300.0)
+  debug_assert(cg_seen(t, x) > 0.99, "under the pointer it is: \{cg_seen(t, x)}")
+  // (ten files: one row still, the last reached by scrolling sideways)
+  let names = ["shot.png"]
+  for i in 1..<10 {
+    names.push(if i % 2 == 0 { "shot-\{i}.png" } else { "notes-\{i}.pdf" })
+  }
+  cg_pasted(m, names)
+  t.run_shown(500.0)
+  let ten = cg_shell(t)
+  debug_assert(cg_near(ten.3, sh) && cg_near(ten.2, sw), "ten files, the composer as high: \{sh} to \{ten.3}")
+  let last = fn() { t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "notes-9.pdf")])).rect.0 }
+  debug_assert(last() > sx + sw, "the last is past the composer's end: \{last()} of \{sx + sw}")
+  t.wheel_with(sx + 200.0, sy + 40.0, 2000.0, 0.0, 0)
+  t.run_shown(600.0)
+  debug_assert(last() < sx + sw, "scrolled to: \{last()}")
+  debug_assert(cg_near(cg_shell(t).3, sh), "still as high")
+  // (taken away, the composer is the pill again)
+  cg_pasted(m, [])
+  t.run_shown(600.0)
+  debug_assert(cg_near(cg_shell(t).3, 38.0), "none left: \{cg_shell(t).3}")
+  t.dispose()
+}
+
+test "P1-005: the composer grows with its words to six lines, then scrolls; Shift+Enter shows both lines; back to one line it is the 38 pill" {
+  let (_m, fx, t) = cg_home()
+  let in_toolbar = fn(what : String) {
+    let (_, sy, _, sh) = cg_shell(t)
+    let foot = sy + sh - 1.0
+    for label in [msg("ui_ai_add_attachment"), if t.query(view::Role::Button, label=msg("ui_ai_send_message")) is Some(_) { msg("ui_ai_send_message") } else { msg("ui_ai_voice_input") }] {
+      let (_, y, _, h) = t.get(view::Role::Button, label~).rect
+      debug_assert(cg_near(h, 30.0) && y >= foot - 36.0 && cg_near(y + h, foot - 3.0), "\{what}: \{label} in the 36 toolbar at the foot: \{y} + \{h} of \{foot}")
+    }
+  }
+  let start = cg_shell(t)
+  debug_assert(cg_near(start.3, 38.0), "one line, 38: \{start.3}")
+  in_toolbar("the pill")
+  t.type_text("一二三四五六七八九十")
+  t.run_shown(300.0)
+  debug_assert(cg_near(cg_shell(t).3, 38.0), "a short line keeps it: \{cg_shell(t).3}")
+  let ten = "一二三四五六七八九十"
+  for i in 0..<11 {
+    t.type_text(ten)
+  }
+  t.run_shown(400.0)
+  let grown = cg_shell(t)
+  debug_assert(grown.3 >= 88.0, "40 characters three times: \{grown.3}")
+  debug_assert(cg_near(grown.1 + grown.3, start.1 + start.3) && cg_near(grown.0, start.0) && cg_near(grown.2, start.2), "grown up from its foot")
+  in_toolbar("grown")
+  let field = cg_field(t).rect
+  let (_, py, _, _) = t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+  debug_assert(field.1 + field.3 <= py, "its words end over the toolbar: \{field.1 + field.3} of \{py}")
+  for i in 0..<60 {
+    t.type_text(ten)
+  }
+  t.run_shown(400.0)
+  let full = cg_shell(t)
+  debug_assert((full.3 - 168.0).abs() <= 1.0, "six lines at most: \{full.3}")
+  debug_assert(cg_near(cg_field(t).rect.3, 120.0), "its words' own six lines: \{cg_field(t).rect.3}")
+  in_toolbar("full")
+  // (past six lines its words scroll under the wheel: the caret's line, at the end, goes out of sight)
+  let inked = fn() {
+    let (fx0, fy, fw, fh) = cg_field(t).rect
+    let out : Array[(Double, Double, Double, Double)] = []
+    for g in t.glyphs_shown() {
+      if g.0 >= fx0 - 1.0 && g.0 <= fx0 + fw && g.1 >= fy - 20.0 && g.1 <= fy + fh + 20.0 {
+        out.push(g)
+      }
+    }
+    out
+  }
+  let before = inked()
+  let caret = t.ime_rect()
+  t.wheel(field.0 + 40.0, full.1 + 60.0, -300.0)
+  t.run_shown(500.0)
+  debug_assert(t.ime_rect().1 > caret.1 + 60.0 || before != inked(), "the wheel moves its words: \{caret.1} to \{t.ime_rect().1}")
+  t.dispose()
+  // (Shift+Enter: a second line, both in sight; deleted, the pill again)
+  let (_m2, fx2, t2) = cg_home()
+  t2.type_text("first")
+  t2.run_shown(200.0)
+  let heights : Array[Double] = []
+  t2.each_frame(Some(fn() { heights.push(cg_shell(t2).3) }))
+  t2.key(ui::key_enter, mods=ui::mod_shift_key)
+  t2.run_shown(300.0)
+  t2.each_frame(None)
+  let mut between = 0
+  for i, h in heights {
+    debug_assert(i == 0 || h >= heights[i - 1] - 0.5, "never back on its way: \{heights[i]}")
+    if h > 39.0 && h < 87.0 {
+      between += 1
+    }
+  }
+  debug_assert(between >= 3, "it goes there over `t-resize`, not at once: \{between} of \{heights.length()} frames between")
+  t2.type_text("second")
+  t2.run_shown(300.0)
+  debug_assert(cg_field(t2).value == "first\nsecond" && cg_sends(fx2).length() == 0, "a new line, nothing sent: \{cg_field(t2).value}")
+  let two = cg_shell(t2)
+  debug_assert(cg_near(two.3, 88.0) && cg_near(cg_field(t2).rect.3, 40.0), "two lines, both in sight: \{two.3}, \{cg_field(t2).rect.3}")
+  for i in 0..<7 {
+    t2.backspace()
+  }
+  t2.run_shown(300.0)
+  debug_assert(cg_field(t2).value == "first" && cg_near(cg_shell(t2).3, 38.0), "one line again: \{cg_field(t2).value}, \{cg_shell(t2).3}")
+  t2.key(ui::key_enter)
+  t2.run_shown(200.0)
+  debug_assert(cg_sends(fx2) == ["first"], "Enter alone sends")
+  let _ = fx
+  t2.dispose()
+}
+
+test "P1-034: in Home `@` is worked from the keyboard: ↓ twice lights the third row, Enter or Tab takes it and sends nothing; → steps in, ← back" {
+  let menu = msg("chat_mention_menu")
+  for pick in [ui::key_enter, ui::key_tab] {
+    let (m, fx, t) = cg_home()
+    let had = m.chat.get().length()
+    t.type_text("@")
+    t.run_shown(400.0)
+    let labels : Array[String] = []
+    let (mx, my, mw, mh) = t.get(view::Role::List, label=menu).rect
+    for b in t.all(view::Role::Button) {
+      let (x, y, w, h) = b.rect
+      if x >= mx && y >= my && x + w <= mx + mw && y + h <= my + mh {
+        labels.push(b.label)
+      }
+    }
+    debug_assert(labels.length() >= 3 && cg_lit(t, menu) == labels[0], "the first row lit, alone: \{cg_lit(t, menu)} of \{labels.join(", ")}")
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.run_shown(100.0)
+    debug_assert(cg_lit(t, menu) == labels[2], "↓ twice: \{cg_lit(t, menu)}, not \{labels[2]}")
+    t.key(pick)
+    t.run_shown(300.0)
+    // (named as the Agent reads it, mentionSerialization.ts: `[name](comma:…)`)
+    let taken = cg_field(t).value
+    debug_assert(taken.starts_with("[" + labels[2] + "](comma:") && taken.ends_with(") "), "taken: \{taken} of \{labels.join(", ")}: \{joined(drawn_words(t))}")
+    debug_assert(cg_sends(fx).length() == 0 && m.chat.get().length() == had, "nothing sent")
+    debug_assert(t.query(view::Role::List, label=menu) is None, "the menu closed")
+    // (the keyboard still the words': typed on, then sent by Enter)
+    t.type_text("please")
+    t.key(ui::key_enter)
+    t.run_shown(200.0)
+    debug_assert(cg_sends(fx) == [taken + "please"], "then Enter sends: \{cg_sends(fx).join("|")}")
+    t.dispose()
+  }
+  // (↑ from the first goes round to the last, in sight; Escape closes, Enter sends again; a vendor's chevron)
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4", "claude-haiku-4"] }, comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", name: "Lab", source: "openai", models: ["gpt-5"] }] }),
+  })))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@")
+  t.run_shown(400.0)
+  t.key(ui::key_code_up)
+  t.run_shown(300.0)
+  let last = cg_lit(t, menu)
+  debug_assert(last != "" && last != "many" && last != msg("chat_menu_add_files_or_folders"), "round to the last, in the list's sight: \{last}")
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.run_shown(300.0)
+  debug_assert(cg_lit(t, menu) == "Anthropic", "and back down: \{cg_lit(t, menu)}")
+  t.key(ui::key_code_right)
+  t.run_shown(300.0)
+  debug_assert(cg_lit(t, menu) == "Claude Opus 4" && cg_field(t).value == "@", "→ steps into the vendor's models: \{cg_lit(t, menu)}")
+  t.key(ui::key_code_left)
+  t.run_shown(300.0)
+  debug_assert(cg_lit(t, menu) == "Anthropic" && shows(t, "OpenAI"), "← steps back to it: \{cg_lit(t, menu)}")
+  t.key(ui::key_enter)
+  t.key(ui::key_code_down)
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(cg_field(t).value == "[Claude Haiku 4](comma:model/claude-haiku-4) " && cg_sends(fx).length() == 0, "Enter steps in too, and takes a model: \{cg_field(t).value}")
+  t.dispose()
+  // (Escape leaves the words the words: Enter then sends them; the pointer's move lights what it is on, and only that)
+  let (_m3, fx3, t3) = cg_home()
+  t3.type_text("@")
+  t3.run_shown(400.0)
+  let add = t3.get(view::Role::Button, label=msg("chat_menu_add_files_or_folders")).rect
+  t3.key(ui::key_code_down)
+  t3.run_shown(100.0)
+  t3.move_to(add.0 + 30.0, add.1 + 10.0)
+  t3.run_shown(200.0)
+  debug_assert(cg_lit(t3, menu) == msg("chat_menu_add_files_or_folders"), "the pointer's row alone: \{cg_lit(t3, menu)}")
+  t3.key(ui::key_escape)
+  t3.run_shown(300.0)
+  debug_assert(t3.query(view::Role::List, label=menu) is None && cg_field(t3).value == "@", "Escape closes it")
+  t3.key(ui::key_enter)
+  t3.run_shown(200.0)
+  debug_assert(cg_sends(fx3) == ["@"], "Enter is the words' again")
+  t3.dispose()
+}
+
+test "P1-091: a failed file's tile is pressed to send it again; a picture's opens it large, and Escape gives the words the keyboard" {
+  let (m, fx, t) = cg_home()
+  cg_pasted(m, ["shot.png", "plan.pdf", "ok.png"], failed=["shot.png", "plan.pdf"])
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("ui_ai_upload_retry")) && shows(t, msg("chat_upload_failed")), "both say so: \{joined(drawn_words(t))}")
+  for n in ["shot.png", "plan.pdf"] {
+    t.click(view::Role::Button, label=msg("ui_ai_upload_retry_named", args=[("name", n)]))
+    t.run_shown(100.0)
+    debug_assert(asked_more(fx, comma_app_state::MoreCmd::RetryAttachment("k-" + n)), "\{n} asked again")
+  }
+  // (one picked: its own key)
+  m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "big.zip", size: 2048L }])))
+  let id = m.ui.attachments.get()[0].id
+  m.act(surface(comma_app_state::SurfaceAct::AttachmentSaid(id, comma_app_state::AttachStage::AttachRefused("offline"))))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("ui_ai_upload_retry_named", args=[("name", "big.zip")]))
+  t.run_shown(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RetryAttachment(comma_app_state::picked_key(id))), "a picked one too")
+  // (the one that is here: its picture large over the window)
+  t.click(view::Role::Button, label=msg("ui_ai_preview_attachment", args=[("name", "ok.png")]))
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_image_group_preview")) is Some(_), "the preview")
+  let mut large = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains("k-ok.png") && d.w > 300.0 {
+      large = true
+    }
+  }
+  debug_assert(large, "its picture large")
+  t.key(ui::key_escape)
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_image_group_preview")) is None, "Escape closes it")
+  t.type_text("look")
+  t.run_shown(200.0)
+  debug_assert(cg_field(t).value == "look", "the keyboard is the composer's: \{cg_field(t).value}")
+  t.dispose()
+}
+
+test "P1-200: `/compact` picked and sent in Home goes as the Agent reads it; a Task's composer offers no Agent commands" {
+  for c in [("/comp", "<salix-command>compact</salix-command>"), ("/stat", "<salix-command>status</salix-command>"), ("/ls", "<salix-command>ls /</salix-command>")] {
+    let (_m, fx, t) = cg_home()
+    t.type_text(c.0)
+    t.run_shown(400.0)
+    t.key(ui::key_enter)
+    t.run_shown(300.0)
+    debug_assert(cg_sends(fx).length() == 0 && cg_field(t).value == c.1, "picked: \{cg_field(t).value}")
+    t.key(ui::key_enter)
+    t.run_shown(200.0)
+    debug_assert(cg_sends(fx) == [c.1], "sent: \{cg_sends(fx).join("|")}")
+    t.dispose()
+  }
+  let (_m, _fx, t) = task_with([said_msg("m1", "hello")])
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("/")
+  t.run_shown(400.0)
+  debug_assert(!shows(t, "/compact") && !shows(t, msg("chat_control_commands_group")), "only the Router chat takes them: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "Home's chat: a running Task's cards turn their status glyph, one, two or a list (TaskSummaryCard's taskStatusIcon); a Task at rest has it still" {
+  let running = fn(i : Int) { ct_task("t-run-\{i}", "基准测试 \{i}", comma_app_state::TaskState::InProgress, 0L) }
+  let still = ct_task("t-still", "等待审阅", comma_app_state::TaskState::NeedsReview, 0L)
+  for n in 1..<4 {
+    let ts = [still]
+    let parts : Array[comma_app_state::Part] = []
+    for i in 0..<n {
+      ts.push(running(i))
+      parts.push(comma_app_state::Part::TaskCard("t-run-\{i}"))
+    }
+    let m = comma_app_state::AppModel::new(tasks=ts, chat=[
+      comma_app_state::Message::{ id: "m-still", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-still")] },
+      comma_app_state::Message::{ id: "m-run", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts },
+    ])
+    let t = page(m)
+    t.run_shown(500.0)
+    // (in the chat's column: the deck and the dock name the Tasks too)
+    let (sx, sy, sw, _) = cg_shell(t)
+    let turn = fn(title : String) -> Double {
+      for b in t.all(view::Role::Button, label=title) {
+        let (x, y, w, h) = b.rect
+        if x >= sx && x + w <= sx + sw && y + h <= sy - 40.0 {
+          return tbg_glyph_turn(t, b.rect).unwrap_or(-1.0)
+        }
+      }
+      -1.0
+    }
+    let before : Array[Double] = []
+    for i in 0..<n {
+      before.push(turn("基准测试 \{i}"))
+    }
+    let rest = turn("等待审阅")
+    // (a turning alone asks the Tester for no frame on the way: one at the end)
+    t.run_for(250.0)
+    for i in 0..<n {
+      let now = turn("基准测试 \{i}")
+      debug_assert(before[i] >= 0.0 && (now - before[i]).abs() > 0.01, "\{n} running, card \{i} turns: \{before[i]} to \{now}")
+    }
+    debug_assert(rest == 0.0 && turn("等待审阅") == 0.0, "the one at rest is still: \{rest}")
+    t.dispose()
+  }
+}

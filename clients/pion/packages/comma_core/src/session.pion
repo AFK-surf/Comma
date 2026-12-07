@@ -568,7 +568,13 @@ fn Core::on_google(self : Core, window : Int, r : Result[comma_protocol::GoogleG
     }
     (Err(msg), _) => {
       a.in_flight = false
-      let e = if msg == "cancelled" { comma_protocol::OpError::Cancelled } else { comma_protocol::OpError::UnknownErr }
+      let e = if msg == "cancelled" {
+        comma_protocol::OpError::Cancelled
+      } else if msg == "provider_unavailable" {
+        comma_protocol::OpError::ProviderUnavailable
+      } else {
+        comma_protocol::OpError::UnknownErr
+      }
       self.settle_auth_error(a, comma_protocol::remote_of(e), false)
     }
     _ => ()

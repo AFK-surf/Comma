@@ -38,10 +38,10 @@ pub fn local_hour() -> Int {
 /// A status's name as the switcher and the section's title say it (TaskBucket.label).
 pub fn bucket_label(s : comma_app_state::TaskState) -> String {
   match s {
-    comma_app_state::TaskState::InProgress => comma_app::en_zh("In progress", "进行中")
+    comma_app_state::TaskState::InProgress => comma_app::msg("tasks_in_progress")
     comma_app_state::TaskState::NeedsReview => comma_app::en_zh("Needs review", "待审阅")
-    comma_app_state::TaskState::Done => comma_app::en_zh("Done", "已完成")
-    comma_app_state::TaskState::Cancelled => comma_app::en_zh("Cancelled", "已取消")
+    comma_app_state::TaskState::Done => comma_app::msg("tasks_done")
+    comma_app_state::TaskState::Cancelled => comma_app::msg("tasks_cancelled")
     comma_app_state::TaskState::Loops => comma_app::en_zh("Automated", "自动化")
   }
 }
@@ -414,7 +414,7 @@ pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
     pad=switcher_inset,
     glass_track=true,
     widths~,
-    said=comma_app::en_zh("Status", "状态"),
+    said=comma_app::msg("tasks_filter_status"),
     shown=fn() { !(nav.router_open.get() || nav.menu_shown.get() || nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get() || nav.new_shown.get()) },
     render_item=fn(seg : view::View, idx : Int, _on : () -> Bool) -> Unit {
       let st = all[idx]

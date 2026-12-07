@@ -1,7 +1,7 @@
 // Tasks between stations (src/tasks/tasks.ts): a Task kept on station A, a Session of station B taking part in it.
 // The two hubs' requests go to each other directly, as the station transport would carry them.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { threadAddress } from "../src/agents/instructions.ts";
@@ -623,6 +623,63 @@ test("Task posts attach Markdown images with explicit files and preserve the Ses
   // Answered, the post's files are no longer read from here.
   assert.deepEqual(await tasks.handle("salix", { method: "task.posted_file", task: "cnv_1", key: post.key, index: 0, offset: 0 }), { missing: "no such post" });
   await b.close();
+});
+
+test("a Salix Task post attaches files over 50 MB up to 1 GiB total and cleans up failed posts without touching earlier attachments", async () => {
+  const b = new Rig();
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  const posts: Json[] = [];
+  const headParts: Buffer[] = [];
+  let failPost = false;
+  tasks.attachHost("salix", async (request: Json): Promise<Json> => {
+    if (request.method === "task.hello") return {};
+    if (failPost) throw new Error("host rejected post");
+    posts.push(request);
+    for (const file of request.files ?? []) {
+      const part = await tasks.handle("salix", { method: "task.posted_file", task: request.task, session: request.session, key: request.key, index: file.index, offset: 0 });
+      headParts.push(Buffer.from(part.data, "base64"));
+    }
+    return { seq: posts.length + 1 };
+  });
+  try {
+    const { session } = await tasks.handle("salix", { method: "task.invite", task: "cnv_big", start: { requester: "ann@example.com", runtime: "claude" } });
+    await tasks.handle("salix", { method: "task.put", task: "cnv_big", messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "download the video", declared: null, at: 0 }], through: 1 });
+    await settle();
+    const thread = b.store.sessionThreads(session)[0]!.thread;
+    const to = threadAddress(thread.channel, thread.threadTs);
+    const workspace = b.store.getSession(session)!.workspace;
+    const uploads = join(workspace, "uploads");
+    const video = join(workspace, "video.mp4");
+    writeFileSync(video, "ftypmp42");
+    truncateSync(video, 76 * 1024 * 1024);
+
+    // Rejects combined files over 1 GiB before posting or copying anything into uploads.
+    const a = join(workspace, "a.bin");
+    const c = join(workspace, "c.bin");
+    writeFileSync(a, "");
+    truncateSync(a, 600 * 1024 * 1024);
+    writeFileSync(c, "");
+    truncateSync(c, 600 * 1024 * 1024);
+    await assert.rejects(b.call(session, "chat_post", { to, text: "too big", files: [a, c] }), /over 1 GiB total/);
+    assert.equal(posts.length, 0);
+    assert.equal(existsSync(uploads), false);
+
+    // Accepts a 76 MiB file and serves its parts through task.posted_file.
+    await b.call(session, "chat_post", { to, text: "video ready", files: [video] });
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0]!.files, [{ index: 0, name: "video.mp4", size: 76 * 1024 * 1024 }]);
+    assert.equal(headParts[0]!.subarray(0, 8).toString("utf8"), "ftypmp42");
+    const keptAfterFirst = readdirSync(uploads);
+    assert.equal(keptAfterFirst.length, 1);
+
+    // A second post with the same filename that fails on the host removes only its own copy, keeping the first intact.
+    failPost = true;
+    await assert.rejects(b.call(session, "chat_post", { to, text: "retry", files: [video] }), /host rejected post/);
+    assert.deepEqual(readdirSync(uploads), keptAfterFirst);
+  } finally {
+    await b.close();
+  }
 });
 
 test("a Task post with a missing Markdown image fails before publishing or ending the turn", async () => {

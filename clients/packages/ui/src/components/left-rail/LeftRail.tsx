@@ -35,6 +35,8 @@ export interface LeftRailItem {
   selected?: boolean;
   /** Owns the press; a linked item then navigates through this, not its href. */
   onPress?: () => void;
+  /** Called on hover or focus so the destination can warm its data before a press lands. */
+  onPrepare?: () => void;
 }
 
 export interface LeftRailProps {
@@ -51,7 +53,7 @@ const leftRailItemClassName = (item: LeftRailItem) =>
     // The shell already insets the window by --spacing-md, so a matching left
     // padding would read as a double gap: the item keeps half of it on the
     // leading edge and pulls its centred content back toward the window.
-    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent py-sm pl-xs pr-md no-underline outline-none focus-visible:shadow-focus-gray",
+    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent py-sm pl-xs pr-md no-underline outline-none",
     item.className
   );
 
@@ -103,7 +105,7 @@ export const LeftRailItemControl = ({ item }: { item: LeftRailItem }) => {
       <Focusable>
         <a
           aria-current={item.selected ? "page" : undefined}
-          className={className}
+          className={cx(className, "focus-visible:shadow-focus-gray")}
           href={item.href}
           onClick={(event) => {
             if (!item.onPress) return;
@@ -112,6 +114,9 @@ export const LeftRailItemControl = ({ item }: { item: LeftRailItem }) => {
             event.preventDefault();
             item.onPress();
           }}
+          {...(item.onPrepare
+            ? { onPointerEnter: item.onPrepare, onFocus: item.onPrepare }
+            : {})}
           {...stateProps}
         >
           <LeftRailItemContent item={item} />
@@ -122,9 +127,16 @@ export const LeftRailItemControl = ({ item }: { item: LeftRailItem }) => {
 
   return (
     <AriaButton
-      {...definedProps({ onPress: item.onPress })}
+      {...definedProps({
+        onPress: item.onPress,
+        onHoverStart: item.onPrepare,
+        onFocus: item.onPrepare,
+      })}
       {...(item.selected ? { "aria-current": "page" as const } : {})}
-      className={className}
+      // React Aria's own modality, not the browser's: a menu handing focus back to its trigger after a pointer pick
+      // still matches native :focus-visible in Chromium, which left a ring round the account item after a
+      // workspace switch.
+      className={cx(className, "data-[focus-visible]:shadow-focus-gray")}
       {...stateProps}
     >
       <LeftRailItemContent item={item} />

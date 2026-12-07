@@ -66,7 +66,7 @@ extension ChatTranscriptView {
                             PersonAvatar(store: store, name: personName(writer), source: people?.face(writer)?.avatar, size: 24)
                                 .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .avatar): $0] }
                         } else if row.groupLast, let role = row.actorRole {
-                            AgentAvatar(role: role).padding(4)
+                            AgentAvatar(role: role)
                                 .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .avatar): $0] }
                         }
                     }

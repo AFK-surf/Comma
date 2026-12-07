@@ -15,6 +15,9 @@ fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0
     set_locale(comma_i18n::Locale::En)
   }
   comma_ui::set_dark(Some(false))
+  // Align Invar's global `hand.pointing` signal with desktop Mouse before mounting 120-row trees so shard-first
+  // tests do not trip a one-time startup transition from Finger -> Mouse on frame 1.
+  ui::set_pointing(None)
   ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
 }
 
@@ -88,7 +91,7 @@ test "Chat: bubbles, code, table and chips on the fixture chat" {
   let t = page(comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat()))
   t.run_shown(800.0)
   debug_assert(shows(t, "帮我整理本周的发布计划，并创建一个跟进任务。"), "the person's bubble")
-  debug_assert(shows(t, "ts") && shows(t, "模块") && shows(t, "Jul 3, 9:46 AM"), "code header, table, stamp: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "ts") && shows(t, "模块") && shows(t, "Today 9:46 AM"), "code header, table, stamp: \{joined(drawn_words(t))}")
   t.dispose()
 }
 
@@ -208,6 +211,16 @@ test "Chat Sidebar and cards: the tabs, the question answered into its receipt, 
   t.run_shown(800.0)
   debug_assert(shows(t, "这个版本要怎么发布？") && shows(t, msg("chat_question_recommended")) && shows(t, "release/1.4 发布进度") && shows(t, "外滩智选假日酒店") && shows(t, "Linear API key"), "the cards: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "整理 Q4 季度报告") && shows(t, "预订下周上海出差行程"), "the workers running")
+  // (the conversation opens at its newest message: the question, above it, scrolled into sight first)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let mut question_y = area.rect.1
+  for d in t.drawn() {
+    if d.words == "这个版本要怎么发布？" {
+      question_y = d.y
+    }
+  }
+  t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, question_y - area.rect.1 - 48.0)
+  t.run_shown(600.0)
   t.tap_text("直接发布生产")
   t.tap_text(msg("chat_question_send"))
   t.run_shown(600.0)
@@ -368,7 +381,7 @@ test "Settings › General: launch at login and the tray icon follow the model; 
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   let t = page(m)
   t.run_shown(800.0)
-  debug_assert(shows(t, msg("settings_show_in_system_tray")) && shows(t, msg("settings_about_check_updates")) && shows(t, msg("settings_about_version") + " 0.1.0"), "the tray row on Windows and About: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_show_in_system_tray")) && !shows(t, msg("settings_about_check_updates")), "the tray row on Windows (About moved to System): \{joined(drawn_words(t))}")
   match t.query(view::Role::Switch, label=msg("settings_show_in_system_tray")) {
     Some(n) => {
       let (x, y, w, h) = n.rect
@@ -378,7 +391,10 @@ test "Settings › General: launch at login and the tray icon follow the model; 
   }
   t.run_shown(400.0)
   debug_assert(!m.desktop.get().in_menu_bar && fx.contains(comma_app_state::Effect::MenuBarIcon(false)), "turned off through the model")
-  // (About is below the fold: asked as a screen reader asks it)
+  // About is its own System category on desktop.
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_about_check_updates")) && shows(t, msg("settings_about_version") + " 0.1.0"), "About category shows version and Check for Updates")
   t.act(view::Role::Button, view::Action::Activate, label=msg("settings_about_check_updates"))
   t.run_shown(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::CheckUpdates) && shows(t, en_zh("Checking…", "正在检查…")), "checking")

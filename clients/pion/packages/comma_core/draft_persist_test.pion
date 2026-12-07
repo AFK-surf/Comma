@@ -1,0 +1,48 @@
+// The composers' unsent words (P1-202): each thread's kept apart on the device for its account, whether or not its
+// conversation is open (Home's Router chat under `home:<workspace>`), a burst of keys written once, back after a cold
+// start, gone at once when sent; never written again for an account signed out.
+
+fn draft_of(h : FakeHost, key : String) -> String {
+  for d in h.core.drafts() {
+    if d.0 == key {
+      return d.1
+    }
+  }
+  ""
+}
+
+test "drafts: each thread's words kept apart, a burst written once, back after a restart, gone once sent" {
+  let h = signed_in_host()
+  // (typed into a Task's composer and Home's, neither conversation open)
+  h.cmd(CoreCmd::SetComposer("t_run", "未"))
+  h.cmd(CoreCmd::SetComposer("t_run", "未发送"))
+  h.cmd(CoreCmd::SetComposer("home:ws_1", "for the router"))
+  debug_assert(draft_of(h, "t_run") == "未发送" && draft_of(h, "home:ws_1") == "for the router" && draft_of(h, "t_review") == "", "each thread's own at once")
+  debug_assert(h.store.get("acct:u_1:draft:t_run") == None, "not written key by key")
+  h.advance(DRAFT_FLUSH_MS)
+  debug_assert(h.store.get("acct:u_1:draft:t_run") == Some("未发送") && h.store.get("acct:u_1:draft:home:ws_1") == Some("for the router"), "written once the typing pauses")
+  // (a cold start of the same account on this device)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  debug_assert(draft_of(h2, "t_run") == "未发送" && draft_of(h2, "home:ws_1") == "for the router", "back after the restart")
+  // (sent: let go at once, from memory and the device)
+  h2.cmd(CoreCmd::SetComposer("t_run", ""))
+  debug_assert(draft_of(h2, "t_run") == "" && h2.store.get("acct:u_1:draft:t_run") == None, "gone once sent")
+  debug_assert(draft_of(h2, "home:ws_1") == "for the router", "another thread's stays")
+}
+
+test "drafts: words typed just before signing out are never written for that account" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::SetComposer("t_run", "secret plan"))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  h.advance(DRAFT_FLUSH_MS)
+  for k in h.store.keys() {
+    debug_assert(!k.contains("draft:"), "no draft written after sign-out: " + k)
+  }
+  debug_assert(h.core.drafts().length() == 0, "none kept")
+}

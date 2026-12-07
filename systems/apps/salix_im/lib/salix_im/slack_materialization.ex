@@ -8,6 +8,7 @@ defmodule SalixIM.SlackMaterialization do
   """
 
   alias SalixIM.Provider.Slack.API, as: SlackAPI
+  alias SalixIM.Provider.Slack.Permalink, as: SlackPermalink
   alias SalixIM.{GroupDirectory, ProviderConnects, ProviderIdentity}
 
   @required ~w(app_id client_id client_secret signing_secret bot_token inbound_agent_id)
@@ -86,7 +87,8 @@ defmodule SalixIM.SlackMaterialization do
         connect,
         installation["bot_id"],
         installation["bot_user_id"],
-        installation["bot_username"]
+        installation["bot_username"],
+        installation["workspace_url"]
       )
     else
       ProviderConnects.complete_slack_im_connect_oauth(connect, installation)
@@ -136,6 +138,7 @@ defmodule SalixIM.SlackMaterialization do
            "bot_username" => bot_username,
            "workspace_id" => workspace_id,
            "workspace_name" => identity["team"],
+           "workspace_url" => SlackPermalink.normalize_workspace_url(identity["url"]),
            "enterprise_id" => identity["enterprise_id"],
            "owner_user_id" => identity["user_id"],
            "server_time_ms" => response_date_ms

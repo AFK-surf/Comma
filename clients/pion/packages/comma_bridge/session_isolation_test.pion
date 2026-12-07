@@ -150,6 +150,7 @@ test "auth error key mapping, CAPTCHA in-view vs external browser, and cancel fl
   debug_assert(auth_error_key("verification_code_expired") == "auth_verification_code_expired", "verification_code_expired")
   debug_assert(auth_error_key("network_unavailable") == "auth_network_unavailable", "network_unavailable")
   debug_assert(auth_error_key("rate_limited") == "auth_rate_limited", "rate limit")
+  debug_assert(auth_error_key("provider_unavailable") == "auth_temporarily_unavailable", "provider_unavailable")
   debug_assert(auth_error_key("unknown_xyz") == "auth_sign_in_failed", "fallback")
 
   // CAPTCHA in external browser vs native web view + user cancellation -> AnswerCaptcha(id, None).
@@ -251,7 +252,7 @@ test "host shell delegation vs fallback notices, Drive save success/error, and t
   debug_assert(comma_app_state::parse_app_link(link, scheme) == Some(comma_app_state::AppLink::LinkTask("ws_demo", "g_demo", "t-smoke")), "task_link parses cleanly")
 }
 
-test "window key handler (P1-3): blocks signed-out shortcuts and consumes Cmd/Ctrl+K, Cmd/Ctrl+N, and Escape" {
+test "window key handler (P1-3): blocks signed-out shortcuts, consumes Cmd/Ctrl+K, Cmd/Ctrl+N and the palette's Escape" {
   let r = signed_in()
   let mut root_ref : Option[view::View] = None
   let t = ui::Tester::tree(fn(root : view::View) {
@@ -267,10 +268,14 @@ test "window key handler (P1-3): blocks signed-out shortcuts and consumes Cmd/Ct
       debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed when closing palette")
       debug_assert(r.b.model.palette.get().is_none(), "palette closed")
 
-      // Ctrl+N opens NewTask (consumed), Escape closes it (consumed).
+      // Ctrl+N opens NewTask (consumed); Escape is left to its own layers, topmost first (a chip's menu, then the
+      // window), as Settings' is, and the window closes from its own layer.
       debug_assert(handle_window_key(root, r.b, 1000 + 110, ui::mod_ctrl), "Ctrl+N consumed when opening NewTask")
       debug_assert(r.b.model.new_task.get().is_some(), "NewTask opened")
-      debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed when closing NewTask")
+      t.run_shown(300.0)
+      debug_assert(!handle_window_key(root, r.b, ui::key_escape, 0), "Escape left to NewTask's layers")
+      t.key(ui::key_escape)
+      t.run_shown(300.0)
       debug_assert(r.b.model.new_task.get().is_none(), "NewTask closed")
 
       // Signed out: Ctrl+K, Ctrl+,, and G I are not consumed and never bypass AuthGate.

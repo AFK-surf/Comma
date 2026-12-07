@@ -509,7 +509,16 @@ export class MiniApps {
     const { kernel } = ctx;
     kernel.source("miniApps", {
       start: (topic) => {
-        this.#lists.set(topicKey(topic), { status: "loading", apps: [], error: null });
+        const workspace = String(topic.workspace ?? "");
+        const cached = workspace
+          ? this.#ctx.session.current()?.doc<MiniApp[]>(`miniApps:${workspace}`)?.value
+          : undefined;
+        this.#lists.set(
+          topicKey(topic),
+          cached
+            ? { status: "ready", apps: cached, error: null }
+            : { status: "loading", apps: [], error: null }
+        );
         this.#live.run(topic, this.#readList(topic));
       },
       stop: (topic) => {
@@ -526,7 +535,20 @@ export class MiniApps {
     });
     kernel.source("miniApp", {
       start: (topic) => {
-        this.#apps.set(topicKey(topic), MiniApps.#loadingApp());
+        const workspace = String(topic.workspace ?? "");
+        const app = String(topic.app ?? "");
+        const cached =
+          workspace && app
+            ? this.#ctx.session
+                .current()
+                ?.doc<MiniAppValue>(`miniApp:${workspace}:${app}`)?.value
+            : undefined;
+        this.#apps.set(
+          topicKey(topic),
+          cached?.status === "ready"
+            ? { ...cached, link: null }
+            : MiniApps.#loadingApp()
+        );
         this.#live.run(topic, this.#readApp(topic));
       },
       stop: (topic) => {
@@ -976,11 +998,18 @@ export class MiniApps {
     const workspace = String(topic.workspace ?? "");
     return this.#send("GET", appsPath(workspace), miniAppListSchema).pipe(
       Effect.match({
-        onSuccess: (page): MiniAppsValue => ({
-          status: "ready",
-          apps: page.data as MiniApp[],
-          error: null,
-        }),
+        onSuccess: (page): MiniAppsValue => {
+          const apps = page.data as MiniApp[];
+          if (workspace)
+            this.#ctx.session
+              .current()
+              ?.putDoc(`miniApps:${workspace}`, apps, this.#ctx.now());
+          return {
+            status: "ready",
+            apps,
+            error: null,
+          };
+        },
         onFailure: (e): MiniAppsValue => ({
           status: "failed",
           apps: this.#lists.get(topicKey(topic))?.apps ?? [],
@@ -1003,6 +1032,8 @@ export class MiniApps {
       ).pipe(Effect.result);
       if (Result.isFailure(detail)) {
         const e = detail.failure;
+        if (e.status === 404 && workspace && app)
+          this.#ctx.session.current()?.deleteDoc(`miniApp:${workspace}:${app}`);
         this.#setApp(topic, {
           ...MiniApps.#loadingApp(),
           status: e.status === 404 ? "missing" : "failed",
@@ -1024,13 +1055,23 @@ export class MiniApps {
               Effect.orElseSucceed(() => null)
             )
           : null;
-      this.#setApp(topic, {
+      const next: MiniAppValue = {
         status: "ready",
         app: shown,
         versions,
         link,
         error: null,
-      });
+      };
+      // Share links carry a bearer token (`link.token`): never persist `link` to SQLite.
+      if (workspace && app)
+        this.#ctx.session
+          .current()
+          ?.putDoc(
+            `miniApp:${workspace}:${app}`,
+            { ...next, link: null },
+            this.#ctx.now()
+          );
+      this.#setApp(topic, next);
     });
   }
 
@@ -1058,6 +1099,14 @@ export class MiniApps {
   }
 
   #applyApp(workspace: string, app: MiniApp): void {
+    this.#ctx.session.current()?.updateDoc<MiniApp[]>(
+      `miniApps:${workspace}`,
+      (prev) => {
+        const at = prev.findIndex((a) => a.id === app.id);
+        return at >= 0 ? prev.map((a, i) => (i === at ? app : a)) : [app, ...prev];
+      },
+      this.#ctx.now()
+    );
     for (const topic of this.#topics("miniApps")) {
       if (topic.workspace !== workspace) continue;
       const shown = this.#lists.get(topicKey(topic));
@@ -1065,8 +1114,18 @@ export class MiniApps {
       const at = shown.apps.findIndex((a) => a.id === app.id);
       const apps =
         at >= 0 ? shown.apps.map((a, i) => (i === at ? app : a)) : [app, ...shown.apps];
+      this.#ctx.session
+        .current()
+        ?.putDoc(`miniApps:${workspace}`, apps, this.#ctx.now());
       this.#setList(topic, { ...shown, apps });
     }
+    this.#ctx.session
+      .current()
+      ?.updateDoc<MiniAppValue>(
+        `miniApp:${workspace}:${app.id}`,
+        (prev) => ({ ...prev, status: "ready", app, link: null }),
+        this.#ctx.now()
+      );
     this.#eachApp(workspace, app.id, (v) => {
       v.app = app;
       v.status = "ready";
@@ -1090,15 +1149,27 @@ export class MiniApps {
 
   /** The app left the Workspace (deleted or removed). */
   #gone(workspace: string, app: string): void {
+    this.#ctx.session
+      .current()
+      ?.updateDoc<
+        MiniApp[]
+      >(`miniApps:${workspace}`, (prev) => prev.filter((a) => a.id !== app), this.#ctx.now());
     for (const topic of this.#topics("miniApps")) {
       if (topic.workspace !== workspace) continue;
       const shown = this.#lists.get(topicKey(topic));
-      if (shown?.apps.some((a) => a.id === app))
+      if (shown?.apps.some((a) => a.id === app)) {
+        const apps = shown.apps.filter((a) => a.id !== app);
+        this.#ctx.session
+          .current()
+          ?.putDoc(`miniApps:${workspace}`, apps, this.#ctx.now());
         this.#setList(topic, {
           ...shown,
-          apps: shown.apps.filter((a) => a.id !== app),
+          apps,
         });
+      }
     }
+    if (workspace && app)
+      this.#ctx.session.current()?.deleteDoc(`miniApp:${workspace}:${app}`);
     this.#eachApp(workspace, app, (v) => {
       v.status = "missing";
       v.app = null;

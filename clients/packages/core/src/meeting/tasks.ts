@@ -14,7 +14,14 @@
 // Bounds: at most 32 retained meetings; one send at a time; two delayed retries of a failed finalize; a question about
 // a meeting found after a restart holds the lane until it is answered.
 import { lazySchema } from "@comma/chat-contract";
-import { CoreError, fromUtf8, HostError, type Scoped, utf8 } from "@comma/core-kernel";
+import {
+  CoreError,
+  fromUtf8,
+  HostError,
+  Priority,
+  type Scoped,
+  utf8,
+} from "@comma/core-kernel";
 import { type CommaLocale, formatDate } from "@comma/i18n";
 import * as messages from "@comma/i18n/messages";
 import {
@@ -56,6 +63,8 @@ import {
   type MeetingOutputJob,
 } from "./outputs.ts";
 import { meetingCommand } from "./ports.ts";
+import { getWorkspaceCapabilities } from "../workspace-capabilities.ts";
+import { workspaceUsable, type Workspaces } from "../workspaces.ts";
 
 /** Where the journal is kept on the device. */
 export const MEETING_JOURNAL_KEY = "meeting-tasks";
@@ -65,6 +74,38 @@ export const MANUAL_KEY_PREFIX = "manual:";
 
 export function isManualMeetingKey(key: string): boolean {
   return key.startsWith(MANUAL_KEY_PREFIX);
+}
+
+/**
+ * Returns the workspace ID to isolate recordings under in Electron Main's local non-synced folder
+ * when the meeting's workspace lacks `localDrive` (e.g. Team / Guest / lost Team Workspace).
+ */
+export function localStorageWorkspaceIdFor(
+  workspaces: Workspaces,
+  account: Account | null | undefined,
+  entryWorkspaceId?: string
+): string | undefined {
+  if (!account) return undefined;
+  const lost = workspaces.lost(account);
+  if (entryWorkspaceId) {
+    if (lost?.id === entryWorkspaceId) return lost.id;
+    const list = workspaces.list(account);
+    if (list && list.length > 0) {
+      const matched = list.find((workspace) => workspace.id === entryWorkspaceId);
+      if (matched) {
+        return getWorkspaceCapabilities(matched).has("localDrive")
+          ? undefined
+          : matched.id;
+      }
+      // Fail closed when the bound workspace is absent from the loaded list so recordings
+      // never silently spill into personal Drive.
+      return entryWorkspaceId;
+    }
+  }
+  if (lost) return lost.id;
+  const active = workspaces.resolveForAccount(account, "");
+  if (active && !getWorkspaceCapabilities(active).has("localDrive")) return active.id;
+  return undefined;
 }
 
 export const meetingTaskReceiptSchema = lazySchema(() =>
@@ -266,7 +307,12 @@ const NON_RESNAPSHOT_HOST_ERRORS = new Set([
 
 type Reply<A> = Deferred.Deferred<A, MeetingTaskError>;
 type Command =
-  | { kind: "enter"; meeting: MeetingPresenceMeeting; reply: Reply<void> }
+  | {
+      kind: "enter";
+      meeting: MeetingPresenceMeeting;
+      rebindActive?: boolean;
+      reply: Reply<void>;
+    }
   | {
       kind: "change";
       meeting: MeetingPresenceMeeting;
@@ -282,6 +328,11 @@ type Command =
       reply: Reply<MeetingTaskReference>;
     }
   | { kind: "archiveTime"; key: string; reply: Reply<number | undefined> }
+  | {
+      kind: "startTarget";
+      key: string;
+      reply: Reply<{ archiveAtMs?: number; localStorageWorkspaceId?: string }>;
+    }
   /** `person`: a person's Retry, which shows how archiving ends again, a failure shown before included. */
   | { kind: "retry"; person: boolean; reply: Reply<void> }
   /** Removes a finalized entry from the pending recovery queue without deleting files on disk. */
@@ -381,6 +432,7 @@ const asTaskError = (error: unknown) =>
 export class MeetingTasks {
   readonly #ctx: Ctx;
   readonly #ports: MeetingPorts;
+  readonly #workspaces: Workspaces;
   readonly #publish: (key: string, state: MeetingTaskState) => void;
   readonly #onPendingChanged: ((items: MeetingPendingSyncItem[]) => void) | undefined;
   readonly #locale: () => CommaLocale;
@@ -405,12 +457,14 @@ export class MeetingTasks {
   constructor(
     ctx: Ctx,
     ports: MeetingPorts,
+    workspaces: Workspaces,
     publish: (key: string, state: MeetingTaskState) => void,
     locale: () => CommaLocale,
     onPendingChanged?: (items: MeetingPendingSyncItem[]) => void
   ) {
     this.#ctx = ctx;
     this.#ports = ports;
+    this.#workspaces = workspaces;
     this.#publish = publish;
     this.#onPendingChanged = onPendingChanged;
     this.#locale = locale;
@@ -436,8 +490,16 @@ export class MeetingTasks {
   }
 
   /** The meeting `meeting` is in now: its Task entered (once per presence key), its entry saved before any request. */
-  enter(meeting: MeetingPresenceMeeting): Effect.Effect<void, MeetingTaskError> {
-    return this.#ask((reply) => ({ kind: "enter", meeting, reply }));
+  enter(
+    meeting: MeetingPresenceMeeting,
+    options?: { rebindActive?: boolean }
+  ): Effect.Effect<void, MeetingTaskError> {
+    return this.#ask((reply) => ({
+      kind: "enter",
+      meeting,
+      ...(options?.rebindActive ? { rebindActive: true } : {}),
+      reply,
+    }));
   }
 
   /** A control of the meeting: saved before it answers, then sent on the lane. */
@@ -468,6 +530,16 @@ export class MeetingTasks {
   /** When the meeting started (its recording is archived on that day); none without a saved Task. */
   archiveTime(key: string): Effect.Effect<number | undefined, MeetingTaskError> {
     return this.#ask((reply) => ({ kind: "archiveTime", key, reply }));
+  }
+
+  /** Recording start context for `key`: archive timestamp and whether to isolate audio in local non-synced storage. */
+  startTarget(
+    key: string
+  ): Effect.Effect<
+    { archiveAtMs?: number; localStorageWorkspaceId?: string },
+    MeetingTaskError
+  > {
+    return this.#ask((reply) => ({ kind: "startTarget", key, reply }));
   }
 
   /**
@@ -627,7 +699,12 @@ export class MeetingTasks {
           const ready = this.#ready();
           if (ready) return answer(command.reply, ready);
           const key = `${this.account()}:${command.meeting.key}`;
-          if (this.#current.has(key)) return answer(command.reply, Effect.void);
+          if (this.#current.has(key)) {
+            if (!command.rebindActive) return answer(command.reply, Effect.void);
+            const existing = this.#get(command.meeting.key);
+            if (!existing) return answer(command.reply, Effect.void);
+            return this.#rebindIfNeeded(command.meeting, existing, command.reply);
+          }
           return this.#enter(command.meeting).pipe(
             Effect.exit,
             Effect.flatMap((exit) =>
@@ -653,6 +730,23 @@ export class MeetingTasks {
         return answer(
           command.reply,
           Effect.sync(() => this.#get(command.key)?.entry.started_at)
+        );
+      case "startTarget":
+        return answer(
+          command.reply,
+          Effect.sync(() => {
+            const entry = this.#get(command.key);
+            const archiveAtMs = entry?.entry.started_at;
+            const localStorageWorkspaceId = localStorageWorkspaceIdFor(
+              this.#workspaces,
+              this.#ctx.session.current(),
+              entry?.workspace?.id
+            );
+            return {
+              ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
+              ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
+            };
+          })
         );
       case "retry":
         return answer(command.reply, this.#retryPending(command.person));
@@ -762,6 +856,88 @@ export class MeetingTasks {
     return null;
   }
 
+  /**
+   * Rebinds an unrecorded detected meeting to the currently active workspace when the person
+   * switched workspaces between detection and starting recording.
+   */
+  #rebindIfNeeded(
+    meeting: MeetingPresenceMeeting,
+    existing: Entry,
+    reply: Reply<void>
+  ): Effect.Effect<void> {
+    const account = this.#ctx.session.current();
+    if (!account || `${account.lease.audience}:${account.userId}` !== existing.account)
+      return Deferred.done(reply, Exit.void).pipe(Effect.asVoid);
+    const lost = this.#workspaces.lost(account);
+    const active = lost ? null : this.#workspaces.resolveForAccount(account, "");
+    const workspaceKnown = lost !== null || active !== undefined;
+    const targetWorkspace =
+      !lost && active && workspaceUsable(active)
+        ? { id: active.id, group_id: active.group_id }
+        : undefined;
+    const targetWorkspaceId = targetWorkspace?.id ?? null;
+    const currentWorkspaceId = existing.workspace?.id ?? null;
+    const canRebind =
+      workspaceKnown &&
+      !existing.final &&
+      !closedWithoutAudio(existing) &&
+      !existing.action &&
+      (!existing.receipt || existing.receipt.meeting.phase === "awaiting_recording") &&
+      currentWorkspaceId !== targetWorkspaceId;
+    if (!canRebind) return Deferred.done(reply, Exit.void).pipe(Effect.asVoid);
+    if (!existing.receipt) {
+      // Never reached the server yet: update its workspace binding in place.
+      return Effect.gen({ self: this }, function* () {
+        if (targetWorkspace) existing.workspace = targetWorkspace;
+        else delete existing.workspace;
+        yield* this.#persist();
+        this.#show(existing, "pending");
+        return existing;
+      }).pipe(
+        Effect.exit,
+        Effect.flatMap((exit) =>
+          Deferred.done(
+            reply,
+            Exit.isSuccess(exit)
+              ? Exit.void
+              : Exit.fail(asTaskError(Cause.squash(exit.cause)))
+          ).pipe(
+            Effect.andThen(
+              Exit.isSuccess(exit) ? this.#syncQuietly(exit.value) : Effect.void
+            )
+          )
+        ),
+        Effect.ignoreCause
+      );
+    }
+    return Effect.gen({ self: this }, function* () {
+      const replacement = yield* this.#enter(meeting, existing);
+      existing.action = "dismiss";
+      existing.version++;
+      yield* this.#persist();
+      return { dismissed: existing, replacement };
+    }).pipe(
+      Effect.exit,
+      Effect.flatMap((exit) =>
+        Deferred.done(
+          reply,
+          Exit.isSuccess(exit)
+            ? Exit.void
+            : Exit.fail(asTaskError(Cause.squash(exit.cause)))
+        ).pipe(
+          Effect.andThen(
+            Exit.isSuccess(exit)
+              ? this.#syncQuietly(exit.value.dismissed).pipe(
+                  Effect.andThen(this.#syncQuietly(exit.value.replacement))
+                )
+              : Effect.void
+          )
+        )
+      ),
+      Effect.ignoreCause
+    );
+  }
+
   /** Saves a new occurrence for `meeting` (or resumes the one before a restart, when the person says so). */
   #enter(
     meeting: MeetingPresenceMeeting,
@@ -847,12 +1023,27 @@ export class MeetingTasks {
         });
         // The same meeting keeps its start time (so its title) and the archive date of its recording.
         const startedAt = replaced?.entry.started_at ?? DateTime.toEpochMillis(now);
+        const currentAccount = this.#ctx.session.current();
+        const activeWorkspace =
+          currentAccount &&
+          `${currentAccount.lease.audience}:${currentAccount.userId}` === account &&
+          !this.#workspaces.lost(currentAccount)
+            ? this.#workspaces.resolveForAccount(currentAccount, "")
+            : null;
         entry = {
           account,
           key: meeting.key,
           app: meeting.name,
           version: 0,
           outputs: [],
+          ...(activeWorkspace && workspaceUsable(activeWorkspace)
+            ? {
+                workspace: {
+                  id: activeWorkspace.id,
+                  group_id: activeWorkspace.group_id,
+                },
+              }
+            : {}),
           entry: {
             occurrence_id: this.#uuid(),
             name: meetingTitle(meeting, startedAt, this.#locale()),
@@ -1167,19 +1358,7 @@ export class MeetingTasks {
       const current = account.lease;
       lease = current;
       if (!entry.workspace) {
-        const bootstrap = yield* ctx.api.request(
-          account,
-          "POST",
-          route`/v1/comma/me/bootstrap`,
-          workspaceBootstrapSchema,
-          {}
-        );
-        if (bootstrap.status !== "ready")
-          return yield* Effect.fail(new MeetingTaskError("Workspace is not ready."));
-        entry.workspace = {
-          id: bootstrap.workspace.id,
-          group_id: bootstrap.workspace.group_id,
-        };
+        entry.workspace = yield* this.#resolveWorkspace(account);
         yield* this.#persist();
       }
       const workspace = entry.workspace;
@@ -1381,6 +1560,47 @@ export class MeetingTasks {
         })
       )
     );
+  }
+
+  /**
+   * Resolves the active workspace for a meeting Task without crossing Team/Personal boundaries:
+   * a lost or provisioning Team Workspace never falls back to a personal workspace.
+   */
+  #resolveWorkspace(
+    account: Account
+  ): Effect.Effect<{ id: string; group_id: string }, CoreError | MeetingTaskError> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.#workspaces.lost(account))
+        return yield* Effect.fail(
+          new CoreError("workspace_lost", "The team workspace is no longer available.")
+        );
+      if (!this.#workspaces.list(account)) {
+        yield* this.#workspaces.refresh(Priority.asked);
+      }
+      if (this.#workspaces.lost(account))
+        return yield* Effect.fail(
+          new CoreError("workspace_lost", "The team workspace is no longer available.")
+        );
+      const resolved = this.#workspaces.resolveForAccount(account, "");
+      if (resolved) {
+        if (!workspaceUsable(resolved))
+          return yield* Effect.fail(new MeetingTaskError("Workspace is not ready."));
+        return { id: resolved.id, group_id: resolved.group_id };
+      }
+      const bootstrap = yield* this.#ctx.api.request(
+        account,
+        "POST",
+        route`/v1/comma/me/bootstrap`,
+        workspaceBootstrapSchema,
+        {}
+      );
+      if (bootstrap.status !== "ready")
+        return yield* Effect.fail(new MeetingTaskError("Workspace is not ready."));
+      return {
+        id: bootstrap.workspace.id,
+        group_id: bootstrap.workspace.group_id,
+      };
+    });
   }
 
   /**

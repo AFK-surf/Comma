@@ -13,7 +13,13 @@ import "signals"
 import "view"
 
 // (the locale the pages speak; the app sets it from the person's preference)
-let locale_said : signals::Signal[comma_i18n::Locale] = signals::signal(comma_i18n::Locale::En)
+fn make_locale_signal() -> signals::Signal[comma_i18n::Locale] {
+  let s = signals::signal(comma_i18n::Locale::En)
+  s.set_broadcast(true)
+  s
+}
+
+let locale_said : signals::Signal[comma_i18n::Locale] = make_locale_signal()
 
 ///|
 /// The locale from now on.
@@ -21,10 +27,64 @@ pub fn set_locale(l : comma_i18n::Locale) -> Unit {
   locale_said.set(l)
 }
 
+// (the system's language, as the host read it before the first page: what "Follow system" speaks; English until told)
+let system_locale_said : signals::Ref[comma_i18n::Locale] = signals::ref_new(comma_i18n::Locale::En)
+
 ///|
-/// The locale the pages speak now.
+/// The system's language as the host reads it at start (`system_locale_of` its preferred languages): what the pages
+/// speak while the person's choice is "Follow system" (the default), the sign-in page's too. Speaks it from now on.
+pub fn set_system_locale(l : comma_i18n::Locale) -> Unit {
+  system_locale_said.v = l
+  locale_said.set(l)
+}
+
+///|
+/// The system's language as last told (English where the host told none).
+pub fn system_locale() -> comma_i18n::Locale {
+  system_locale_said.v
+}
+
+///|
+/// The locale of a system's preferred languages, first first: BCP 47 tags (macOS `AppleLanguages` `zh-Hans-CN`,
+/// Windows `zh-CN`) or POSIX locale names (`zh_CN.UTF-8`, `zh_CN.GB18030@stroke`; `C` and `POSIX` say nothing). The
+/// first Simplified Chinese (`zh`, `zh-CN`, `zh-SG`, `zh-Hans…`) or English one decides; others are passed over;
+/// none: English.
+pub fn system_locale_of(tags : Array[String]) -> comma_i18n::Locale {
+  for raw in tags {
+    let mut t = raw.trim().to_string()
+    let dot = t.index_of(".")
+    if dot >= 0 {
+      t = t.slice(0, dot)
+    }
+    let at = t.index_of("@")
+    if at >= 0 {
+      t = t.slice(0, at)
+    }
+    if t == "" || t == "C" || t == "POSIX" {
+      continue
+    }
+    let sb = StringBuilder::new()
+    for i in 0..<t.length() {
+      let c = t.code_unit_at(i)
+      sb.write_byte((if c >= 0x41 && c <= 0x5A { c + 32 } else if c == 0x5F { 0x2D } else { c }).to_byte())
+    }
+    let n = sb.to_string()
+    if n == "zh" || comma_i18n::locale_of(n) == comma_i18n::Locale::ZhCn {
+      return comma_i18n::Locale::ZhCn
+    }
+    if n == "en" || n.starts_with("en-") {
+      return comma_i18n::Locale::En
+    }
+  }
+  comma_i18n::Locale::En
+}
+
+///|
+/// The locale the pages speak now. Tracks `locale_said` inside reactive bindings, effects, and `switch_by`/`show`
+/// conditions (`active_sub() is Some(_)`), and returns the creation snapshot inside branch builders (2,200+ `msg()` /
+/// `en_zh()` call sites already sit inside `switch_by(..., locale())` branches).
 pub fn locale() -> comma_i18n::Locale {
-  locale_said.get()
+  if signals::active_sub() is Some(_) { locale_said.get() } else { locale_said.untracked() }
 }
 
 ///|
@@ -144,16 +204,30 @@ pub fn google_mark_node(parent : view::View, side : Double) -> view::View {
 }
 
 ///|
-/// A spinner-free task status glyph (comma_ui's status icon) for `s`, `side` across.
-pub fn status_glyph_node(parent : view::View, s : comma_app_state::TaskState, side : Double) -> view::View {
+/// A task status glyph (comma_ui's status icon) for `s`, `side` across. `spins`: where it reports a running Task (a
+/// card, a row), in progress it turns (taskStatusIcon's default); a control that only names the status (a board
+/// column, a filter) leaves it still.
+pub fn status_glyph_node(parent : view::View, s : comma_app_state::TaskState, side : Double, spins~ : Bool = false) -> view::View {
   let st = status_of(s)
-  comma_ui::icon_node(parent, st.glyph(), side, fn() { st.look().1 })
+  let g = comma_ui::icon_node(parent, st.glyph(), side, fn() { st.look().1 })
+  if spins && s == comma_app_state::TaskState::InProgress {
+    comma_ui::task_status_spin(g)
+  }
+  g
 }
 
 ///|
 /// A press target in `parent` read out as a button named `label`, drawing what `body` makes; `press` as it is pressed.
-pub fn plain_button(parent : view::View, label : () -> String, press : () -> Unit, body : (view::View) -> Unit) -> view::View {
-  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+pub fn plain_button(
+  parent : view::View,
+  label : () -> String,
+  press : () -> Unit,
+  body : (view::View) -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+  cursor~ : () -> Option[view::Cursor] = fn() { comma_ui::interactive_cursor() },
+) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled~, fn(b : view::View, _h : headless::Button) -> Unit {
+    let _ = b.cursor(view::Live::By(fn() { if disabled() { Some(view::Cursor::NotAllowed) } else { cursor() } }))
     body(b)
     comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
   })

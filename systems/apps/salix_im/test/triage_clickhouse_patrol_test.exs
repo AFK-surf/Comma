@@ -239,7 +239,7 @@ defmodule SalixIM.Triage.ClickHousePatrolTest do
       {:ok, %{"scan_state" => tail}}
     end
 
-    def claim_due("worker-test", limit: 1, lease_ms: 60_000),
+    def claim_due("worker-test", limit: limit, lease_ms: 60_000) when limit in 1..50,
       do: {:ok, [WorkerProbe.get(:claim)]}
 
     def settle(claim, result, opts) do
@@ -253,6 +253,25 @@ defmodule SalixIM.Triage.ClickHousePatrolTest do
     end
 
     def deactivate(_claim), do: {:error, :unexpected_deactivate}
+  end
+
+  defmodule WakeChannelStore do
+    def list_enabled_page(nil, _limit),
+      do: {:ok, %{channels: [], scan_complete: true, next_cursor: nil}}
+  end
+
+  defmodule WakeCursorStore do
+    def get(_, _, _, _), do: {:error, :not_found}
+    def ensure(_, _, _), do: {:ok, %{}}
+
+    def claim_due(_holder, opts) do
+      SystemsRuntime.Proc.send(WorkerProbe.get(:wake_parent), {:patrol_claim, opts})
+      {:ok, []}
+    end
+
+    def settle(_, _, _), do: {:ok, %{status: :settled, revision: 2}}
+    def fail(_, _, _), do: {:ok, %{status: :failed, revision: 2}}
+    def deactivate(_), do: {:ok, %{status: :inactive, revision: 2}}
   end
 
   defmodule WorkerProviderConnects do
@@ -548,6 +567,28 @@ defmodule SalixIM.Triage.ClickHousePatrolTest do
              ClickHousePatrolWorker.process_once(opts)
   end
 
+  test "patrol worker defaults to batch_size 20 and notify wakes an idle worker immediately" do
+    parent = SystemsRuntime.Proc.self()
+    WorkerProbe.put(%{wake_parent: parent})
+
+    worker =
+      start_supervised!(
+        {ClickHousePatrolWorker,
+         name: nil,
+         reader: QuietReader,
+         channel_store: WakeChannelStore,
+         cursor_store: WakeCursorStore,
+         initial_delay_ms: 60_000,
+         interval_ms: 60_000,
+         holder: "wake-patrol-pod"}
+      )
+
+    started_at = SystemsClock.monotonic_time(:millisecond)
+    assert :ok = ClickHousePatrolWorker.notify(worker)
+    settle_receive({:patrol_claim, [limit: 20, lease_ms: 60_000]})
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 1_000
+  end
+
   test "a backfilled history row is not an ambient Triage subject" do
     authority = authority()
     scan_state = before_row_state()
@@ -708,6 +749,60 @@ defmodule SalixIM.Triage.ClickHousePatrolTest do
 
     assert excluded["installation_generation"] == reconnected["connect_generation"]
     assert excluded["enabled"] == false
+  end
+
+  test "ambient ClickHouse receipts bucket per thread without channel scope_kind while validating legacy channel receipts" do
+    authority = authority()
+
+    assert {:ok, :created, receipt_a} =
+             ProviderReceipts.record_slack_triage_clickhouse(
+               authority,
+               %{
+                 "workspace_id" => authority["workspace_id"],
+                 "channel_id" => authority["approved_channel_id"],
+                 "root_thread_ts" => "1787019001.000001",
+                 "message_ts" => "1787019001.000001",
+                 "message_ts_us" => 1_787_019_001_000_001,
+                 "observed_version" => 10,
+                 "ingest_at" => "2026-09-01T00:00:01.000Z",
+                 "actor_id" => "U_HUMAN",
+                 "actor_kind" => "human",
+                 "text" => "can you check Atlas?"
+               },
+               1
+             )
+
+    assert {:ok, :created, receipt_b} =
+             ProviderReceipts.record_slack_triage_clickhouse(
+               authority,
+               %{
+                 "workspace_id" => authority["workspace_id"],
+                 "channel_id" => authority["approved_channel_id"],
+                 "root_thread_ts" => "1787019002.000001",
+                 "message_ts" => "1787019002.000001",
+                 "message_ts_us" => 1_787_019_002_000_001,
+                 "observed_version" => 20,
+                 "ingest_at" => "2026-09-01T00:00:02.000Z",
+                 "actor_id" => "U_HUMAN",
+                 "actor_kind" => "human",
+                 "text" => "unrelated chatter"
+               },
+               2
+             )
+
+    assert get_in(receipt_a, ["triage_event", "bucket"]) == %{
+             "workspace_id" => authority["workspace_id"],
+             "channel_id" => authority["approved_channel_id"],
+             "thread_ts" => "1787019001.000001"
+           }
+
+    assert Bucketing.scope_key(receipt_a) != Bucketing.scope_key(receipt_b)
+    assert String.ends_with?(Bucketing.scope_key(receipt_a), ":1787019001.000001")
+    assert String.ends_with?(Bucketing.scope_key(receipt_b), ":1787019002.000001")
+
+    legacy_channel = put_in(receipt_a, ["triage_event", "bucket", "scope_kind"], "channel")
+    assert :ok = ProviderReceipts.verify_slack_triage_receipt(authority, legacy_channel)
+    assert String.ends_with?(Bucketing.scope_key(legacy_channel), ":__channel__")
   end
 
   # Existing provider/route cases isolate admission. The direct-admission

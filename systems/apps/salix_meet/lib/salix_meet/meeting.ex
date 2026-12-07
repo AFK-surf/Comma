@@ -47,6 +47,44 @@ defmodule SalixMeet.Meeting do
     end
   end
 
+  @doc "Stops a locally running meeting process on this node, if any."
+  @spec stop_local(String.t()) :: :ok
+  def stop_local(id) when is_binary(id) and id != "" do
+    if SystemsRuntime.Proc.whereis(SalixMeet.Registry) do
+      case SystemsRuntime.Registry.lookup(SalixMeet.Registry, id) do
+        [{pid, _}] ->
+          if SystemsRuntime.Proc.whereis(SalixMeet.MeetingSup) do
+            _ = SystemsRuntime.DynamicSupervisor.terminate_child(SalixMeet.MeetingSup, pid)
+          else
+            _ = SystemsRuntime.Server.stop(pid, :normal, 1_000)
+          end
+
+          :ok
+
+        [] ->
+          :ok
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  @doc "Stops every meeting process for `id` across all connected nodes."
+  @spec stop_cluster(String.t()) :: :ok
+  def stop_cluster(id) when is_binary(id) and id != "" do
+    nodes = [node() | Node.list()]
+    _ = :erpc.multicall(nodes, __MODULE__, :stop_local, [id], 5_000)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   defp via(id), do: {:via, SystemsRuntime.Registry, {SalixMeet.Registry, id}}
 
   @impl true

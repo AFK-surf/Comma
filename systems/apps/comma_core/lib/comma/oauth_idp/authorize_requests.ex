@@ -144,6 +144,16 @@ defmodule Comma.OauthIdp.AuthorizeRequests do
     end
   end
 
+  @doc """
+  Deletes all pending or historical OAuth authorize requests bound to `user_id`.
+  """
+  @spec delete_for_user(String.t(), keyword()) :: :ok
+  def delete_for_user(user_id, opts \\ []) when is_binary(user_id) do
+    repo = Keyword.get(opts, :repo, Repo)
+    _ = repo.delete_all(from(r in Request, where: r.user_id == ^user_id))
+    :ok
+  end
+
   defp sweep_expired do
     cutoff = DateTime.add(SystemsClock.utc_now(), -@sweep_grace_seconds, :second)
 

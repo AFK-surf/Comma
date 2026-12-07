@@ -20,6 +20,7 @@ import {
   createPlainAiInputRichValue,
   type AiInputMenuRegistration,
   type AiInputRichTokenSegment,
+  type AiInputRichValue,
 } from "../richText";
 import {
   AI_INPUT_SMALL_EXPANDED_TEXTAREA_MIN_HEIGHT_PX,
@@ -3567,5 +3568,321 @@ describe("AiInput browse panel", () => {
     expect(screen.getByTestId("ai-input-menu-browse-empty")).toHaveTextContent(
       "No files"
     );
+  });
+});
+
+describe("AiInput token deletion and caret placement", () => {
+  it("places a collapsed caret in the editor after deleting the sole token", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "@cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(1);
+
+    fireEvent.keyDown(editor, { key: "Backspace" });
+
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(0);
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(0);
+    expect(editor.childNodes).toHaveLength(0);
+    expect(document.activeElement).toBe(editor);
+    const selection = window.getSelection();
+    expect(selection?.rangeCount).toBe(1);
+    expect(selection?.isCollapsed).toBe(true);
+    expect(selection?.anchorNode).toBe(editor);
+    expect(selection?.anchorOffset).toBe(0);
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "", tokens: [] })
+    );
+  });
+
+  it("removes the leading boundary spacer and keeps a real trailing space and caret when deleting a token after text", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "Ask @cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]");
+    expect(token).not.toBeNull();
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(2);
+
+    // Focusing the token button directly and pressing Backspace must return focus
+    // to the editor with the caret at the end of "Ask ", leaving no orphaned spacer.
+    act(() => token!.focus());
+    fireEvent.keyDown(token!, { key: "Backspace" });
+
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(0);
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(0);
+    expect(document.activeElement).toBe(editor);
+    expect(editor.childNodes).toHaveLength(1);
+    expect(editor.firstChild?.nodeType).toBe(Node.TEXT_NODE);
+    expect(editor.firstChild?.textContent).toBe("Ask ");
+    const selection = window.getSelection();
+    expect(selection?.isCollapsed).toBe(true);
+    expect(selection?.anchorNode).toBe(editor.firstChild);
+    expect(selection?.anchorOffset).toBe(4);
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "Ask ", tokens: [] })
+    );
+  });
+
+  it("collapses surrounding spaces cleanly when deleting a token between words or before punctuation", () => {
+    const ControlledHarness = ({
+      initialValue,
+    }: {
+      initialValue: AiInputRichValue;
+    }) => {
+      const [current, setCurrent] = useState(initialValue);
+      return (
+        <AiInput
+          menuRegistrations={richMenus}
+          onRichValueChange={setCurrent}
+          richValue={current}
+        />
+      );
+    };
+
+    const { unmount } = render(
+      <ControlledHarness
+        initialValue={createAiInputRichValue([
+          { type: "text", text: "Ask " },
+          richToken({ instanceId: "mid-token" }),
+          { type: "text", text: " please" },
+        ])}
+      />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+    const midToken = editor.querySelector<HTMLElement>("[data-ai-input-token]");
+    fireEvent.click(midToken!);
+    fireEvent.keyDown(midToken!, { key: "Backspace" });
+
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(0);
+    expect(editor.firstChild?.textContent).toBe("Ask please");
+    expect(window.getSelection()?.anchorNode).toBe(editor.firstChild);
+    expect(window.getSelection()?.anchorOffset).toBe(4);
+    unmount();
+
+    render(
+      <ControlledHarness
+        initialValue={createAiInputRichValue([
+          { type: "text", text: "Ask " },
+          richToken({ instanceId: "punct-token" }),
+          { type: "text", text: ", hi" },
+        ])}
+      />
+    );
+    const punctEditor = screen.getByRole("textbox", { name: "AI prompt" });
+    const punctToken = punctEditor.querySelector<HTMLElement>("[data-ai-input-token]");
+    fireEvent.click(punctToken!);
+    fireEvent.keyDown(punctToken!, { key: "Backspace" });
+
+    expect(punctEditor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(
+      0
+    );
+    expect(punctEditor.firstChild?.textContent).toBe("Ask, hi");
+    expect(window.getSelection()?.anchorNode).toBe(punctEditor.firstChild);
+    expect(window.getSelection()?.anchorOffset).toBe(3);
+  });
+
+  it("deletes an adjacent token on Backspace even when an empty text node sits after its spacer", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "@cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const emptyTail = document.createTextNode("");
+    editor.append(emptyTail);
+    const range = document.createRange();
+    range.setStart(editor, editor.childNodes.length);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+
+    fireEvent.keyDown(editor, { key: "Backspace" });
+
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(0);
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(0);
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(0);
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "", tokens: [] })
+    );
+  });
+
+  it("preserves the first token spacer and places the caret after it when deleting the second token", () => {
+    const onRichValueChange = vi.fn();
+    const ControlledHarness = () => {
+      const [current, setCurrent] = useState(() =>
+        createAiInputRichValue([
+          richToken({ instanceId: "first-token", plainText: "@first" }),
+          { type: "text", text: " " },
+          richToken({ instanceId: "second-token", plainText: "@second" }),
+          { type: "text", text: " " },
+        ])
+      );
+      return (
+        <AiInput
+          menuRegistrations={richMenus}
+          onRichValueChange={(next) => {
+            onRichValueChange(next);
+            setCurrent(next);
+          }}
+          richValue={current}
+        />
+      );
+    };
+    render(<ControlledHarness />);
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+    const tokens = editor.querySelectorAll<HTMLElement>("[data-ai-input-token]");
+    expect(tokens).toHaveLength(2);
+
+    fireEvent.click(tokens[1]!);
+    fireEvent.keyDown(tokens[1]!, { key: "Backspace" });
+
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(1);
+    expect(editor.querySelectorAll("[data-ai-input-token-spacer]")).toHaveLength(1);
+    const selection = window.getSelection();
+    expect(selection?.isCollapsed).toBe(true);
+    expect(selection?.anchorNode).toBe(editor);
+    expect(selection?.anchorOffset).toBe(2);
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        plainText: "@first ",
+        tokens: [expect.objectContaining({ instanceId: "first-token" })],
+      })
+    );
+  });
+
+  it("focuses the editor before placing the caret when picking a token from a browse panel", async () => {
+    const browseTokenMenus: AiInputMenuRegistration[] = [
+      {
+        id: "mentions",
+        trigger: "@",
+        label: "Mentions",
+        groups: [
+          {
+            id: "people",
+            label: "People",
+            items: [{ id: "alice", label: "Alice", plainText: "@alice" }],
+            browse: {
+              label: "View more",
+              title: "People",
+              searchPlaceholder: "Search people",
+              emptyLabel: "No people",
+              noResultsLabel: "No results found",
+              groups: [
+                {
+                  id: "all-people",
+                  items: [{ id: "bob", label: "Bob", plainText: "@bob" }],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    render(<AiInput menuRegistrations={browseTokenMenus} />);
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "@");
+    fireEvent.mouseDown(screen.getByRole("option", { name: "View more" }));
+    const search = screen.getByRole("combobox", { name: "People" });
+    await waitFor(() => expect(search).toHaveFocus());
+
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    expect(editor).toHaveFocus();
+    const spacers = editor.querySelectorAll("[data-ai-input-token-spacer]");
+    expect(spacers).toHaveLength(1);
+    const selection = window.getSelection();
+    expect(selection?.isCollapsed).toBe(true);
+    expect(selection?.anchorNode).toBe(editor);
+    expect(selection?.anchorOffset).toBe(
+      Array.from(editor.childNodes).indexOf(spacers[0]!) + 1
+    );
+
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(editor.querySelectorAll("[data-ai-input-token]")).toHaveLength(0);
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(0);
+  });
+
+  it("snaps a caret between a token and its trailing spacer past the spacer on click, paste, and beforeInput", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "@cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]")!;
+    const spacer = editor.querySelector<HTMLElement>("[data-ai-input-token-spacer]")!;
+    const betweenIndex = Array.from(editor.childNodes).indexOf(spacer);
+    expect(betweenIndex).toBe(Array.from(editor.childNodes).indexOf(token) + 1);
+
+    // Click in editor background after browser lands caret before the 0-width spacer.
+    setCaret(editor, betweenIndex);
+    fireEvent.click(editor);
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(betweenIndex + 1);
+
+    // Paste when caret was placed between token and trailing spacer keeps the space.
+    setCaret(editor, betweenIndex);
+    fireEvent.paste(editor, {
+      clipboardData: { getData: () => "这里" },
+    });
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "@codex 这里" })
+    );
+
+    // Composition start and insert beforeInput also snap past the trailing spacer.
+    setCaret(editor, betweenIndex);
+    fireEvent.compositionStart(editor);
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(betweenIndex + 1);
+    fireEvent.compositionEnd(editor);
+
+    setCaret(editor, betweenIndex);
+    const beforeInput = new InputEvent("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      data: "a",
+      inputType: "insertText",
+    });
+    editor.dispatchEvent(beforeInput);
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(betweenIndex + 1);
+  });
+
+  it("steps ArrowRight and ArrowLeft cleanly across a token and its trailing spacer", () => {
+    render(<AiInput menuRegistrations={richMenus} />);
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "@cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const token = editor.querySelector<HTMLElement>("[data-ai-input-token]")!;
+    const spacer = editor.querySelector<HTMLElement>("[data-ai-input-token-spacer]")!;
+    const beforeToken = Array.from(editor.childNodes).indexOf(token);
+    const afterSpacer = Array.from(editor.childNodes).indexOf(spacer) + 1;
+
+    setCaret(editor, beforeToken);
+    fireEvent.keyDown(editor, { key: "ArrowRight" });
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(afterSpacer);
+
+    fireEvent.keyDown(editor, { key: "ArrowLeft" });
+    expect(window.getSelection()?.anchorNode).toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(beforeToken);
   });
 });

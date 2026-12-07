@@ -223,6 +223,7 @@ defmodule SalixAgent.Tools.CrossSwarmAsk do
 
   defp listed_keys(group) do
     (List.wrap(get_in(group, ["inbound_whitelist", "members"])) ++
+       List.wrap(group["department_principals"]) ++
        List.wrap(group["lead_principals"]))
     |> Enum.filter(&is_binary/1)
   end

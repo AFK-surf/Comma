@@ -57,11 +57,22 @@ export const dialogShortcutKey =
   "inline-flex h-xl w-3xl shrink-0 items-center justify-center rounded-xs " +
   "font-sans text-micro font-medium leading-none";
 
+/** Wrapper for multi-keycap dialog shortcuts (e.g. ⌘↵ / Ctrl↵). */
+export const dialogShortcutComboGroup = "inline-flex shrink-0 items-center gap-xxs";
+
+/** One keycap inside a multi-keycap dialog shortcut, matching `dialogShortcutKey`'s 16px height. */
+export const dialogShortcutComboKey =
+  "inline-flex h-xl min-w-xl shrink-0 items-center justify-center rounded-xs " +
+  "font-sans text-micro font-medium leading-none";
+
 export const dialogShortcutKeyTone = {
   /** On secondary/tertiary buttons — Figma: bg-quaternary + text-quarterary. */
   default: "bg-quaternary text-quaternary",
   /** On primary/destructive buttons — white overlays that read against the brand fill. */
   onPrimary: "bg-dialog-shortcut-on-primary-bg text-dialog-shortcut-on-primary-text",
+  /** On disabled neutral-filled buttons (e.g. disabled primary): remains legible on `bg-disabled`. */
+  disabled:
+    "border-[length:var(--border-width-0-5)] border-disabled bg-quaternary text-disabled",
 } as const;
 
 /**

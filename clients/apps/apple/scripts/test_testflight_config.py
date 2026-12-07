@@ -1,7 +1,9 @@
 """Exercise packed TestFlight configuration boundaries using synthetic credentials."""
 import base64
 import gzip
+import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import stat
@@ -122,9 +124,15 @@ class TestFlightConfiguration(unittest.TestCase):
         marker = self.root / "child-started"
         child = "from pathlib import Path; Path(" + repr(str(marker)) + ").touch()"
         oversized = dict(self.config, IOS_DISTRIBUTION_P12_PASSWORD="x" * (256 * 1024))
+        oversized_xz = base64.b64encode(lzma.compress(b"TFC2" + b"x" * (256 * 1024), format=lzma.FORMAT_XZ)).decode()
+        truncated_v2 = base64.b64encode(lzma.compress(b"TFC2\x00\x05", format=lzma.FORMAT_XZ)).decode()
+        bad_magic_xz = base64.b64encode(lzma.compress(b"NOPE", format=lzma.FORMAT_XZ)).decode()
         fixtures = {
             "invalid base64": "%%%",
             "invalid gzip": base64.b64encode(b"not gzip").decode(),
+            "invalid xz magic": bad_magic_xz,
+            "truncated v2 payload": truncated_v2,
+            "oversized decompressed xz": oversized_xz,
             "wrong JSON shape": encoded(["fixture"]),
             "unknown field": encoded(dict(self.config, EXTRA_FIELD="fixture")),
             "oversized packed input": "A" * (48 * 1024 + 1),
@@ -157,15 +165,56 @@ class TestFlightConfiguration(unittest.TestCase):
         result = self.run_config(*arguments)
         self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
         packed = output.read_text()
-        unpacked = json.loads(gzip.decompress(base64.b64decode(packed)))
         expected = {**self.config, "IOS_DISTRIBUTION_P12_PASSWORD": "fixture password",
                     **PUBLIC}
-        self.assertEqual(unpacked, expected)
         for value in SECRETS.values():
             self.assertNotIn(value, result.stdout + result.stderr)
-        self.run_config("api", sys.executable, "-c", CHILD, packed=packed)
+        api_child = json.loads(self.run_config("api", sys.executable, "-c", CHILD, packed=packed).stdout)
+        signing_child = json.loads(self.run_config("signing", sys.executable, "-c", CHILD, packed=packed).stdout)
+        self.assertEqual(api_child["ASC_PRIVATE_KEY_B64"], expected["ASC_PRIVATE_KEY_B64"])
+        for key in set(SECRETS) - {"ASC_PRIVATE_KEY_B64"}:
+            self.assertEqual(signing_child[key], expected[key])
+        self.assertEqual({key: signing_child[key] for key in PUBLIC}, PUBLIC)
         self.run_config(*arguments, success=False)
         self.assertEqual(output.read_text(), packed)
+
+    def test_pack_five_realistic_profiles_fits_github_secret_limit(self):
+        def pseudo_random(seed, size):
+            out = bytearray()
+            counter = 0
+            while len(out) < size:
+                out.extend(hashlib.sha256(f"{seed}:{counter}".encode()).digest())
+                counter += 1
+            return bytes(out[:size])
+
+        shared_cert_chain = pseudo_random("apple-wwdr-chain", 7000)
+        plist_padding = b"<key>Entitlements</key><dict><key>com.apple.security.application-groups</key></dict>" * 50
+        directory = self.root / "realistic-inputs"
+        directory.mkdir()
+        inputs = {
+            "api.p8": PEM.encode(),
+            "distribution.p12": pseudo_random("dist-p12", 3400),
+            "p12-password": b"fixture-password-64-chars-0123456789abcdef0123456789abcdef\n",
+        }
+        for name in ("app", "activity", "share", "watch", "watch-widgets"):
+            inputs[f"{name}.mobileprovision"] = (
+                shared_cert_chain
+                + f"<string>surf.comma.ios.{name}</string>".encode()
+                + plist_padding
+                + pseudo_random(name, 1500)
+            )
+        for filename, contents in inputs.items():
+            (directory / filename).write_bytes(contents)
+        output = self.root / "realistic-packed"
+        self.run_config("pack", "--signing-dir", str(directory), "--issuer-id", PUBLIC["ASC_ISSUER_ID"],
+                        "--output", str(output))
+        packed = output.read_text()
+        self.assertLessEqual(len(packed), 48 * 1024)
+        signing_child = json.loads(self.run_config("signing", sys.executable, "-c", CHILD, packed=packed).stdout)
+        self.assertEqual(base64.b64decode(signing_child["IOS_SHARE_PROFILE_B64"]),
+                         inputs["share.mobileprovision"])
+        self.assertEqual(base64.b64decode(signing_child["IOS_APP_PROFILE_B64"]),
+                         inputs["app.mobileprovision"])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ Only a live query can give you the current value.
    Do not make up a path or a workaround. You can name the nearest setting from this map.
 6. This map shows the Settings of the desktop app and the web app. **Desktop** rows are only in the desktop app.
    The iOS and Android apps have their own settings pages, which can be different.
+7. **Team Workspace (`kind: "team"`):** a Team Workspace runs only in the cloud and does not connect local computers, for any organization role (member, admin, or owner). Its Settings omit `Devices`, `Tailscale`, personal `Model & API`, personal `Usage & Billing`, `Channels`, `Routines`, and `Shared tasks`; organization settings live in the Team group instead. Never direct a Team Workspace user to `Settings › Devices`.
 
 ## Preferences (偏好设置)
 

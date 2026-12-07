@@ -90,8 +90,6 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
   ], "ws-smoke")))
   m.act(comma_app_state::AppAction::RouterUnread(2L))
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 16)])
   t.run_shown(400.0)
   // Clicking the WindowBar search pill opens the command palette
   t.click(view::Role::Button, label="Use ⌘K for search")
@@ -150,7 +148,6 @@ test "Shell & WindowBar: search pill opens palette, Back/Forward reactivity, wor
 test "Command palette journey: arrow wrap, file->Drive preview, English query in Chinese locale, resize & toast over Settings" {
   let m = comma_app_state::AppModel::new()
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(250.0)
   // Open palette and verify arrow wrap + query filtering to a Drive file
   m.act(comma_app_state::AppAction::OpenPalette)

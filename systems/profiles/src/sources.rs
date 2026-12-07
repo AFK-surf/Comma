@@ -185,7 +185,6 @@ mod tests {
             "custom",
             "codex",
             "claude",
-            "gemini",
             "ollama",
             "jev",
         ] {

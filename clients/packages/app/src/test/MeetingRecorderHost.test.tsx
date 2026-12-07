@@ -360,6 +360,69 @@ describe("shared meeting recorder surfaces", () => {
     expect(named(calls, "meetingRecorder.startManual")).toHaveLength(1);
   });
 
+  it("opens the local recordings folder instead of navigating to Drive for Team Workspace local-only recordings", async () => {
+    const openRecordingsFolder = vi.fn(async () => ({
+      opened: true,
+      repairedCount: 0,
+    }));
+    const h = setup("saving");
+    installNativeBridgeMock({
+      platform: "electron",
+      audioCapture: {
+        openRecordingsFolder,
+        openSaved: vi.fn(async () => ({ status: "opened" as const })),
+      } as never,
+    });
+    const localRecording = {
+      ...recording,
+      driveFile: {
+        space: "local:ws-team",
+        path: "recording/2026-09-08/meeting.m4a",
+      },
+    };
+    const failed = vi.spyOn(toast, "error");
+    navigate.mockClear();
+
+    await h.show({
+      phase: "idle",
+      meeting: null,
+      saved: {
+        receiptId: 1,
+        recording: localRecording,
+        smartSummary: true,
+        summary: "queued",
+        archive: "done",
+        task,
+      },
+    });
+    await waitFor(() => expect(h.saved).toHaveBeenCalled());
+    const doneCall = h.saved.mock.calls.at(-1)!;
+    expect(doneCall[0]).toBe("Meeting files saved to this device.");
+    expect(doneCall[1]!.actions?.map((a) => a.label)).toEqual([
+      "Check the summary",
+      "Open folder",
+    ]);
+
+    await act(async () => {
+      doneCall[1]!.actions![1]!.onPress!();
+    });
+    expect(openRecordingsFolder).toHaveBeenCalledTimes(1);
+    expect(navigate).not.toHaveBeenCalled();
+
+    await h.show({
+      saved: {
+        receiptId: 2,
+        recording: localRecording,
+        smartSummary: true,
+        summary: "queued",
+        archive: "error",
+        task,
+      },
+    });
+    await waitFor(() => expect(failed).toHaveBeenCalled());
+    expect(failed.mock.calls.at(-1)![0]).toMatch(/could not be saved to this device/);
+  });
+
   it("renders nothing without a core (the web)", () => {
     installNativeBridgeMock({ platform: "web" });
     const { container } = render(<MeetingRecorderHost />);

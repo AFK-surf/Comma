@@ -1,7 +1,9 @@
 // What the surfaces do beyond showing (W8-C): Drive's type filter, its transfers (an upload picked, a download saved),
 // a file's bytes read for its preview (an image, an Office document), the composer's attachments and voice, the Chat
-// Sidebar's browser tabs, Home's decisions marked done or snoozed (HomeFirstPrinciples.tsx: a task's dismiss is local,
-// `reviewSnooze.ts`: a snooze hides it until its time), the recent tasks (the window bar's clock), Plugins' manage
+// Sidebar's browser tabs, Home's decision deck (HomeFirstPrinciples.tsx: a Task's review accepted on the server
+// (`tasks.accept`), a briefing row dismissed after its Undo window (`DISMISS_UNDO_WINDOW_MS`, sent at once when Home
+// is left), the settled note with its Undo, and `reviewSnooze.ts`'s snoozes, kept per workspace in this device's
+// preferences until their time), the recent tasks (the window bar's clock), Plugins' manage
 // mode and "Try in Chat" (its prompt prefilled in the Router chat's composer), the task outline, the workspaces, and
 // the notices (toasts) all of them say. All of it changes through `AppAction::Surface`; what the host is asked
 // comes back as `Effect::Surface`.
@@ -90,12 +92,16 @@ pub struct PickedFile {
 }
 
 ///|
-/// What the system's picker is asked for: files to upload into Drive, a folder's, or the composer's attachments.
+/// What the system's picker is asked for: files to upload into Drive, a folder's, the composer's attachments, or the
+/// images of question card `id`'s Other answer (QuestionCard.tsx's image button: `accept="image/*"`, several).
 #derive(Eq, Debug)
 pub enum PickFor {
   PickUpload
   PickUploadFolder
   PickAttach
+  PickCardImages(String)
+  // The New task window's paperclip: the files go with the Task's first message (`new_task_thread`).
+  PickNewTask
 }
 
 ///|
@@ -155,6 +161,15 @@ pub struct Notice {
   title_zh : String
   detail : String
   tone : NoticeTone
+  // Its title as a message key and its arguments, said in the app's language ("" none: `title`); its buttons
+  // (ToastActions.tsx), each a message key and what it does; the toast it takes the place of ("" none: the toast ids of
+  // NewStationTaskDialog's `station-task-creating:<key>`); and whether it stays until another takes its place
+  // (`duration: Infinity`).
+  said : String
+  said_args : Array[(String, String)]
+  actions : Array[(String, AppAction)]
+  key : String
+  stays : Bool
 }
 
 ///|
@@ -164,6 +179,69 @@ pub struct WorkspaceRef {
   id : String
   name : String
 }
+
+///|
+/// What the deck's settled note says was just done (HomeFirstPrinciples.tsx `SettledRecord`): a Task's review
+/// accepted, a reply sent, changes applied, an automation made, a task started (none of these undone), a row dismissed
+/// (Undo keeps it while its dismiss waits) or a card snoozed (Undo brings it back).
+#derive(Eq, Debug)
+pub enum SettleKind {
+  SettledApproved
+  SettledSent
+  SettledApplied
+  SettledCreated
+  SettledStarted
+  SettledDismissed
+  SettledSnoozed
+}
+
+///|
+/// The deck's settled note: one more `serial` each, the card it is about, what was done, the card's title, the snooze's
+/// time (as its menu said it) and its key ("" none).
+#derive(Eq, Debug)
+pub struct DeckSettled {
+  serial : Int
+  id : String
+  kind : SettleKind
+  title : String
+  time : String
+  snooze_key : String
+}
+
+///|
+/// Whether Undo can still take the note's act back.
+pub fn DeckSettled::undoable(self : DeckSettled) -> Bool {
+  self.kind == SettleKind::SettledDismissed || self.kind == SettleKind::SettledSnoozed
+}
+
+///|
+/// How long the note stays (HomeFirstPrinciples.tsx): a dismiss's or a snooze's Undo window (5 s), else 4 s.
+pub fn DeckSettled::lasts_ms(self : DeckSettled) -> Double {
+  if self.undoable() { deck_undo_window_ms } else { 4000.0 }
+}
+
+///|
+/// `DISMISS_UNDO_WINDOW_MS`: a dismiss waits this long before it is sent, so Undo can keep it.
+pub let deck_undo_window_ms : Double = 5000.0
+
+///|
+/// A card snoozed (`ReviewSnoozeEntry`): its key (a Task's id, `routine:<its link>` a briefing row's), until when (ms),
+/// its title and the time its menu said ("Tomorrow 09:00").
+#derive(Eq, Debug)
+pub struct ReviewSnooze {
+  key : String
+  until : Int64
+  title : String
+  label : String
+}
+
+///|
+/// Where the snoozes are kept among this device's preferences (`comma.homeReviewSnoozed.v1`, per workspace).
+pub let review_snoozed_pref : String = "homeReviewSnoozed"
+
+///|
+/// The preference that keeps the deck folded on this device (`comma.home.deskCollapsed`).
+pub let home_desk_collapsed_pref : String = "homeDeskCollapsed"
 
 ///|
 /// Everything that changes the surfaces' state (`AppAction::Surface`).
@@ -190,10 +268,26 @@ pub enum SurfaceAct {
   BrowseTo(Int, String)
   // An address handed to the system's browser.
   OpenExternal(String)
-  // Home's decision deck: a task's card marked done (and its undo), snoozed until a time (ms).
+  // Home's decision deck: a task's card marked done here (and its undo), snoozed until a time (ms).
   MarkReviewDone(String)
   UndoReviewDone(String)
   SnoozeReview(String, Int64)
+  // A card snoozed from its menu (key, until, title, the time the menu said): kept, with its settled note.
+  SnoozeDeck(String, Int64, String, String)
+  // A snoozed card back on the deck (its key: the snoozed tray's Restore).
+  RestoreSnooze(String)
+  // A briefing row's Mark as done (its id, title): hidden at once, dismissed on the server once its Undo window ends.
+  DismissDeck(String, String)
+  // A card's main action done (its id, what was done, its title): said in the settled note.
+  SettleDeck(String, SettleKind, String)
+  // A Task's Mark as done (its id): its review accepted on the server; the core's answer (accepted, else refused).
+  AcceptReview(String)
+  ReviewAccepted(String, Bool)
+  // The settled note's time ended (its serial): a dismiss waiting under it sent, the note gone.
+  DeckExpired(Int)
+  UndoSettled
+  // Home left: every dismiss still waiting sent now.
+  FlushDeck
   RefreshHome
   Notify(String, String, NoticeTone)
   // A task's link copied (the task's id): the host makes the link (`comma://task?workspace=…&group=…&task=…`).
@@ -244,7 +338,14 @@ pub struct SurfaceState {
   browser_tabs : signals::Signal[Array[BrowserTab]]
   browser_at : signals::Signal[Int]
   review_done : signals::Signal[Array[String]]
-  review_snoozed : signals::Signal[Array[(String, Int64)]]
+  // This workspace's snoozed cards, as kept in the device's preferences.
+  review_snoozed : signals::Signal[Array[ReviewSnooze]]
+  // The deck's settled note, the briefing rows hidden while their dismiss waits, those dismisses (note serial, row),
+  // and the Tasks whose review is being accepted.
+  settled : signals::Signal[Option[DeckSettled]]
+  deck_hidden : signals::Signal[Array[String]]
+  pending_dismiss : Array[(Int, String)]
+  accepting : signals::Signal[Array[String]]
   // The tasks opened, the newest first (at most `recent_tasks_kept`).
   recent : signals::Signal[Array[String]]
   notice : signals::Signal[Option[Notice]]
@@ -275,6 +376,10 @@ pub fn SurfaceState::new() -> SurfaceState {
     browser_at: signals::signal(0),
     review_done: signals::signal([]),
     review_snoozed: signals::signal([]),
+    settled: signals::signal(None),
+    deck_hidden: signals::signal([]),
+    pending_dismiss: [],
+    accepting: signals::signal([]),
     recent: signals::signal([]),
     notice: signals::signal(None),
     draft: signals::signal((0, "")),
@@ -304,7 +409,7 @@ pub fn AppModel::review_tasks(self : AppModel) -> Array[TaskItem] {
     }
     let mut asleep = false
     for s in snoozed {
-      if s.0 == t.id && s.1 > now {
+      if s.key == t.id && s.until > now {
         asleep = true
       }
     }
@@ -356,8 +461,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "") -> Unit {
-  self.ui.notice.set(Some(Notice::{ serial: self.ui.next(), title, title_zh, detail, tone }))
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], key~ : String = "", stays~ : Bool = false) -> Unit {
+  self.ui.notice.set(Some(Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, key, stays }))
 }
 
 ///|
@@ -442,6 +547,208 @@ fn AppModel::set_attachment(self : AppModel, id : Int, stage : AttachStage) -> U
   self.ui.attachments.set(next)
 }
 
+///|
+/// This workspace's cards snoozed past now, the soonest back first (`readSnoozedReviewItems`).
+pub fn AppModel::deck_snoozes(self : AppModel) -> Array[ReviewSnooze] {
+  let now = self.clock.get()
+  let out : Array[ReviewSnooze] = []
+  for s in self.ui.review_snoozed.get() {
+    if s.until > now {
+      out.push(s)
+    }
+  }
+  // (the soonest first, ties in the order made: a handful at most)
+  let sorted : Array[ReviewSnooze] = []
+  let taken : Array[Bool] = []
+  for _ in out {
+    taken.push(false)
+  }
+  for _ in out {
+    let mut best = -1
+    for i, x in out {
+      if !taken[i] && (best < 0 || x.until < out[best].until) {
+        best = i
+      }
+    }
+    taken[best] = true
+    sorted.push(out[best])
+  }
+  sorted
+}
+
+// (a whole number of ms as kept, None when it is not one)
+fn parse_ms(t : String) -> Option[Int64] {
+  if t == "" || t.length() > 18 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    v = v * 10L + (c - 0x30).to_int64()
+  }
+  Some(v)
+}
+
+///|
+/// Whether the card kept under `key` is snoozed now.
+pub fn AppModel::deck_snoozed(self : AppModel, key : String) -> Bool {
+  let now = self.clock.get()
+  for s in self.ui.review_snoozed.get() {
+    if s.key == key && s.until > now {
+      return true
+    }
+  }
+  false
+}
+
+// (a snooze's field as kept: no tab or line break in it)
+fn snooze_field(t : String) -> String {
+  if !t.contains("\t") && !t.contains("\n") {
+    return t
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == 0x09 || c == 0x0A || c == 0x0D {
+      sb.write_string(" ")
+    } else {
+      sb.write_substring(t, i, i + 1)
+    }
+  }
+  sb.to_string()
+}
+
+// (the kept snoozes: a line each, `workspace \t key \t until \t time \t title`)
+fn parse_snoozes(kept : String) -> Array[(String, ReviewSnooze)] {
+  let out : Array[(String, ReviewSnooze)] = []
+  let mut from = 0
+  let n = kept.length()
+  for i in 0..<(n + 1) {
+    if i == n || kept.code_unit_at(i) == 0x0A {
+      let line = kept.slice(from, i)
+      from = i + 1
+      let parts : Array[String] = []
+      let mut f = 0
+      for j in 0..<(line.length() + 1) {
+        if j == line.length() || line.code_unit_at(j) == 0x09 {
+          parts.push(line.slice(f, j))
+          f = j + 1
+        }
+      }
+      if parts.length() == 5 {
+        match parse_ms(parts[2]) {
+          Some(until) => if parts[1] != "" { out.push((parts[0], ReviewSnooze::{ key: parts[1], until, label: parts[3], title: parts[4] })) }
+          None => ()
+        }
+      }
+    }
+  }
+  out
+}
+
+// (this workspace's snoozes read from the device's preferences)
+fn AppModel::read_snoozes(self : AppModel) -> Unit {
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  let mine : Array[ReviewSnooze] = []
+  for e in parse_snoozes(signals::untracked(fn() { self.pref(review_snoozed_pref, "") })) {
+    if e.0 == ws {
+      mine.push(e.1)
+    }
+  }
+  if signals::untracked(fn() { self.ui.review_snoozed.get() }) != mine {
+    self.ui.review_snoozed.set(mine)
+  }
+}
+
+// (this workspace's snoozes set to `mine` and kept: another workspace's kept as they were, the past ones dropped)
+fn AppModel::keep_snoozes(self : AppModel, mine : Array[ReviewSnooze]) -> Array[Effect] {
+  self.ui.review_snoozed.set(mine)
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  let now = signals::untracked(fn() { self.clock.get() })
+  let sb = StringBuilder::new()
+  let line = fn(w : String, s : ReviewSnooze) {
+    if s.until > now {
+      if sb.to_string() != "" {
+        sb.write_string("\n")
+      }
+      sb.write_string(snooze_field(w) + "\t" + snooze_field(s.key) + "\t" + s.until.to_string() + "\t" + snooze_field(s.label) + "\t" + snooze_field(s.title))
+    }
+  }
+  for e in parse_snoozes(signals::untracked(fn() { self.pref(review_snoozed_pref, "") })) {
+    if e.0 != ws {
+      line(e.0, e.1)
+    }
+  }
+  for s in mine {
+    line(ws, s)
+  }
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(review_snoozed_pref, sb.to_string())))
+}
+
+fn AppModel::settle(self : AppModel, id : String, kind : SettleKind, title : String, time~ : String = "", snooze_key~ : String = "") -> Int {
+  let serial = self.ui.next()
+  self.ui.settled.set(Some(DeckSettled::{ serial, id, kind, title, time, snooze_key }))
+  serial
+}
+
+fn AppModel::unhide_row(self : AppModel, id : String) -> Unit {
+  let keep : Array[String] = []
+  for x in signals::untracked(fn() { self.ui.deck_hidden.get() }) {
+    if x != id {
+      keep.push(x)
+    }
+  }
+  self.ui.deck_hidden.set(keep)
+}
+
+// (the dismiss waiting under note `serial` sent, or every one (`serial` -1))
+fn AppModel::send_dismisses(self : AppModel, serial : Int) -> Array[Effect] {
+  let out : Array[Effect] = []
+  let keep : Array[(Int, String)] = []
+  let due : Array[String] = []
+  for p in self.ui.pending_dismiss {
+    if serial < 0 || p.0 == serial {
+      due.push(p.1)
+    } else {
+      keep.push(p)
+    }
+  }
+  self.ui.pending_dismiss.clear()
+  for p in keep {
+    self.ui.pending_dismiss.push(p)
+  }
+  for id in due {
+    for e in self.mark_routine(id, false) {
+      out.push(e)
+    }
+    self.unhide_row(id)
+  }
+  out
+}
+
+// (another account or workspace: the deck's settled note, the rows hidden while their dismiss waited, those dismisses
+// (dropped, never sent to the context that follows), the accepts under way and what was done here all go)
+fn AppModel::forget_deck(self : AppModel) -> Unit {
+  self.ui.settled.set(None)
+  self.ui.deck_hidden.set([])
+  self.ui.pending_dismiss.clear()
+  self.ui.accepting.set([])
+  self.ui.review_done.set([])
+}
+
+fn AppModel::without_accepting(self : AppModel, id : String) -> Unit {
+  let keep : Array[String] = []
+  for x in signals::untracked(fn() { self.ui.accepting.get() }) {
+    if x != id {
+      keep.push(x)
+    }
+  }
+  self.ui.accepting.set(keep)
+}
+
 fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
   let none : Array[Effect] = []
   let ui = self.ui
@@ -460,6 +767,9 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         return none
       }
       match p {
+        // (the bridge hands a card's images to the card itself, and the New task window's files to the window,
+        // `Bridge::picked`)
+        PickFor::PickCardImages(_) | PickFor::PickNewTask => none
         PickFor::PickAttach => {
           let thread = self.thread_now()
           let now = signals::untracked(fn() { ui.attachments.get() }).copy()
@@ -610,16 +920,140 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       ui.review_done.set(keep)
       none
     }
-    SurfaceAct::SnoozeReview(id, until) => {
-      let keep : Array[(String, Int64)] = []
+    SurfaceAct::SnoozeReview(id, until) => self.surface(SurfaceAct::SnoozeDeck(id, until, "", ""))
+    SurfaceAct::SnoozeDeck(key, until, title, time) => {
+      let keep : Array[ReviewSnooze] = []
       for s in signals::untracked(fn() { ui.review_snoozed.get() }) {
-        if s.0 != id {
+        if s.key != key {
           keep.push(s)
         }
       }
-      keep.push((id, until))
-      ui.review_snoozed.set(keep)
+      keep.push(ReviewSnooze::{ key, until, title, label: time })
+      // (a snooze made from the deck's menu is said, with its Undo; one made otherwise only hides the card)
+      if title != "" {
+        let _ = self.settle(key, SettleKind::SettledSnoozed, title, time~, snooze_key=key)
+      }
+      self.keep_snoozes(keep)
+    }
+    SurfaceAct::RestoreSnooze(key) => {
+      let keep : Array[ReviewSnooze] = []
+      for s in signals::untracked(fn() { ui.review_snoozed.get() }) {
+        if s.key != key {
+          keep.push(s)
+        }
+      }
+      self.keep_snoozes(keep)
+    }
+    SurfaceAct::DismissDeck(id, title) => {
+      let hidden = signals::untracked(fn() { ui.deck_hidden.get() }).copy()
+      if !hidden.contains(id) {
+        hidden.push(id)
+      }
+      ui.deck_hidden.set(hidden)
+      // (a second dismiss of the same row starts its window again; another row's keeps its own)
+      let keep : Array[(Int, String)] = []
+      for p in ui.pending_dismiss {
+        if p.1 != id {
+          keep.push(p)
+        }
+      }
+      ui.pending_dismiss.clear()
+      for p in keep {
+        ui.pending_dismiss.push(p)
+      }
+      let serial = self.settle(id, SettleKind::SettledDismissed, title)
+      ui.pending_dismiss.push((serial, id))
       none
+    }
+    SurfaceAct::SettleDeck(id, kind, title) => {
+      let _ = self.settle(id, kind, title)
+      none
+    }
+    SurfaceAct::AcceptReview(id) => {
+      let now = signals::untracked(fn() { ui.accepting.get() })
+      if now.contains(id) {
+        return none
+      }
+      let next = now.copy()
+      next.push(id)
+      ui.accepting.set(next)
+      [Effect::Settings(SettingsCmd::AcceptTask(id))]
+    }
+    SurfaceAct::ReviewAccepted(id, ok) => {
+      if !signals::untracked(fn() { ui.accepting.get() }).contains(id) {
+        return none
+      }
+      self.without_accepting(id)
+      let title = match find_task(signals::untracked(fn() { self.tasks.get() }), id) {
+        Some(t) => t.title
+        None => ""
+      }
+      if ok {
+        let done = signals::untracked(fn() { ui.review_done.get() }).copy()
+        if !done.contains(id) {
+          done.push(id)
+        }
+        ui.review_done.set(done)
+        let _ = self.settle(id, SettleKind::SettledApproved, title)
+      } else {
+        // (refused: never said done; the Task opens, where it can be finished)
+        self.say("Couldn't mark the task done", detail=title, tone=NoticeTone::NoticeFailed, title_zh="无法标为已完成")
+        self.go(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(id)))
+      }
+      none
+    }
+    SurfaceAct::DeckExpired(serial) => {
+      let out = self.send_dismisses(serial)
+      match signals::untracked(fn() { ui.settled.get() }) {
+        Some(r) => if r.serial == serial { ui.settled.set(None) }
+        None => ()
+      }
+      out
+    }
+    SurfaceAct::UndoSettled =>
+      match signals::untracked(fn() { ui.settled.get() }) {
+        Some(r) =>
+          match r.kind {
+            SettleKind::SettledDismissed => {
+              let mut waiting = false
+              for p in ui.pending_dismiss {
+                if p.0 == r.serial {
+                  waiting = true
+                }
+              }
+              // (sent already: the briefing no longer has it, so there is nothing to undo)
+              if !waiting {
+                return none
+              }
+              let keep : Array[(Int, String)] = []
+              for p in ui.pending_dismiss {
+                if p.0 != r.serial {
+                  keep.push(p)
+                }
+              }
+              ui.pending_dismiss.clear()
+              for p in keep {
+                ui.pending_dismiss.push(p)
+              }
+              self.unhide_row(r.id)
+              ui.settled.set(None)
+              none
+            }
+            SettleKind::SettledSnoozed => {
+              ui.settled.set(None)
+              self.surface(SurfaceAct::RestoreSnooze(r.snooze_key))
+            }
+            _ => none
+          }
+        None => none
+      }
+    SurfaceAct::FlushDeck => {
+      let out = self.send_dismisses(-1)
+      match signals::untracked(fn() { ui.settled.get() }) {
+        Some(r) => if r.kind == SettleKind::SettledDismissed { ui.settled.set(None) }
+        None => ()
+      }
+      out
     }
     SurfaceAct::RefreshHome => [Effect::Surface(SurfaceFx::RefreshHome)]
     SurfaceAct::Notify(title, detail, tone) => {
@@ -654,14 +1088,49 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if signals::untracked(fn() { ui.workspace_id.get() }) != current {
         ui.workspace_id.set(current)
       }
-      none
+      // (this workspace's snoozes, as this device keeps them)
+      self.read_snoozes()
+      match self.more.pending_task_link {
+        Some((want_ws, group, task, requested)) =>
+          if want_ws == current {
+            self.more.pending_task_link = None
+            self.go(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(task)))
+            if group != "" {
+              return [Effect::More(MoreCmd::OpenTaskIn(group, task))]
+            }
+            none
+          } else {
+            let mut has_ws = false
+            for item in ws {
+              if item.id == want_ws {
+                has_ws = true
+                break
+              }
+            }
+            if !has_ws {
+              self.more.pending_task_link = None
+              none
+            } else if !requested {
+              self.more.pending_task_link = Some((want_ws, group, task, true))
+              [Effect::Surface(SurfaceFx::SelectWorkspace(want_ws))]
+            } else {
+              none
+            }
+          }
+        None => none
+      }
     }
-    SurfaceAct::SelectWorkspace(id) =>
+    SurfaceAct::SelectWorkspace(id) => {
+      self.more.pending_task_link = None
       if id == signals::untracked(fn() { ui.workspace_id.get() }) {
         none
       } else {
-        [Effect::Surface(SurfaceFx::SelectWorkspace(id))]
+        // (what this workspace's deck still waits to send goes first, to this workspace)
+        let out = self.surface(SurfaceAct::FlushDeck)
+        out.push(Effect::Surface(SurfaceFx::SelectWorkspace(id)))
+        out
       }
+    }
   }
 }
 

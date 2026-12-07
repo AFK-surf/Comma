@@ -836,19 +836,13 @@ Security and data notes:
 Not connected for Lark: run checks for meetings and calendar, and the meeting
 preparation and history pages of the Dashboard.
 
-#### Lark plugin and hosted MCP
+#### Lark plugin
 
 The system plugin `lark` (`Salix.Control.Plugins`) holds the Swarm's Lark
-connect (`lark-im`) and `im_api.lark.*`. It adds the Lark hosted MCP server
-`https://mcp.larksuite.com/mcp` (target `remote:lark`, tools `mcp.lark.*`). It
-is on by default in BridgeForTeams. Comma installs it by a scan (above).
-
-- The MCP connection `lark-native` uses native MCP OAuth
-  (`Salix.Control.RemoteMCPOAuth`). A Swarm admin selects **Connect** on the
-  plugin page and signs in to Lark. The token is that person's Lark user token.
-  It is kept on the Swarm's MCP binding, and every Agent of the Swarm uses it.
-  The bot credentials are not used.
-- Salix requests the same read scopes as for Feishu, plus `offline_access`.
+connect (`lark-im`) and `im_api.lark.*`. It is on by default in
+BridgeForTeams. Comma installs it by a scan (above). Lark's hosted MCP dynamic
+client registration accepts only loopback redirect URIs, so the built-in
+plugin does not bind the server-side `remote:lark` MCP.
 
 #### Sign-in with Lark
 

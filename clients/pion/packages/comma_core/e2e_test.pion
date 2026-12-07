@@ -476,6 +476,8 @@ test "e2e: unsent drafts are kept per conversation, across a restart" {
   h.cmd(CoreCmd::SetComposer(CONV, "half a thought"))
   h.cmd(CoreCmd::OpenChat(GROUP, "cnv_2"))
   h.cmd(CoreCmd::SetComposer("cnv_2", "another"))
+  // (written once the typing pauses)
+  h.advance(DRAFT_FLUSH_MS)
   // A cold start of the same account on this device: the store's drafts come back.
   let h2 = FakeHost::new(test_host_info())
   for k in h.store.keys() {

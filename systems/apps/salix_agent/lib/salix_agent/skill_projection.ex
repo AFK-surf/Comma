@@ -123,7 +123,11 @@ defmodule SalixAgent.SkillProjection do
   def prompt_section(ctx) do
     case materialize(ctx) do
       {:ok, projection} ->
-        render_prompt_section(projection.skills, role: value(ctx, :role))
+        render_prompt_section(
+          projection.skills,
+          role: value(ctx, :role),
+          workspace_grants: SalixAgent.WorkspacePolicy.tool_grants(ctx)
+        )
 
       {:error, _reason} ->
         ""
@@ -138,10 +142,18 @@ defmodule SalixAgent.SkillProjection do
   def render_prompt_section(skills, opts) when is_list(skills) do
     role = normalize_role(Keyword.get(opts, :role))
 
+    workspace_grants =
+      Keyword.get_lazy(opts, :workspace_grants, fn ->
+        SalixAgent.WorkspacePolicy.tool_grants(%{})
+      end)
+
     regular =
       skills
       |> Enum.reject(&(&1["activation"] == "per-message"))
       |> Enum.filter(&role_visible?(&1, role))
+      |> Enum.filter(
+        &SalixAgent.WorkspacePolicy.allowed_tool?(workspace_grants, &1["workspace_capability"])
+      )
 
     render_regular_prompt_section(regular)
   end

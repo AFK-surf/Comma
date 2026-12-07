@@ -521,37 +521,6 @@
   },
   {
    "at": 50,
-   "dir": "step",
-   "data": {
-    "name": "stub.initialChatSnapshotServed",
-    "args": [],
-    "result": false
-   }
-  },
-  {
-   "at": 64,
-   "dir": "step",
-   "data": {
-    "name": "stub.initialChatSnapshotServed",
-    "args": [],
-    "result": false
-   }
-  },
-  {
-   "at": 80,
-   "dir": "step",
-   "data": {
-    "name": "stub.initialChatSnapshotServed",
-    "args": [],
-    "result": false
-   }
-  },
-  {
-   "at": 100,
-   "dir": "due"
-  },
-  {
-   "at": 100,
    "dir": "in",
    "data": {
     "id": 4,
@@ -576,7 +545,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 17,
@@ -587,7 +556,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 18,
@@ -598,7 +567,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 19,
@@ -609,7 +578,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 20,
@@ -620,7 +589,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 21,
@@ -632,7 +601,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 22,
@@ -643,7 +612,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 5,
@@ -684,28 +653,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 7,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 6,
@@ -726,7 +674,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -752,7 +700,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 23,
@@ -763,7 +711,64 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 18,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 19,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 22,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 7,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 12,
@@ -790,7 +795,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 24,
@@ -802,7 +807,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 25,
@@ -813,7 +818,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 26,
@@ -824,7 +829,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 27,
@@ -836,7 +841,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 28,
@@ -847,7 +852,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 29,
@@ -860,7 +865,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 30,
@@ -873,7 +878,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 31,
@@ -887,7 +892,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 32,
@@ -898,7 +903,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 33,
@@ -909,51 +914,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 18,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 19,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 22,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 33,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 17,
@@ -974,7 +935,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -993,7 +954,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 21,
@@ -1001,7 +962,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -1017,7 +978,58 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 23,
+    "ok": {
+     "avatar_id": null,
+     "email": "smoke@comma.local",
+     "id": "e2e-user:smoke@comma.local",
+     "name": null,
+     "locale": "en"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 33,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 20,
+    "delta": [
+     {
+      "path": [
+       "error"
+      ],
+      "set": true
+     },
+     {
+      "path": [
+       "workspace"
+      ],
+      "set": "ws-smoke"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 24,
@@ -1038,7 +1050,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 25,
@@ -1046,7 +1058,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1054,7 +1066,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1068,7 +1080,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1078,7 +1090,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1090,7 +1102,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1104,7 +1116,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1144,7 +1156,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 32,
@@ -1155,7 +1167,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 4,
@@ -1170,50 +1182,11 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 23,
-    "ok": {
-     "avatar_id": null,
-     "email": "smoke@comma.local",
-     "id": "e2e-user:smoke@comma.local",
-     "name": null,
-     "locale": "en"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 20,
-    "delta": [
-     {
-      "path": [
-       "error"
-      ],
-      "set": true
-     },
-     {
-      "path": [
-       "workspace"
-      ],
-      "set": "ws-smoke"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1221,7 +1194,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1251,7 +1224,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1285,7 +1258,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1306,7 +1279,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1336,7 +1309,57 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 4
+     },
+     {
+      "path": [
+       "state",
+       "conversation"
+      ],
+      "set": {
+       "created_at": 1720000000,
+       "group_id": "grp-smoke",
+       "id": "cnv_public_chat_smoke",
+       "kind": "user_chat",
+       "messages": [],
+       "status": "active",
+       "title": "聊天",
+       "updated_at": 1720000000
+      }
+     },
+     {
+      "path": [
+       "state",
+       "status"
+      ],
+      "set": "ready"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "out",
+   "data": {
+    "id": 34,
+    "subscribe": {
+     "topic": "agentRequests",
+     "group": "grp-smoke",
+     "conversation": "cnv_public_chat_smoke"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 32,
@@ -1397,77 +1420,11 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 4
-     },
-     {
-      "path": [
-       "state",
-       "conversation"
-      ],
-      "set": {
-       "created_at": 1720000000,
-       "group_id": "grp-smoke",
-       "id": "cnv_public_chat_smoke",
-       "kind": "user_chat",
-       "messages": [],
-       "status": "active",
-       "title": "聊天",
-       "updated_at": 1720000000
-      }
-     },
-     {
-      "path": [
-       "state",
-       "status"
-      ],
-      "set": "ready"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 34,
-    "subscribe": {
-     "topic": "agentRequests",
-     "group": "grp-smoke",
-     "conversation": "cnv_public_chat_smoke"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 34,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1502,7 +1459,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 35,
@@ -1515,7 +1472,23 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 34,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 34,
@@ -1536,11 +1509,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 35,
@@ -1548,11 +1517,25 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 35,
+    "value": {
+     "browser": null
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
    "dir": "step",
    "data": {
     "name": "stub.initialChatSnapshotServed",
@@ -1561,7 +1544,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "step",
    "data": {
     "name": "stub.initialChatSnapshotServed",
@@ -1570,7 +1553,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "step",
    "data": {
     "name": "stub.publishWorkspaceChatMessage",
@@ -1595,37 +1578,23 @@
    }
   },
   {
-   "at": 150,
+   "at": 100,
    "dir": "due"
   },
   {
-   "at": 150,
-   "dir": "in",
-   "data": {
-    "id": 35,
-    "value": {
-     "browser": null
-    }
-   }
-  },
-  {
-   "at": 150,
-   "dir": "rest"
+   "at": 1050,
+   "dir": "due"
   },
   {
    "at": 1100,
    "dir": "due"
   },
   {
-   "at": 1150,
+   "at": 3050,
    "dir": "due"
   },
   {
-   "at": 3100,
-   "dir": "due"
-  },
-  {
-   "at": 3100,
+   "at": 3050,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1640,11 +1609,11 @@
    }
   },
   {
-   "at": 3100,
+   "at": 3050,
    "dir": "rest"
   },
   {
-   "at": 3100,
+   "at": 3050,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1731,11 +1700,11 @@
    }
   },
   {
-   "at": 3100,
+   "at": 3050,
    "dir": "rest"
   },
   {
-   "at": 3100,
+   "at": 3050,
    "dir": "step",
    "data": {
     "name": "stub.publishWorkspaceChatMessage",
@@ -1762,11 +1731,15 @@
    }
   },
   {
-   "at": 3150,
+   "at": 3100,
    "dir": "due"
   },
   {
-   "at": 4100,
+   "at": 4050,
+   "dir": "due"
+  },
+  {
+   "at": 5050,
    "dir": "due"
   },
   {
@@ -1774,11 +1747,11 @@
    "dir": "due"
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "due"
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1793,11 +1766,11 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "rest"
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1928,7 +1901,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "out",
    "data": {
     "id": 36,
@@ -1939,7 +1912,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "out",
    "data": {
     "id": 37,
@@ -1951,7 +1924,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "out",
    "data": {
     "id": 38,
@@ -1965,7 +1938,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "out",
    "data": {
     "id": 39,
@@ -1978,7 +1951,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "out",
    "data": {
     "id": 40,
@@ -1990,11 +1963,11 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "rest"
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 29,
@@ -2009,7 +1982,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 37,
@@ -2020,7 +1993,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 38,
@@ -2028,7 +2001,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 39,
@@ -2040,7 +2013,7 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2048,11 +2021,11 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "rest"
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 36,
@@ -2067,15 +2040,11 @@
    }
   },
   {
-   "at": 6100,
+   "at": 6050,
    "dir": "rest"
   },
   {
-   "at": 6150,
-   "dir": "due"
-  },
-  {
-   "at": 6150,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 29,
@@ -2090,7 +2059,7 @@
    }
   },
   {
-   "at": 6150,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 39,
@@ -2105,7 +2074,7 @@
    }
   },
   {
-   "at": 6150,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 38,
@@ -2113,7 +2082,7 @@
    }
   },
   {
-   "at": 6150,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2128,7 +2097,7 @@
    }
   },
   {
-   "at": 6150,
+   "at": 6050,
    "dir": "in",
    "data": {
     "id": 37,
@@ -2166,11 +2135,15 @@
    }
   },
   {
-   "at": 6150,
+   "at": 6050,
    "dir": "rest"
   },
   {
-   "at": 6592,
+   "at": 6100,
+   "dir": "due"
+  },
+  {
+   "at": 6496,
    "dir": "out",
    "data": {
     "id": 41,
@@ -2182,11 +2155,11 @@
    }
   },
   {
-   "at": 6592,
+   "at": 6496,
    "dir": "rest"
   },
   {
-   "at": 6592,
+   "at": 6496,
    "dir": "in",
    "data": {
     "id": 41,
@@ -2199,11 +2172,11 @@
    }
   },
   {
-   "at": 6592,
+   "at": 6496,
    "dir": "rest"
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "out",
    "data": {
     "id": 42,
@@ -2216,7 +2189,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "out",
    "data": {
     "id": 43,
@@ -2230,11 +2203,11 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "rest"
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 42,
@@ -2259,7 +2232,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2274,7 +2247,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 43,
@@ -2314,11 +2287,11 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "rest"
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2333,7 +2306,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 43,
@@ -2378,7 +2351,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "out",
    "data": {
     "id": 44,
@@ -2390,7 +2363,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "out",
    "data": {
     "id": 45,
@@ -2402,39 +2375,11 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "rest"
   },
   {
-   "at": 6608,
-   "dir": "in",
-   "data": {
-    "id": 45,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 6608,
-   "dir": "rest"
-  },
-  {
-   "at": 6608,
-   "dir": "in",
-   "data": {
-    "id": 44,
-    "ok": {
-     "status": "ready",
-     "files": [],
-     "nextCursor": null
-    }
-   }
-  },
-  {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2449,7 +2394,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 43,
@@ -2464,7 +2409,65 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
+   "dir": "in",
+   "data": {
+    "id": 45,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 6512,
+   "dir": "rest"
+  },
+  {
+   "at": 6512,
+   "dir": "in",
+   "data": {
+    "id": 44,
+    "ok": {
+     "status": "ready",
+     "files": [],
+     "nextCursor": null
+    }
+   }
+  },
+  {
+   "at": 6512,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 21
+     }
+    ]
+   }
+  },
+  {
+   "at": 6512,
+   "dir": "in",
+   "data": {
+    "id": 43,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 21
+     }
+    ]
+   }
+  },
+  {
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 45,
@@ -2485,45 +2488,11 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "rest"
   },
   {
-   "at": 6608,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 21
-     }
-    ]
-   }
-  },
-  {
-   "at": 6608,
-   "dir": "in",
-   "data": {
-    "id": 43,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 21
-     }
-    ]
-   }
-  },
-  {
-   "at": 6608,
-   "dir": "rest"
-  },
-  {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2538,7 +2507,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "in",
    "data": {
     "id": 43,
@@ -2560,7 +2529,7 @@
    }
   },
   {
-   "at": 6608,
+   "at": 6512,
    "dir": "rest"
   }
  ]

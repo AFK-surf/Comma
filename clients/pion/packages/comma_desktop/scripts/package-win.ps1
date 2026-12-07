@@ -28,7 +28,8 @@ param(
   [string]$FontDir = "",
   [string]$Channel = "",
   [string]$Version = "",
-  [string]$VersionCode = ""
+  [string]$VersionCode = "",
+  [switch]$RawSetup
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -127,7 +128,9 @@ Copy-Item -Recurse -LiteralPath $Fonts -Destination (Join-Path $Pkg "resources/f
 Copy-Item -LiteralPath $BuildJson -Destination (Join-Path $Pkg "resources/build.json")
 $Zip = Join-Path $OutDir "$Name.zip"
 if (Test-Path -LiteralPath $Zip) { Remove-Item -Force -LiteralPath $Zip }
-Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
+# Explicitly use Windows System32 bsdtar (supports `-a` zip auto-format); never Git Bash's GNU tar on PATH.
+$SysTar = Join-Path $env:SystemRoot "System32\tar.exe"
+$TarExe = if (Test-Path -LiteralPath $SysTar) { $SysTar } else { "" }
 
 # The installer: per user (%LOCALAPPDATA%\Programs\<install name>), Start menu shortcut, uninstaller, solid LZMA. It is
 # also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits,
@@ -135,14 +138,20 @@ Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
 $MakeNsis = Find-Tool "makensis" @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
 if (-not $MakeNsis) { throw "package-win: makensis not found (install NSIS)" }
 $Setup = Join-Path $OutDir "$Name-Setup.exe"
+$RawSetupPath = Join-Path $OutDir "$Name-Setup.raw.exe"
 $Nsi = Join-Path $OutDir "comma.nsi"
 @"
 Unicode true
+!ifdef RAW_SETUP
+SetCompress off
+OutFile "$RawSetupPath"
+!else
 SetCompressor /SOLID lzma
+OutFile "$Setup"
+!endif
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 Name "$AppName"
-OutFile "$Setup"
 Icon "$Icon"
 UninstallIcon "$Icon"
 RequestExecutionLevel user
@@ -204,7 +213,31 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKey"
 SectionEnd
 "@ | Set-Content -LiteralPath $Nsi -Encoding utf8
-Invoke-Checked $MakeNsis @("/V2", $Nsi)
+# Run portable .zip, compressed LZMA NSIS setup, and optional uncompressed raw NSIS setup concurrently.
+function Start-Bg([string]$File, [string[]]$ArgList) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $File
+  $psi.UseShellExecute = $false
+  foreach ($a in $ArgList) { $null = $psi.ArgumentList.Add($a) }
+  [System.Diagnostics.Process]::Start($psi)
+}
+$Procs = @()
+if ($TarExe) {
+  $Procs += @{ Name = "tar.zip"; Proc = (Start-Bg $TarExe @("-a", "-c", "-f", $Zip, "-C", $OutDir, $Name)) }
+}
+$Procs += @{ Name = "makensis"; Proc = (Start-Bg $MakeNsis @("/V2", $Nsi)) }
+if ($RawSetup) {
+  $Procs += @{ Name = "makensis-raw"; Proc = (Start-Bg $MakeNsis @("/V2", "/DRAW_SETUP", $Nsi)) }
+}
+if (-not $TarExe) {
+  Compress-Archive -Path $Pkg -DestinationPath $Zip -CompressionLevel Optimal
+}
+foreach ($item in $Procs) {
+  $item.Proc.WaitForExit()
+  if ($item.Proc.ExitCode -ne 0) {
+    throw "$($item.Name) exited with $($item.Proc.ExitCode)"
+  }
+}
 
 # What the program imports: only Windows' own DLLs (no Node, no Electron, no Chromium, no sqlite3.dll).
 $Dumpbin = Find-Tool "dumpbin" @()
@@ -233,4 +266,5 @@ Row "icon.ico (in the program)" (SizeOf $Icon)
 Row "portable folder (all files)" ((Get-ChildItem -LiteralPath $Pkg -Recurse -File | Measure-Object -Sum Length).Sum)
 Row "$Name.zip" (SizeOf $Zip)
 Row "$Name-Setup.exe" (SizeOf $Setup)
+if ($RawSetup) { Row "$Name-Setup.raw.exe" (SizeOf $RawSetupPath) }
 Write-Host "release_file $Setup"

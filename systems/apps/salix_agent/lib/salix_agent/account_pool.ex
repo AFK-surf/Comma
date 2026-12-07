@@ -36,12 +36,6 @@ defmodule SalixAgent.AccountPool do
       protocol: "anthropic",
       base_url: "subscription://worker"
     },
-    "gemini" => %{
-      flows: ["callback"],
-      llm_provider: "openai",
-      protocol: "chat_completions",
-      base_url: "subscription://gemini/v1"
-    },
     "grok" => %{
       flows: ["device"],
       llm_provider: "openai",
@@ -98,10 +92,8 @@ defmodule SalixAgent.AccountPool do
     end)
   end
 
-  # Antigravity refreshes on its own within five minutes of expiry, but
-  # inference credentials carry no refresh token. Prepare earlier for Gemini.
-  defp refresh_lead("gemini"), do: 360
-  defp refresh_lead(_), do: 30
+  # Prepare a credential this many seconds before its stored expiry.
+  @refresh_lead 30
 
   def connection(tenant) when is_binary(tenant) do
     key = SystemsRuntime.get_env(:salix_agent, :subscription_storage_key)
@@ -842,7 +834,7 @@ defmodule SalixAgent.AccountPool do
   # A late result cannot overwrite a replacement or resurrect a deleted record.
   defp prepare(tenant, record) do
     if subscription?(record) and record["prepared"] == true and
-         not expiring?(record["expires_at"], refresh_lead(record["source"])) do
+         not expiring?(record["expires_at"], @refresh_lead) do
       with {:ok, credentials} <- Store.open(tenant, record["id"], record["credentials"]),
            do: {:ok, record, credentials}
     else
@@ -1396,7 +1388,7 @@ defmodule SalixAgent.AccountPool do
   # Every provider is one: its pool route fixes the wire protocol, and the
   # catalog supplies only the request id (`route["model"]`).
   # Codex and Claude first, as before the other plans existed.
-  @pool_sources ["codex", "claude", "gemini", "grok", "kimi-code", "github-copilot"]
+  @pool_sources ["codex", "claude", "grok", "kimi-code", "github-copilot"]
   if Enum.sort(@pool_sources) != Enum.sort(Map.keys(@providers)),
     do: raise("@pool_sources must list every subscription provider")
 
@@ -2585,9 +2577,15 @@ defmodule SalixAgent.AccountPool do
               # Each key's own answer, so a failed catalog dispatch shows
               # which Profile failed and how, as a subscription attempt does.
               kind when kind in [:api_key, :platform_key] ->
-                Log.context([account_id: account], fn ->
-                  Log.span("catalog_key_attempt", [], fn -> call.(opts) end)
-                end)
+                result =
+                  Log.context([account_id: account], fn ->
+                    Log.span("catalog_key_attempt", [], fn -> call.(opts) end)
+                  end)
+
+                # A platform key is not an account of the Tenant.
+                if kind == :api_key,
+                  do: tag_meta(result, "model_account_id", account),
+                  else: result
             end
 
           case tag_funding(result, funding) do
@@ -2612,21 +2610,23 @@ defmodule SalixAgent.AccountPool do
 
   # On a platform Router's route, the response meta names what served it:
   # `%{"scope" => "platform" | "tenant", "billing" => ...}`. Metering reads it.
-  defp tag_served(result, nil), do: result
+  defp tag_served(result, served), do: tag_meta(result, "funding", served)
 
-  defp tag_served(result, served) when is_tuple(result) and tuple_size(result) >= 2 do
+  defp tag_meta(result, _key, nil), do: result
+
+  defp tag_meta(result, key, value) when is_tuple(result) and tuple_size(result) >= 2 do
     last = tuple_size(result) - 1
 
     case {elem(result, 0), elem(result, last)} do
       {kind, %{} = meta} when kind in [:final, :assistant, :ok] and (last >= 2 or kind == :ok) ->
-        put_elem(result, last, Map.put(meta, "funding", served))
+        put_elem(result, last, Map.put(meta, key, value))
 
       _ ->
         result
     end
   end
 
-  defp tag_served(result, _served), do: result
+  defp tag_meta(result, _key, _value), do: result
 
   # Another Profile helps only when this one could not take the request: its
   # credential, quota or route was refused, or the provider was down. A timeout
@@ -3111,7 +3111,7 @@ defmodule SalixAgent.AccountPool do
               end
 
             _ ->
-              result
+              tag_meta(result, "model_account_id", record["id"])
           end
 
         {:error, {:worker_rejected, status, code}} ->

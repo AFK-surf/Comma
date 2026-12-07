@@ -1370,12 +1370,50 @@ defmodule SalixIM.Provider.Feishu do
 
   # A reply in a group opens a thread under the message, or goes on in its
   # thread, so the people of the group can continue there without mentioning
-  # the bot again. A private chat needs no thread: every message of it is for
-  # the bot.
+  # the bot again. A private chat never gets a thread: every message of it is
+  # for the bot, and the reply stays in the chat after the progress card.
   defp send_reply_in_thread?(connect, chat_id, params) do
-    if Map.has_key?(params, "reply_in_thread"),
-      do: truthy?(params["reply_in_thread"]),
-      else: chat_type(connect, chat_id) != "p2p"
+    cond do
+      p2p_chat?(connect, chat_id) -> false
+      Map.has_key?(params, "reply_in_thread") -> truthy?(params["reply_in_thread"])
+      true -> true
+    end
+  end
+
+  # The chat type comes from the turn's Feishu sources: the reply origin, else
+  # any trusted origin of the call in this chat (a CMFT machine's call names
+  # no reply origin, only its inputs). A chat none of them names is read once.
+  # A failed read counts as a group, as before.
+  defp p2p_chat?(connect, chat_id) do
+    case known_chat_type(connect, chat_id) do
+      nil ->
+        case API.get(connect, "/im/v1/chats/#{segment(chat_id)}") do
+          {:ok, %{"chat_mode" => "p2p"}} -> true
+          _other -> false
+        end
+
+      chat_type ->
+        chat_type == "p2p"
+    end
+  end
+
+  defp known_chat_type(connect, chat_id) do
+    trusted = SalixIM.Provider.current_tool_context()["trusted_origins"]
+
+    [SalixIM.Provider.reply_origin() | List.wrap(trusted)]
+    |> Enum.find_value(fn origin ->
+      context = is_map(origin) && (origin["provider_context"] || origin[:provider_context])
+
+      with true <- is_map(context),
+           "feishu" <- str(origin["provider"] || origin[:provider]),
+           ^chat_id <- str(context["chat_id"]),
+           true <- str(context["connect_id"]) in ["", str(connect["connect_id"])],
+           chat_type when chat_type != "" <- str(context["chat_type"]) do
+        chat_type
+      else
+        _other -> nil
+      end
+    end)
   end
 
   defp chat_type(connect, chat_id) do

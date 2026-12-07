@@ -1,0 +1,19 @@
+id: comma-sse-admission
+language: elixir
+severity: error
+message: "Open reconnectable event streams through SalixWeb.EventStream.open/3 so they participate in application shutdown."
+rule:
+  kind: string
+  regex: '(?i)^"text/event-stream(?:\s*;[^"]*)?"$'
+  # The Station LLM client also checks the media type of upstream responses.
+  not:
+    inside:
+      pattern: 'case Req.Response.get_header($RESPONSE, "content-type") do $$$CLAUSES end'
+      stopBy: end
+files:
+  - systems/apps/comma_web/lib/**/*.ex
+  - systems/apps/salix_web/lib/**/*.ex
+ignores:
+  - systems/apps/salix_web/lib/salix_web/event_stream.ex
+  # One-shot transcription delivers a terminal result under its own deadline.
+  - systems/apps/comma_web/lib/comma_web/recording_transcription.ex

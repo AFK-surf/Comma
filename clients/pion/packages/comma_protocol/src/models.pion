@@ -328,12 +328,37 @@ pub struct TaskConversation {
   pub loop_state : Option[String]
   // The client the Task was asked from (`client_platform`: macos | windows | linux | ios | android | web | unknown).
   pub client_platform : Option[String]
+  // The Task's latest message preview, when the server includes `last_message` (`{role, content}`).
+  pub last_message_role : Option[String]
+  pub last_message_text : Option[String]
+  // The text of the Task's latest Agent Message (`latest_agent_text`, comma/schemas.ts:413).
+  pub latest_agent_text : Option[String]
+  // A Task together: the User ids of the people it was started with (`together`, api-schemas.ts:434; none: not one).
+  pub together : Array[String]
 }
 
 pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, DecodeError] {
   let _ = obj_of(v, path)?
   let loop_state = match v.get("loop") {
     Some(l) => l.get_str("state")
+    None => None
+  }
+  let (last_message_role, last_message_text) = match v.get("last_message") {
+    Some(lm) => (lm.get_str("role"), lm.get_str("content"))
+    None => (None, None)
+  }
+  let latest_agent_text = match v.get_str("latest_agent_text") {
+    Some(s) =>
+      if s.length() <= 2048 {
+        Some(s)
+      } else {
+        // Truncate cleanly at a UTF-8 code-point boundary instead of discarding the summary.
+        let mut cut = 2048
+        while cut > 0 && (s.code_unit_at(cut) & 0xC0) == 0x80 {
+          cut -= 1
+        }
+        Some(s.slice(0, cut).to_string())
+      }
     None => None
   }
   Ok(TaskConversation::{
@@ -352,6 +377,10 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     updated_at: opt_num(v, "updated_at", path)?,
     loop_state,
     client_platform: opt_str(v, "client_platform", path)?,
+    last_message_role,
+    last_message_text,
+    latest_agent_text,
+    together: opt_str_array(v, "together", path)?.unwrap_or([]),
   })
 }
 
@@ -373,11 +402,29 @@ pub fn decode_list_event(v : json::Json, path : String) -> Result[ConversationLi
   }
 }
 
+// Participant status (`api-schemas.ts:603-680`), fault-tolerantly decoded on `snapshot` and `participant_status`.
+#derive(Eq, Debug)
+pub struct ParticipantStatus {
+  pub conversation_id : String
+  pub participant_id : String
+  // active | error | stopped
+  pub state : String
+  pub updated_at : Int64
+  pub issue : String
+  pub issue_trigger : String
+  pub issue_source : String
+  pub issue_profile_name : String
+  // Epoch ms (0 when absent).
+  pub issue_reset_at_ms : Int64
+}
+
 // `commaConversationEventSchema` (api-schemas.ts:495): the fields the chat runtime reads.
 pub struct ConversationEvent {
   pub ty : String
   pub conversation_id : Option[String]
   pub group_id : Option[String]
+  pub participant_id : Option[String]
+  pub reason : Option[String]
   pub draft_id : Option[String]
   pub response_key : Option[String]
   pub revision : Option[Int64]
@@ -392,6 +439,7 @@ pub struct ConversationEvent {
   pub messages : Option[Array[SalixMessage]]
   pub after_seq : Option[Int64]
   pub participant_draft : Option[DraftFrame]
+  pub participant_status : Option[ParticipantStatus]
   pub raw : json::Json
 }
 
@@ -417,10 +465,22 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     Some(d) => decode_participant_draft(d)
     None => None
   }
+  let ty = req_str(v, "type", path)?
+  // `participant_status` can appear nested in `snapshot` or flat on a `participant_status` event.
+  let participant_status = if ty == "participant_status" {
+    decode_participant_status(v)
+  } else {
+    match v.get("participant_status") {
+      Some(ps) => decode_participant_status(ps)
+      None => None
+    }
+  }
   Ok(ConversationEvent::{
-    ty: req_str(v, "type", path)?,
+    ty,
     conversation_id: opt_str(v, "conversation_id", path)?,
     group_id: opt_str(v, "group_id", path)?,
+    participant_id: opt_str(v, "participant_id", path)?,
+    reason: opt_str(v, "reason", path)?,
     draft_id: opt_str(v, "draft_id", path)?,
     response_key: opt_str(v, "response_key", path)?,
     revision,
@@ -435,7 +495,56 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     messages,
     after_seq: opt_int(v, "after_seq", path)?,
     participant_draft,
+    participant_status,
     raw: v,
+  })
+}
+
+fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
+  let conversation_id = d.get_str("conversation_id")?
+  let participant_id = d.get_str("participant_id")?
+  let state = d.get_str("state")?
+  if conversation_id == "" || participant_id == "" || (state != "active" && state != "error" && state != "stopped") {
+    return None
+  }
+  let updated_at = match d.get("updated_at") {
+    Some(json::Json::Int(n)) => epoch_ms(Some(n.to_double()))
+    Some(json::Json::Float(n)) => epoch_ms(Some(n))
+    _ => 0L
+  }
+  let issue = d.get_str("issue").unwrap_or("")
+  let (issue_trigger, issue_source, issue_profile_name, issue_reset_at_ms) = match d.get("issue_detail") {
+    Some(idet) =>
+      match idet {
+        json::Json::Object(_) => {
+          let trig = idet.get_str("trigger").unwrap_or("")
+          let src = idet.get_str("source").unwrap_or("")
+          let prof = idet.get_str("profile_name").unwrap_or(idet.get_str("profileName").unwrap_or(""))
+          let rst_raw = match idet.get("reset_at") {
+            Some(v) => Some(v)
+            None => idet.get("resetAt")
+          }
+          let rst_ms = match rst_raw {
+            Some(json::Json::Int(n)) => epoch_ms(Some(n.to_double()))
+            Some(json::Json::Float(n)) => epoch_ms(Some(n))
+            _ => 0L
+          }
+          (trig, src, prof, rst_ms)
+        }
+        _ => ("", "", "", 0L)
+      }
+    None => ("", "", "", 0L)
+  }
+  Some(ParticipantStatus::{
+    conversation_id,
+    participant_id,
+    state,
+    updated_at,
+    issue,
+    issue_trigger,
+    issue_source,
+    issue_profile_name,
+    issue_reset_at_ms,
   })
 }
 

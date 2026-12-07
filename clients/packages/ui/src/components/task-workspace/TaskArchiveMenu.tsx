@@ -20,13 +20,15 @@ type TaskArchiveMenuChildren = ReactNode | ((trigger: ReactNode) => ReactNode);
 
 /**
  * 20px hover surface: 2px padding around the 16px glyph, transparent at rest,
- * `sidebar-bg-item` under the pointer.
+ * `sidebar-bg-item` under the pointer. Its ring and reveal follow React Aria's
+ * keyboard modality (`data-focus-visible`): the menu hands focus back to the
+ * button after a pointer pick, which Chromium still counts as :focus-visible.
  */
 const taskMoreButtonClassName =
-  "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-sidebar-bg-item hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-sidebar-bg-item aria-expanded:text-sidebar-icon-primary";
+  "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-sidebar-bg-item hover:text-sidebar-icon-primary data-[focus-visible]:shadow-focus-gray aria-expanded:bg-sidebar-bg-item aria-expanded:text-sidebar-icon-primary";
 
 const taskMoreButtonOverlayRevealClassName =
-  "opacity-0 group-hover/task-actions:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100";
+  "opacity-0 group-hover/task-actions:opacity-100 data-[focus-visible]:opacity-100 aria-expanded:opacity-100";
 
 const taskMoreButtonClusterClassName = "[&_svg]:size-3";
 const taskMoreIconClusterClassName = "size-3";

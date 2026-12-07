@@ -239,11 +239,11 @@ defmodule SalixIM.Provider.Internal do
 
       {:error, {:keepalive_limit_reached, 0}} ->
         {:error,
-         "The organization has no always-on sandboxes (its limit is 0). Ask an organization admin to request some."}
+         "This workspace has no always-on sandboxes (its limit is 0). Ask an admin to enable always-on seats."}
 
       {:error, {:keepalive_limit_reached, limit}} ->
         {:error,
-         "The organization's always-on sandboxes are all in use (#{limit}). Release a keepalive or ask an organization admin for more."}
+         "All always-on sandboxes for this workspace are in use (#{limit}). Release a keepalive or ask an admin for more."}
 
       {:error, :keepalive_forbidden} ->
         {:error, "Only a manager of this workspace's stations can keep its sandbox running"}
@@ -1929,7 +1929,7 @@ defmodule SalixIM.Provider.Internal do
     else
       {:error,
        "Only the host of this Collaborative Task can #{action}. " <>
-         "Members may discuss and review results; ask the host to confirm in the Task."}
+         "Members may discuss and review results; ask the host to directly mention @Comma or reply to you in this Task to confirm."}
     end
   end
 

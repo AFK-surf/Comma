@@ -14,9 +14,11 @@ import {
  */
 
 export type NavIconName =
+  | "usage"
   | "overview"
   | "swarms"
   | "groupCoverage"
+  | "schedules"
   | "meetings"
   | "dailyBrief"
   | "triage"
@@ -94,6 +96,7 @@ const projectPages = [
   ["skills", "projectSkills", "/skills"],
   ["connections", "projectConnections", "/connections"],
   ["stillfail", "projectStillfail", "/stillfail"],
+  ["usage", "projectUsage", "/usage"],
   ["settings", "projectSettings", "/settings"],
 ] as const satisfies readonly [string, keyof typeof messages.nav, string][];
 
@@ -161,6 +164,8 @@ export function buildOrgNav({
         messages.groupCoverage.title,
         "/group-coverage"
       ),
+    Boolean(capabilities.usage) && page("usage", "usage", t.usage, "/usage"),
+    page("schedules", "schedules", t.schedules, "/schedules"),
     capabilities.meetings &&
       page("meetings", "meetings", t.meetings, meetingsPaths.upcoming, [
         sub("meetings:upcoming", t.meetingsUpcoming, meetingsPaths.upcoming),

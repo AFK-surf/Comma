@@ -374,24 +374,46 @@ defmodule CommaWeb.NativePluginConnectionsTest do
           {:ok, body, conn} = read_body(conn)
           {client_id, secret} = member_app()
 
-          %{
-            "grant_type" => "refresh_token",
-            "refresh_token" => "member-refresh",
-            "client_id" => ^client_id,
-            "client_secret" => ^secret
-          } = Jason.decode!(body)
+          answer =
+            case Jason.decode!(body) do
+              %{
+                "grant_type" => "refresh_token",
+                "refresh_token" => "member-refresh",
+                "client_id" => ^client_id,
+                "client_secret" => ^secret
+              } ->
+                %{
+                  "code" => 0,
+                  "access_token" => "member-token-2",
+                  "refresh_token" => "member-refresh-2",
+                  "expires_in" => 7200
+                }
+
+              %{
+                "grant_type" => "authorization_code",
+                "code" => code,
+                "client_id" => ^client_id,
+                "client_secret" => ^secret,
+                "redirect_uri" => redirect_uri,
+                "code_verifier" => verifier
+              }
+              when is_binary(code) and code != "" and is_binary(redirect_uri) and
+                     is_binary(verifier) and verifier != "" ->
+                %{
+                  "code" => 0,
+                  "access_token" => "member-oauth-token",
+                  "refresh_token" => "member-refresh",
+                  "token_type" => "Bearer",
+                  "expires_in" => 7200,
+                  "refresh_token_expires_in" => 604_800,
+                  "scope" =>
+                    Enum.join(SalixIM.Provider.Lark.Registration.member_scopes("lark"), " ")
+                }
+            end
 
           conn
           |> put_resp_content_type("application/json")
-          |> send_resp(
-            200,
-            Jason.encode!(%{
-              "code" => 0,
-              "access_token" => "member-token-2",
-              "refresh_token" => "member-refresh-2",
-              "expires_in" => 7200
-            })
-          )
+          |> send_resp(200, Jason.encode!(answer))
 
         "/open-apis/authen/v1/user_info" ->
           conn
@@ -434,6 +456,37 @@ defmodule CommaWeb.NativePluginConnectionsTest do
                 Jason.encode!(%{"code" => 0, "data" => %{"user_list" => [listed]}})
               )
           end
+
+        "/open-apis/contact/v3/scopes" ->
+          items = SystemsRuntime.get_env(:comma_web, :lark_enterprise_directory, [])
+          department_ids = if items == [], do: [], else: ["od_root"]
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "code" => 0,
+              "data" => %{
+                "department_ids" => department_ids,
+                "user_ids" => [],
+                "has_more" => false
+              }
+            })
+          )
+
+        "/open-apis/contact/v3/users/find_by_department" ->
+          items = SystemsRuntime.get_env(:comma_web, :lark_enterprise_directory, [])
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "code" => 0,
+              "data" => %{"items" => items, "has_more" => false}
+            })
+          )
 
         "/open-apis/auth/v3/tenant_access_token/internal" ->
           # A test holds the first credential check to overlap two asks.
@@ -508,6 +561,7 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       {:comma_web, :lark_member_scope},
       {:comma_web, :lark_member_app},
       {:comma_web, :lark_directory},
+      {:comma_web, :lark_enterprise_directory},
       {:salix_im, :lark_registration_base_urls},
       {:salix_im, :lark_api_base_url},
       {:salix_im, :feishu_api_base_url},
@@ -1290,39 +1344,106 @@ defmodule CommaWeb.NativePluginConnectionsTest do
                |> Enum.filter(&(&1["provider"] == provider))
     end
 
-    test "#{provider}: the organization's app refuses a member its directory does not name",
+    test "#{provider}: the organization's app falls back to browser OAuth when its directory cannot name the member",
          %{user: user, workspace: w} do
       provider = @provider
       w = team_workspace!(w)
       org_app!(w, provider)
       SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
 
-      # No account for the member's email: no sign-in begins.
+      expected_host =
+        if provider == "feishu", do: "accounts.feishu.cn", else: "accounts.larksuite.com"
+
+      # No account for the member's email: fall back to interactive browser OAuth
+      # against the organization's app so the member authenticates directly.
       assert {:ok, installed} = PluginConnections.install(user, %{}, w["id"], provider)
       assert installed["plugin"]["installed"]
+      assert is_nil(installed["registration"])
 
-      assert %{"state" => "failed", "step" => "member", "error" => "member_not_in_directory"} =
-               installed["registration"]
+      assert %{"state" => install_state, "authorizationUrl" => install_url} =
+               installed["authorization"]
 
+      uri = URI.parse(install_url)
+      params = URI.decode_query(uri.query || "")
+      scopes = String.split(params["scope"] || "", " ", trim: true)
+      assert uri.host == expected_host
+      assert params["client_id"] == "cli_org"
+      assert params["code_challenge_method"] == "S256"
+      assert "im:message:readonly" in scopes
+      refute "im:message.history:readonly" in scopes
+      assert "offline_access" in scopes
       refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
 
-      # A directory that cannot be read refuses it as well.
-      SystemsRuntime.put_env(:comma_web, :lark_directory, :unavailable)
+      assert [] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
 
-      assert {:ok,
-              %{
-                "registration" => %{
-                  "state" => "failed",
-                  "step" => "member",
-                  "error" => "directory_unavailable"
-                }
-              }} =
+      # Completing the callback + verify_only via install persists the member's personal binding.
+      assert {:page, 200, _} =
+               SalixWeb.OAuthFlow.handle_callback(provider, %{
+                 "state" => provider_state(installed),
+                 "code" => "org-auth-code"
+               })
+
+      assert {:ok, %{"plugin" => %{"installed" => true}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{
+                 "verify_only" => true,
+                 "authorization_state" => install_state
+               })
+
+      assert [binding] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+
+      assert binding["alias"] == provider <> "-member"
+      assert binding["provider_account_id"] == "ou_member"
+      assert binding["owner"] == "comma_user|" <> user["id"]
+
+      {:ok, stored} = SalixStore.OAuth.get(binding["connection_id"])
+      assert stored["owner"] == "comma_user|" <> user["id"]
+      assert stored["app_source"] == %{"kind" => "tenant_oauth_app"}
+      assert stored["comma_member"]["user_id"] == user["id"]
+      assert stored["access_token"] == "member-oauth-token"
+
+      # Reauthorizing when the directory is unavailable also falls back to browser OAuth.
+      SystemsRuntime.put_env(:comma_web, :lark_directory, :unavailable)
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_member_2")
+
+      assert {:ok, reauth} =
                PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
                  "connection_id" => provider <> "-member"
                })
 
-      # So does the directory failing after the code was shown.
-      SystemsRuntime.put_env(:comma_web, :lark_directory, %{user["email"] => "ou_member"})
+      assert is_nil(reauth["registration"])
+
+      assert %{"state" => reauth_state, "authorizationUrl" => reauth_url} =
+               reauth["authorization"]
+
+      assert URI.parse(reauth_url).host == expected_host
+
+      assert {:page, 200, _} =
+               SalixWeb.OAuthFlow.handle_callback(provider, %{
+                 "state" => provider_state(reauth),
+                 "code" => "org-auth-code-2"
+               })
+
+      assert {:ok, %{"plugin" => %{"installed" => true}}} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member",
+                 "verify_only" => true,
+                 "authorization_state" => reauth_state
+               })
+
+      assert [%{"provider_account_id" => "ou_member_2"}] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+
+      # A directory failing AFTER a device code was shown still fails closed (no bypass).
+      SystemsRuntime.put_env(:comma_web, :lark_directory, %{user["email"] => "ou_member_3"})
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_member_3")
 
       assert {:ok, %{"registration" => %{"state" => "waiting", "token" => token}}} =
                PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
@@ -1335,7 +1456,92 @@ defmodule CommaWeb.NativePluginConnectionsTest do
               %{"registration" => %{"state" => "failed", "error" => "directory_unavailable"}}} =
                PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
 
-      assert [] =
+      assert [%{"provider_account_id" => "ou_member_2"}] =
+               w["default_group_id"]
+               |> OAuthBindings.list()
+               |> Enum.filter(&(&1["provider"] == provider))
+    end
+
+    test "#{provider}: the organization's app falls back to Contacts enterprise_email when batch_get_id misses",
+         %{user: user, workspace: w} do
+      provider = @provider
+      w = team_workspace!(w)
+      org_app!(w, provider)
+      SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_enterprise_member")
+      SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+
+      # Substring-only enterprise_email matches are not accepted for device-code sign-in;
+      # they fall back to browser OAuth without requesting a device code.
+      SystemsRuntime.put_env(:comma_web, :lark_enterprise_directory, [
+        %{
+          "open_id" => "ou_other_person",
+          "name" => "Other",
+          "enterprise_email" => user["email"] <> ".extra"
+        }
+      ])
+
+      assert {:ok, installed} = PluginConnections.install(user, %{}, w["id"], provider)
+      assert is_nil(installed["registration"])
+      assert %{"state" => _, "authorizationUrl" => _} = installed["authorization"]
+      refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
+
+      # Ambiguous duplicate enterprise_email matches also fall back to browser OAuth.
+      SystemsRuntime.put_env(:comma_web, :lark_enterprise_directory, [
+        %{
+          "open_id" => "ou_dup_1",
+          "name" => "Dup One",
+          "enterprise_email" => user["email"]
+        },
+        %{
+          "open_id" => "ou_dup_2",
+          "name" => "Dup Two",
+          "enterprise_email" => String.upcase(user["email"])
+        }
+      ])
+
+      assert {:ok, reauth} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      assert is_nil(reauth["registration"])
+      assert %{"state" => _, "authorizationUrl" => _} = reauth["authorization"]
+      refute SystemsRuntime.get_env(:comma_web, :lark_member_scope)
+
+      # A unique case-insensitive enterprise_email match resolves the member's open_id.
+      SystemsRuntime.put_env(:comma_web, :lark_enterprise_directory, [
+        %{
+          "open_id" => "ou_enterprise_member",
+          "name" => "Ada",
+          "email" => "",
+          "enterprise_email" => String.upcase(user["email"])
+        }
+      ])
+
+      assert {:ok,
+              %{
+                "registration" => %{
+                  "state" => "waiting",
+                  "step" => "member",
+                  "token" => token
+                }
+              }} =
+               PluginConnections.reauthorize(user, %{}, w["id"], provider, %{
+                 "connection_id" => provider <> "-member"
+               })
+
+      requested_scopes =
+        SystemsRuntime.get_env(:comma_web, :lark_member_scope, "")
+        |> String.split(" ", trim: true)
+
+      assert "im:message:readonly" in requested_scopes
+
+      assert {:ok, %{"plugin" => %{"installed" => true, "mcps" => []}}} =
+               PluginConnections.install(user, %{}, w["id"], provider, %{
+                 "registration" => token
+               })
+
+      assert [%{"provider_account_id" => "ou_enterprise_member"}] =
                w["default_group_id"]
                |> OAuthBindings.list()
                |> Enum.filter(&(&1["provider"] == provider))
@@ -2454,6 +2660,33 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     assert {:ok, %{"url" => url}} = SalixMCP.Config.resolve_entry(entry, binding)
     assert "https://mcp.posthog.com/mcp?" <> query = url
     query |> URI.decode_query() |> Map.fetch!("features") |> String.split(",", trim: true)
+  end
+
+  test "POST /plugins/:plugin_id/reauthorize maps precondition_failed to HTTP 412", %{
+    user: user,
+    workspace: w
+  } do
+    github = Enum.find(Salix.Control.Plugins.system_plugins(), &(&1["plugin_id"] == "github"))
+    connection_id = hd(github["setup"]["connections"])["id"]
+
+    assert {:ok, _} = Comma.Plugins.install(user, %{}, w["id"], "github")
+    SystemsRuntime.put_env(:salix_web, :local_oauth_mock, false)
+    {:ok, session} = Comma.Accounts.create_session(user["id"])
+
+    conn =
+      Plug.Test.conn(
+        :post,
+        "/v1/comma/workspaces/#{w["id"]}/plugins/github/reauthorize",
+        Jason.encode!(%{"connection_id" => connection_id})
+      )
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> Plug.Conn.put_req_header("x-comma-session-transport", "bearer")
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> session["token"])
+      |> CommaWeb.Router.call(CommaWeb.Router.init([]))
+
+    assert conn.status == 412
+    assert %{"error" => error} = Jason.decode!(conn.resp_body)
+    assert is_binary(error) and error != ""
   end
 
   defp verify(user, w, plugin, install),

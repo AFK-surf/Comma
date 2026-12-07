@@ -18,7 +18,17 @@ fn main() -> Unit {
     None
   }
   let api = ui::env("api")
-  let b = if api != "" { start_live(api, dark) } else { start_app(ui::env("page"), dark, ui::env("palette") == "1") }
+  let ch = ui::env("channel")
+  let live = api != "" || ch == "prod" || ch == "staging" || ch == "dev"
+  let b = if live { start_live(api, dark, channel=ch) } else { start_app(ui::env("page"), dark, ui::env("palette") == "1") }
+  let init_path = ui::env("__pathname")
+  let init_hash = ui::env("__hash")
+  let router = WebRouter::new(b, init_path, init_hash, query_route=ui::env("route"))
+  let _ = ui::on_before_frame(fn() {
+    router.tick(b, ui::env("__pathname"), ui::env("__hash"), fn(h : String, replace : Bool) {
+      let _ = ui::env((if replace { "__replace_hash:" } else { "__set_hash:" }) + h)
+    })
+  })
   ui::run(
     "Comma",
     fn(root : view::View) {

@@ -23,7 +23,7 @@ export function WorkerModelMark({
       {vendor && vendor !== "comma" ? (
         <ModelVendorIcon vendor={vendor} />
       ) : (
-        <CommaProductMark viewBox="2 2 16 16" />
+        <CommaProductMark />
       )}
     </span>
   );

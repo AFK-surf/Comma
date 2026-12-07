@@ -60,8 +60,19 @@ async function fixture() {
     })),
   };
   const openPath = vi.fn(async (_path: string) => "");
-  const store = new DriveRecordingStore(drive, openPath);
-  return { directory, drive, imported, listed, localRoot, openPath, state, store };
+  const localRecordingsRoot = join(directory, "Local Recordings");
+  const store = new DriveRecordingStore(drive, openPath, localRecordingsRoot);
+  return {
+    directory,
+    drive,
+    imported,
+    listed,
+    localRecordingsRoot,
+    localRoot,
+    openPath,
+    state,
+    store,
+  };
 }
 
 describe("recordings in Drive", () => {
@@ -215,5 +226,142 @@ describe("recordings in Drive", () => {
       status: "unavailable",
       reason: expect.stringContaining("default app"),
     });
+  });
+
+  it("isolates Team Workspace recordings and outputs in local non-synced storage without touching personal Drive", async () => {
+    const { directory, drive, localRecordingsRoot, openPath, store } = await fixture();
+    drive.state.mockRejectedValue(new Error("Personal Drive is unavailable"));
+    const sourcePath = join(directory, "scratch.m4a");
+    await writeFile(sourcePath, "TEAM-M4A");
+    const startedAtMs = new Date(2026, 9, 9, 14, 30, 5).getTime();
+
+    const target = await store.target({ localStorageWorkspaceId: "ws-team-1" });
+    expect(target).toEqual({
+      space: "local:ws-team-1",
+      localRoot: join(localRecordingsRoot, "workspaces", "ws-team-1"),
+      localOnly: true,
+    });
+    expect(drive.state).not.toHaveBeenCalled();
+
+    const saved = await store.save(sourcePath, target, startedAtMs, {
+      platform: "Zoom",
+      startedAtMs,
+      endedAtMs: startedAtMs + 45 * 60_000,
+    });
+    expect(saved.driveFile).toEqual({
+      space: "local:ws-team-1",
+      path: "recording/2026-10-09/Zoom 2026-10-09 14.30-15.15.m4a",
+    });
+    expect(drive.importFile).not.toHaveBeenCalled();
+    expect(drive.list).not.toHaveBeenCalled();
+    expect(await readFile(join(target.localRoot, saved.driveFile.path), "utf8")).toBe(
+      "TEAM-M4A"
+    );
+
+    // Second recording with the same timestamp gets numbered without clobbering.
+    const second = await store.save(sourcePath, target, startedAtMs, {
+      platform: "Zoom",
+      startedAtMs,
+      endedAtMs: startedAtMs + 45 * 60_000,
+    });
+    expect(second.driveFile.path).toBe(
+      "recording/2026-10-09/Zoom 2026-10-09 14.30-15.15 (2).m4a"
+    );
+
+    // Meeting outputs write into the same non-synced workspace folder, never Synchronicity Drive.
+    const summaryPath = "recording/2026-10-09/Zoom 2026-10-09 14.30-15.15.summary.md";
+    await expect(
+      store.writeOutput({
+        space: "local:ws-team-1",
+        path: summaryPath,
+        content: Buffer.from("# Team Sync\n").toString("base64"),
+      })
+    ).resolves.toEqual({ status: "done" });
+    expect(drive.write).not.toHaveBeenCalled();
+    expect(await readFile(join(target.localRoot, summaryPath), "utf8")).toBe(
+      "# Team Sync\n"
+    );
+
+    // Opening a local-only recording resolves inside the isolated workspace root without Synchronicity.
+    await expect(store.open(saved.driveFile)).resolves.toEqual({ status: "opened" });
+    expect(openPath).toHaveBeenCalledWith(
+      await realpath(join(target.localRoot, saved.driveFile.path))
+    );
+    expect(drive.state).not.toHaveBeenCalled();
+
+    // Rejects traversal, invalid workspace IDs, bad output paths, and symlink escapes.
+    const outside = join(directory, "outside.m4a");
+    await writeFile(outside, "outside");
+    await symlink(
+      outside,
+      join(target.localRoot, "recording", "2026-10-09", "linked.m4a")
+    );
+    await expect(
+      store.open({
+        space: "local:ws-team-1",
+        path: "recording/2026-10-09/linked.m4a",
+      })
+    ).resolves.toMatchObject({ status: "unavailable" });
+    await expect(
+      store.writeOutput({
+        space: "local:../escape",
+        path: summaryPath,
+        content: "eA==",
+      })
+    ).rejects.toThrow(/unavailable|Invalid/i);
+    await expect(
+      store.writeOutput({
+        space: "local:ws-team-1",
+        path: "recording/2026-10-09/not-an-output.sh",
+        content: "eA==",
+      })
+    ).rejects.toThrow(/Invalid/i);
+  });
+
+  it("waits for Drive startup via whenStarted before resolving the recording target", async () => {
+    const driveRoot = join(tmpdir(), "Comma Drive");
+    const gate = Promise.withResolvers<void>();
+    let ready = false;
+    let seenSignal: AbortSignal | undefined;
+    const drive = {
+      importFile: vi.fn(),
+      list: vi.fn(),
+      state: vi.fn(async () =>
+        ready
+          ? {
+              defaultSpace: "comma-drive",
+              spaces: [
+                {
+                  id: "comma-drive",
+                  pinned: false,
+                  sourcePath: driveRoot,
+                },
+              ],
+              status: "ready" as const,
+            }
+          : {
+              defaultSpace: "comma-drive",
+              spaces: [],
+              status: "starting" as const,
+            }
+      ),
+      whenStarted: vi.fn(async (signal?: AbortSignal) => {
+        seenSignal = signal;
+        await gate.promise;
+        ready = true;
+      }),
+      write: vi.fn(),
+    };
+    const store = new DriveRecordingStore(drive as never, vi.fn());
+    const controller = new AbortController();
+    const pending = store.target({ signal: controller.signal });
+    gate.resolve();
+    await expect(pending).resolves.toEqual({
+      localRoot: driveRoot,
+      space: "comma-drive",
+    });
+    expect(seenSignal).toBe(controller.signal);
+    expect(drive.whenStarted).toHaveBeenCalledOnce();
+    expect(drive.state).toHaveBeenCalledTimes(2);
   });
 });

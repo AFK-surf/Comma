@@ -45,7 +45,7 @@ fn secure_request(parent : view::View, model : comma_app_state::AppModel, card :
       values
     }
     let ready = fn(values : Array[(String, String)]) {
-      let pending = comma_app_state::CardState::{ pick: "", values, answer: comma_app_state::CardAnswer::Open }
+      let pending = comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), values: values }
       comma_app_state::request_ready(fields, pending)
     }
     let clear = fn() {

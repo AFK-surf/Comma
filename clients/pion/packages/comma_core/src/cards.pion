@@ -152,6 +152,13 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
   }
 }
 
+///|
+/// The answer last sent to `question` from here (its picks and Other words as they went), while the core keeps it: what
+/// a card whose answer failed opens again with (QuestionCard.tsx `failed`: `part.state.choiceIds`, `part.state.other`).
+pub fn Core::card_answer_sent(self : Core, question : String) -> Option[comma_protocol::QuestionAnswer] {
+  self.live.card_answers.get(comma_protocol::question_answer_request_id(question))
+}
+
 fn question_in(c : ChatState, question : String) -> Option[comma_protocol::QuestionCard] {
   for m in c.messages {
     if m.message_id == question {
@@ -190,7 +197,9 @@ fn Core::answer_words(self : Core) -> (String, String, String) {
   }
 }
 
-fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::QuestionAnswer) -> Unit {
+// `files` the images added to its Other answer (name, path in the workspace's files): they go with an answer that is no
+// skip, listed after its words (conversationChannel.ts:1205-1240); an answer of images alone sends `other: ""`.
+fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::QuestionAnswer, files~ : Array[(String, String)] = []) -> Unit {
   let c = match self.chats.get(conv) {
     Some(c) => c
     None => return
@@ -234,10 +243,11 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
       None => None
     }
   }
-  if !card.allow_other && other.is_some() {
+  let files = if answer.skipped { [] } else { files }
+  if !card.allow_other && (other.is_some() || files.length() > 0) {
     return
   }
-  if !answer.skipped && picks.length() == 0 && other.is_none() {
+  if !answer.skipped && picks.length() == 0 && other.is_none() && files.length() == 0 {
     return
   }
   // conversationChannel.ts:1237: a skip sends no picks; no pick sends its other text (even empty).
@@ -248,12 +258,14 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
     skipped: answer.skipped,
   }
   let (skip, dismiss, sep) = self.answer_words()
-  let text = comma_protocol::question_answer_text(card, sent, skip, dismiss, sep)
+  let text = comma_protocol::compose_message_with_attachments(comma_protocol::question_answer_text(card, sent, skip, dismiss, sep), files)
   self.live.card_answers.set(crid, sent)
   let mut again = false
-  for s in c.sends {
+  for i, s in c.sends {
     if s.client_request_id == crid {
       again = true
+      // (a failed answer sent again is this one: its words now, and `RetrySend` sends these)
+      c.sends[i] = PendingSend::{ ..s, text }
     }
   }
   if again {

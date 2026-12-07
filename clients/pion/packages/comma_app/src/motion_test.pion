@@ -79,6 +79,8 @@ test "Apps: a running app's details open and close their way down the column; th
   set_apps_host(Some(AppsHost::{
     status: fn(_id : String) { None },
     details: fn(_id : String) { [("Version", "3"), ("Who can open", "Everyone"), ("Uses", "Storage"), ("Made by", "Lin")] },
+    versions: fn(_id : String) { [] },
+    rollback: fn(_id : String, _v : Int64) { () },
     prompt: fn() { None },
     answer: fn(_a : Bool) { () },
     reload: fn(_id : String) { () },

@@ -1,0 +1,129 @@
+// Through the bridge and the core to the server's requests: a Task's link updated keeps its URL (PUT …/share), only
+// Reset link issues another (POST …/share/reset); each Briefing setting saved is one the server takes (the demo's API
+// refuses a partial one with 400, as recommendations.ex `normalize_settings` does); a signed-in account's People and
+// `@` never hold the fixture's people, and a failed read of them is said and read again.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+fn link_of(m : comma_app_state::AppModel, task : String) -> comma_app_state::LinkState {
+  match signals::untracked(fn() { m.share_of(task) }) {
+    Some(s) => s.state
+    None => comma_app_state::LinkState::LinkReading
+  }
+}
+
+fn owner_share(url : String, newer : Bool) -> String {
+  "{\"url\":\"" + url + "\",\"created_at\":1719900000,\"shared_at\":1719900000,\"message_count\":12,\"artifact_count\":0,\"has_newer_messages\":" + newer.to_string() + "}"
+}
+
+test "bridge share: Update link keeps the link (PUT …/share); only Reset link issues a new one (POST …/share/reset)" {
+  let r = signed_in()
+  let m = r.b.model
+  let path = "/v1/comma/groups/g_demo/conversations/t-q4/share"
+  let first = "https://share.example.com/t/first"
+  let fresh = "https://share.example.com/t/fresh"
+  let more = fn(c : comma_app_state::MoreCmd) { r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  more(comma_app_state::MoreCmd::ReadShare("t-q4", ""))
+  debug_assert(r.app.host.respond("GET", path, 200, owner_share(first, true)), "its link read")
+  r.app.settle()
+  debug_assert(link_of(m, "t-q4") == comma_app_state::LinkState::LinkShared(first, 12, true), "shared, the Task went on")
+  // (Update link: the page's `task_share_update`)
+  more(comma_app_state::MoreCmd::PublishShare("t-q4", ""))
+  debug_assert(asked(r, "PUT", path) == 1 && asked(r, "POST", path + "/reset") == 0, "published again, not reset")
+  debug_assert(r.app.host.respond("PUT", path, 200, owner_share(first, false)), "the server moved its cutoff")
+  r.app.settle()
+  debug_assert(link_of(m, "t-q4") == comma_app_state::LinkState::LinkShared(first, 12, false), "the same URL, now current")
+  // (Reset link: the link menu's `task_share_reset`)
+  more(comma_app_state::MoreCmd::ResetShare("t-q4", ""))
+  debug_assert(asked(r, "POST", path + "/reset") == 1, "reset asked")
+  debug_assert(r.app.host.respond("POST", path + "/reset", 200, owner_share(fresh, false)), "a new link issued")
+  r.app.settle()
+  debug_assert(link_of(m, "t-q4") == comma_app_state::LinkState::LinkShared(fresh, 12, false), "the new URL")
+}
+
+test "bridge briefing: each setting saved is taken by the server (whole schedule, timezone, new sources)" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  let none = comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour: -1, minute: -1, timezone: "", sources: [] }
+  debug_assert(m.settings_feed.get().briefing.unwrap_or(none).hour == 9, "read")
+  let set = fn(what : String, value : String) {
+    r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetBriefing(what, value))))
+  }
+  set("auto_sources", "false")
+  set("schedule", "false")
+  set("time", "07:30")
+  set("member", "false")
+  set("source:c-linear", "true")
+  debug_assert(asked(r, "PATCH", "/v1/comma/workspaces/ws_demo/recommendations/settings") == 5, "five saves")
+  let f = m.settings_feed.get()
+  debug_assert(f.failed == None, "none refused")
+  let b = f.briefing.unwrap_or(none)
+  debug_assert(!b.auto_sources && !b.schedule_on && b.hour == 7 && b.minute == 30 && !b.member, "the server's settings shown")
+}
+
+test "bridge people: a signed-in account never sees the fixture's people; a failed read is said and read again" {
+  let host = comma_core::FakeHost::new(test_info())
+  let core_signals = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: core_signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = core_signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = core_signals.apply(host.core)
+    b.sync()
+  }
+  let m = b.model
+  let made_up = fn() -> Bool {
+    for p in comma_app::people_of(m) {
+      if p.id.starts_with("p-") || p.name == "Lin" || p.name == "Kai" || p.name == "Mia" {
+        return true
+      }
+    }
+    false
+  }
+  host.start()
+  settle()
+  debug_assert(!made_up(), "signed out: no one")
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"ana@example.com\"}}")
+  settle()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"ana@example.com\",\"name\":\"Ana\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  // (cold start at Home: People not opened, nothing read, the composer's `@` offers no one)
+  debug_assert(comma_app::people_of(m).length() == 0, "no one before People was read")
+  // (People opened: its read under way, then refused)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  settle()
+  let grants = "/v1/comma/workspaces/ws_1/task-request-grants"
+  debug_assert(host.has_request("GET", grants), "People read")
+  debug_assert(signals::untracked(fn() { m.settings_feed.get().people }) is None && comma_app::people_of(m).length() == 0, "reading: no one yet")
+  debug_assert(host.respond("GET", grants, 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"down\"}}"), "refused")
+  settle()
+  debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) != "" && !made_up(), "the failure, never the fixture")
+  // (Retry: the page's `common_retry`)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("people"))))
+  settle()
+  debug_assert(host.respond("GET", grants, 200, "[{\"id\":\"gr1\",\"status\":\"active\",\"mode\":\"review\",\"daily_limit\":1,\"pending_limit\":1,\"grantee\":{\"id\":\"u_ray\",\"name\":\"Ray\",\"email\":\"ray@example.com\"},\"created_at\":1}]"), "read again")
+  settle()
+  let ps = comma_app::people_of(m)
+  debug_assert(ps.length() == 1 && ps[0].id == "u_ray" && signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "the account's own people: \{ps.length()}")
+}

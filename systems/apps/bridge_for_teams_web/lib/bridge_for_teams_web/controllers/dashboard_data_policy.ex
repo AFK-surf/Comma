@@ -32,6 +32,7 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
            "inbound_whitelist" =>
              inbound_whitelist(overview["inbound_whitelist"], overview["project_kind"]),
            "lead_principals" => Enum.flat_map(overview["lead_principals"] || [], &writer/1),
+           "department_principals_count" => length(overview["department_principals"] || []),
            "connects" => Enum.map(overview["connects"] || [], &public_connect/1)
          }}
 
@@ -70,6 +71,21 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
 
   def people(_org, _user, _project_id, _connect_id, _params), do: error(:invalid_query)
 
+  @doc "Departments of one Feishu or Lark connect for the inbound whitelist department picker."
+  def departments(org, user, project_id, connect_id) do
+    case MemoryWriters.departments(org, user.id, project_id, connect_id) do
+      {:ok, %{"departments" => departments} = result} when is_list(departments) ->
+        {:ok,
+         %{
+           "departments" => Enum.map(departments, &public_department/1),
+           "complete" => result["complete"] == true
+         }}
+
+      {:error, reason} ->
+        error(reason)
+    end
+  end
+
   @doc "Set who may change memory, then read the settings again."
   def change(org, user, project_id, %{"memory_writers" => %{} = writers}) do
     case MemoryWriters.set(org, user.id, project_id, writers["restricted"], writers["writers"]) do
@@ -89,12 +105,26 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   end
 
   def change(org, user, project_id, %{"inbound_whitelist" => %{} = whitelist}) do
+    opts =
+      []
+      |> then(fn acc ->
+        if Map.has_key?(whitelist, "deny_external"),
+          do: Keyword.put(acc, :deny_external, whitelist["deny_external"]),
+          else: acc
+      end)
+      |> then(fn acc ->
+        if Map.has_key?(whitelist, "departments"),
+          do: Keyword.put(acc, :departments, whitelist["departments"]),
+          else: acc
+      end)
+
     case MemoryWriters.set_inbound_whitelist(
            org,
            user.id,
            project_id,
            whitelist["restricted"],
-           whitelist["members"]
+           whitelist["members"],
+           opts
          ) do
       {:ok, _result} -> overview(org, user, project_id)
       :ok -> overview(org, user, project_id)
@@ -108,6 +138,8 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
   defp public_connect(connect), do: Map.take(connect, ~w(connect_id provider name))
 
   defp public_person(person), do: Map.take(person, ~w(id name email))
+
+  defp public_department(dept), do: Map.take(dept, ~w(id name path parent_id))
 
   defp writer(key) do
     case String.split(key, "|", parts: 3) do
@@ -127,9 +159,34 @@ defmodule BridgeForTeamsWeb.DashboardDataPolicy do
     %{
       "restricted" => kind == "cxo" or whitelist["restricted"] == true,
       "members" => Enum.flat_map(whitelist["members"] || [], &writer/1),
+      "deny_external" => whitelist["deny_external"] == true,
+      "departments" => public_departments(whitelist["departments"]),
       "locked" => kind == "cxo"
     }
   end
+
+  defp public_departments(list) when is_list(list) do
+    Enum.flat_map(list, fn
+      %{
+        "connect_id" => connect_id,
+        "department_id" => department_id,
+        "include_children" => include_children
+      }
+      when is_binary(connect_id) and is_binary(department_id) and is_boolean(include_children) ->
+        [
+          %{
+            "connect_id" => connect_id,
+            "department_id" => department_id,
+            "include_children" => include_children
+          }
+        ]
+
+      _other ->
+        []
+    end)
+  end
+
+  defp public_departments(_other), do: []
 
   defp error(:project_not_found),
     do:

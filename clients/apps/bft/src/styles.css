@@ -19,6 +19,26 @@
   --bft-warn: #c27803;
   --bft-error: #d23b3b;
   --bft-radius: 10px;
+  /* Entries of a chart, in order; checked for color blindness as neighbors. */
+  --bft-series-1: #3d7bfd;
+  --bft-series-2: #ff9f2e;
+  --bft-series-3: #2cc29c;
+  --bft-series-4: #a07cfa;
+  --bft-series-5: #f2649c;
+  --bft-series-rest: #d5d7de;
+  /* The four figures of the usage page, as Apple Health colors a category. */
+  --bft-usage-cost: #f97316;
+  --bft-usage-calls: #3d7bfd;
+  --bft-usage-input: #14a38b;
+  --bft-usage-output: #8a5cf6;
+  --bft-usage-chip: #f4f5f7;
+  --bft-usage-card-line: #eceef2;
+  /* A day of the usage calendar, from none to the most, as GitHub's. */
+  --bft-heat-0: #ebedf0;
+  --bft-heat-1: #9be9a8;
+  --bft-heat-2: #40c463;
+  --bft-heat-3: #30a14e;
+  --bft-heat-4: #216e39;
 }
 
 html,
@@ -1456,6 +1476,623 @@ p.bft-health-reasons {
   text-overflow: clip;
 }
 
+/* Schedules & Org Schedules (First-principles 3-tier Quiet UI hierarchy) */
+.bft-sched-page-scroll {
+  min-height: 0;
+  flex: 1;
+}
+
+.bft-sched-page-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+  padding-bottom: 24px;
+}
+
+.bft-sched-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bft-sched-swarm-banner {
+  padding: 10px 14px 0;
+}
+
+.bft-sched-banner {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--bft-usage-card-line);
+  border-left: 3px solid var(--bft-warn);
+  border-radius: 8px;
+  background: var(--bft-sidebar);
+  color: var(--bft-text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.bft-sched-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--bft-text-4);
+}
+
+.bft-sched-dot[data-tone="ok"] {
+  background: var(--bft-ok);
+}
+
+.bft-sched-dot[data-tone="warn"] {
+  background: var(--bft-warn);
+}
+
+.bft-sched-dot[data-tone="error"] {
+  background: var(--bft-error);
+}
+
+.bft-sched-panel {
+  border-color: var(--bft-usage-card-line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.bft-sched-surface {
+  display: flex;
+  flex-direction: column;
+}
+
+.bft-sched-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--bft-line);
+}
+
+.bft-sched-toolbar-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bft-sched-search {
+  width: 260px;
+  height: 32px;
+  margin-left: auto;
+  border-radius: 8px;
+}
+
+.bft-sched-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--bft-text-4);
+  cursor: pointer;
+}
+
+.bft-sched-search-clear:hover {
+  color: var(--bft-text-2);
+  background: var(--bft-hover);
+}
+
+.bft-sched-search-clear svg {
+  width: 12px;
+  height: 12px;
+}
+
+.bft-sched-toolbar-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.bft-sched-dropdowns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bft-sched-toolbar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.bft-sched-count {
+  color: var(--bft-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-sched-reset {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--bft-brand);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bft-sched-reset:hover {
+  text-decoration: underline;
+}
+
+.bft-sched-inline-notice {
+  margin: 12px 16px 0;
+}
+
+.bft-sched-empty {
+  margin: 0;
+  padding: 28px 16px;
+}
+
+.bft-sched-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 16px;
+}
+
+.bft-sched-empty-state p {
+  margin: 0;
+}
+
+.bft-table.bft-sched-table {
+  table-layout: fixed;
+}
+
+.bft-table.bft-sched-table th {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--bft-text-3);
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.bft-table.bft-sched-table th,
+.bft-table.bft-sched-table td {
+  vertical-align: top;
+}
+
+.bft-table.bft-sched-table td {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+/* Column widths: Col 1 flexible (~45%) so prompts never get truncated early */
+.bft-sched-col-main {
+  width: auto;
+}
+
+.bft-sched-col-status {
+  width: 146px;
+}
+
+.bft-sched-col-target {
+  width: 24%;
+}
+
+.bft-sched-col-owner {
+  width: 156px;
+}
+
+.bft-sched-table th.bft-sched-col-menu,
+.bft-sched-table td.bft-sched-col-menu {
+  width: 48px;
+  padding-left: 4px;
+  padding-right: 12px;
+  text-align: right;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Tier 1: Primary Task & Cadence */
+.bft-sched-main-cell {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.bft-sched-expand-btn {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--bft-text-4);
+  cursor: pointer;
+}
+
+.bft-sched-expand-btn:hover {
+  background: var(--bft-hover);
+  color: var(--bft-text-2);
+}
+
+.bft-sched-chevron {
+  width: 14px;
+  height: 14px;
+  transition: transform 120ms ease-out;
+}
+
+.bft-sched-expand-btn[aria-expanded="true"] .bft-sched-chevron {
+  transform: rotate(90deg);
+}
+
+.bft-sched-main-body {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bft-sched-title {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--bft-text);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.bft-sched-title:hover {
+  color: var(--bft-brand-strong);
+}
+
+.bft-sched-row[data-paused="true"] .bft-sched-title {
+  color: var(--bft-text-2);
+  font-weight: 400;
+}
+
+.bft-sched-headline-private {
+  padding-left: 26px;
+}
+
+.bft-sched-private-title {
+  color: var(--bft-text-3);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.bft-sched-cadence {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 5px;
+  color: var(--bft-text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.bft-sched-row[data-paused="true"] .bft-sched-cadence {
+  color: var(--bft-text-3);
+}
+
+.bft-sched-sep {
+  flex: none;
+  color: var(--bft-text-4);
+}
+
+.bft-sched-meta-inline {
+  flex: none;
+  color: var(--bft-text-3);
+}
+
+.bft-sched-flag-warn {
+  flex: none;
+  color: var(--bft-warn);
+  font-weight: 500;
+}
+
+/* Tier 1.5: Unified Status & Next Run spine */
+.bft-sched-status-primary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  color: var(--bft-text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.bft-sched-status-primary[data-tone="muted"] {
+  color: var(--bft-text-3);
+  font-weight: 400;
+}
+
+.bft-sched-status-primary[data-tone="error"] {
+  color: var(--bft-error);
+}
+
+.bft-sched-status-sub {
+  padding-left: 13px;
+  margin-top: 3px;
+  color: var(--bft-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.bft-sched-status-sub[data-tone="error"] {
+  color: var(--bft-error);
+  font-weight: 500;
+}
+
+/* Tier 2: Quiet Execution Target (hover reveals link without stealing primary focus) */
+.bft-sched-target-link,
+.bft-sched-target-name {
+  display: block;
+  color: var(--bft-text-2);
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 20px;
+  text-decoration: none;
+}
+
+.bft-sched-target-link:hover {
+  color: var(--bft-brand-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Tier 3: Quiet Owner & High-Signal Scope */
+.bft-sched-owner-name {
+  color: var(--bft-text-2);
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 20px;
+}
+
+.bft-sched-owner-name[data-system="true"] {
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.bft-sched-sub {
+  color: var(--bft-text-3);
+  font-size: 12px;
+  line-height: 1.45;
+  margin-top: 3px;
+}
+
+.bft-sched-sub[data-personal="true"] {
+  color: var(--bft-text-2);
+}
+
+.bft-sched-menu-trigger {
+  min-width: 28px;
+  padding: 0 4px;
+  color: var(--bft-text-4);
+}
+
+.bft-sched-row:hover .bft-sched-menu-trigger,
+.bft-sched-row[data-expanded="true"] .bft-sched-menu-trigger {
+  color: var(--bft-text-2);
+}
+
+.bft-sched-menu-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.bft-sched-menu-danger {
+  color: var(--bft-error);
+}
+
+.bft-sched-btn-danger {
+  color: var(--bft-error);
+}
+
+/* Expanded Detail Drawer */
+.bft-table tbody tr.bft-sched-detail-row:hover {
+  background: transparent;
+}
+
+.bft-table tbody tr.bft-sched-detail-row td {
+  padding: 0 16px 14px 40px;
+  background: var(--bft-sidebar);
+  border-bottom: 1px solid var(--bft-line);
+}
+
+.bft-sched-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  padding-left: 12px;
+  border-left: 2px solid var(--bft-line-strong);
+}
+
+.bft-sched-detail-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bft-sched-detail-label {
+  color: var(--bft-text-3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.bft-sched-detail-text {
+  margin: 0;
+  color: var(--bft-text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bft-sched-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px 24px;
+  margin: 0;
+}
+
+.bft-sched-detail-grid > div {
+  min-width: 0;
+}
+
+.bft-sched-detail-grid dt {
+  color: var(--bft-text-3);
+  font-size: 11.5px;
+  font-weight: 500;
+  margin-bottom: 3px;
+}
+
+.bft-sched-detail-grid dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: var(--bft-text);
+  font-size: 12.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bft-sched-detail-muted {
+  color: var(--bft-text-3);
+  font-size: 12px;
+}
+
+.bft-sched-detail-outcome-error {
+  color: var(--bft-error);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bft-sched-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.bft-sched-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--bft-line);
+  background: var(--bft-sidebar);
+}
+
+.bft-sched-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Edit schedule dialog context card & live preview chip */
+.bft-sched-edit-context {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bft-usage-chip);
+}
+
+.bft-sched-edit-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bft-sched-edit-target {
+  color: var(--bft-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bft-sched-edit-prompt {
+  margin: 0;
+  color: var(--bft-text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.bft-sched-preview-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bft-brand-wash);
+  color: var(--bft-brand-strong);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.bft-sched-preview-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+@media (max-width: 1020px) {
+  .bft-sched-col-owner {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .bft-sched-search {
+    width: 100%;
+    margin-left: 0;
+  }
+  .bft-sched-col-target {
+    display: none;
+  }
+}
+
 .bft-member-identity {
   display: flex;
   flex-direction: column;
@@ -2360,26 +2997,258 @@ p.bft-health-reasons {
   color: var(--bft-text-2);
 }
 
-.bft-model-platform {
+/* AI models: the catalog by vendor, one row each; a row opens to its models.
+   Check, logo, name and count keep one column each down the list. */
+.bft-vendors {
   display: flex;
+  min-width: 0;
   flex-direction: column;
-  gap: var(--spacing-xs);
-  margin: var(--spacing-xs) 0 0;
-  font-size: 13px;
+  gap: var(--spacing-md);
 }
 
-.bft-model-platform div {
+.bft-vendors .bft-model-filter {
+  margin-bottom: 0;
+}
+
+.bft-vendor-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  overflow: hidden;
+}
+
+.bft-vendor + .bft-vendor,
+.bft-vendor-foot {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-vendor-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--spacing-lg);
+  min-height: 52px;
+  padding: 0 var(--spacing-xl);
+}
+
+/* The platform row has no button: its cells sit in the row itself. */
+.bft-vendor-row:not(:has(.bft-vendor-toggle)) {
+  grid-template-columns: 16px 20px minmax(0, 1fr) auto 16px;
+}
+
+.bft-vendor-row[data-open] {
+  background: var(--bft-sidebar);
+}
+
+.bft-vendor-check {
   display: flex;
-  gap: var(--spacing-lg);
 }
 
-.bft-model-platform dt {
-  min-width: 120px;
+.bft-vendor-toggle {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto 16px;
+  align-items: center;
+  column-gap: var(--spacing-lg);
+  min-height: 52px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.bft-vendor-logo {
+  display: flex;
+  width: 20px;
+  justify-content: center;
+}
+
+.bft-vendor-logo > * {
+  width: 20px;
+  height: 20px;
+}
+
+.bft-vendor-name {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--spacing-md);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.bft-vendor-source {
+  overflow: hidden;
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-vendor-meta {
+  color: var(--bft-text-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.bft-vendor-chevron {
+  display: inline-flex;
+  color: var(--bft-text-4);
+  transition: transform 120ms ease;
+}
+
+.bft-vendor-chevron[data-open] {
+  transform: rotate(90deg);
+}
+
+.bft-vendor[data-locked] .bft-vendor-logo {
+  opacity: 0.45;
+}
+
+.bft-vendor[data-locked] .bft-vendor-name {
   color: var(--bft-text-3);
 }
 
-.bft-model-platform dd {
+.bft-vendor-models-viewport {
+  max-height: 288px;
+  background: var(--bft-sidebar);
+}
+
+/* A model's check lines up under its vendor's logo, its name under the name. */
+.bft-vendor-models {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: var(--spacing-xs) var(--spacing-xl) var(--spacing-lg)
+    calc(var(--spacing-xl) + 16px + var(--spacing-lg));
+}
+
+.bft-vendor-foot {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 var(--spacing-xl);
+  color: var(--bft-text-3);
+  font-size: 13px;
+}
+
+.bft-vendor-foot .bft-link-button {
+  align-self: center;
   margin: 0;
+  color: var(--bft-text-2);
+}
+
+/* A default model: the platform, or a vendor's model from its submenu. */
+.bft-model-menu-trigger {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.bft-model-menu-trigger[data-destructive] {
+  box-shadow: inset 0 0 0 1px var(--bft-error);
+}
+
+.bft-model-menu-value {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.bft-model-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-model-menu-source {
+  overflow: hidden;
+  color: var(--bft-text-3);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-field-hint {
+  margin: 0;
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+}
+
+.bft-field-hint[data-warning] {
+  color: var(--bft-warn);
+}
+
+/* With no account yet: one tile per way to add one. */
+.bft-account-starts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--spacing-lg);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bft-account-start {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  background: var(--bft-canvas);
+  cursor: pointer;
+  padding: var(--spacing-xl);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.bft-account-start:hover {
+  border-color: var(--bft-line-strong);
+  background: var(--bft-hover);
+}
+
+.bft-account-start-name {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bft-account-start-icon {
+  display: flex;
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  color: var(--bft-text-2);
+}
+
+.bft-account-start-icon > * {
+  width: 20px;
+  height: 20px;
+}
+
+.bft-account-start-models {
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+}
+
+.bft-account-start-action {
+  margin-top: var(--spacing-xs);
+  color: var(--bft-brand);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .bft-notice {
@@ -5124,4 +5993,624 @@ p.bft-health-reasons {
 
 .bft-always-on-facts dd {
   margin: 0;
+}
+
+/* Token usage: soft cards, a headline over each chart and rounded bars. */
+
+.bft-usage-scroll {
+  min-height: 0;
+  flex: 1;
+  margin-right: -16px;
+}
+
+.bft-usage {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+  padding-right: 16px;
+}
+
+.bft-usage-card {
+  border-color: var(--bft-usage-card-line);
+  border-radius: 18px;
+  box-shadow: 0 1px 2px rgb(16 24 40 / 4%);
+}
+
+.bft-usage-figures {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.bft-usage-figure {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--bft-usage-card-line);
+  border-radius: 18px;
+  background: var(--bft-canvas);
+  box-shadow: 0 1px 2px rgb(16 24 40 / 4%);
+  padding: 16px 18px 14px;
+  --bft-figure: var(--bft-usage-cost);
+}
+
+.bft-usage-figure[data-figure="calls"] {
+  --bft-figure: var(--bft-usage-calls);
+}
+
+.bft-usage-figure[data-figure="input"] {
+  --bft-figure: var(--bft-usage-input);
+}
+
+.bft-usage-figure[data-figure="output"] {
+  --bft-figure: var(--bft-usage-output);
+}
+
+.bft-usage-figure h2,
+.bft-usage-figure p {
+  margin: 0;
+  overflow: hidden;
+  color: var(--bft-text-3);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-usage-figure h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--bft-figure);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.bft-usage-figure-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--bft-figure);
+}
+
+.bft-usage-figure .bft-usage-figure-value {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--bft-text);
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  line-height: 1.15;
+}
+
+.bft-usage-change {
+  border-radius: 999px;
+  background: var(--bft-hover);
+  padding: 2px 8px;
+  color: var(--bft-text-2);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/* The figure's days, small, under it. */
+.bft-usage-spark {
+  display: flex;
+  height: 30px;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 2px;
+  margin-top: 8px;
+}
+
+.bft-usage-spark > span {
+  min-width: 0;
+  max-width: 12px;
+  flex: 1;
+  border-radius: 2px;
+  background: var(--bft-figure);
+  opacity: 0.22;
+}
+
+.bft-usage-spark > span[data-on] {
+  opacity: 0.85;
+}
+
+.bft-usage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.bft-usage-pick {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 360px;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  background: var(--bft-brand-wash);
+  padding: 2px 4px 2px 12px;
+  color: var(--bft-brand-strong);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.bft-usage-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 24px;
+  padding: 18px 22px 6px;
+}
+
+.bft-usage-head h2,
+.bft-usage-headline h2 {
+  flex: none;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* The chart's headline: the daily average, or the day pointed at. */
+.bft-usage-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 20px 22px 4px;
+}
+
+.bft-usage-headline {
+  min-width: 0;
+}
+
+.bft-usage-headline h2 {
+  color: var(--bft-text-3);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bft-usage-headline p {
+  margin: 0;
+  color: var(--bft-text-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-usage-headline .bft-usage-headline-value {
+  margin: 2px 0;
+  color: var(--bft-text);
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.8px;
+  line-height: 1.15;
+}
+
+.bft-usage-legend {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 22px 0;
+  list-style: none;
+}
+
+.bft-usage-legend li {
+  display: flex;
+  min-width: 0;
+  max-width: 280px;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  background: var(--bft-usage-chip);
+  padding: 4px 10px;
+  color: var(--bft-text-2);
+  font-size: 12px;
+}
+
+.bft-usage-legend-value {
+  flex: none;
+  color: var(--bft-text);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.bft-usage [data-series="0"] {
+  background: var(--bft-series-1);
+}
+
+.bft-usage [data-series="1"] {
+  background: var(--bft-series-2);
+}
+
+.bft-usage [data-series="2"] {
+  background: var(--bft-series-3);
+}
+
+.bft-usage [data-series="3"] {
+  background: var(--bft-series-4);
+}
+
+.bft-usage [data-series="4"] {
+  background: var(--bft-series-5);
+}
+
+.bft-usage [data-series="rest"] {
+  background: var(--bft-series-rest);
+}
+
+.bft-usage-chart {
+  position: relative;
+  height: 260px;
+  margin: 18px 22px 14px;
+  padding-right: 52px;
+}
+
+/* Dashed lines at the top, half and zero, labeled on the right. */
+.bft-usage-grid-lines {
+  position: absolute;
+  inset: 0 0 26px;
+  pointer-events: none;
+}
+
+.bft-usage-grid-lines > span {
+  position: absolute;
+  right: 0;
+  left: 0;
+  border-top: 1px dashed var(--bft-line-strong);
+}
+
+.bft-usage-grid-lines > span:last-child {
+  border-top-style: solid;
+}
+
+.bft-usage-grid-lines > span > span {
+  position: absolute;
+  top: -8px;
+  right: 0;
+  color: var(--bft-text-4);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+.bft-usage-plot {
+  position: relative;
+  display: flex;
+  height: 100%;
+  min-width: 0;
+}
+
+.bft-usage-day {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+  flex-direction: column;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--bft-text-3);
+  font: inherit;
+}
+
+.bft-usage-day:focus-visible,
+.bft-usage-only:focus-visible {
+  outline: 2px solid var(--bft-brand);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.bft-usage-column {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+/* The day pointed at: a guide line from the bar up to the top. */
+.bft-usage-day[data-at] .bft-usage-column::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1px solid var(--bft-line-strong);
+  content: "";
+}
+
+.bft-usage-bar {
+  position: relative;
+  display: flex;
+  width: 58%;
+  max-width: 28px;
+  min-height: 3px;
+  flex-direction: column-reverse;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 7px 7px 3px 3px;
+  transition: opacity 160ms ease;
+}
+
+.bft-usage-bar > span {
+  flex-basis: 0;
+}
+
+.bft-usage-day[data-dim] .bft-usage-bar {
+  opacity: 0.3;
+}
+
+.bft-usage-tick {
+  height: 26px;
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 28px;
+  white-space: nowrap;
+}
+
+.bft-usage-day[data-at] .bft-usage-tick {
+  color: var(--bft-text);
+  font-weight: 600;
+}
+
+.bft-usage-detail,
+.bft-usage-since,
+.bft-usage-note {
+  color: var(--bft-text-3);
+}
+
+.bft-usage-since {
+  margin: 0;
+  padding: 0 22px 16px;
+  font-size: 12px;
+}
+
+.bft-usage-table th {
+  background: transparent;
+}
+
+.bft-usage-card .bft-usage-table th:first-child,
+.bft-usage-card .bft-usage-table td:first-child {
+  padding-left: 22px;
+}
+
+.bft-usage-card .bft-usage-table th:last-child,
+.bft-usage-card .bft-usage-table td:last-child {
+  padding-right: 22px;
+}
+
+.bft-usage-table td {
+  padding-block: 10px;
+}
+
+.bft-table .bft-usage-col-share {
+  width: 200px;
+}
+
+.bft-usage-name,
+.bft-usage-share {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.bft-usage-swatch {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.bft-usage-detail {
+  flex: none;
+  font-size: 12px;
+}
+
+.bft-usage-only {
+  overflow: hidden;
+  cursor: pointer;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-usage-only:hover {
+  text-decoration: underline;
+}
+
+.bft-usage-all {
+  cursor: pointer;
+  border: 0;
+  border-top: 1px solid var(--bft-line);
+  background: transparent;
+  padding: 12px;
+  color: var(--bft-brand);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bft-usage-all:hover {
+  background: var(--bft-hover);
+}
+
+.bft-usage-share {
+  color: var(--bft-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-usage-percent {
+  width: 36px;
+  flex: none;
+  text-align: right;
+}
+
+.bft-usage-meter {
+  height: 8px;
+  flex: 1;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bft-usage-chip);
+}
+
+.bft-usage-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+/* A year of days, as GitHub draws contributions. */
+.bft-usage-year {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 32px;
+  padding: 10px 22px 20px;
+}
+
+.bft-usage-calendar {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.bft-usage-grid {
+  display: grid;
+  width: max-content;
+  margin: 0;
+  grid-template-rows: 18px repeat(7, 11px);
+  gap: 3px;
+  color: var(--bft-text-3);
+  font-size: 11px;
+}
+
+.bft-usage-month {
+  width: 0;
+  grid-row: 1;
+  line-height: 12px;
+  white-space: nowrap;
+}
+
+.bft-usage-weekday {
+  grid-column: 1;
+  padding-right: 8px;
+  line-height: 11px;
+}
+
+.bft-usage-cell {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: var(--bft-heat-0);
+}
+
+.bft-usage-cell[data-level="1"] {
+  background: var(--bft-heat-1);
+}
+
+.bft-usage-cell[data-level="2"] {
+  background: var(--bft-heat-2);
+}
+
+.bft-usage-cell[data-level="3"] {
+  background: var(--bft-heat-3);
+}
+
+.bft-usage-cell[data-level="4"] {
+  background: var(--bft-heat-4);
+}
+
+.bft-usage-levels {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  margin: 10px 0 0;
+  color: var(--bft-text-3);
+  font-size: 11px;
+}
+
+.bft-usage-levels > :first-child {
+  margin-left: 4px;
+}
+
+.bft-usage-levels > :last-child {
+  margin-right: 4px;
+}
+
+.bft-usage-year-figures {
+  display: flex;
+  min-width: 200px;
+  max-width: 280px;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+}
+
+.bft-usage-year-figures > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 12px;
+  background: var(--bft-usage-chip);
+  padding: 9px 14px;
+}
+
+.bft-usage-year-figures dt {
+  overflow: hidden;
+  color: var(--bft-text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bft-usage-year-figures dd {
+  flex: none;
+  margin: 0;
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+}
+
+.bft-usage-note {
+  margin: 0;
+  padding: 0 4px 4px;
+  font-size: 12px;
+}
+
+@media (max-width: 1100px) {
+  .bft-usage-figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 980px) {
+  .bft-table .bft-usage-col-share,
+  .bft-table .bft-usage-col-calls {
+    display: none;
+  }
 }

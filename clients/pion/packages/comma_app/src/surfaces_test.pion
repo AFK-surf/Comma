@@ -91,6 +91,7 @@ test "Drive: the image and the Word document previewed from their bytes; the typ
     }
   }))
   let t = tester(m)
+  ui::words_over_known([("", 4)])
   t.run_shown(600.0)
   // (the image: its glyph while read, then its picture)
   m.act(comma_app_state::AppAction::PreviewFile(Some("f-shot")))
@@ -195,7 +196,7 @@ test "Chat: attachments go with the message once uploaded; voice asks the host; 
   t2.dispose()
 }
 
-test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfolds, Refresh asks" {
+test "Home: a decision marked done is accepted on the server and leaves, a snoozed one sleeps, Show more unfolds, Refresh asks" {
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   let t = tester(m)
@@ -206,16 +207,20 @@ test "Home: a decision marked done leaves, a snoozed one sleeps, Show more unfol
   t.tap_text(msg("home_review_show_more"))
   t.run_shown(300.0)
   debug_assert(seen(t, msg("home_review_show_less")), "unfolded")
-  t.tap_text("Mark as done")
+  t.tap_text(msg("home_review_action_approve_task"))
+  t.run_shown(400.0)
+  // (its review accepted on the server: done once the server took it, said in the deck's settled note)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTask(first.id))) && m.review_tasks().length() == before, "asked, not yet done")
+  m.act(surface(comma_app_state::SurfaceAct::ReviewAccepted(first.id, true)))
   t.run_shown(400.0)
   debug_assert(m.review_tasks().length() == before - 1 && !m.review_tasks().contains(first), "marked done")
-  debug_assert(match m.ui.notice.get() { Some(n) => n.title == msg("home_review_marked_done", args=[("title", first.title)]); None => false }, "said")
+  debug_assert(seen(t, msg("home_review_done_approved", args=[("title", first.title)])), "said")
   m.act(surface(comma_app_state::SurfaceAct::UndoReviewDone(first.id)))
   m.act(surface(comma_app_state::SurfaceAct::SnoozeReview(first.id, comma_app_state::fixture_now_ms + 3600000L)))
   debug_assert(!m.review_tasks().contains(first), "snoozed")
   m.act(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms + 3600001L))
   debug_assert(m.review_tasks().contains(first), "back when its time comes")
-  let _ = t.drive("tap " + msg("common_refresh"))
+  let _ = t.drive("tap " + msg("home_review_refresh_briefing"))
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::RefreshHome)), "Refresh asked")
   t.dispose()
 }

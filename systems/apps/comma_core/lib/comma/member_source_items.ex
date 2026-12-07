@@ -554,6 +554,13 @@ defmodule Comma.MemberSourceItems do
     end)
   end
 
+  defp fingerprint_content(%{toolkit: "notion"} = content) do
+    Map.update(content, :facts, %{}, fn
+      %{} = facts -> Map.drop(facts, ~w(modifiedTime))
+      other -> other
+    end)
+  end
+
   defp fingerprint_content(content), do: content
 
   defp bounded_map(value, limit) when is_map(value) do

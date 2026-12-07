@@ -205,8 +205,9 @@ defmodule Salix.Bindings.TriageEvaluator do
                                In both cases companion_reaction must be null and delegations must be [].
                                Set communication.explanation to one short sentence in the conversation's language
                                (<= 1000 UTF-8 bytes) stating that routing boundary, with supporting source_refs (or []).
-                               For source_authority.scope_kind=channel, read the batch together; different
-                               thread_ref values do not by themselves prove a shared topic.
+                               When messages include thread_ref (channel context window), equal thread_ref
+                               values identify the same thread; different values are adjacent channel context
+                               and do not by themselves prove a shared topic.
 
                                Independent source-backed context_candidates (0 to 3: project_fact, decision,
                                follow_up, or follow_up_resolution, explicit or inferred) may still be retained when
@@ -286,10 +287,11 @@ defmodule Salix.Bindings.TriageEvaluator do
                                merely that no one mentioned Comma.
 
                                Channel batch & routing boundaries:
-                               - For source_authority.scope_kind=channel, read the debounced batch together; equal
-                                 thread_ref values identify the same thread, different values do not by themselves
-                                 prove a shared topic, and the last message anchors reply location without erasing
-                                 earlier unresolved needs.
+                               - When messages include thread_ref (channel context window), equal thread_ref
+                                 values identify the same thread while different values provide adjacent channel
+                                 context; evaluate decision_target in its own thread without assuming different
+                                 thread_ref messages share the same topic, and never delegate based solely on
+                                 sibling-thread background.
                                - slack_context.decision_target.syntactic_addressee is a hard routing boundary that
                                  the participation rubric never overrides: none (or an admitted agent self/mixed
                                  target) is evaluated normally; other must return silence/outside_authority with

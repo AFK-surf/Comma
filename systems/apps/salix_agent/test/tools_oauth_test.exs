@@ -1116,4 +1116,107 @@ defmodule SalixAgent.Tools.OAuthTest do
       assert_received {:deleted_binding, "t1", "g1", "b1"}
     end
   end
+
+  # ---- task OAuth requester delegation ----
+
+  defmodule StubTaskOAuthRequester do
+    def oauth_requester(%{task_requester: person}) when is_binary(person), do: {:ok, person}
+    def oauth_requester(_), do: {:error, :requester_required}
+  end
+
+  test "regular agent_task turns resolve requester personal credentials via task_oauth_requester_mod while unnamed still fails closed",
+       %{ctx: ctx} do
+    use_real_shape_adapter()
+    alias SalixAgent.OAuthCredentials, as: Credentials
+
+    prev_mod = SystemsRuntime.get_env(:salix_agent, :task_oauth_requester_mod)
+    SystemsRuntime.put_env(:salix_agent, :task_oauth_requester_mod, StubTaskOAuthRequester)
+
+    on_exit(fn ->
+      if prev_mod,
+        do: SystemsRuntime.put_env(:salix_agent, :task_oauth_requester_mod, prev_mod),
+        else: SystemsRuntime.delete_env(:salix_agent, :task_oauth_requester_mod)
+    end)
+
+    source_origin = %{
+      "provider" => "internal",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => "cnv1_1001",
+      "participant_id" => "ptp1_1001"
+    }
+
+    conn_id = "conn-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    :ok = SalixStore.OAuth.put(conn_id, %{"access_token" => "tok-ann-task", "status" => "active"})
+
+    ann_binding = %{
+      "binding_id" => "b-ann-task",
+      "provider" => "github",
+      "alias" => "ann",
+      "connection_id" => conn_id,
+      "status" => "active",
+      "owner" => "comma_user|usr_ann"
+    }
+
+    put_stub(%{
+      context: %{tenant: "t1", group_id: "g1"},
+      bindings: [ann_binding],
+      apps: %{"github" => %{"client_id" => "cid", "client_secret" => "sec"}}
+    })
+
+    ann_ctx =
+      Map.merge(ctx, %{
+        acting: {:source, source_origin, "m1"},
+        task_requester: "comma_user|usr_ann"
+      })
+
+    bob_ctx =
+      Map.merge(ctx, %{
+        acting: {:source, source_origin, "m2"},
+        task_requester: "comma_user|usr_bob"
+      })
+
+    unnamed_ctx = Map.merge(ctx, %{acting: :unnamed, task_requester: "comma_user|usr_ann"})
+
+    assert Credentials.acting_for(ann_ctx) == "comma_user|usr_ann"
+
+    assert {:ok, %{"T" => "tok-ann-task"}} =
+             Credentials.resolve_for_call(ann_ctx, ctx.agent_id, [credential_ref()])
+
+    assert {:error, refusal} =
+             Credentials.resolve_for_call(bob_ctx, ctx.agent_id, [credential_ref()])
+
+    assert refusal =~ "another person"
+
+    # Multi-person unnamed activations must still raise before falling back.
+    assert_raise RuntimeError, ~r/Several people wait/, fn ->
+      Credentials.acting_for(unnamed_ctx)
+    end
+
+    # A callback Router turn in a regular Task can open a personal OAuth authorization request.
+    SystemsRuntime.delete_env(:salix_agent, :oauth_adapters_fn)
+    put_stub(configured_stub())
+    prev_base = SystemsRuntime.get_env(:salix_web, :public_base_url)
+    SystemsRuntime.put_env(:salix_web, :public_base_url, "https://api.example.com")
+
+    on_exit(fn ->
+      if prev_base,
+        do: SystemsRuntime.put_env(:salix_web, :public_base_url, prev_base),
+        else: SystemsRuntime.delete_env(:salix_web, :public_base_url)
+    end)
+
+    {req_json, _meta} =
+      OAuthTools.request_oauth_authorization(
+        %{
+          "provider" => "github",
+          "alias" => "ann",
+          "reason" => "Read personal messages",
+          "personal" => true
+        },
+        ann_ctx
+      )
+
+    %{"state" => state} = Jason.decode!(req_json)
+    {:ok, auth_state} = AuthState.get(state)
+    assert auth_state["owner"] == "comma_user|usr_ann"
+  end
 end

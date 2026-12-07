@@ -152,8 +152,7 @@ revision's input hash.
    Done: device Workers as Task Sessions (`SalixWeb.StationTasks`), the workload credential on `/v1/connect`
    (`Compute.WorkloadCredential`, with the generation fence), Cloud VM and Agent VMM providers issue it to
    the containers they start.
-   Done too: the Compute runtime carrier is deleted; a Group's meetings on its Agent VMM Host run on its VMM
-   Station, which runs meet-native beside the station.
+   Done too: the Compute runtime carrier is deleted; automatic Google Meet joins run on Salix's built-in `salix_meet_native` rather than Station `meet-native`.
    Open: archives through `archive_*`, Workload Workers as chats. The Cloud VM reverse dial goes (the old export
    stays for the switching release).
 3. Salix's external session runtime path is deleted. The External Session keeps the Conversation source frontier

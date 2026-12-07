@@ -120,7 +120,7 @@ defmodule Comma.OpenThreads do
 
       entries
       |> Enum.filter(&valid?/1)
-      |> Enum.uniq_by(&{&1["thread_key"], &1["kind"]})
+      |> collapse_entries()
       |> Enum.each(
         &put(existing[{&1["thread_key"], &1["kind"]}], profile_id, source_id, toolkit, &1, now)
       )
@@ -151,20 +151,167 @@ defmodule Comma.OpenThreads do
     )
     |> Repo.update_all(set: [tracked_at: now])
 
-    for {id, ts} <- checked, is_binary(id) and is_binary(ts) do
+    checked_ids =
+      for {id, ts} <- checked, is_binary(id) and is_binary(ts), do: id
+
+    if checked_ids != [] do
       from(t in OpenThread,
-        where: t.id == ^id and t.profile_id == ^profile_id and t.source_id == ^source_id
+        where: t.id in ^checked_ids and t.profile_id == ^profile_id and t.source_id == ^source_id
       )
-      |> Repo.update_all(set: [checked_ts: ts])
+      |> Repo.all()
+      |> Enum.each(fn thread ->
+        next_ts = later_ts(thread.checked_ts, Map.get(checked, thread.id))
+
+        if next_ts != thread.checked_ts do
+          thread |> Ecto.Changeset.change(%{checked_ts: next_ts}) |> Repo.update!()
+        end
+      end)
     end
 
-    from(t in OpenThread,
-      where:
-        t.id in ^Enum.filter(closed, &is_binary/1) and t.profile_id == ^profile_id and
-          t.source_id == ^source_id and t.status == "open" and is_nil(t.corrected_at)
-    )
-    |> Repo.update_all(set: [status: "resolved", changed_at: now])
+    closures = normalize_closures(closed)
+
+    if map_size(closures) > 0 do
+      from(t in OpenThread,
+        where:
+          t.id in ^Map.keys(closures) and t.profile_id == ^profile_id and
+            t.source_id == ^source_id and t.status == "open" and is_nil(t.corrected_at)
+      )
+      |> Repo.all()
+      |> Enum.each(fn thread ->
+        meta = Map.fetch!(closures, thread.id)
+
+        if is_nil(meta.evidence_at) or
+             DateTime.compare(meta.evidence_at, thread.evidence_at) != :lt do
+          changes =
+            %{
+              status: "resolved",
+              changed_at: now,
+              evidence_at: later_datetime(thread.evidence_at, meta.evidence_at),
+              checked_ts: later_ts(thread.checked_ts, meta.checked_ts)
+            }
+            |> maybe_put(:url, meta.url)
+            |> maybe_put(:quote, meta.quote)
+
+          thread |> Ecto.Changeset.change(changes) |> Repo.update!()
+        end
+      end)
+    end
   end
+
+  defp collapse_entries(entries) do
+    entries
+    |> Enum.group_by(&{&1["thread_key"], &1["kind"]})
+    |> Enum.map(fn {_key, group} ->
+      group
+      |> Enum.sort_by(& &1["evidence_at"], {:asc, DateTime})
+      |> Enum.reduce(fn entry, acc ->
+        status =
+          SalixStore.ProactiveKernel.merge_thread_status(
+            acc["status"],
+            acc["evidence_at"],
+            false,
+            entry["status"],
+            entry["evidence_at"]
+          )
+
+        evidence_at = later_datetime(acc["evidence_at"], entry["evidence_at"])
+        checked_ts = later_ts(acc["checked_ts"], entry["checked_ts"])
+
+        if acc["status"] == "resolved" and status == "resolved" and
+             DateTime.compare(entry["evidence_at"], acc["evidence_at"]) != :gt do
+          Map.put(acc, "checked_ts", checked_ts)
+        else
+          entry
+          |> Map.put("status", status)
+          |> Map.put("evidence_at", evidence_at)
+          |> Map.put("checked_ts", checked_ts)
+        end
+      end)
+    end)
+  end
+
+  defp normalize_closures(closed) when is_list(closed) do
+    Enum.reduce(closed, %{}, fn item, acc ->
+      case parse_closure(item) do
+        %{id: id} = meta ->
+          Map.update(acc, id, meta, &merge_closure(&1, meta))
+
+        nil ->
+          acc
+      end
+    end)
+  end
+
+  defp normalize_closures(_closed), do: %{}
+
+  defp parse_closure(id) when is_binary(id) and id != "",
+    do: %{id: id, url: nil, quote: nil, evidence_at: nil, checked_ts: nil}
+
+  defp parse_closure(%{} = map) do
+    id = map[:id] || map["id"]
+
+    if is_binary(id) and id != "" do
+      evidence_at =
+        case map[:evidence_at] || map["evidence_at"] do
+          %DateTime{} = dt -> dt
+          _ -> nil
+        end
+
+      url =
+        case map[:url] || map["url"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      quote_text =
+        case map[:quote] || map["quote"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      checked_ts =
+        case map[:checked_ts] || map["checked_ts"] do
+          s when is_binary(s) and s != "" -> s
+          _ -> nil
+        end
+
+      %{id: id, url: url, quote: quote_text, evidence_at: evidence_at, checked_ts: checked_ts}
+    end
+  end
+
+  defp parse_closure(_other), do: nil
+
+  defp merge_closure(a, b) do
+    newer_b? =
+      case {a.evidence_at, b.evidence_at} do
+        {nil, %DateTime{}} -> true
+        {%DateTime{}, nil} -> false
+        {%DateTime{} = da, %DateTime{} = db} -> DateTime.compare(db, da) != :lt
+        {nil, nil} -> is_binary(b.url) and is_nil(a.url)
+      end
+
+    primary = if newer_b?, do: b, else: a
+    fallback = if newer_b?, do: a, else: b
+
+    %{
+      id: primary.id,
+      url: primary.url || fallback.url,
+      quote: primary.quote || fallback.quote,
+      evidence_at: later_datetime(a.evidence_at, b.evidence_at),
+      checked_ts: later_ts(a.checked_ts, b.checked_ts)
+    }
+  end
+
+  defp later_datetime(%DateTime{} = a, %DateTime{} = b),
+    do: if(DateTime.compare(b, a) == :gt, do: b, else: a)
+
+  defp later_datetime(%DateTime{} = a, _), do: a
+  defp later_datetime(_, %DateTime{} = b), do: b
+  defp later_datetime(_, _), do: nil
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, _key, ""), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
   defp move_cursor(profile_id, source_id, toolkit, read_until, now) do
     Repo.insert!(

@@ -61,6 +61,8 @@
   "station.claudeAuth.refreshUnavailable": "Can't renew Claude sign-in now ({status}); try again later",
   "station.claudeAuth.saveFailed": "Couldn't save renewed Claude sign-in",
   "station.cli.badChannel": "channel must be stable or beta, not {channel}",
+  "station.cli.enrollTokenUsed": "{plane} answered {status}: this enrollment token is single-use and has expired or already been used. Generate a fresh install command in {plane} and run it again. ({detail})",
+  "station.cli.enrollRejected": "{plane} answered {status}: enrollment was rejected. Generate a fresh install command in {plane} and run it again. ({detail})",
   "station.cli.held": "Another Comma station is running on this data directory ({dir}); only one station can run on a data directory on one machine",
   "station.cli.joined": "Joined workspace “{workspace}”; this station is called “{name}” ({id}).",
   "station.cli.noAnswer": "The running station didn't answer (it may still be starting); try again in a moment",

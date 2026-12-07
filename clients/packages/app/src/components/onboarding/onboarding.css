@@ -824,7 +824,18 @@
 }
 
 .comma-onboarding .comma-onboarding-thread__avatar .comma-chat-assistant-router-mark {
+  border: none;
+  background: transparent;
   color: var(--onboarding-on-field);
+}
+
+.comma-onboarding
+  .comma-onboarding-thread__avatar
+  .comma-chat-assistant-router-mark
+  > svg {
+  width: 100%;
+  height: 100%;
+  transform: scale(1.25);
 }
 
 /* The speaker and the mark arrive with the group's first bubble. */

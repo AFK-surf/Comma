@@ -11,9 +11,8 @@ defmodule SalixIM.LarkSuiteProgressCard do
   or a CMFT machine alike, the request gets `OnIt` and one interactive card
   answers it. The card shows how long the Router has worked, the step it
   runs now, and the steps it finished. When the Router's activation no
-  longer holds the message, the card collapses to one line with the total
-  time if the Router answered in the chat, and is taken back if it stayed
-  silent there; `OnIt` is removed either way.
+  longer holds the message, the card collapses in place to one line with
+  the total time, and `OnIt` is removed. The card is never taken back.
   `SalixIM.LarkSuiteProgressCardActor` owns the card and the reaction;
   `SalixIM.LarkSuiteProgressCardView` owns its words. With the card turned
   off (`:lark_suite_progress_card`), the reaction still comes and goes.
@@ -31,6 +30,12 @@ defmodule SalixIM.LarkSuiteProgressCard do
 
   @task_supervisor SalixIM.LarkSuiteProgressCardTaskSupervisor
   @providers ~w(feishu lark)
+  @answer_apis ~w(
+    feishu.post_task_card
+    lark.post_task_card
+    feishu.forward_message
+    lark.forward_message
+  )
 
   def enabled?, do: SystemsRuntime.get_env(:salix_im, :lark_suite_progress_card, true) != false
 
@@ -160,9 +165,9 @@ defmodule SalixIM.LarkSuiteProgressCard do
   end
 
   @doc """
-  Records one message the Router sent through a Feishu or Lark connect
-  (`SalixIM.Provider`): the card of that chat's turn then ends as answered,
-  not taken back. Never fails the send.
+  Records one message or Task card the Router sent through a Feishu or Lark
+  connect (`SalixIM.Provider`): a turn whose source the Router never showed
+  as held then ends at once. Never fails the send.
   """
   def record_outbound(scope, %{"provider" => provider} = connect, api, params, sent)
       when provider in @providers do
@@ -172,7 +177,7 @@ defmodule SalixIM.LarkSuiteProgressCard do
       |> Enum.find("", &(&1 != ""))
 
     if enabled?() and chat_id != "" and str(scope[:agent_id]) != "" and
-         SalixIM.Provider.OperationRegistry.home_send_kind(api) != nil do
+         counts_as_answer?(api) do
       target = %{
         "group_id" => str(scope[:group_id]),
         "connect_id" => str(connect["connect_id"]),
@@ -191,6 +196,11 @@ defmodule SalixIM.LarkSuiteProgressCard do
   end
 
   def record_outbound(_scope, _connect, _api, _params, _sent), do: :ok
+
+  defp counts_as_answer?(api),
+    do:
+      api in @answer_apis or
+        SalixIM.Provider.OperationRegistry.home_send_kind(api) != nil
 
   defp sent_value(%{} = sent, key), do: sent[key] || get_in(sent, ["data", key])
   defp sent_value(_sent, _key), do: nil

@@ -1,0 +1,284 @@
+// The command palette as AppCommandPalette.tsx and CommandPalette.tsx draw and drive it, in the window: the pointer
+// lights a row at once and shows its Task once it rests (`pointerIntent`); the keys bring the lit row into the list's
+// sight; a Message hit's excerpt and the words' marks in `font-medium`; an unread Task's preview read (skeleton,
+// Messages, Retry); the shortcut again closing it with the focus given back, Home, End, Ctrl+N and Ctrl+P, the
+// footer's shortcut hint; the application menu's commands; the Comma mark while searching and the unavailable state;
+// a found file opened in its Task's Chat Sidebar.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "text"
+import "ui"
+import "view"
+
+fn pp_task(id : String, title : String, ago : Int) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - ago.to_int64() * 60000L, report: "" }
+}
+
+fn pp_open(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  // (the page settled first: the palette fades in over still words)
+  t.run_shown(800.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, false))
+  t.run_shown(800.0)
+  t
+}
+
+fn pp_active(m : comma_app_state::AppModel) -> Int {
+  match m.palette.get() {
+    Some(p) => p.active
+    None => -1
+  }
+}
+
+fn pp_focused(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(n) => n.label
+    None => ""
+  }
+}
+
+// (the row's button by its title)
+fn pp_row(t : ui::Tester, title : String) -> (Double, Double, Double, Double) {
+  let rows = t.all(view::Role::Button, label=title)
+  if rows.length() == 0 {
+    debug_assert(false, "row `\{title}` shown")
+    return (0.0, 0.0, 0.0, 0.0)
+  }
+  rows[0].rect
+}
+
+// (the ground drawn exactly over a rect: 0 none)
+fn pp_ground(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let (x, y, w, h) = r
+  for d in t.drawn() {
+    // (a ground with no alpha (0xRRGGBB00) is none)
+    if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground % 256L != 0L && d.alpha > 0.0 {
+      return d.ground
+    }
+  }
+  0L
+}
+
+fn pp_runs(t : ui::Tester, whole : String) -> Array[text::Run] {
+  for d in t.drawn() {
+    if d.runs.length() > 0 {
+      let b = StringBuilder::new()
+      for r in d.runs {
+        b.write_string(r.text)
+      }
+      if b.to_string() == whole {
+        return d.runs
+      }
+    }
+  }
+  []
+}
+
+fn pp_weight_of(runs : Array[text::Run], piece : String) -> Int {
+  for r in runs {
+    if r.text == piece {
+      return r.weight
+    }
+  }
+  -1
+}
+
+test "P1-080: the pointer lights the row it moves over at once; its Task shows in the preview once it rests there" {
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("t-a", "Alpha plan", 1), pp_task("t-b", "Beta plan", 2), pp_task("t-c", "Gamma plan", 3)], threads=[])
+  let t = pp_open(m)
+  let first = pp_row(t, "Alpha plan")
+  let third = pp_row(t, "Gamma plan")
+  debug_assert(t.all(view::Role::Region, label="Alpha plan").length() == 1, "the first Task previewed")
+  t.move_to(third.0 + third.2 * 0.5, third.1 + third.3 * 0.5)
+  t.run_shown(60.0)
+  let bg = comma_ui::colors().sidebar_bg_item
+  debug_assert(pp_ground(t, third) == bg, "the third row lit at once")
+  debug_assert(pp_ground(t, first) == 0L, "the first row no longer lit")
+  debug_assert(t.all(view::Role::Region, label="Alpha plan").length() == 1, "the preview waits for the pointer to rest")
+  t.run_shown(90.0)
+  debug_assert(m.more.palette_preview.get() == "t-c" && t.all(view::Role::Region, label="Gamma plan").length() == 1, "rested 150 ms: the third Task previewed")
+  t.dispose()
+}
+
+test "P1-081: the keys bring the lit row into the list's sight, down and back up" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<20 {
+    tasks.push(pp_task("t-\{i}", "Row task \{i}", i + 1))
+  }
+  let m = comma_app_state::AppModel::new(tasks~, threads=[])
+  let t = pp_open(m)
+  let area = t.get(view::Role::ScrollArea, label=msg("search_palette_results")).rect
+  for _ in 0..<18 {
+    t.key(ui::key_code_down)
+  }
+  t.run_shown(200.0)
+  debug_assert(pp_active(m) == 18, "the 19th row lit")
+  let r = pp_row(t, "Row task 18")
+  debug_assert(r.1 >= area.1 - 0.5 && r.1 + r.3 <= area.1 + area.3 + 0.5, "the 19th row in sight: row \{r.1}+\{r.3}, list \{area.1}+\{area.3}")
+  for _ in 0..<18 {
+    t.key(ui::key_code_up)
+  }
+  t.run_shown(200.0)
+  let top = pp_row(t, "Row task 0")
+  debug_assert(top.1 >= area.1 - 0.5 && top.1 + top.3 <= area.1 + area.3 + 0.5, "back up: the first row in sight: \{top.1}")
+  t.dispose()
+}
+
+test "P1-295 / P2-078: a Message hit's excerpt under its title, the words marked font-medium; Enter opens it at that Message" {
+  let words : Array[comma_app_state::Message] = []
+  for i in 0..<40 {
+    words.push(comma_app_state::Message::{ id: "m_\{i}", from: if i % 2 == 0 { "" } else { "Comma" }, at_ms: comma_app_state::fixture_now_ms - (40 - i).to_int64() * 60000L, parts: [comma_app_state::Part::Said(if i == 7 { "the bluebird line \{i}" } else { "filler line \{i}" })] })
+  }
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("c_weekly", "周报", 1), pp_task("t-r", "Weekly report", 2)], threads=[("c_weekly", words)])
+  let t = pp_open(m)
+  // (the words' marks on a title matched here: `rep` in Weekly report)
+  m.act(comma_app_state::AppAction::PaletteType("rep"))
+  t.run_shown(300.0)
+  let title = pp_runs(t, "Weekly report")
+  debug_assert(pp_weight_of(title, "rep") == comma_tokens::weight_medium && pp_weight_of(title, "Weekly ") == comma_tokens::weight_regular && pp_weight_of(title, "ort") == comma_tokens::weight_regular, "rep in 500, the rest 450")
+  m.act(comma_app_state::AppAction::PaletteType("bluebird"))
+  let hit = comma_app_state::TaskHit::{ id: "c_weekly", title: "周报", title_marks: [], excerpt: "the bluebird line 7", excerpt_marks: [(4, 12)], message: "m_7", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "bluebird", status: "ready", hits: [hit], files: [] })))))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Button, label="周报").length() == 1, "the Task found")
+  let sub = pp_runs(t, "the bluebird line 7")
+  debug_assert(pp_weight_of(sub, "bluebird") == comma_tokens::weight_medium && pp_weight_of(sub, "the ") == comma_tokens::weight_regular, "the excerpt under it, its words marked")
+  t.key(ui::key_code_enter)
+  t.run_shown(400.0)
+  debug_assert(m.palette.get() == None && m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some("c_weekly")), "routed to the Task")
+  debug_assert(m.more.search_for.get() == "c_weekly" && m.more.search_query.get() == "bluebird", "its find bar on the words")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_7", "m_30"], at: 0, status: "ready" })))))
+  t.run_shown(600.0)
+  match ux_word_rect(t, "the bluebird line 7") {
+    Some(r) => debug_assert(r.1 >= 0.0 && r.1 + r.3 <= 900.0, "the matched Message scrolled into sight: \{r.1}")
+    None => debug_assert(false, "the matched Message scrolled into sight")
+  }
+  t.dispose()
+}
+
+test "P1-296: a Task never opened previews its skeleton, then its Messages; a failed read offers Retry, which asks again" {
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("t-new", "Never opened", 1)], threads=[])
+  let fx = effects_of(m)
+  let t = pp_open(m)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-new"))), "its conversation asked as it shows")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-new", comma_app_state::TaskPreviewState::PreviewLoading)]))))
+  t.run_shown(200.0)
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 1, "the skeleton")
+  let said = comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("The preview's real words")] }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PreviewThreads([("t-new", [said])]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-new", comma_app_state::TaskPreviewState::PreviewReady("The preview's real words"))]))))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 0 && ux_word_rect(t, "The preview's real words") is Some(_), "its Messages")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-new", comma_app_state::TaskPreviewState::PreviewFailed)]))))
+  t.run_shown(300.0)
+  let retry = t.all(view::Role::Button, label=msg("common_retry"))
+  debug_assert(retry.length() == 1, "Retry")
+  let before = fx.length()
+  let (x, y, w, h) = retry[0].rect
+  t.tap(x + w * 0.5, y + h * 0.5)
+  t.run_shown(100.0)
+  let mut again = false
+  for i, e in fx {
+    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-new")) {
+      again = true
+    }
+  }
+  debug_assert(again, "Retry asks again")
+  t.dispose()
+}
+
+test "P2-150: the shortcut again closes it, the focus back where it was; Home, End, Ctrl+N, Ctrl+P; the footer's ⌘ K hint" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let t = page(m)
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_shown(200.0)
+  let before = pp_focused(t)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, true))
+  t.run_shown(800.0)
+  debug_assert(pp_focused(t) == msg("search_palette_label"), "the palette's field has the focus: \{pp_focused(t)}")
+  debug_assert(shows(t, msg("search_palette_command_hint")) && shows(t, "⌘") && shows(t, "K"), "the footer's third hint: Command Search ⌘ K")
+  let n = comma_app_state::palette_flat(palette_groups_now(m)).length()
+  t.key(ui::key_code_end)
+  debug_assert(pp_active(m) == n - 1, "End: the last row")
+  t.key(ui::key_code_home)
+  debug_assert(pp_active(m) == 0, "Home: the first row")
+  t.key(1110, mods=ui::mod_ctrl)
+  debug_assert(pp_active(m) == 1, "Ctrl+N: down")
+  t.key(1112, mods=ui::mod_ctrl)
+  debug_assert(pp_active(m) == 0, "Ctrl+P: up")
+  t.type_text("abc")
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 1000.0, true))
+  t.run_shown(800.0)
+  debug_assert(m.palette.get() == None, "closed by the shortcut again")
+  debug_assert(before != "" && pp_focused(t) == before, "the focus back on the field it was on: \{before} now \{pp_focused(t)}")
+  t.dispose()
+}
+
+test "P2-279: the desktop's menu commands: Check for Updates by either language, Upload Files and Folder on Drive asking the picker" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", comma_app_state::app_menu]))))
+  let t = pp_open(m)
+  m.act(comma_app_state::AppAction::PaletteType("update"))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Button, label=msg("search_palette_check_updates")).length() == 1, "Check for Updates")
+  set_locale(comma_i18n::Locale::ZhCn)
+  m.act(comma_app_state::AppAction::PaletteType("更新"))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Button, label=msg("search_palette_check_updates")).length() == 1, "检查更新")
+  set_locale(comma_i18n::Locale::En)
+  m.act(comma_app_state::AppAction::ClosePalette)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 2000.0, false))
+  m.act(comma_app_state::AppAction::PaletteType("upload"))
+  t.run_shown(600.0)
+  debug_assert(t.all(view::Role::Button, label=msg("search_palette_drive_upload")).length() == 1 && t.all(view::Role::Button, label=msg("search_palette_drive_upload_folder")).length() == 1, "Upload Files and Folder on Drive")
+  t.key(ui::key_code_enter)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUpload))), "Enter asks the picker for files")
+  t.dispose()
+}
+
+test "P2-280: the Comma mark while the Tasks are searched with nothing else; the search failed and no command named: unavailable" {
+  let m = comma_app_state::AppModel::new()
+  let t = pp_open(m)
+  m.act(comma_app_state::AppAction::PaletteType("zzqx"))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", status: "searching", hits: [], files: [] })))))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Image, label="Animated Comma logo").length() == 1 && !shows(t, msg("search_palette_no_results")), "the Comma mark, not No results")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", status: "error", hits: [], files: [] })))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("search_palette_unavailable")) && t.all(view::Role::Image, label="Animated Comma logo").length() == 0, "unavailable")
+  t.dispose()
+}
+
+test "P2-375: a file an Agent attached found by name under its Task; Enter opens the Task with the file's tab in the Chat Sidebar" {
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("t-T", "T", 1)], threads=[])
+  let t = pp_open(m)
+  m.act(comma_app_state::AppAction::PaletteType("q3"))
+  let f = comma_app_state::TaskFileHit::{ task: "t-T", task_title: "T", message: "m_1", index: 0, name: "q3.xlsx", image: false, mime: "", size: 10L, created_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "q3", status: "ready", hits: [], files: [f] })))))
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Button, label="q3.xlsx").length() == 1 && shows(t, "T"), "the file, its Task under it")
+  let rows = comma_app_state::palette_flat(palette_groups_now(m))
+  let mut at = -1
+  for i, r in rows {
+    if r == comma_app_state::PaletteEntry::PaletteTaskFile("t-T", "m_1", 0) {
+      at = i
+    }
+  }
+  while pp_active(m) != at && at >= 0 {
+    t.key(ui::key_code_down)
+  }
+  t.key(ui::key_code_enter)
+  t.run_shown(600.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some("t-T")), "routed to T")
+  debug_assert(m.right_sidebar_open.get() && m.more.preview_tabs.get().active == Some("att:m_1:0") && shows(t, "q3.xlsx"), "the file's tab shown in the Chat Sidebar")
+  t.dispose()
+}

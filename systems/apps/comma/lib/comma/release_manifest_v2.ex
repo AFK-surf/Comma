@@ -206,6 +206,16 @@ defmodule Comma.ReleaseManifestV2 do
                      "salix-20260729000002"
                    ])
   @rollback_strategies MapSet.new(["none", "compensating", "reversible_manual"])
+  # A release Job (comma-release `ReleaseJobActiveDeadlineSeconds`, 2100 s) runs
+  # every pending step of its stage. `timeoutSeconds` is also the step's
+  # Postgres `statement_timeout`, so a step may use at most the Go
+  # `MaxStepTimeoutSeconds` (1800 s) of it. Steps before this version were
+  # authored under the older contract; comma-release still rejects any of them
+  # that is pending with a longer timeout.
+  @guarded_since_version 20_261_208_000_000
+  @max_step_timeout_seconds 1_800
+
+  def guarded_since_version, do: @guarded_since_version
 
   def manifest, do: @manifest
 
@@ -388,6 +398,10 @@ defmodule Comma.ReleaseManifestV2 do
             not String.starts_with?(postcondition, ["postgres.", "clickhouse."])
           end) ->
         {:error, :nontransactional_step_requires_schema_postcondition}
+
+      step["version"] >= @guarded_since_version and
+          execution["timeoutSeconds"] > @max_step_timeout_seconds ->
+        {:error, :timeout_exceeds_release_job_step_budget}
 
       safety["rollbackStrategy"] != "none" and step["phase"] == "expand" ->
         {:error, :break_glass_rollback_requires_non_expand_phase}

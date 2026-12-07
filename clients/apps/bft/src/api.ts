@@ -9,6 +9,7 @@ import {
 } from "./groupCoverageApi";
 import { z } from "zod";
 import { messages } from "./messages";
+import { usageSchema, usageSearch, type Usage, type UsageQuery } from "./usageApi";
 import {
   autoTopupSaveSchema,
   billingAuditSchema,
@@ -58,6 +59,7 @@ export const orgContextSchema = z.object({
   capabilities: z.object({
     operations: z.boolean(),
     group_coverage: z.boolean().optional(),
+    usage: z.boolean().optional(),
     triage: z.boolean(),
     data_policy: z.boolean(),
     meetings: z.boolean(),
@@ -1394,23 +1396,134 @@ export const sentTaskMessageSchema = z.object({ message_id: nullableText });
 
 export const schedulePreviewSchema = z.object({ recurrence: nullableText });
 
-/** The swarm's recurring schedules (at most 200); the recurrence is localized. */
+export const scheduleSources = [
+  "chat",
+  "task",
+  "meeting",
+  "dashboard",
+  "loop",
+] as const;
+
+/** What an admin may do to a Loop in its state. */
+export const loopActions = ["pause", "resume", "end"] as const;
+
+/** A chat by its app and whether it is private; its id and name stay on the server. */
+const chatPlaceSchema = z.object({
+  provider: z.string(),
+  private: z.boolean().nullable().catch(null),
+  /** The group's name, or the person of a private chat; only for who manages the row. */
+  name: nullableText.catch(null),
+});
+
+/** When an agent schedule fires: once at `run_at` in `timezone`, on a cron, or every interval. */
+export const agentScheduleFormSchema = z.object({
+  mode: z.enum(["once", "cron", "interval"]).catch("cron"),
+  run_at: z.string().catch(""),
+  interval_value: z.string().catch("1"),
+  interval_unit: z.enum(taskScheduleIntervalUnits).catch("days"),
+  cron: z.string().catch(""),
+  timezone: z.string().catch("UTC"),
+});
+
+/** `unknown`: asked for in a chat that was not recorded (made before chats were). */
+export const scheduleKindValues = ["enterprise", "personal", "unknown"] as const;
+
+/**
+ * The swarm's schedules (at most 200, the next to fire first), one-shot
+ * reminders included; the recurrence is localized. `source` says where one
+ * came from, `kind` whether it is the organization's or a person's,
+ * `created_in` the chat it was asked in, `deliver_to` where it posts (when
+ * the agent said), `creator` who made it. Another person's
+ * private schedule comes `private` with only its id, kind, agent and
+ * maker's name.
+ */
 export const swarmSchedulesSchema = z.object({
   project: swarmPageProjectSchema,
   status: swarmStatusSchema,
   schedules: z.array(
     z.object({
       id: z.string(),
+      /** A schedule, or a Background Loop listed with them. */
+      type: z.enum(["schedule", "loop"]).catch("schedule"),
       target: z.enum(["agent", "task"]).catch("agent"),
-      agent_name: nullableText,
-      prompt: nullableText,
-      recurrence: z.string(),
-      last_run_at: nullableText,
-      href: z.string(),
+      agent_name: nullableText.catch(null),
+      task_title: nullableText.catch(null),
+      prompt: nullableText.catch(null),
+      recurrence: z.string().catch(""),
+      /** The schedule's time as the edit form reads it; none when the server sent none. */
+      form: agentScheduleFormSchema.nullable().catch(null),
+      once: z.boolean().catch(false),
+      source: z.enum(scheduleSources).catch("dashboard"),
+      kind: z.enum(scheduleKindValues).catch("unknown"),
+      /** The chat it was asked for in: its app, and whether it is private. */
+      created_in: chatPlaceSchema.nullable().catch(null),
+      /** Where it posts, as the agent stated it; `null` when it did not say. */
+      deliver_to: chatPlaceSchema.nullable().catch(null),
+      private: z.boolean().catch(false),
+      duplicate: z.boolean().catch(false),
+      creator: z
+        .object({
+          name: nullableText,
+          email: nullableText.catch(null),
+          kind: z.enum(["chat", "comma"]).catch("chat"),
+        })
+        .nullable()
+        .catch(null),
+      status: z
+        .enum(["active", "paused", "archived", "pending", "failed", "ended"])
+        .catch("active"),
+      run_count: z.number().int().nullable().catch(null),
+      max_runs: z.number().int().nullable().catch(null),
+      actions: z.array(z.enum(loopActions)).catch([]),
+      next_run_at: nullableText.catch(null),
+      last_run_at: nullableText.catch(null),
+      last_outcome: z
+        .enum(["delivered", "skipped", "failed", "retrying"])
+        .nullable()
+        .catch(null),
+      href: z.string().catch(""),
     })
   ),
   truncated: z.boolean().catch(false),
+  /** Reads the next page; `null` on the last. */
+  next_cursor: nullableText.catch(null),
+  loops_status: z.enum(["ok", "unavailable"]).catch("ok"),
 });
+
+const swarmRefSchema = z.object({ id: z.string(), name: z.string() });
+
+/**
+ * One page of the schedules and Loops of the Agent Swarms the viewer can
+ * open, each row naming its Swarm (`project`, `swarm_name`) and whether the
+ * viewer manages it. `swarms` names the Swarms this page read (50 at a time,
+ * by name); `next_swarm_cursor` reads the next 50. `more` names each Swarm
+ * with more schedules than this page and the cursor of its next page.
+ * `unavailable` names the Swarms that could not be read. `page_of` is set
+ * on a page of one Swarm's later schedules.
+ */
+export const orgSchedulesSchema = z.object({
+  schedules: z.array(
+    z
+      .object({
+        project: z.string(),
+        swarm_name: nullableText.catch(null),
+        can_manage: z.boolean().catch(false),
+      })
+      .and(swarmSchedulesSchema.shape.schedules.element)
+  ),
+  swarms: z.array(swarmRefSchema).catch([]),
+  unavailable: z.array(swarmRefSchema).catch([]),
+  /** Swarms whose schedules are listed but whose Loops could not be read. */
+  loops_unavailable: z.array(swarmRefSchema).catch([]),
+  more: z.array(swarmRefSchema.extend({ cursor: z.string() })).catch([]),
+  next_swarm_cursor: nullableText.catch(null),
+  page_of: nullableText.catch(null),
+});
+
+/** Which page of the organization Schedules page to read. */
+export type BftOrgSchedulesPage =
+  | { swarmCursor: string }
+  | { project: string; cursor: string };
 
 /** Up to 50 websites the swarm's agents publish; `total` counts them all. */
 export const swarmWebsitesSchema = z.object({
@@ -2458,9 +2571,28 @@ export const dataPolicyDescribedSchema = z.object({
   people: z.record(z.string(), dataPolicyPersonSchema).catch({}),
 });
 
+export const dataPolicyDepartmentSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  path: z.string(),
+  parent_id: z.string().catch(""),
+});
+
+export const dataPolicyDepartmentsSchema = z.object({
+  departments: z.array(dataPolicyDepartmentSchema).catch([]),
+  complete: z.boolean().catch(true),
+});
+
+export const dataPolicyDepartmentRuleSchema = z.object({
+  connect_id: z.string(),
+  department_id: z.string(),
+  include_children: z.boolean().catch(true),
+});
+
 /**
  * Who may make one Agent Swarm's assistant change its memory, who may have it
- * search other Agent Swarms, and its chat workspaces.
+ * search other Agent Swarms, who may reach it via Feishu/Lark, and its chat
+ * workspaces.
  */
 export const dataPolicySchema = z.object({
   // Anyone until `restricted`, then only `writers`.
@@ -2471,6 +2603,25 @@ export const dataPolicySchema = z.object({
     })
     .catch({ restricted: false, writers: [] }),
   supervisors: z.array(z.object({ connect_id: z.string(), id: z.string() })).catch([]),
+  inbound_whitelist: z
+    .object({
+      restricted: z.boolean().catch(false),
+      deny_external: z.boolean().catch(false),
+      locked: z.boolean().catch(false),
+      members: z.array(z.object({ connect_id: z.string(), id: z.string() })).catch([]),
+      departments: z.array(dataPolicyDepartmentRuleSchema).catch([]),
+    })
+    .catch({
+      restricted: false,
+      deny_external: false,
+      locked: false,
+      members: [],
+      departments: [],
+    }),
+  lead_principals: z
+    .array(z.object({ connect_id: z.string(), id: z.string() }))
+    .catch([]),
+  department_principals_count: z.number().int().nonnegative().catch(0),
   connects: z.array(
     z.object({
       connect_id: z.string(),
@@ -3044,6 +3195,8 @@ export type BftTaskMessage = z.infer<typeof taskMessageSchema>;
 export type BftTaskMessages = z.infer<typeof taskMessagesSchema>;
 export type BftTaskScheduleReply = z.infer<typeof taskScheduleReplySchema>;
 export type BftSwarmSchedule = BftSwarmSchedules["schedules"][number];
+export type BftOrgSchedules = z.infer<typeof orgSchedulesSchema>;
+export type BftAgentScheduleForm = z.infer<typeof agentScheduleFormSchema>;
 export type BftSwarmWebsites = z.infer<typeof swarmWebsitesSchema>;
 export type BftSwarmSettings = z.infer<typeof swarmSettingsSchema>;
 export type BftSwarmTaskPlace = z.infer<typeof swarmTaskPlaceSchema>;
@@ -3202,6 +3355,11 @@ export type BftTaskHandoffPolicy = z.infer<typeof taskHandoffPolicySchema>;
 export type BftDataPolicy = z.infer<typeof dataPolicySchema>;
 export type BftDataPolicyConnect = BftDataPolicy["connects"][number];
 export type BftDataPolicyPerson = z.infer<typeof dataPolicyPersonSchema>;
+export type BftDataPolicyDepartment = z.infer<typeof dataPolicyDepartmentSchema>;
+export type BftDataPolicyDepartments = z.infer<typeof dataPolicyDepartmentsSchema>;
+export type BftDataPolicyDepartmentRule = z.infer<
+  typeof dataPolicyDepartmentRuleSchema
+>;
 export type BftTriageOverview = z.infer<typeof triageOverviewSchema>;
 export type BftTriageAgent = BftTriageOverview["agents"][number];
 export type BftTriageSource = z.infer<typeof triageSourceSchema>;
@@ -3267,7 +3425,14 @@ export type BftDataPolicyChange =
       restricted: boolean;
       writers: { connect_id: string; id: string }[];
     }
-  | { kind: "supervisors"; supervisors: { connect_id: string; id: string }[] };
+  | { kind: "supervisors"; supervisors: { connect_id: string; id: string }[] }
+  | {
+      kind: "inbound_whitelist";
+      restricted: boolean;
+      deny_external: boolean;
+      members: { connect_id: string; id: string }[];
+      departments: BftDataPolicyDepartmentRule[];
+    };
 /** A new skill from the Skills page. */
 export interface BftSkillDraft {
   name: string;
@@ -3417,6 +3582,13 @@ export interface BftApi {
     signal?: AbortSignal
   ): Promise<CoverageChats>;
   refreshCoverage(org: string): Promise<CoverageRefresh>;
+  /** Model usage of the organization, or of one Agent Swarm. */
+  usage(
+    org: string,
+    project: string | null,
+    query: UsageQuery,
+    signal?: AbortSignal
+  ): Promise<Usage>;
   onboarding(org: string, signal?: AbortSignal): Promise<BftOnboarding>;
   /** Skips the checklist for good, or acknowledges it when every step is done. */
   dismissOnboarding(org: string): Promise<BftOnboarding>;
@@ -3597,16 +3769,52 @@ export interface BftApi {
     project: string,
     task: BftNewTask
   ): Promise<{ id: string; href: string }>;
+  /** One page of the swarm's schedules; `cursor` is a page's `next_cursor`. */
   swarmSchedules(
     org: string,
     project: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    cursor?: string
   ): Promise<BftSwarmSchedules>;
   /** Deletes one schedule; answers the refreshed list. */
   deleteSchedule(
     org: string,
     project: string,
     scheduleId: string
+  ): Promise<BftSwarmSchedules>;
+  /** A page of the schedules and Loops of the Agent Swarms the viewer can open. */
+  orgSchedules(
+    org: string,
+    signal?: AbortSignal,
+    page?: BftOrgSchedulesPage
+  ): Promise<BftOrgSchedules>;
+  /** Changes when one agent schedule fires; answers the refreshed list. */
+  updateSchedule(
+    org: string,
+    project: string,
+    scheduleId: string,
+    form: BftAgentScheduleForm
+  ): Promise<BftSwarmSchedules>;
+  /** How an agent schedule form reads, as the saved schedule will. */
+  previewSchedule(
+    org: string,
+    project: string,
+    form: BftAgentScheduleForm,
+    signal?: AbortSignal
+  ): Promise<{ recurrence: string | null }>;
+  /** Pauses, resumes or ends one Background Loop of the swarm. */
+  manageLoop(
+    org: string,
+    project: string,
+    loopId: string,
+    action: (typeof loopActions)[number]
+  ): Promise<unknown>;
+  /** Pauses or resumes one agent schedule; answers the refreshed list. */
+  setSchedulePaused(
+    org: string,
+    project: string,
+    scheduleId: string,
+    paused: boolean
   ): Promise<BftSwarmSchedules>;
   /** One task: its header, schedule, participants and latest messages. */
   swarmTask(
@@ -4281,6 +4489,12 @@ export interface BftApi {
     connect: string,
     ids: string[]
   ): Promise<Record<string, BftDataPolicyPerson>>;
+  /** Departments visible in one Feishu or Lark connect's Contacts data range. */
+  dataPolicyDepartments(
+    org: string,
+    project: string,
+    connect: string
+  ): Promise<BftDataPolicyDepartments>;
   health(org: string, signal?: AbortSignal): Promise<BftHealth>;
   /** One page of the audit log, newest first; `cursor` continues a page. */
   audit(
@@ -4729,6 +4943,13 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         undefined,
         false
       ),
+    usage: (org, project, query, signal) => {
+      const search = usageSearch(query, -new Date().getTimezoneOffset());
+      const path = project
+        ? swarmPath(org, project, "/usage")
+        : `${orgPath(org)}/usage`;
+      return getJson(`${path}?${search}`, usageSchema, signal);
+    },
     onboarding: (org, signal) =>
       getJson(`${orgPath(org)}/onboarding`, onboardingSchema, signal),
     dismissOnboarding: (org) =>
@@ -4902,12 +5123,63 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       getJson(swarmPath(org, project, "/tasks/targets"), taskTargetsSchema, signal),
     createTask: (org, project, task) =>
       send("POST", swarmPath(org, project, "/tasks"), createdTaskSchema, task),
-    swarmSchedules: (org, project, signal) =>
-      getJson(swarmPath(org, project, "/schedules"), swarmSchedulesSchema, signal),
+    swarmSchedules: (org, project, signal, cursor) =>
+      getJson(
+        swarmPath(
+          org,
+          project,
+          cursor
+            ? `/schedules?${new URLSearchParams({ cursor }).toString()}`
+            : "/schedules"
+        ),
+        swarmSchedulesSchema,
+        signal
+      ),
     deleteSchedule: (org, project, scheduleId) =>
       send(
         "DELETE",
         swarmPath(org, project, `/schedules/${encodeURIComponent(scheduleId)}`),
+        swarmSchedulesSchema
+      ),
+    orgSchedules: (org, signal, page) => {
+      const query = !page
+        ? ""
+        : "swarmCursor" in page
+          ? `?${new URLSearchParams({ swarm_cursor: page.swarmCursor }).toString()}`
+          : `?${new URLSearchParams({ project: page.project, cursor: page.cursor }).toString()}`;
+      return getJson(`${orgPath(org)}/schedules${query}`, orgSchedulesSchema, signal);
+    },
+    updateSchedule: (org, project, scheduleId, form) =>
+      send(
+        "PUT",
+        swarmPath(org, project, `/schedules/${encodeURIComponent(scheduleId)}`),
+        swarmSchedulesSchema,
+        form
+      ),
+    previewSchedule: (org, project, form, signal) =>
+      getJson(
+        swarmPath(
+          org,
+          project,
+          `/schedules/preview?${new URLSearchParams(form).toString()}`
+        ),
+        schedulePreviewSchema,
+        signal
+      ),
+    manageLoop: (org, project, loopId, action) =>
+      send(
+        "POST",
+        swarmPath(org, project, `/loops/${encodeURIComponent(loopId)}/${action}`),
+        z.unknown()
+      ),
+    setSchedulePaused: (org, project, scheduleId, paused) =>
+      send(
+        "POST",
+        swarmPath(
+          org,
+          project,
+          `/schedules/${encodeURIComponent(scheduleId)}/${paused ? "pause" : "resume"}`
+        ),
         swarmSchedulesSchema
       ),
     swarmTask: (org, project, task, signal) =>
@@ -5631,6 +5903,15 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         ),
         dataPolicyDescribedSchema
       ).then((result) => result.people),
+    dataPolicyDepartments: (org, project, connect) =>
+      getJson(
+        dataPolicyPath(
+          org,
+          project,
+          `/connects/${encodeURIComponent(connect)}/departments`
+        ),
+        dataPolicyDepartmentsSchema
+      ),
     changeDataPolicy: (org, project, change) =>
       send(
         "PATCH",
@@ -5638,12 +5919,21 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         dataPolicySchema,
         change.kind === "supervisors"
           ? { supervisors: change.supervisors }
-          : {
-              memory_writers: {
-                restricted: change.restricted,
-                writers: change.writers,
-              },
-            }
+          : change.kind === "inbound_whitelist"
+            ? {
+                inbound_whitelist: {
+                  restricted: change.restricted,
+                  deny_external: change.deny_external,
+                  members: change.members,
+                  departments: change.departments,
+                },
+              }
+            : {
+                memory_writers: {
+                  restricted: change.restricted,
+                  writers: change.writers,
+                },
+              }
       ),
     health: (org, signal) => getJson(`${orgPath(org)}/health`, healthSchema, signal),
     audit: (org, cursor, signal) =>

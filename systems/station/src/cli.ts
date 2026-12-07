@@ -50,6 +50,20 @@ export function writeDeviceInstance(data: string, origin: string, connector: any
   writeFileSync(join(dir, "device.json"), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
 }
 
+function enrollFailure(planeName: string, status: number, text: string): string {
+  let code: unknown;
+  try {
+    code = JSON.parse(text).error;
+  } catch {}
+  if (status === 410 || code === "token_expired_or_used") {
+    return tr(stationLang(), "station.cli.enrollTokenUsed", { plane: planeName, status, detail: text });
+  }
+  if (status === 405) {
+    return tr(stationLang(), "station.cli.enrollRejected", { plane: planeName, status, detail: text });
+  }
+  return `${planeName} answered ${status}: ${text}`;
+}
+
 /// Joins a workspace with a one-time token: proves this station holds its key, writes cloud.json. `provider`: whose
 /// control plane it is (still.fail cloud unless told; cloud/provider.ts).
 export async function enroll(data: string, origin: string, token: string, provider: Provider = "stillfail") {
@@ -71,9 +85,9 @@ export async function enroll(data: string, origin: string, token: string, provid
     try {
       error = JSON.parse(text).error;
     } catch {}
-    if (error !== "invalid_signature") throw new Error(`${plane.name} answered ${response.status}: ${text}`);
+    if (error !== "invalid_signature") throw new Error(enrollFailure(plane.name, response.status, text));
   }
-  if (!response!.ok) throw new Error(`${plane.name} answered ${response!.status}: ${await response!.text()}`);
+  if (!response!.ok) throw new Error(enrollFailure(plane.name, response!.status, await response!.text()));
   const body: any = await response!.json();
   const state = placedState(origin, key.id, body, provider);
   writeState(data, state);

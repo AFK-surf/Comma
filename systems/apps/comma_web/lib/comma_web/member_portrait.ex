@@ -19,9 +19,10 @@ defmodule CommaWeb.MemberPortrait do
   (`personalSignals`), Router memory notes, recent tasks, the owner's own
   substantive Home messages, the rest of the file and the previous portrait, at
   most once a day. Each entry must cite evidence from that input or be a
-  previous entry copied unchanged; an entry not confirmed for 60 days expires,
-  except an exclusion, a preference, or an interest (capped at 5 interest
-  entries). Only a Workspace whose owner is its only member gets a portrait.
+  previous entry copied unchanged; an `ongoing` entry not confirmed for 14 days
+  and any other non-permanent entry not confirmed for 60 days expires, except
+  an exclusion, a preference, or an interest (capped at 5 interest entries).
+  Only a Workspace whose owner is its only member gets a portrait.
   """
   use Oban.Worker,
     queue: :comma_external,
@@ -65,6 +66,7 @@ defmodule CommaWeb.MemberPortrait do
   @own_work_limit 30
   @own_work_relations ~w(authored_by_you assigned_to_you review_requested_from_you assigned_or_mentioned_you edited_by_you involves_or_edited_by_you)
   @memory_episode_limit 7
+  @memory_episode_days 14
   @memory_bytes 6_000
   @tasks_limit 30
   @tasks_bytes 4_000
@@ -97,6 +99,7 @@ defmodule CommaWeb.MemberPortrait do
   @start_marker "<!-- comma:portrait: Comma keeps this section from your own messages; tell your Router to change it -->"
   @end_marker "<!-- /comma:portrait -->"
   @expire_days 60
+  @ongoing_expire_days 14
   @labels %{
     "alias" => ["名字与账号", "alias"],
     "duty" => ["职责", "duty"],
@@ -668,13 +671,16 @@ defmodule CommaWeb.MemberPortrait do
   # files read first with a reserved share so episodes never starve them.
   @semantic_memory_bytes 2_200
 
-  defp memory_notes(agent) when is_binary(agent) do
+  defp memory_notes(agent, today \\ DateTime.to_date(SystemsClock.utc_now()))
+       when is_binary(agent) do
     semantic_paths = ["/memory/semantic/people.md", "/memory/semantic/glossary.md"]
 
     episode_paths =
       agent
       |> AgentWorkspace.list("/memory/episodes/")
-      |> Enum.filter(&String.ends_with?(&1, ".md"))
+      |> Enum.filter(
+        &CommaWeb.ProactiveResearch.fresh_episode_path?(&1, today, @memory_episode_days)
+      )
       |> Enum.sort(:desc)
       |> Enum.take(@memory_episode_limit)
 
@@ -1329,7 +1335,7 @@ defmodule CommaWeb.MemberPortrait do
          raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
 
          if text != "" and kind in RecommendationRenderer.portrait_kinds() and date != nil and
-              (kind in ~w(exclusion preference interest) or Date.diff(today, date) <= @expire_days),
+              fresh_entry?(kind, date, today),
             do: [
               %{"kind" => kind, "text" => text, "seen" => date}
               |> Map.put("watch", watch(raw_watch, watch_corpus, kind))
@@ -1344,6 +1350,10 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   def build(_answer, _input, _today), do: {:error, :invalid_portrait}
+
+  defp fresh_entry?(kind, _date, _today) when kind in ~w(exclusion preference interest), do: true
+  defp fresh_entry?("ongoing", date, today), do: Date.diff(today, date) <= @ongoing_expire_days
+  defp fresh_entry?(_kind, date, today), do: Date.diff(today, date) <= @expire_days
 
   defp previous_seen_map(previous) when is_list(previous) do
     Enum.reduce(previous, %{}, fn

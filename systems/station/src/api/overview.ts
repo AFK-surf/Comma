@@ -61,7 +61,7 @@ function diskRoom(path: string): unknown {
   }
 }
 
-export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang): Promise<unknown> {
+export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host: string | null = null): Promise<unknown> {
   const raw = d.config() ?? {};
   const sessions = d.store.listSessions();
   // The agents' runtime processes; background jobs' groups are recorded too (to be reaped), but they are jobs.
@@ -96,7 +96,7 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang): Pro
     viewer: { via: "mesh", ...viewer },
     mesh: meshStatus(d.cloud),
     connects,
-    profiles: d.accounts?.profilesView() ?? [],
+    profiles: d.accounts?.profilesView(host) ?? [],
     footprint: null,
     processes: processes.map((p) => {
       const kb = memory.get(p.pgid);

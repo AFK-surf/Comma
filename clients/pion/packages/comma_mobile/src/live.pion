@@ -15,6 +15,10 @@ import "comma_protocol"
 import "view"
 
 ///|
+/// Bundle version matching `scripts/build-mobile.sh` (`CFBundleShortVersionString=1.0`, `CFBundleVersion=1`).
+pub let mobile_bundle_version : String = "1.0 (1)"
+
+///|
 /// The phone app in `root` over `b`'s model, `nav` its navigation; `platforms` the connected apps Home shows (none
 /// where the host knows of none).
 pub fn mobile_app(root : view::View, b : comma_bridge::Bridge, nav : MobileNav, platforms~ : Array[Platform] = []) -> Unit {
@@ -78,6 +82,7 @@ pub fn demo_router_history() -> Array[(String, String)] {
 pub fn mobile_demo(open_url~ : (String) -> Unit = fn(_u : String) { () }, android~ : Bool = false) -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
   let app = comma_bridge::DemoApp::new(phone_info(comma_protocol::CommaChannel::Staging, 7L, android~), comma_bridge::apply_settings, more_tasks=demo_more_tasks(), router_history=demo_router_history())
   let b = comma_bridge::Bridge::new(app.ports(open_url, comma_app_state::Platform::MacOS, false), w=402.0, h=874.0)
+  b.model.version = mobile_bundle_version
   app.on_step(fn() { b.sync() })
   app.start()
   (app, b)

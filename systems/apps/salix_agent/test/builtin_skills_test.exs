@@ -258,6 +258,31 @@ defmodule SalixAgent.BuiltinSkillsTest do
     end
   end
 
+  test "workspace_capability frontmatter filters built-in skills in Team Workspace and rejects invalid values",
+       %{
+         root: root,
+         ctx: ctx
+       } do
+    File.mkdir_p!(Path.join(root, "local-only-skill"))
+
+    File.write!(
+      Path.join(root, "local-only-skill/SKILL.md"),
+      "---\nname: Local Only\ndescription: Needs a local computer.\nworkspace_capability: local_computers\n---\n\nLocal only.\n"
+    )
+
+    SkillProjection.invalidate_cache()
+    SystemsRuntime.PersistentTerm.erase({SalixAgent.BuiltinSkills, :snapshot})
+
+    std_ctx = Map.put(ctx, :workspace_kind, "standard")
+    team_ctx = ctx |> Map.put(:workspace_kind, "team") |> Map.put(:org_id, "org_1")
+
+    assert SkillProjection.prompt_section(std_ctx) =~ "local-only-skill"
+    refute SkillProjection.prompt_section(team_ctx) =~ "local-only-skill"
+    assert SkillProjection.prompt_section(team_ctx) =~ "proof-skill"
+
+    assert {:error, _} = SalixAgent.SkillFrontmatter.parse_builtin_workspace_capability("bogus")
+  end
+
   defp persist(ctx, layer, id, origin, body) do
     {:ok, event} =
       SkillStore.prepare_group_create(ctx, %{"skill_id" => id, "name" => id, "content" => body})

@@ -145,12 +145,45 @@ test "session contract: remote_error matrix, retry-after parsing, projection and
 
   // Request bodies normalize email and attach client metadata.
   debug_assert(encode(email_login_body("  Lin@Example.COM ", ClientKind::Electron)) == "{\"email\":\"lin@example.com\",\"platform\":\"electron\"}", "email login body")
+  debug_assert(encode(email_login_body("Lin@Example.COM", ClientKind::Web)) == "{\"email\":\"lin@example.com\",\"platform\":\"web\"}", "web email login body")
+  let wb = encode(verify_body("ch2", "654321", ClientKind::Web, "macos"))
+  debug_assert(wb.contains("\"client_kind\":\"web\"") && wb.contains("\"client_platform\":\"macos\""), wb)
   let vb = encode(verify_body("ch1", "123456", ClientKind::Ios, "ios"))
   debug_assert(vb.contains("\"challenge_id\":\"ch1\"") && vb.contains("\"client_kind\":\"ios\""), vb)
   let ga = GoogleAttempt::{ attempt_id: "att1", client_id: "cid", nonce: "nn", platform: "electron" }
-  let gg = GoogleGrant::{ authorization_code: "ac", code_verifier: "cv", redirect_uri: "http://127.0.0.1/cb", grant: "g" }
+  let gg = GoogleGrant::{ authorization_code: "ac", code_verifier: "cv", redirect_uri: "http://127.0.0.1/cb", id_token: "", grant: "g" }
   let gb = encode(google_complete_body(ga, gg, ClientKind::Electron, "macos"))
-  debug_assert(gb.contains("\"attempt_id\":\"att1\"") && gb.contains("\"code_verifier\":\"cv\""), gb)
+  debug_assert(gb.contains("\"attempt_id\":\"att1\"") && gb.contains("\"code_verifier\":\"cv\"") && !gb.contains("\"credential\""), gb)
+
+  // Web GIS attempt + ID-token completion body (must carry `credential` and omit PKCE fields).
+  let wa = decode_google_attempt(cj("{\"attempt_id\":\"gla_web_1\",\"client_id\":\"cid-web\",\"nonce\":\"nw\",\"platform\":\"web\"}"), "$")
+  match wa {
+    Ok(a) => {
+      debug_assert(a.platform == "web" && a.attempt_id == "gla_web_1", "decoded web google attempt")
+      let wgb = encode(google_complete_body(a, GoogleGrant::from_id_token("eyJ.gis.tok"), ClientKind::Web, "macos"))
+      debug_assert(wgb.contains("\"attempt_id\":\"gla_web_1\"") && wgb.contains("\"nonce\":\"nw\"") && wgb.contains("\"credential\":\"eyJ.gis.tok\"") && wgb.contains("\"client_kind\":\"web\"") && wgb.contains("\"client_platform\":\"macos\"") && !wgb.contains("\"authorization_code\"") && !wgb.contains("\"code_verifier\"") && !wgb.contains("\"redirect_uri\""), wgb)
+    }
+    Err(_) => debug_assert(false, "expected ok web google attempt")
+  }
+}
+
+test "condensed workspace and station enrollment wire contracts" {
+  debug_assert(condensed_workspace_path("g 1") == "/v1/comma/groups/g%201/condensed-workspace", "condensed path")
+  debug_assert(condensed_workspace_settings_path("g1") == "/v1/comma/groups/g1/condensed-workspace/settings", "condensed settings path")
+  debug_assert(condensed_workspace_ops_path("g1") == "/v1/comma/groups/g1/condensed-workspace/operations", "condensed ops path")
+  let cw = decode_condensed_workspace(cj("{\"enabled\":true,\"revision\":4,\"statements\":[{\"id\":\"st1\",\"text\":\"Ship daily\"}],\"bytes\":120,\"recommended_max_bytes\":4096,\"max_bytes\":16384}"), "$")
+  match cw {
+    Ok(v) => debug_assert(v.enabled && v.revision == 4L && v.statements.length() == 1 && v.statements[0].text == "Ship daily" && v.bytes == 120L && v.recommended_max_bytes == 4096L, "decoded condensed workspace")
+    Err(_) => debug_assert(false, "expected ok condensed workspace")
+  }
+  debug_assert(encode(condensed_enabled_body(true)) == "{\"enabled\":true}", "enabled body")
+  debug_assert(encode(condensed_add_body("Fact 1")).contains("\"op\":\"add\"") && encode(condensed_replace_body("s1", "Fact 2")).contains("\"op\":\"replace\"") && encode(condensed_remove_body("s1")).contains("\"op\":\"remove\""), "condensed ops bodies")
+  debug_assert(station_enrollments_path("ws 1") == "/v1/comma/workspaces/ws%201/stations/enrollments", "enrollment path")
+  let en = decode_station_enrollment(cj("{\"token\":\"tok_1\",\"command\":\"curl -fsSL https://comma.surf/install.sh | sh\",\"expires_at\":1796590000}"), "$")
+  match en {
+    Ok(v) => debug_assert(v.token == "tok_1" && v.command.contains("install.sh") && v.expires_at == 1796590000L, "decoded station enrollment")
+    Err(_) => debug_assert(false, "expected ok station enrollment")
+  }
 }
 
 test "draft: full visibleReplyPresentation state machine across reconnects, fences, revisions and source ids" {

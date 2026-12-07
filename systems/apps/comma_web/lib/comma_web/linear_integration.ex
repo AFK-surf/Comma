@@ -524,7 +524,8 @@ defmodule CommaWeb.LinearIntegration do
 
   # Best effort: the installation row is already gone or repointed, so a
   # failure here leaves an unreferenced token record, never a dangling binding.
-  defp retire_connection(connection_id) when is_binary(connection_id) and connection_id != "" do
+  @doc false
+  def retire_connection(connection_id) when is_binary(connection_id) and connection_id != "" do
     case SalixStore.OAuth.get(connection_id) do
       {:ok, record} ->
         _ = LinearAgent.revoke(record)
@@ -536,7 +537,7 @@ defmodule CommaWeb.LinearIntegration do
     end
   end
 
-  defp retire_connection(_connection_id), do: :ok
+  def retire_connection(_connection_id), do: :ok
 
   defp forget_connection(connection_id) when is_binary(connection_id) and connection_id != "" do
     _ = SalixStore.S3.delete(Keys.oauth_connection(connection_id))

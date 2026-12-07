@@ -1048,6 +1048,48 @@ describe("QuickChatService", () => {
     fixture.service.close();
   });
 
+  it("distinguishes team member cap and org pool exhaustion on 402 refusals", async () => {
+    const fixture = createFixture();
+    const host = await readyHost(fixture);
+    const capId = `quick-chat:${nthRequest(1)}`;
+    const poolId = `quick-chat:${nthRequest(2)}`;
+    const row = (id: string) =>
+      fixture.lastShown()?.items.find((item) => item.id === id);
+
+    fixture.sendMessage
+      .mockRejectedValueOnce(
+        Object.assign(new Error("billing_unavailable"), {
+          status: 402,
+          detail: {
+            error: "billing_unavailable",
+            reason: "insufficient_credits",
+            exhaustion_scope: "team_member_cap",
+          },
+        })
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error("billing_unavailable"), {
+          status: 402,
+          detail: {
+            error: "billing_unavailable",
+            reason: "insufficient_credits",
+            exhaustion_scope: "team_pool_exhausted",
+          },
+        })
+      );
+
+    host.emitEvent({ requestId: nthRequest(1), text: "Team cap", type: "submit" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ ok: false });
+    host.emitEvent({ requestId: nthRequest(2), text: "Team pool", type: "submit" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ ok: false });
+
+    expect(row(capId)).toMatchObject({ subtitle: "Monthly personal limit reached" });
+    expect(row(poolId)).toMatchObject({
+      subtitle: "Organization credit pool depleted",
+    });
+    fixture.service.close();
+  });
+
   it("dismisses a refused message without changing its id or resending its words", async () => {
     const fixture = createFixture();
     const host = await readyHost(fixture);

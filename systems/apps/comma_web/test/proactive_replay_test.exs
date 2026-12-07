@@ -640,7 +640,7 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     older_statements =
       for i <- 1..10 do
-        %{"text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
+        %{"text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-2#{rem(i, 9) + 1}"}
       end
 
     input =
@@ -678,6 +678,178 @@ defmodule CommaWeb.ProactiveReplayTest do
     assert {:ok, built} = MemberPortrait.build(%{"entries" => entries}, input, ~D[2026-12-02])
     assert length(built) == 14
     assert hd(built)["text"] == "核心桌面端发版负责人"
+  end
+
+  test "paired flat-channel replay guards both false-nag on meeting_prep and false-close on unanswered mentions" do
+    now_iso = "2026-12-07T02:38:00Z"
+
+    kase = %{
+      "name" => "flat_channel_paired_guard",
+      "now" => now_iso,
+      "pending_since" => "2026-12-06T00:00:00Z",
+      "locale" => "zh-CN",
+      "timezone" => "Asia/Shanghai",
+      "owner" => %{
+        "user" => "U0OWNER",
+        "team" => "T0TEAM",
+        "handle" => "peng",
+        "mail" => "pengxiao@cue.surf"
+      },
+      "user_md" =>
+        "<!-- comma:portrait -->\n- 关于你 · 职责: 负责浏览器运行时 · 2026-12-06\n<!-- /comma:portrait -->\n",
+      "notebook" => """
+      # Comma 记事本
+
+      ## 你可能还没结的事（从你在 Slack 的发言里找的；已经结了或不归你，告诉我一声）
+
+      - [把 Chromium base 传 R2](https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000100) — 你答应的；对方：zanwei.guo；记录于 12-06
+
+      ## 我对你的了解（存在精简工作区里，说错了请告诉我）
+
+      - 关于你 · 职责: 负责浏览器运行时 · 2026-12-06
+      """,
+      "memory" => [
+        %{
+          "path" => "/memory/episodes/2026-10-28.md",
+          "text" => "Cue Team stand-up: zanwei.guo@cue.surf reviewed October milestones."
+        },
+        %{
+          "path" => "/memory/semantic/team.md",
+          "text" => "zanwei.guo@cue.surf leads browser runtime integration."
+        }
+      ],
+      "home" => [
+        %{
+          "from" => "agent",
+          "created_at" => "2026-12-06T11:21:00Z",
+          "text" => "昨天提醒：郭赞威让你传 R2 并回仓库地址"
+        },
+        %{
+          "from" => "agent",
+          "created_at" => "2026-12-07T02:00:00Z",
+          "text" => "刚发的一条普通提醒"
+        },
+        %{
+          "from" => "user",
+          "created_at" => "2026-12-07T02:20:00Z",
+          "text" => "准备开站会了"
+        }
+      ],
+      "labels" => %{
+        "standup" => "https://calendar.google.com/event?eid=standup",
+        "flat_mention" => "https://team.slack.com/archives/C0BEVT4QPC7/p1796608000000100"
+      },
+      "slack" => %{
+        "search" => [
+          %{
+            "query" => "<@U0OWNER> after:2026-11-30",
+            "matches" => [
+              %{
+                "user" => "U0ZANWEI",
+                "username" => "zanwei.guo",
+                "ts" => "1796608000.000100",
+                "channel" => %{"id" => "C0BEVT4QPC7", "name" => "browser-dm", "is_mpim" => true},
+                "text" => "<@U0OWNER> 新包什么时候能验证？",
+                "permalink" => "https://team.slack.com/archives/C0BEVT4QPC7/p1796608000000100"
+              }
+            ]
+          },
+          %{
+            "query" => "to:me after:2026-11-30",
+            "matches" => [
+              %{
+                "user" => "U0ZANWEI",
+                "username" => "zanwei.guo",
+                "ts" => "1796608000.000100",
+                "channel" => %{"id" => "C0BEVT4QPC7", "name" => "browser-dm", "is_mpim" => true},
+                "text" => "<@U0OWNER> 新包什么时候能验证？",
+                "permalink" => "https://team.slack.com/archives/C0BEVT4QPC7/p1796608000000100"
+              }
+            ]
+          },
+          %{"query" => "is:thread with:<@U0OWNER> after:2026-11-30", "matches" => []},
+          %{
+            "query" => "from:<@U0OWNER> after:2026-11-30",
+            "matches" => [
+              %{
+                "user" => "U0OWNER",
+                "username" => "peng",
+                "ts" => "1796608200.000200",
+                "channel" => %{"id" => "C0BEVT4QPC7", "name" => "browser-dm", "is_mpim" => true},
+                "text" => "哈哈",
+                "permalink" => "https://team.slack.com/archives/C0BEVT4QPC7/p1796608200000200"
+              }
+            ]
+          }
+        ],
+        "replies" => []
+      },
+      "calendar" => [
+        %{
+          "id" => "standup",
+          "summary" => "Cue Team's Stand-up Meeting",
+          "htmlLink" => "https://calendar.google.com/event?eid=standup",
+          "start" => %{"dateTime" => "2026-12-07T03:00:00Z"},
+          "end" => %{"dateTime" => "2026-12-07T03:30:00Z"},
+          "attendees" => ["pengxiao@cue.surf", "zanwei.guo@cue.surf"]
+        }
+      ],
+      "scenarios" => [
+        %{
+          "name" => "meeting_prep_no_stale_false_nag",
+          "only" => [],
+          "only_slack" => [],
+          "only_calendar" => ["standup"],
+          "expect" => %{"not_routed" => ["standup"]}
+        },
+        %{
+          "name" => "flat_mention_not_false_closed_by_small_talk",
+          "only" => [],
+          "only_calendar" => [],
+          "only_slack" => ["flat_mention"],
+          "expect" => %{
+            "collected_any" => ["flat_mention"],
+            "routed_any" => ["flat_mention"],
+            "decision_any" => ["interrupt"]
+          }
+        }
+      ]
+    }
+
+    seen_inputs = Agent.start_link(fn -> %{} end) |> elem(1)
+
+    judge = fn messages ->
+      payload = user_input(messages)
+      [candidate] = payload["candidates"]
+      Agent.update(seen_inputs, &Map.put(&1, candidate["id"], payload))
+
+      if String.starts_with?(candidate["id"], "mp:") do
+        {:ok, Jason.encode!(screened(candidate["id"], nil))}
+      else
+        {:ok, Jason.encode!(screened(candidate["id"], "interrupt"))}
+      end
+    end
+
+    [prep_report, mention_report] = ProactiveReplay.run(kase, judge)
+
+    assert Enum.all?(prep_report["checks"], & &1["pass"])
+    assert Enum.all?(mention_report["checks"], & &1["pass"])
+
+    inputs = Agent.get(seen_inputs, & &1)
+    {_, prep_input} = Enum.find(inputs, fn {id, _} -> String.starts_with?(id, "mp:") end)
+
+    # False-nag guards on meeting_prep: no unverified open thread, no 40-day episode,
+    # no 15h-old reminder, and no Comma agent self-echo.
+    refute prep_input["notebook"] =~ "把 Chromium base 传 R2"
+    assert prep_input["notebook"] =~ "负责浏览器运行时"
+
+    assert prep_input["conversation"] == [
+             %{"from" => "member", "text" => "准备开站会了", "minutesAgo" => 18}
+           ]
+
+    related = prep_input["relatedContext"] || []
+    assert Enum.any?(related, &(&1["path"] == "/memory/semantic/team.md"))
+    refute Enum.any?(related, &String.starts_with?(&1["path"] || "", "/memory/episodes/"))
   end
 
   defp scenarios(kase, names),

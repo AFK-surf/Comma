@@ -1,0 +1,135 @@
+// The New task window's model (new_task.pion) without a host: what Create asks for in each mode, how a Task made or
+// refused is told, and the codes its choice is kept under.
+
+fn nt_model() -> AppModel {
+  let m = AppModel::new(route=Route::Home)
+  m.new_task_stays = true
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  m
+}
+
+fn nt_key(m : AppModel) -> String {
+  match m.new_task.get() {
+    Some(d) => d.key
+    None => ""
+  }
+}
+
+test "new task state: a place and a model kept as newTaskChoice.ts keeps them, read back the same" {
+  for t in [NewTaskTarget::TargetCloud, NewTaskTarget::TargetStation("dev_1", "st_2"), NewTaskTarget::TargetStation("dev_1", ""), NewTaskTarget::TargetRepo("acme", "site", "main"), NewTaskTarget::TargetRepo("acme", "site", ""), NewTaskTarget::TargetRepo("", "", "")] {
+    debug_assert(new_task_place_of(new_task_place_code(t)) == Some(t), new_task_place_code(t))
+  }
+  debug_assert(new_task_place_of("plain_sandbox") == None && new_task_place_of("sandbox:acme") == None, "anything else is none")
+  debug_assert(new_task_model_code(None) == "" && new_task_model_code(Some("")) == "builtin" && new_task_model_code(Some("claude-opus-5-5")) == "model:claude-opus-5-5", "cloudModelKey")
+  debug_assert(new_task_preview("abc", limit=2) == "ab…" && new_task_preview("abc", limit=3) == "abc", "truncatePreview")
+}
+
+test "new task state: a long Chinese Task's preview is cut at 160 characters, never inside one's bytes" {
+  let sb = StringBuilder::new()
+  let want = StringBuilder::new()
+  for i in 0..<165 {
+    let c = if i < 100 { "测" } else if i < 110 { "😀" } else { "试" }
+    sb.write_string(c)
+    if i < 160 {
+      want.write_string(c)
+    }
+  }
+  want.write_string("…")
+  let got = new_task_preview(sb.to_string())
+  debug_assert(got == want.to_string(), "the first 160 characters and …")
+  let mut chars = 0
+  for i in 0..<got.length() {
+    if (got.code_unit_at(i) & 0xC0) != 0x80 {
+      chars = chars + 1
+    }
+  }
+  debug_assert(chars == 161 && got.length() == 100 * 3 + 10 * 4 + 50 * 3 + 3, "160 whole characters and the ellipsis: \{chars} \{got.length()}")
+  debug_assert(new_task_preview("测试") == "测试", "a short one whole")
+}
+
+test "new task state: Create on the chosen cloud model; a request's Send through its grant; a Task together's Start" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", explicit: false, default: true },
+    NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", explicit: false, default: false },
+  ]))
+  let _ = m.dispatch(AppAction::NewTaskType("Plan the offsite"))
+  debug_assert(m.dispatch(AppAction::NewTaskModel("claude-opus-5-5")) == [Effect::KeepNewTaskChoice("salix", "model:claude-opus-5-5")], "the choice kept")
+  let key = nt_key(m)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCloudTask(key, "Plan the offsite", "claude-opus-5-5")], "on the model chosen")
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Review the deck"))
+  let _ = m.dispatch(AppAction::NewTaskKind("request"))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "no recipient: nothing sent")
+  let _ = m.dispatch(AppAction::NewTaskRecipient("gt-mia", "Mia"))
+  let rkey = nt_key(m)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::SendTaskRequest(rkey, "gt-mia", "Review the deck")], "sent through Mia's grant")
+  let _ = m.dispatch(AppAction::NewTaskStarted(rkey, "rq_1"))
+  debug_assert(m.new_task.get() == None, "sent: closed")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "task_requests_sent_to" && n.said_args == [("name", "Mia")], "whom it went to")
+    None => debug_assert(false, "its toast")
+  }
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Pair on it"))
+  let _ = m.dispatch(AppAction::NewTaskKind("together"))
+  let _ = m.dispatch(AppAction::NewTaskPerson("u_kai", "Kai"))
+  let tkey = nt_key(m)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCollaboration(tkey, "", ["u_kai"], "Pair on it")], "together with Kai")
+}
+
+test "new task state: a Task made leaves the page and says so with Open; a sandbox's closes at once, its failure offers Retry (the same key) and Edit" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskType("Summarize the week"))
+  let key = nt_key(m)
+  let _ = m.dispatch(AppAction::NewTaskSubmit)
+  let _ = m.dispatch(AppAction::NewTaskStarted(key, "t-new"))
+  debug_assert(m.route.get() == Route::Home && m.new_task.get() == None, "Home stays")
+  match m.ui.notice.get() {
+    Some(n) => {
+      debug_assert(n.said == "station_task_created" && n.detail == "Summarize the week" && n.actions.length() == 1, "created, with Open")
+      let _ = m.dispatch(n.actions[0].1)
+      debug_assert(match m.route.get() { Route::Tasks(_, _, Some(id)) => id == "t-new"; _ => false }, "Open goes to it")
+    }
+    None => debug_assert(false, "the created toast")
+  }
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  let _ = m.dispatch(AppAction::NewTaskType("Fix the footer"))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetRepo("acme", "site", "")))
+  let skey = nt_key(m)
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(skey, "Fix the footer", NewTaskTarget::TargetRepo("acme", "site", ""))], "coding.start")
+  debug_assert(m.new_task.get() == None, "closed at once")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "station_task_creating" && n.stays && n.key == "new-task:" + skey, "the creating toast stays")
+    None => debug_assert(false, "the creating toast")
+  }
+  let _ = m.dispatch(AppAction::NewTaskFailed(skey, "Could not create the task"))
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.title == "Could not create the task" && n.key == "new-task:" + skey && n.actions == [("common_retry", AppAction::NewTaskRetry(skey)), ("station_task_edit", AppAction::NewTaskEdit(skey))], "Retry and Edit")
+    None => debug_assert(false, "the failure's toast")
+  }
+  debug_assert(m.dispatch(AppAction::NewTaskRetry(skey)) == [Effect::StartTaskAt(skey, "Fix the footer", NewTaskTarget::TargetRepo("acme", "site", ""))], "again under the same key")
+  let _ = m.dispatch(AppAction::NewTaskFailed(skey, "Could not create the task"))
+  let _ = m.dispatch(AppAction::NewTaskEdit(skey))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.text == "Fix the footer" && d.target == NewTaskTarget::TargetRepo("acme", "site", "") && d.key != skey, "Edit: its words and place, a key of its own")
+    None => debug_assert(false, "Edit opens the window")
+  }
+  debug_assert(m.new_task_pending.get().length() == 0, "no longer pending")
+}
+
+test "new task state: the choice put back on opening; a station of a device no longer listed is not" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskRestore("sandbox:acme/site@main", "builtin"))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main") && d.model == Some(""), "put back")
+    None => debug_assert(false, "open")
+  }
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [] }]))
+  let _ = m.dispatch(AppAction::NewTaskRestore("stillfail:dev_gone\tst_1", ""))
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main"), "a device not listed is not taken")
+    None => debug_assert(false, "open")
+  }
+}

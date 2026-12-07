@@ -91,7 +91,7 @@
   overflow: hidden;
   border: 0.5px solid var(--color-border-primary);
   border-radius: var(--radius-full);
-  background: var(--color-bg-primary);
+  background: var(--color-main-panel-item-bg);
   color: var(--color-text-primary);
 }
 
@@ -105,7 +105,9 @@
 /* Official-model Workers share Comma's glyph with the Router; render the
    Worker's Comma mark in dark gray so it reads distinctly from the Router's
    primary-foreground brand mark in both light and dark themes. */
-.comma-worker-model-mark:is(:not([data-model-vendor]), [data-model-vendor="comma"]) {
+.comma-worker-model-mark:is(:not([data-model-vendor]), [data-model-vendor="comma"]):not(
+    [data-actor-role="router"]
+  ) {
   color: var(--color-gray-true-500);
 }
 

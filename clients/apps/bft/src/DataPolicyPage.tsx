@@ -6,6 +6,9 @@ import type {
   BftApi,
   BftDataPolicy,
   BftDataPolicyChange,
+  BftDataPolicyConnect,
+  BftDataPolicyDepartment,
+  BftDataPolicyDepartmentRule,
   BftDataPolicyPerson,
   BftTaskHandoffPolicy,
 } from "./api";
@@ -27,6 +30,12 @@ type People = Record<string, Record<string, BftDataPolicyPerson>>;
 // The name and email of every person the page shows, by connect and id.
 const PeopleContext = createContext<People>({});
 
+type DepartmentsByConnect = Record<string, Record<string, BftDataPolicyDepartment>>;
+const DepartmentsContext = createContext<DepartmentsByConnect>({});
+
+const isLarkConnect = (connect: BftDataPolicyConnect) =>
+  connect.provider === "feishu" || connect.provider === "lark";
+
 /** A person as the page shows them: name first, email beside it, else the id. */
 function usePerson(connect: string, id: string) {
   const person = useContext(PeopleContext)[connect]?.[id];
@@ -47,7 +56,12 @@ function usePeople(org: string, project: string, policy: BftDataPolicy | null) {
       const id = connect.connect_id;
       const ids = [
         ...new Set(
-          [...policy.memory_writers.writers, ...policy.supervisors]
+          [
+            ...policy.memory_writers.writers,
+            ...policy.supervisors,
+            ...policy.inbound_whitelist.members,
+            ...policy.lead_principals,
+          ]
             .filter((w) => w.connect_id === id)
             .map((w) => w.id)
         ),
@@ -69,8 +83,41 @@ function usePeople(org: string, project: string, policy: BftDataPolicy | null) {
   return described;
 }
 
+/** Resolved department names/paths for connects referenced by saved department rules. */
+function useDepartments(org: string, project: string, policy: BftDataPolicy | null) {
+  const api = useApi();
+  const [byConnect, setByConnect] = useState<DepartmentsByConnect>({});
+
+  useEffect(() => {
+    if (!policy) return;
+    let current = true;
+    const connectIds = [
+      ...new Set(policy.inbound_whitelist.departments.map((rule) => rule.connect_id)),
+    ];
+    for (const connectId of connectIds) {
+      api.dataPolicyDepartments(org, project, connectId).then(
+        (result) => {
+          if (!current) return;
+          const map = Object.fromEntries(result.departments.map((d) => [d.id, d]));
+          setByConnect((prev) => ({ ...prev, [connectId]: map }));
+        },
+        () => undefined
+      );
+    }
+    return () => {
+      current = false;
+    };
+  }, [api, org, project, policy]);
+
+  return byConnect;
+}
+
 type Apply = (change: BftDataPolicyChange) => Promise<BftDataPolicy>;
-type Open = { kind: "memory_writer" } | { kind: "supervisor" };
+type Open =
+  | { kind: "memory_writer" }
+  | { kind: "supervisor" }
+  | { kind: "whitelist_person" }
+  | { kind: "whitelist_department" };
 
 export function DataPolicyPage({
   org,
@@ -99,6 +146,11 @@ export function DataPolicyPage({
       ? { state: "ready" as const, data: written.data }
       : resource;
   const people = usePeople(
+    org,
+    swarm?.id ?? "",
+    shown.state === "ready" ? shown.data : null
+  );
+  const departments = useDepartments(
     org,
     swarm?.id ?? "",
     shown.state === "ready" ? shown.data : null
@@ -140,59 +192,123 @@ export function DataPolicyPage({
             <NoSwarms body={t.noSwarms} />
           ) : (
             <PeopleContext.Provider value={people}>
-              {write.error ? (
-                <p className="bft-dialog-error" role="alert">
-                  {write.error}
-                </p>
-              ) : null}
-              <MemoryWriters
-                busy={write.busy}
-                onChange={change}
-                onOpen={setOpen}
-                policy={policy}
-              />
-              <Supervisors
-                busy={write.busy}
-                onChange={change}
-                onOpen={setOpen}
-                policy={policy}
-              />
-              {policy.connects.length === 0 ? (
-                <p className="bft-quiet bft-quiet-inline">{t.noConnects}</p>
-              ) : null}
-              {open?.kind === "memory_writer" ? (
-                <PersonDialog
-                  add={(entry) =>
-                    apply({
-                      kind: "memory_writers",
-                      restricted: policy.memory_writers.restricted,
-                      writers: [...policy.memory_writers.writers, entry],
-                    })
-                  }
-                  body={t.addMemoryWriterBody}
-                  onClose={() => setOpen(null)}
-                  org={org}
+              <DepartmentsContext.Provider value={departments}>
+                {write.error ? (
+                  <p className="bft-dialog-error" role="alert">
+                    {write.error}
+                  </p>
+                ) : null}
+                <InboundWhitelist
+                  busy={write.busy}
+                  onChange={change}
+                  onOpen={setOpen}
                   policy={policy}
-                  project={swarm?.id ?? ""}
-                  title={t.addMemoryWriter}
                 />
-              ) : null}
-              {open?.kind === "supervisor" ? (
-                <PersonDialog
-                  add={(entry) =>
-                    apply({
-                      kind: "supervisors",
-                      supervisors: [...policy.supervisors, entry],
-                    })
-                  }
-                  body={t.addSupervisorBody}
-                  onClose={() => setOpen(null)}
-                  org={org}
+                <MemoryWriters
+                  busy={write.busy}
+                  onChange={change}
+                  onOpen={setOpen}
                   policy={policy}
-                  project={swarm?.id ?? ""}
-                  title={t.addSupervisor}
                 />
-              ) : null}
+                <Supervisors
+                  busy={write.busy}
+                  onChange={change}
+                  onOpen={setOpen}
+                  policy={policy}
+                />
+                {policy.connects.length === 0 ? (
+                  <p className="bft-quiet bft-quiet-inline">{t.noConnects}</p>
+                ) : null}
+                {open?.kind === "memory_writer" ? (
+                  <PersonDialog
+                    add={(entry) =>
+                      apply({
+                        kind: "memory_writers",
+                        restricted: policy.memory_writers.restricted,
+                        writers: [...policy.memory_writers.writers, entry],
+                      })
+                    }
+                    body={t.addMemoryWriterBody}
+                    onClose={() => setOpen(null)}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                    title={t.addMemoryWriter}
+                  />
+                ) : null}
+                {open?.kind === "supervisor" ? (
+                  <PersonDialog
+                    add={(entry) =>
+                      apply({
+                        kind: "supervisors",
+                        supervisors: [...policy.supervisors, entry],
+                      })
+                    }
+                    body={t.addSupervisorBody}
+                    onClose={() => setOpen(null)}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                    title={t.addSupervisor}
+                  />
+                ) : null}
+                {open?.kind === "whitelist_person" ? (
+                  <PersonDialog
+                    add={(entry) =>
+                      apply({
+                        kind: "inbound_whitelist",
+                        restricted: policy.inbound_whitelist.restricted,
+                        deny_external: policy.inbound_whitelist.deny_external,
+                        members: [
+                          ...policy.inbound_whitelist.members.filter(
+                            (item) =>
+                              !(
+                                item.connect_id === entry.connect_id &&
+                                item.id === entry.id
+                              )
+                          ),
+                          entry,
+                        ],
+                        departments: policy.inbound_whitelist.departments,
+                      })
+                    }
+                    body={t.addWhitelistPersonBody}
+                    connects={policy.connects.filter(isLarkConnect)}
+                    onClose={() => setOpen(null)}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                    title={t.addWhitelistPerson}
+                  />
+                ) : null}
+                {open?.kind === "whitelist_department" ? (
+                  <DepartmentDialog
+                    add={(rule) =>
+                      apply({
+                        kind: "inbound_whitelist",
+                        restricted: policy.inbound_whitelist.restricted,
+                        deny_external: policy.inbound_whitelist.deny_external,
+                        members: policy.inbound_whitelist.members,
+                        departments: [
+                          ...policy.inbound_whitelist.departments.filter(
+                            (item) =>
+                              !(
+                                item.connect_id === rule.connect_id &&
+                                item.department_id === rule.department_id
+                              )
+                          ),
+                          rule,
+                        ],
+                      })
+                    }
+                    connects={policy.connects.filter(isLarkConnect)}
+                    onClose={() => setOpen(null)}
+                    org={org}
+                    policy={policy}
+                    project={swarm?.id ?? ""}
+                  />
+                ) : null}
+              </DepartmentsContext.Provider>
             </PeopleContext.Provider>
           )}
         </>
@@ -278,6 +394,184 @@ function WriterName({
           .join(" · ")}
       </span>
     </span>
+  );
+}
+
+function DepartmentRow({
+  policy,
+  rule,
+  disabled,
+  onRemove,
+}: {
+  policy: BftDataPolicy;
+  rule: BftDataPolicyDepartmentRule;
+  disabled: boolean;
+  onRemove: (() => void) | null;
+}) {
+  const dept = useContext(DepartmentsContext)[rule.connect_id]?.[rule.department_id];
+  const label = dept?.path || dept?.name || rule.department_id;
+  const scope = rule.include_children
+    ? t.departmentWithChildren
+    : t.departmentDirectOnly;
+
+  return (
+    <li className="bft-setting-row">
+      <span className="bft-setting-row-main">
+        <span>{label}</span>
+        <span className="bft-setting-row-sub">
+          {[scope, connectName(policy, rule.connect_id)].filter(Boolean).join(" · ")}
+        </span>
+      </span>
+      {onRemove ? (
+        <button
+          aria-label={t.removeDepartment(label)}
+          className="bft-btn bft-btn-sm"
+          disabled={disabled}
+          onClick={onRemove}
+          type="button"
+        >
+          {messages.common.remove}
+        </button>
+      ) : null}
+    </li>
+  );
+}
+
+function InboundWhitelist({
+  policy,
+  busy,
+  onChange,
+  onOpen,
+}: {
+  policy: BftDataPolicy;
+  busy: boolean;
+  onChange: (change: BftDataPolicyChange) => void;
+  onOpen: (open: Open) => void;
+}) {
+  const { restricted, deny_external, locked, members, departments } =
+    policy.inbound_whitelist;
+  const larkConnects = policy.connects.filter(isLarkConnect);
+  const canEdit = !locked && larkConnects.length > 0;
+  const update = (
+    patch: Partial<{
+      restricted: boolean;
+      deny_external: boolean;
+      members: { connect_id: string; id: string }[];
+      departments: BftDataPolicyDepartmentRule[];
+    }>
+  ) =>
+    onChange({
+      kind: "inbound_whitelist",
+      restricted: patch.restricted ?? restricted,
+      deny_external: patch.deny_external ?? deny_external,
+      members: patch.members ?? members,
+      departments: patch.departments ?? departments,
+    });
+
+  return (
+    <FormSection
+      action={
+        canEdit ? (
+          <div className="bft-inline-actions">
+            <button
+              className="bft-btn bft-btn-sm"
+              disabled={busy}
+              onClick={() => onOpen({ kind: "whitelist_department" })}
+              type="button"
+            >
+              {t.addDepartment}
+            </button>
+            <button
+              className="bft-btn bft-btn-sm"
+              disabled={busy}
+              onClick={() => onOpen({ kind: "whitelist_person" })}
+              type="button"
+            >
+              {t.addWhitelistPerson}
+            </button>
+          </div>
+        ) : null
+      }
+      description={t.inboundAccessHint}
+      title={t.inboundAccess}
+    >
+      {locked ? <p className="bft-quiet bft-quiet-inline">{t.inboundLocked}</p> : null}
+      <Toggle
+        checked={deny_external}
+        disabled={busy || locked}
+        hint={t.inboundDenyExternalHint}
+        label={t.inboundDenyExternal}
+        onChange={(event) => update({ deny_external: event.target.checked })}
+        size="sm"
+      />
+      <Toggle
+        checked={restricted}
+        disabled={busy || locked}
+        label={t.inboundRestricted}
+        onChange={(event) => update({ restricted: event.target.checked })}
+        size="sm"
+      />
+      {!locked && larkConnects.length === 0 ? (
+        <p className="bft-quiet bft-quiet-inline">{t.inboundNoLarkConnects}</p>
+      ) : null}
+      {policy.department_principals_count > 0 ? (
+        <p className="bft-quiet bft-quiet-inline">
+          {t.inboundSyncedMembers(policy.department_principals_count)}
+        </p>
+      ) : null}
+      {departments.length === 0 && members.length === 0 ? (
+        restricted && !locked ? (
+          <p className="bft-quiet bft-quiet-inline">{t.inboundEmpty}</p>
+        ) : null
+      ) : (
+        <ul className="bft-list">
+          {departments.map((rule) => (
+            <DepartmentRow
+              disabled={busy}
+              key={`dept|${rule.connect_id}|${rule.department_id}`}
+              onRemove={
+                locked
+                  ? null
+                  : () =>
+                      update({
+                        departments: departments.filter((item) => item !== rule),
+                      })
+              }
+              policy={policy}
+              rule={rule}
+            />
+          ))}
+          {members.map((member) => (
+            <li
+              className="bft-setting-row"
+              key={`user|${member.connect_id}|${member.id}`}
+            >
+              <WriterName policy={policy} writer={member} />
+              {locked ? null : (
+                <button
+                  aria-label={t.removeWhitelistPerson(member.id)}
+                  className="bft-btn bft-btn-sm"
+                  disabled={busy}
+                  onClick={() =>
+                    update({
+                      members: members.filter((item) => item !== member),
+                    })
+                  }
+                  type="button"
+                >
+                  {messages.common.remove}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!locked && policy.lead_principals.length > 0 ? (
+        <p className="bft-quiet bft-quiet-inline">
+          {t.inboundLeadsAlways(policy.lead_principals.length)}
+        </p>
+      ) : null}
+    </FormSection>
   );
 }
 
@@ -422,6 +716,7 @@ function Supervisors({
 function PersonDialog({
   add,
   body,
+  connects: connectChoices,
   title,
   policy,
   onClose,
@@ -430,6 +725,7 @@ function PersonDialog({
 }: {
   add: (entry: { connect_id: string; id: string }) => Promise<BftDataPolicy>;
   body: string;
+  connects?: BftDataPolicyConnect[];
   title: string;
   policy: BftDataPolicy;
   onClose: () => void;
@@ -438,7 +734,8 @@ function PersonDialog({
 }) {
   const api = useApi();
   const write = useWrite();
-  const [connect, setConnect] = useState(policy.connects[0]?.connect_id ?? "");
+  const choices = connectChoices ?? policy.connects;
+  const [connect, setConnect] = useState(choices[0]?.connect_id ?? "");
   const [person, setPerson] = useState<BftDataPolicyPerson | null>(null);
   const [missing, setMissing] = useState(false);
 
@@ -459,7 +756,7 @@ function PersonDialog({
       <Dropdown
         className="bft-form-field"
         disabled={write.busy}
-        items={policy.connects.map((item) => ({
+        items={choices.map((item) => ({
           id: item.connect_id,
           label: connectName(policy, item.connect_id),
         }))}
@@ -593,5 +890,166 @@ export function PersonPicker({
         <p className="bft-form-section-note">{t.personChosen(personLabel(value))}</p>
       ) : null}
     </div>
+  );
+}
+
+/** Choose one Feishu or Lark department of a connect and add it to the inbound whitelist. */
+function DepartmentDialog({
+  add,
+  connects,
+  onClose,
+  org,
+  policy,
+  project,
+}: {
+  add: (rule: BftDataPolicyDepartmentRule) => Promise<BftDataPolicy>;
+  connects: BftDataPolicyConnect[];
+  onClose: () => void;
+  org: string;
+  policy: BftDataPolicy;
+  project: string;
+}) {
+  const api = useApi();
+  const write = useWrite();
+  const [connect, setConnect] = useState(connects[0]?.connect_id ?? "");
+  const [filter, setFilter] = useState("");
+  const [departmentId, setDepartmentId] = useState("");
+  const [includeChildren, setIncludeChildren] = useState(true);
+  const [missing, setMissing] = useState(false);
+  const [loaded, setLoaded] = useState<{
+    connect: string;
+    departments: BftDataPolicyDepartment[];
+    complete: boolean;
+    error?: string | undefined;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!connect) return;
+    let current = true;
+    api.dataPolicyDepartments(org, project, connect).then(
+      (result) => {
+        if (current)
+          setLoaded({
+            connect,
+            departments: result.departments,
+            complete: result.complete,
+          });
+      },
+      (failure: unknown) => {
+        if (current)
+          setLoaded({
+            connect,
+            departments: [],
+            complete: true,
+            error: writeErrorMessage(failure) ?? undefined,
+          });
+      }
+    );
+    return () => {
+      current = false;
+    };
+  }, [api, org, project, connect]);
+
+  const loading = Boolean(connect) && loaded?.connect !== connect;
+  const needle = filter.trim().toLowerCase();
+  const visible = (loaded?.connect === connect ? loaded.departments : []).filter(
+    (dept) =>
+      !needle ||
+      dept.name.toLowerCase().includes(needle) ||
+      dept.path.toLowerCase().includes(needle)
+  );
+  const selectedId = visible.some((dept) => dept.id === departmentId)
+    ? departmentId
+    : "";
+
+  return (
+    <FormDialog
+      description={t.addDepartmentBody}
+      onClose={() => {
+        if (!write.busy) onClose();
+      }}
+      onSubmit={() => {
+        if (!selectedId) return setMissing(true);
+        write.run(
+          () =>
+            add({
+              connect_id: connect,
+              department_id: selectedId,
+              include_children: includeChildren,
+            }),
+          onClose
+        );
+      }}
+      submitLabel={t.addDepartment}
+      title={t.addDepartment}
+      write={write}
+    >
+      <Dropdown
+        className="bft-form-field"
+        disabled={write.busy}
+        items={connects.map((item) => ({
+          id: item.connect_id,
+          label: connectName(policy, item.connect_id),
+        }))}
+        label={t.workspace}
+        onChange={(next) => {
+          setConnect(next);
+          setDepartmentId("");
+          setFilter("");
+        }}
+        size="sm"
+        value={connect}
+      />
+      {loading ? (
+        <p className="bft-form-section-note">{t.departmentLoading}</p>
+      ) : loaded?.error ? (
+        <p className="bft-dialog-error" role="alert">
+          {loaded.error}
+        </p>
+      ) : (
+        <>
+          <TextField
+            disabled={write.busy}
+            label={t.departmentFilterLabel}
+            onChange={setFilter}
+            placeholder={t.departmentFilterPlaceholder}
+            value={filter}
+          />
+          {visible.length === 0 ? (
+            <p className="bft-form-section-note">{t.departmentEmpty}</p>
+          ) : (
+            <Dropdown
+              className="bft-form-field"
+              disabled={write.busy}
+              {...(loaded?.complete === false ? { hint: t.departmentIncomplete } : {})}
+              items={visible.map((dept) => ({
+                id: dept.id,
+                label: dept.path || dept.name,
+              }))}
+              label={t.departmentChoose}
+              onChange={(next) => {
+                setDepartmentId(next);
+                setMissing(false);
+              }}
+              placeholder={t.departmentChoosePlaceholder}
+              size="sm"
+              {...(selectedId ? { value: selectedId } : {})}
+            />
+          )}
+          <Toggle
+            checked={includeChildren}
+            disabled={write.busy}
+            label={t.departmentIncludeChildren}
+            onChange={(event) => setIncludeChildren(event.target.checked)}
+            size="sm"
+          />
+        </>
+      )}
+      {missing ? (
+        <p className="bft-dialog-error" role="alert">
+          {t.departmentRequired}
+        </p>
+      ) : null}
+    </FormDialog>
   );
 }

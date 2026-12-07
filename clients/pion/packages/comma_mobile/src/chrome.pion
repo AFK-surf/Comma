@@ -191,7 +191,7 @@ pub fn avatar(parent : view::View, name : () -> String, side : Double) -> view::
     .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=name())) }))
     let role = comma_tokens::TypeRole::{ size: side * 0.42, line: side * 0.5, tracking: 0.0 }
     let _ = a.box(fn(w : view::View) -> Unit {
-      let _ = w.points(view::Live::Is(false)).words(view::Live::By(fn() { comma_ui::initials(name()) }), look=look(role, weight=weight_semibold)).ink(view::Live::Is(0xFFFFFFFFL))
+      let _ = w.points(view::Live::Is(false)).words(view::Live::By(fn() { comma_ui::initials(name()) }), look=look(role, weight=weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
     })
   })
 }
@@ -218,7 +218,7 @@ pub fn tab_title(t : Tab) -> String {
     Tab::Home => comma_app::msg("nav_home")
     Tab::Inbox => comma_app::msg("nav_inbox")
     Tab::People => comma_app::msg("nav_people")
-    Tab::Apps => comma_app::en_zh("Apps", "应用")
+    Tab::Apps => comma_app::msg("nav_apps")
     Tab::Drive => comma_app::msg("nav_drive")
     Tab::Plugins => comma_app::msg("nav_plugins")
     Tab::Settings => comma_app::msg("nav_settings")

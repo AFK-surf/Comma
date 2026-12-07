@@ -161,6 +161,28 @@ test "session: Google sign-in unsupported, cancel, error, direct issue and retir
     debug_assert(!b.contains("bearer-g3"), "no bearer leaked")
   }
 
+  // Web GIS ID-token flow: attempt platform "web" + credential body (no PKCE fields) signs in directly.
+  let web_info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "macos", version: Some("1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+    google: true,
+  }
+  let hw = FakeHost::new(web_info)
+  hw.start()
+  hw.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(hw.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_9\",\"client_id\":\"cid-web\",\"nonce\":\"nw9\",\"platform\":\"web\"}"), "web google attempt")
+  debug_assert(hw.grant_google_id_token("eyJ.id.token.web"), "web gis token granted")
+  let mut sent_web_google = ""
+  for r in hw.sent {
+    if r.req.path == "/v1/comma/auth/google" {
+      sent_web_google = r.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(sent_web_google.contains("\"credential\":\"eyJ.id.token.web\"") && sent_web_google.contains("\"client_kind\":\"web\"") && !sent_web_google.contains("\"authorization_code\""), "web google body uses credential: " + sent_web_google)
+  debug_assert(hw.respond("POST", "/v1/comma/auth/google", 200, sa_session_json("s_gw", "bearer-gw", "u_1", "lin@example.com")), "web google issued")
+  debug_assert(phase(hw) == "signed_in" && hw.active_bearer() == Some("bearer-gw"), "web google signed in")
+
   // CancelSignIn while /auth/google is in flight quarantines late issued credential and notifies ok=false.
   let h4 = FakeHost::new(test_host_info())
   h4.start()
@@ -254,6 +276,7 @@ test "account isolation and workspace switching: acct keys wiped on sign-out, se
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
   h.cmd(CoreCmd::SetComposer(CONV, "private draft of u1"))
   h.cmd(CoreCmd::MarkInboxRead(["g_1:t_review"].to_imm()))
+  h.advance(DRAFT_FLUSH_MS)
   debug_assert(h.store.get("acct:u_1:draft:cnv_1") == Some("private draft of u1"), "u1 draft persisted")
 
   // Sign out wipes all acct:u_1:* keys while preserving device settings & prefs.
@@ -324,4 +347,44 @@ test "abuse: 3-send bound (native -> captcha -> cap), expired challenges, mobile
     Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"native_proof\":true"), "iOS sends native_proof")
     None => debug_assert(false, "ios login request")
   }
+}
+
+test "session: every /v1/comma/auth/* request carries x-comma-session-transport: bearer and product requests omit it" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+
+  // Email login & verify (Core::auth_request).
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_t\",\"expires_in\":600}"), "login answered")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_t", "tok-t", "u_t", "lin@example.com")), "verify answered")
+
+  // Product bootstrap + auth session management endpoints (Core::api_request_within).
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("privacy")))
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"session_id\":\"s_t\",\"expires_at\":2000000000}"), "current session answered")
+  debug_assert(h.respond("GET", "/v1/comma/auth/sessions?limit=100", 200, "{\"data\":[{\"id\":\"s_t\",\"device_label\":\"Mac\",\"last_seen_at\":100},{\"id\":\"s_other\",\"device_label\":\"Win\",\"last_seen_at\":90}],\"has_more\":false}"), "sessions list answered")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RevokeSession("s_other")))
+  debug_assert(h.respond("DELETE", "/v1/comma/auth/sessions/s_other", 200, "{\"revoked\":true}"), "revoke session answered")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RevokeOtherSessions))
+  debug_assert(h.respond("POST", "/v1/comma/auth/sessions/revoke-all", 200, "{\"revoked_count\":0}"), "revoke others answered")
+
+  // Logout & Google attempt (Core::auth_request).
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}"), "logout answered")
+  h.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(h.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"ga_t\",\"client_id\":\"cid\",\"nonce\":\"n_t\",\"platform\":\"electron\"}"), "google attempt answered")
+
+  let mut auth_seen = 0
+  let mut product_seen = 0
+  for r in h.sent {
+    let transport = comma_protocol::header_value(r.req.headers, "x-comma-session-transport")
+    if r.req.path.starts_with("/v1/comma/auth/") {
+      auth_seen = auth_seen + 1
+      debug_assert(transport == Some("bearer"), "auth route must carry bearer transport: " + r.req.method + " " + r.req.path)
+    } else if r.req.path.starts_with("/v1/comma/") {
+      product_seen = product_seen + 1
+      debug_assert(transport.is_none(), "product route must not carry session transport: " + r.req.method + " " + r.req.path)
+    }
+  }
+  debug_assert(auth_seen >= 7 && product_seen >= 1, "checked both auth (" + auth_seen.to_string() + ") and product (" + product_seen.to_string() + ") routes")
 }

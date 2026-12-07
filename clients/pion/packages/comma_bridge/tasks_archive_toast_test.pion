@@ -1,0 +1,118 @@
+// A Task archived from the pages, through the bridge and the demo core, says how it went (useTaskArchive.ts): the
+// server's refusal (409) Could not update task in an error notice, the Task kept; its yes Task archived, the Task gone
+// from the Tasks; a Task the core cannot archive (unknown) a failure too, never silence.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (signed in over the demo, the archive commands held for the test to answer)
+fn tat_signed_in() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Archive(_)) => app.host.cmd(c)
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+fn tat_has_task(m : comma_app_state::AppModel, id : String) -> Bool {
+  for t in m.tasks.get() {
+    if t.id == id {
+      return true
+    }
+  }
+  false
+}
+
+fn tat_drawn(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(w) && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+let tat_path : String = "/v1/comma/groups/g_demo/conversations/t-smoke/archive"
+
+test "bridge archive (P1-274): a 409 says Could not update task, the Task kept; a yes says Task archived, the Task gone" {
+  let r = tat_signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  debug_assert(tat_has_task(m, "t-smoke"), "the Task shown")
+  // (refused)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t-smoke"))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", tat_path) == 1, "POST …/archive sent")
+  debug_assert(m.ui.notice.get() is None, "nothing said while it is in flight")
+  debug_assert(r.app.host.respond("POST", tat_path, 409, "{\"error\":{\"code\":\"conflict\",\"message\":\"The task changed\"}}"), "answered 409")
+  r.app.settle()
+  t.run_shown(1000.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("tasks_archive_failed"), "the failure said: \{n.title}")
+    None => debug_assert(false, "a 409 is said, never swallowed")
+  }
+  debug_assert(tat_drawn(t, comma_app::msg("tasks_archive_failed")), "its error toast shown within a second")
+  debug_assert(tat_has_task(m, "t-smoke"), "refused, the Task stays")
+  // (taken)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t-smoke"))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", tat_path) == 2, "asked again")
+  debug_assert(r.app.host.respond("POST", tat_path, 200, "{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"archived\",\"title\":\"\",\"runs_on\":null}"), "answered 200")
+  r.app.settle()
+  t.run_shown(1000.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.title == comma_app::msg("tasks_archive_success"), "the success said: \{n.title}")
+    None => debug_assert(false, "a yes is said")
+  }
+  debug_assert(tat_drawn(t, comma_app::msg("tasks_archive_success")), "its toast shown within a second")
+  debug_assert(!tat_has_task(m, "t-smoke"), "archived, the Task leaves the Tasks")
+  t.dispose()
+}
+
+test "bridge archive (P1-274): a Task the core cannot archive is said to have failed; one said once" {
+  let r = tat_signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask("t-nope"))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-nope/archive") == 0, "nothing sent")
+  let first = match m.ui.notice.get() {
+    Some(n) => {
+      debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("tasks_archive_failed"), "said as failed")
+      n.serial
+    }
+    None => {
+      debug_assert(false, "an archive the core cannot make is said")
+      -1
+    }
+  }
+  // (said once: later changes of Settings say nothing more of it)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
+  r.b.sync()
+  let again = match m.ui.notice.get() { Some(n) => n.serial; None => -2 }
+  debug_assert(again == first, "said once: \{first} -> \{again}")
+}

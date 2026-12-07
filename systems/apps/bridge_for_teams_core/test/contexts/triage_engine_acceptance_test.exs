@@ -71,6 +71,38 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     def evaluate(_snapshot, _identity, _opts), do: raise("transient gate outage")
   end
 
+  defmodule BlockingIntakeGate do
+    @behaviour SalixIM.Ports.TriageIntakeGate
+
+    @impl true
+    def evaluate(_snapshot, _identity, _opts) do
+      tracker = SystemsRuntime.fetch_env!(:bridge_for_teams_core, :triage_blocking_gate_tracker)
+      worker = SystemsRuntime.Proc.self()
+      Agent.update(tracker, fn workers -> workers ++ [worker] end)
+
+      SystemsRuntime.Proc.receive do
+        :release_blocking_gate ->
+          {:silence, "no_actionable_request", "Released by concurrency cap test.",
+           %{"provider" => "typesafe", "model" => "jev-1.13.0"}}
+      end
+    end
+  end
+
+  defmodule RecordingAdjacentContextGate do
+    @behaviour SalixIM.Ports.TriageIntakeGate
+
+    @impl true
+    def evaluate(snapshot, _identity, _opts) do
+      collector =
+        SystemsRuntime.fetch_env!(:bridge_for_teams_core, :triage_adjacent_context_collector)
+
+      Agent.update(collector, fn calls -> calls ++ [snapshot] end)
+
+      {:silence, "no_actionable_request", "Recorded adjacent channel context.",
+       %{"provider" => "typesafe", "model" => "jev-1.13.0"}}
+    end
+  end
+
   defmodule NoWakeWorkerDelivery do
     def notify_conversation(agent, source),
       do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
@@ -236,14 +268,15 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     assert [%{"status" => "created"}] = outcome.result["metadata"]["delegations"]
     refute_receive {:slack_reply_posted, _}
 
-    # Task admission checks the same channel window twice around preparation.
+    # Freeze reads channel context once; per-thread task admission checks the
+    # target thread twice around preparation without competing for channel budget.
     assert Fixture.collected_source_reads() |> Enum.map(&elem(&1, 0)) == [
              "clickhouse.tail",
              "clickhouse.list_changes",
              "clickhouse.latest_states",
              "clickhouse.channel_current",
-             "clickhouse.channel_current",
-             "clickhouse.channel_current"
+             "clickhouse.thread_current",
+             "clickhouse.thread_current"
            ]
   end
 
@@ -687,7 +720,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     assert run["authoritative"] == true
     assert run["status"] == "evaluated"
     Harness.assert_worker_assignment!(run)
-    assert [^root] = Bucketing.load!(namespace, Bucketing.scope_key(root))["open_receipts"]
+    assert [] == Bucketing.load!(namespace, Bucketing.scope_key(root))["open_receipts"]
 
     assert %Postgrex.Result{rows: [[0]]} =
              Repo.query!(
@@ -695,9 +728,9 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
                [run["run_id"]]
              )
 
-    # The explicit mention is immediate; the preceding ambient receipt retains
-    # its channel membership and remains visible through the thread context.
-    assert run["input_receipt_refs"] == ["receipt://run/r001"]
+    # The ambient root and directed agent reply share the same thread bucket,
+    # so the explicit mention seals both receipts together in one run.
+    assert run["input_receipt_refs"] == ["receipt://run/r001", "receipt://run/r002"]
     context_messages = run["input_snapshot"]["snapshot"]["slack_context"]["messages"]
     assert length(context_messages) == 3
     assert Enum.at(context_messages, 1)["text"] == "静态检查发现两个可疑改动，要我贴出来吗？"
@@ -883,6 +916,209 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
     refute Map.has_key?(prepared2, :worker_agent_id)
   end
 
+  test "Runtime caps concurrent evaluations and immediately resumes deferred scopes when a slot frees",
+       %{authority: authority} do
+    previous_gate = SystemsRuntime.get_env(:salix_im, :triage_intake_gate)
+
+    previous_tracker =
+      SystemsRuntime.get_env(:bridge_for_teams_core, :triage_blocking_gate_tracker)
+
+    {:ok, tracker} = Agent.start_link(fn -> [] end)
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(tracker) do
+        Enum.each(Agent.get(tracker, & &1), &SystemsRuntime.Proc.send(&1, :release_blocking_gate))
+        Agent.stop(tracker)
+      end
+
+      SystemsRuntime.put_env(:salix_im, :triage_intake_gate, previous_gate)
+
+      if is_nil(previous_tracker),
+        do: SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_blocking_gate_tracker),
+        else:
+          SystemsRuntime.put_env(
+            :bridge_for_teams_core,
+            :triage_blocking_gate_tracker,
+            previous_tracker
+          )
+    end)
+
+    SystemsRuntime.put_env(:salix_im, :triage_intake_gate, BlockingIntakeGate)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_blocking_gate_tracker, tracker)
+
+    namespace = "triage-concurrency-cap-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    server =
+      start_engine!(namespace,
+        debounce_ms: 0,
+        max_wait_ms: 1,
+        max_concurrent_evaluations: 1,
+        recovery_idle_ms: 60_000
+      )
+
+    root_a = ts(20)
+    root_b = ts(21)
+    directed_b = "<@#{authority["bot_user_id"]}> second concurrent thread"
+
+    Fixture.put_thread([
+      Fixture.mirrored_message(root_a, "U_LIN", "first concurrent thread"),
+      Fixture.mirrored_agent_message(root_b, "U_REVIEWER", directed_b)
+    ])
+
+    _receipt_a =
+      Fixture.admit_root!(server, authority, "Ev-cap-a", "first concurrent thread",
+        root_ts: root_a
+      )
+
+    worker_a =
+      SalixAgent.LiveLlmTestSupport.eventually(fn ->
+        case Agent.get(tracker, & &1) do
+          [pid] -> {:ok, pid}
+          _ -> :retry
+        end
+      end)
+
+    _receipt_b =
+      Fixture.admit_root!(server, authority, "Ev-cap-b", directed_b,
+        root_ts: root_b,
+        actor_id: "U_REVIEWER",
+        actor_kind: "agent",
+        event_type: "app_mention"
+      )
+
+    scope_b = Fixture.scope(authority, root_b)
+
+    gen_b =
+      SalixAgent.LiveLlmTestSupport.eventually(fn ->
+        with {:ok, %{"sealed_generations" => [%{"generation" => generation}]}} <-
+               Bucketing.load(namespace, scope_b),
+             state when state.deferred_concurrency? == true <- :sys.get_state(server, :infinity) do
+          {:ok, generation}
+        else
+          _ -> :retry
+        end
+      end)
+
+    state = :sys.get_state(server, :infinity)
+    assert map_size(state.active) == 1
+    assert Agent.get(tracker, & &1) == [worker_a]
+    assert RunFence.generation_status(namespace, scope_b, gen_b) == :missing
+
+    SystemsRuntime.Proc.send(worker_a, :release_blocking_gate)
+
+    worker_b =
+      SalixAgent.LiveLlmTestSupport.eventually(fn ->
+        case Agent.get(tracker, & &1) do
+          [^worker_a, pid] -> {:ok, pid}
+          _ -> :retry
+        end
+      end)
+
+    SystemsRuntime.Proc.send(worker_b, :release_blocking_gate)
+
+    runs =
+      SalixAgent.LiveLlmTestSupport.eventually(fn ->
+        case Triage.ledger_records(server) do
+          [_, _] = two -> {:ok, two}
+          _ -> :retry
+        end
+      end)
+
+    assert length(runs) == 2
+    assert Enum.all?(runs, &(&1["status"] == "evaluated"))
+    assert RunFence.generation_status(namespace, scope_b, gen_b) == :present
+  end
+
+  test "ambient ClickHouse threads bucket independently without swallowing while preserving adjacent channel context",
+       %{authority: authority} do
+    previous_gate = SystemsRuntime.get_env(:salix_im, :triage_intake_gate)
+
+    previous_collector =
+      SystemsRuntime.get_env(:bridge_for_teams_core, :triage_adjacent_context_collector)
+
+    {:ok, gate_calls} = Agent.start_link(fn -> [] end)
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(gate_calls), do: Agent.stop(gate_calls)
+      SystemsRuntime.put_env(:salix_im, :triage_intake_gate, previous_gate)
+
+      if is_nil(previous_collector),
+        do: SystemsRuntime.delete_env(:bridge_for_teams_core, :triage_adjacent_context_collector),
+        else:
+          SystemsRuntime.put_env(
+            :bridge_for_teams_core,
+            :triage_adjacent_context_collector,
+            previous_collector
+          )
+    end)
+
+    SystemsRuntime.put_env(:salix_im, :triage_intake_gate, RecordingAdjacentContextGate)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :triage_adjacent_context_collector, gate_calls)
+
+    namespace = "triage-per-thread-context-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    server = start_engine!(namespace, debounce_ms: 20, max_wait_ms: 100)
+
+    root_a = ts(30)
+    root_b = ts(31)
+    text_a = "谁在跟进 Atlas 登录事故？"
+    text_b = "午饭吃啥"
+
+    Fixture.put_thread([
+      Fixture.mirrored_message(root_a, "U_LIN", text_a) |> Map.put("thread_ts", ""),
+      Fixture.mirrored_message(root_b, "U_PENG", text_b) |> Map.put("thread_ts", "")
+    ])
+
+    receipt_a = Fixture.admit_root!(server, authority, "Ev-ctx-a", text_a, root_ts: root_a)
+    receipt_b = Fixture.admit_root!(server, authority, "Ev-ctx-b", text_b, root_ts: root_b)
+
+    scope_a = Fixture.scope(authority, root_a)
+    scope_b = Fixture.scope(authority, root_b)
+    assert Bucketing.scope_key(receipt_a) == scope_a
+    assert Bucketing.scope_key(receipt_b) == scope_b
+    refute scope_a == scope_b
+
+    runs =
+      SalixAgent.LiveLlmTestSupport.eventually(fn ->
+        case Triage.ledger_records(server) do
+          [_, _] = two -> {:ok, two}
+          _ -> :retry
+        end
+      end)
+
+    assert Enum.all?(runs, &(&1["status"] == "evaluated"))
+    assert Enum.all?(runs, &match?({:ok, ^&1}, Triage.replay(server, &1["run_id"])))
+
+    snapshots = Agent.get(gate_calls, & &1)
+    assert length(snapshots) == 2
+
+    target_texts =
+      Enum.map(snapshots, fn snapshot ->
+        ref = get_in(snapshot, ["slack_context", "decision_target", "source_ref"])
+
+        msg =
+          Enum.find(get_in(snapshot, ["slack_context", "messages"]), &(&1["source_ref"] == ref))
+
+        msg["text"]
+      end)
+
+    assert Enum.sort(target_texts) == Enum.sort([text_a, text_b])
+
+    # Every per-thread evaluation still sees the adjacent top-level channel message
+    # with a distinct thread_ref so Stage-1 keeps full prior/after channel context.
+    Enum.each(snapshots, fn snapshot ->
+      messages = get_in(snapshot, ["slack_context", "messages"])
+      assert Enum.map(messages, & &1["text"]) == [text_a, text_b]
+      assert length(Enum.uniq(Enum.map(messages, & &1["thread_ref"]))) == 2
+    end)
+
+    reads = Fixture.collected_source_reads()
+
+    assert Enum.map(reads, &elem(&1, 0)) == [
+             "clickhouse.channel_current",
+             "clickhouse.channel_current"
+           ]
+  end
+
   defp claim_triage_route!(authority, target) do
     route =
       authority
@@ -981,7 +1217,7 @@ defmodule BridgeForTeams.TriageEngineAcceptanceTest do
 
   ## Small helpers
 
-  defp scope(authority), do: Fixture.scope(authority, "__channel__")
+  defp scope(authority), do: Fixture.scope(authority, Fixture.root_ts())
 
   defp ts(n), do: Fixture.ts(n)
 end

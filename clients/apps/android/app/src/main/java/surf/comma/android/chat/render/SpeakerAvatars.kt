@@ -72,20 +72,26 @@ internal class SpeakerAvatars(private val timeline: ChatTimelineView) : Recycler
         }
     }
 
-    /** The Comma mark, as an Agent's mark is drawn: smaller than a face, centred in its place. */
+    /** The Comma mark filling the avatar's circle (`ic_cue_mark` draws an r=8 disc in a 20×20 viewport). */
     private fun drawMark(canvas: Canvas, alpha: Int) {
-        inset(AGENT_MARK_DP)
+        val pad = oval.width() * 0.125f
+        bounds.set(
+            (oval.left - pad).toInt(),
+            (oval.top - pad).toInt(),
+            (oval.right + pad).toInt(),
+            (oval.bottom + pad).toInt(),
+        )
         mark.bounds = bounds
         mark.alpha = alpha
         mark.draw(canvas)
     }
 
     private fun drawWorker(canvas: Canvas, alpha: Int) {
-        inset(AGENT_MARK_DP)
+        bounds.set(oval.left.toInt(), oval.top.toInt(), oval.right.toInt(), oval.bottom.toInt())
         fill.shader = null
         fill.color = ContextCompat.getColor(timeline.context, R.color.token_label_indigo)
         fill.alpha = alpha
-        canvas.drawCircle(bounds.exactCenterX(), bounds.exactCenterY(), bounds.width() / 2f, fill)
+        canvas.drawCircle(oval.centerX(), oval.centerY(), oval.width() / 2f, fill)
         val icon = (bounds.width() * 0.7f).toInt()
         val inset = (bounds.width() - icon) / 2
         sparkles.setBounds(bounds.left + inset, bounds.top + inset, bounds.left + inset + icon, bounds.top + inset + icon)
@@ -120,18 +126,5 @@ internal class SpeakerAvatars(private val timeline: ChatTimelineView) : Recycler
         val initials = PersonAvatarView.initials(name)
         val baseline = oval.centerY() - (letters.descent() + letters.ascent()) / 2f
         canvas.drawText(initials, oval.centerX(), baseline, letters)
-    }
-
-    /** [bounds]: a square of [sizeDp] centred in the avatar's place. */
-    private fun inset(sizeDp: Float) {
-        val size = sizeDp * density
-        val dx = (oval.width() - size) / 2f
-        val dy = (oval.height() - size) / 2f
-        bounds.set((oval.left + dx).toInt(), (oval.top + dy).toInt(), (oval.left + dx + size).toInt(), (oval.top + dy + size).toInt())
-    }
-
-    private companion object {
-        /** The Router's and a Worker's mark, inside a face's place (iOS `AgentAvatar`). */
-        const val AGENT_MARK_DP = 16f
     }
 }

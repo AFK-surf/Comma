@@ -136,6 +136,7 @@ fn main() -> Int {
     ("06-settings-appearance-studio", 1440.0, 900.0, 8),
     ("08-palette", 1440.0, 900.0, 12),
     ("08-palette-typed", 1440.0, 900.0, 13),
+    ("08-palette-found", 1440.0, 900.0, 40),
     ("09-chat-sidebar-cards", 1440.0, 900.0, 14),
     ("09-chat-sidebar-workers", 1440.0, 900.0, 15),
     ("09-chat-cards-answered", 1440.0, 900.0, 16),
@@ -159,6 +160,11 @@ fn main() -> Int {
     // (this device's Font size: Home at Large and at Small, beside 02-home-1440x900 at Default)
     ("16-home-font-large", 1440.0, 900.0, 33),
     ("16-home-font-small", 1440.0, 900.0, 34),
+    ("17-chat-replies-files", 1440.0, 900.0, 35),
+    ("18-settings-appearance-backdrop", 1440.0, 900.0, 36),
+    ("19-monoid-plugin-detail", 1440.0, 900.0, 37),
+    ("20-tasks-board-960", 960.0, 700.0, 38),
+    ("21-home-chat-replies", 1440.0, 900.0, 39),
   ]
   for dark in [false, true] {
     let mode = if dark { "dark" } else { "light" }
@@ -185,24 +191,64 @@ fn main() -> Int {
 fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   let route = match which {
     0 => comma_app_state::Route::Login
-    3 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+    3 | 38 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
     4 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
     10 => comma_app_state::Route::Place(comma_app_state::Nav::Inbox)
     11 => comma_app_state::Route::InboxOpen("t-smoke")
     17 | 18 | 19 | 20 | 26 | 27 | 28 | 29 | 30 => comma_app_state::Route::Place(comma_app_state::Nav::Drive)
-    21 | 22 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
+    21 | 22 | 37 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
     23 | 24 => comma_app_state::Route::Place(comma_app_state::Nav::Apps)
     25 => comma_app_state::Route::Place(comma_app_state::Nav::People)
-    14 | 15 | 16 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+    14 | 15 | 16 | 35 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
     _ => comma_app_state::Route::Home
   }
   let chat = match which {
     2 | 31 => comma_app_state::fixture_home_chat()
+    39 => [
+      comma_app_state::Message::{ id: "hu1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Can you summarize today's staging checks?")] },
+      comma_app_state::Message::{ id: "ha1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 30000L, parts: [comma_app_state::Part::Markdown("All 8 desktop packages passed and the release build finished in 124s.")] },
+      comma_app_state::Message::{ id: "ha2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 60000L, parts: [comma_app_state::Part::Markdown("Follow-up: I also verified the macOS and Windows delta patches on R2.")] },
+      comma_app_state::Message::{ id: "hu2", from: "", at_ms: comma_app_state::fixture_now_ms + 90000L, parts: [comma_app_state::Part::Said("Great — let's publish to staging now.")] },
+    ]
     _ => []
   }
   // (the cards' pictures: the smoke task's conversation is the one with the agent's cards)
   let threads = match which {
     14 | 15 | 16 => [("t-smoke", comma_app_state::fixture_card_chat())]
+    35 => [
+      (
+        "t-smoke",
+        [
+          comma_app_state::Message::{
+            id: "m-q1",
+            from: "",
+            at_ms: comma_app_state::fixture_now_ms,
+            parts: [
+              comma_app_state::Part::Quote("Windows staging 0.1.105 verification checklist"),
+              comma_app_state::Part::Said("@Lin Please verify the latest build notes and attach the release bundle: https://example.com/release"),
+            ],
+          },
+          comma_app_state::Message::{
+            id: "m-a1",
+            from: "Worker",
+            at_ms: comma_app_state::fixture_now_ms + 30000L,
+            parts: [comma_app_state::Part::Markdown("Done — verified [Release Notes](https://example.com/notes) and uploaded the report + summary below.")],
+          },
+          comma_app_state::Message::{
+            id: "m-u2",
+            from: "",
+            at_ms: comma_app_state::fixture_now_ms + 90000L,
+            parts: [comma_app_state::Part::Said("Looks clean! Ready to ship 0.1.106.")],
+          },
+          comma_app_state::Message::{
+            id: "m-a2",
+            from: "Worker",
+            at_ms: comma_app_state::fixture_now_ms + 120000L,
+            parts: [comma_app_state::Part::Markdown("Checklist archived — ready to trigger the staging release.")],
+          },
+        ],
+      ),
+    ]
     _ => comma_app_state::fixture_threads()
   }
   // (the Inbox baselines: the stand-in's clock then (561 days on), the review read once opened)
@@ -212,9 +258,24 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   files.push(comma_app_state::DriveFile::{ id: "f-revenue", space: "s-smoke", path: ["reports"], name: "revenue.xlsx", folder: false, size: 8192L, modified_ms: comma_app_state::fixture_now_ms - 90000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
   files.push(comma_app_state::DriveFile::{ id: "f-deck", space: "s-smoke", path: ["reports"], name: "release-plan.pptx", folder: false, size: 24576L, modified_ms: comma_app_state::fixture_now_ms - 95000000L, versions: 1, kind: comma_app_state::FileKind::KindOffice, body: "" })
   // (Settings' pages, which the baselines draw as the web build does)
-  let settings_page = which >= 5 && which <= 8
+  let settings_page = (which >= 5 && which <= 8) || which == 36
+  if which == 36 {
+    let h0 = hostapi::host()
+    hostapi::set_host(hostapi::Host::{ ..h0, window_backdrop_supported: Some(fn() { true }), set_window_backdrop: Some(fn(_k : Int) { true }) })
+  }
+  let tasks = match which {
+    38 => [
+      comma_app_state::TaskItem::{ id: "t-ip-1", title: "整理 Q4 季度报告", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+      comma_app_state::TaskItem::{ id: "t-ip-2", title: "预订下周上海出差行程", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 2, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-rev-1", title: "冒烟任务", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 2000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-done-1", title: "发布桌面端 0.1.110", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 3000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-can-1", title: "旧版构建缓存清理", state: comma_app_state::TaskState::Cancelled, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 4000L, report: "" },
+    ]
+    _ => comma_app_state::fixture_tasks()
+  }
   let m = comma_app_state::AppModel::new(
     route=route,
+    tasks=tasks,
     files=files,
     w=w,
     h=h,
@@ -238,6 +299,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     5 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }
     6 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
     7 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models)) }
+    36 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
     8 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
       let _ = m.dispatch(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 145.0, chroma: 0.08, lightness: 0.5, scheme: comma_app_state::Scheme::System }))
@@ -247,6 +309,14 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
       let _ = m.dispatch(comma_app_state::AppAction::PaletteType("go"))
       let _ = m.dispatch(comma_app_state::AppAction::PaletteMove(1, 9))
+    }
+    // (the words searched: a Message hit's excerpt under its Task, a file under its Task, the words marked)
+    40 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteType("brief"))
+      let hit = comma_app_state::TaskHit::{ id: "t-smoke", title: "冒烟任务", title_marks: [], excerpt: "…the smoke brief is ready for review", excerpt_marks: comma_app_state::find_text_highlights("…the smoke brief is ready for review", "brief"), message: "m2", updated_ms: comma_app_state::fixture_now_ms }
+      let file = comma_app_state::TaskFileHit::{ task: "t-q4", task_title: "整理 Q4 季度报告", message: "m1", index: 0, name: "q4-brief.xlsx", image: false, mime: "", size: 2048L, created_ms: comma_app_state::fixture_now_ms }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "brief", status: "ready", hits: [hit], files: [file] })))))
     }
     14 => { let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Context)) }
     15 => {
@@ -295,6 +365,67 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
       let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
       let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("docs.comma.surf/guide")))
+    }
+    35 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+        comma_app_state::ChatFile::{ message: "m-a1", index: -1, name: "release-report.pdf", mime: "application/pdf", kind: "file", path: "/uploads/release-report.pdf", size: 2457600L, local: false },
+        comma_app_state::ChatFile::{ message: "m-a1", index: -2, name: "summary.md", mime: "text/markdown", kind: "file", path: "/uploads/summary.md", size: 3240L, local: false },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "m-a1", reply_to: "m-q1", thread_root: "m-q1" },
+        comma_app_state::ReplyLink::{ message: "m-u2", reply_to: "m-a1", thread_root: "m-q1" },
+        comma_app_state::ReplyLink::{ message: "m-a2", reply_to: "m-q1", thread_root: "m-q1" },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/summary.md", comma_app_state::MediaState::MediaHere("# Release 0.1.106 Summary\n\n- Selectable chat text & native cursors\n- Workspace attachment downloads & preview\n- Reply connector lines & preview pills\n- Full-color plugin brand artwork\n".to_bytes(), "text/markdown")))))
+      let _ = m.dispatch(comma_app_state::AppAction::ToggleRightSidebar)
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("file:/uploads/summary.md")))
+    }
+    37 => {
+      let monoid = comma_app_state::Plugin::{
+        id: "monoid",
+        name: "Monoid",
+        summary: "Run tasks on still.fail stations",
+        description: "Connect Monoid workspaces and stations to execute tasks remotely across machines.",
+        icon: "brand:stillfail",
+        kind: comma_app_state::PluginKind::Mcp,
+        category: "plugins_category_integrations",
+        status: comma_app_state::PluginStatus::Connected,
+        tools: ["station_exec", "station_file"],
+        skills: ["deploy-check", "release-verify"],
+        stations: true,
+        tool_groups: true,
+        locked: true,
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsLoaded([monoid]))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("monoid")))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+        plugin_id: "monoid",
+        stations: [
+          comma_app_state::PluginStationRow::{ id: "st-1", workspace: "Lab Alpha", emoji: "🧪", station: "gt1", connected: true, connected_at: "2026-12-07T00:00:00Z", station_count: 3 },
+          comma_app_state::PluginStationRow::{ id: "st-2", workspace: "Backup Lab", emoji: "", station: "mac-0", connected: false, connected_at: "2026-12-06T00:00:00Z", station_count: 1 },
+        ],
+        stations_loaded: true,
+        stations_error: "",
+        stations_busy: false,
+        tool_groups: [
+          comma_app_state::PluginToolGroupRow::{ id: "tg-run", name: "Shell Execution", category: "Compute", enabled: true },
+          comma_app_state::PluginToolGroupRow::{ id: "tg-sync", name: "File Sync", category: "Storage", enabled: false },
+        ],
+        tool_groups_error: "",
+        tool_groups_busy: false,
+        sources: [
+          comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", missing_scopes: [] },
+        ],
+        sources_error: "",
+        sources_busy: "",
+      }))))
+    }
+    39 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "ha2", reply_to: "ha1", thread_root: "ha1" },
+        comma_app_state::ReplyLink::{ message: "hu2", reply_to: "ha2", thread_root: "ha1" },
+      ]))))
     }
     _ => ()
   }

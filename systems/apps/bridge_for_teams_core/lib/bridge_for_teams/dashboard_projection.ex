@@ -9,7 +9,7 @@ defmodule BridgeForTeams.DashboardProjection do
 
   import Ecto.Query
 
-  alias BridgeForTeams.{Agents, Conversations, ProjectOAuthConnections, Projects, Repo}
+  alias BridgeForTeams.{Conversations, ProjectOAuthConnections, Projects, Repo}
 
   alias BridgeForTeams.Salix.Client
   alias BridgeForTeams.Schema.{Organization, Project, ProjectDashboardSnapshot}
@@ -17,7 +17,6 @@ defmodule BridgeForTeams.DashboardProjection do
   @conversation_limit 100
   @stale_after_seconds 300
   @call_timeout_ms 5_000
-  @billing_timeout_ms 1_000
 
   defmodule RefreshFailed do
     @moduledoc """
@@ -306,35 +305,13 @@ defmodule BridgeForTeams.DashboardProjection do
     end
   end
 
-  defp fetch_token_usage(%Organization{salix_tenant_id: tenant_id}, %Project{} = project)
-       when is_binary(tenant_id) and tenant_id != "" do
-    project.id
-    |> Agents.list_agents()
-    |> Enum.map(fn agent -> billing_history(agent.salix_agent_id, tenant_id) end)
-    |> Enum.reduce(empty_usage(), &merge_usage(&2, &1))
-    # Turns a CMFT machine ran report their raw counts instead of Salix
-    # billing entries (`BridgeForTeams.Cmft.record_turn_usage/3`).
-    |> merge_usage(BridgeForTeams.Cmft.usage_totals(project.id))
-  end
-
-  defp fetch_token_usage(_org, _project), do: empty_usage()
-
-  defp billing_history(agent_id, tenant_id)
-       when is_binary(agent_id) and agent_id != "" and is_binary(tenant_id) and tenant_id != "" do
-    case call_with_retry(
-           fn -> Client.impl().billing_history(agent_id, tenant_id, limit: 500) end,
-           1,
-           @billing_timeout_ms
-         ) do
-      {:ok, %{"data" => entries}} when is_list(entries) -> usage_from_entries(entries)
-      {:ok, entries} when is_list(entries) -> usage_from_entries(entries)
-      {:error, reason} -> raise RefreshFailed, source: :billing, reason: reason
-      nil -> empty_usage()
-      other -> raise RefreshFailed, source: :billing, reason: {:invalid_result, other}
+  # The last 30 days, as the usage page shows them (`BridgeForTeams.UsageReport`).
+  defp fetch_token_usage(%Organization{} = org, %Project{} = project) do
+    case BridgeForTeams.UsageReport.totals(org, project) do
+      {:ok, usage} -> usage
+      {:error, reason} -> raise RefreshFailed, source: :usage, reason: reason
     end
   end
-
-  defp billing_history(_agent_id, _tenant_id), do: empty_usage()
 
   defp snapshot_attrs_from_sources(conversations, meetings, providers, usage) do
     %{
@@ -453,46 +430,6 @@ defmodule BridgeForTeams.DashboardProjection do
     |> Map.put_new(:connected_providers, [])
     |> Map.put_new(:meeting_count, 0)
   end
-
-  defp usage_from_entries(entries) do
-    entries
-    |> Enum.map(&usage_from_map/1)
-    |> Enum.reduce(empty_usage(), &merge_usage(&2, &1))
-  end
-
-  defp usage_from_map(usage) when is_map(usage) do
-    input = int(usage["prompt_tokens"] || usage[:prompt_tokens] || usage["input_tokens"])
-
-    output =
-      int(usage["completion_tokens"] || usage[:completion_tokens] || usage["output_tokens"])
-
-    cache_read = int(usage["cache_read_input_tokens"] || usage[:cache_read_input_tokens])
-    cache_write = int(usage["cache_write_input_tokens"] || usage[:cache_write_input_tokens])
-    total = int(usage["total_tokens"] || usage[:total_tokens])
-    total = if total > 0, do: total, else: input + output + cache_read + cache_write
-
-    %{
-      input: input,
-      output: output,
-      cache_read: cache_read,
-      cache_write: cache_write,
-      total: total
-    }
-  end
-
-  defp usage_from_map(_), do: empty_usage()
-
-  defp merge_usage(left, right) do
-    %{
-      input: left.input + right.input,
-      output: left.output + right.output,
-      cache_read: left.cache_read + right.cache_read,
-      cache_write: left.cache_write + right.cache_write,
-      total: left.total + right.total
-    }
-  end
-
-  defp empty_usage, do: %{input: 0, output: 0, cache_read: 0, cache_write: 0, total: 0}
 
   defp int(value) when is_integer(value) and value >= 0, do: value
   defp int(value) when is_integer(value), do: 0

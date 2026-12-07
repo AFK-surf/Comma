@@ -287,6 +287,24 @@ def pending_uploads(context):
                     "--cf-bundle-version", context["build_number"], "--limit", "2"))
 
 
+def failed_upload_error(context):
+    uploads = pending_uploads(context)
+    if not uploads:
+        return None
+    states = [record.get("attributes", {}).get("state") or {} for record in uploads]
+    if not all(isinstance(state, dict) and state.get("state") == "FAILED" for state in states):
+        return None
+    details = []
+    for state in states:
+        for item in state.get("errors") or []:
+            code = item.get("code")
+            description = item.get("description") or item.get("detail") or ""
+            message = f"{code}: {description}".strip(": ")
+            if message:
+                details.append(message)
+    return "; ".join(details) or json.dumps(states)
+
+
 def publish():
     context = load_context()
     build_id = context["resume_build_id"]
@@ -313,6 +331,12 @@ def publish():
             build_id = exact_build(context)
             if build_id:
                 break
+            upload_error = failed_upload_error(context)
+            if upload_error:
+                context["status"] = f"Apple upload failed: {upload_error}"
+                save_context(context)
+                raise ReleaseError(
+                    f"Apple rejected uploaded build {context['version']} ({context['build_number']}): {upload_error}")
             if time.monotonic() >= deadline:
                 context["status"] = "upload outcome unresolved"
                 save_context(context)

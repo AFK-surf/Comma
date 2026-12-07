@@ -19,6 +19,11 @@ defmodule SalixAgent.SkillFrontmatter do
   def parse(_content), do: %{}
 
   @valid_roles ~w(router worker)
+  @valid_workspace_capabilities %{
+    "local_computers" => :local_computers,
+    "cft_swarms" => :cft_swarms,
+    "team_admin" => :team_admin
+  }
 
   @doc "Validate activation and return catalog metadata for SKILL.md."
   def metadata(content, defaults \\ %{}) do
@@ -78,6 +83,28 @@ defmodule SalixAgent.SkillFrontmatter do
 
   def parse_builtin_roles(_),
     do: {:error, "roles must be a comma-separated list of router or worker"}
+
+  @doc """
+  Strictly parse and validate `workspace_capability` metadata for shipped built-in skills.
+  """
+  @spec parse_builtin_workspace_capability(term()) :: {:ok, atom() | nil} | {:error, String.t()}
+  def parse_builtin_workspace_capability(nil), do: {:ok, nil}
+  def parse_builtin_workspace_capability(""), do: {:ok, nil}
+
+  def parse_builtin_workspace_capability(raw) when is_binary(raw) do
+    normalized = raw |> scalar() |> String.downcase()
+
+    case Map.fetch(@valid_workspace_capabilities, normalized) do
+      {:ok, capability} ->
+        {:ok, capability}
+
+      :error ->
+        {:error, "workspace_capability must be one of: local_computers, cft_swarms, team_admin"}
+    end
+  end
+
+  def parse_builtin_workspace_capability(_),
+    do: {:error, "workspace_capability must be one of: local_computers, cft_swarms, team_admin"}
 
   def body(content) do
     case Regex.run(~r/\A---\r?\n.*?\r?\n---(?:\r?\n|\z)(.*)\z/s, content) do
@@ -144,7 +171,15 @@ defmodule SalixAgent.SkillFrontmatter do
   end
 
   defp maybe_put(acc, key, value)
-       when key in ["name", "description", "summary", "prompt_summary", "activation", "roles"] and
+       when key in [
+              "name",
+              "description",
+              "summary",
+              "prompt_summary",
+              "activation",
+              "roles",
+              "workspace_capability"
+            ] and
               value != "",
        do: Map.put(acc, key, value)
 

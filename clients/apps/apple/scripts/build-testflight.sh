@@ -161,7 +161,7 @@ security create-keychain -p "$keychain_password" "$keychain" >/dev/null
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$work_dir/distribution.p12" -k "$keychain" \
-  -P "$IOS_DISTRIBUTION_P12_PASSWORD" -T /usr/bin/codesign \
+  -f pkcs12 -P "$IOS_DISTRIBUTION_P12_PASSWORD" -T /usr/bin/codesign \
   >"$work_dir/keychain-import.log" 2>&1
 unset IOS_DISTRIBUTION_P12_PASSWORD
 # Build scripts from the selected source run later; leave them no exportable key.
@@ -258,6 +258,7 @@ for target, profile_name, bundle in [("Comma", "app", "surf.comma.ios"),
             "PROVISIONING_PROFILE_SPECIFIER": uuid}}},
         "info": {"path": str(work / f"{target}-Info.plist")}}
 targets["Comma"]["entitlements"] = {"path": str(work / "Comma.entitlements")}
+targets["CommaShareExtension"]["entitlements"] = {"path": str(work / "CommaShareExtension.entitlements")}
 spec = {
     "include": [{"path": str(source / "project.yml"), "relativePaths": True}],
     # The generated project is outside the source: Hermes and the engine's iroh are fetched into the source, and the

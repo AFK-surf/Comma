@@ -36,14 +36,14 @@ test("one key in two Groups, through Salix alone: the owner reaches it, no other
   const admissions = new DeviceMeshAdmissions();
   const runA = {};
   const runB = {};
-  admissions.set(runA, facts("wsA", "u_owner_a"));
-  admissions.set(runB, facts("wsB", "u_owner_b"));
+  admissions.set(runA, facts("wsA", "u_owner_a"), "salix:wsA");
+  admissions.set(runB, facts("wsB", "u_owner_b"), "salix:wsB");
 
   const asked: string[] = [];
   const admin = {
-    handle: async (r: { method: string; path: string; viewer: { sub: string } }) => {
-      asked.push(`${r.viewer.sub} ${r.method} ${r.path}`);
-      return { status: 200, headers: {}, body: Buffer.from(`{"who":"${r.viewer.sub}"}`) };
+    handle: async (r: { method: string; path: string; viewer: { sub: string }; host?: string | null }) => {
+      asked.push(`${r.viewer.sub} ${r.method} ${r.path} ${r.host ?? ""}`.trim());
+      return { status: 200, headers: {}, body: Buffer.from(`{"who":"${r.viewer.sub}","host":${JSON.stringify(r.host ?? null)}}`) };
     },
   } as never;
 
@@ -105,15 +105,21 @@ test("one key in two Groups, through Salix alone: the owner reaches it, no other
 
   // Each Group's device owner reaches the one key, and it goes through Salix.
   const a = reach(ownerA!, credential({ sub: "u_owner_a", ws: "wsA", role: "owner", device: ownerA!.id() }));
-  assert.deepEqual(await read(a), [200, '{"who":"u_owner_a"}']);
+  assert.deepEqual(await read(a), [200, '{"who":"u_owner_a","host":"salix:wsA"}']);
   assert.ok(carried > 0, "nothing went through Salix");
   const via = await a.nextVia(station.id(), null);
   assert.deepEqual(via, { via: "salix", closed: false });
   const b = reach(ownerB!, credential({ sub: "u_owner_b", ws: "wsB", role: "owner", device: ownerB!.id() }));
-  assert.deepEqual(await read(b), [200, '{"who":"u_owner_b"}']);
+  assert.deepEqual(await read(b), [200, '{"who":"u_owner_b","host":"salix:wsB"}']);
 
-  // Nothing else of the machine is served yet, to the owner either.
-  assert.equal((await read(a, "/chats"))[0], 403);
+  // Owner Task/chat routes are served with the workspace host; machine-wide admin routes remain refused.
+  assert.deepEqual(await read(a, "/chats"), [200, '{"who":"u_owner_a","host":"salix:wsA"}']);
+  const postRes = await a.request({ id: station.id() }, { method: "POST", path: "/sessions", body: new TextEncoder().encode("{}") });
+  assert.equal(postRes.status, 200);
+  for await (const _ of postRes.body) { /* drain */ }
+  assert.equal((await read(a, "/tools/access"))[0], 403);
+  assert.equal((await read(a, "/host"))[0], 403);
+  assert.equal((await read(a, "/connects"))[0], 403);
 
   // Another member of the Group has a valid credential, and is refused.
   const other = reach(member!, credential({ sub: "u_member", ws: "wsA", role: "member", device: member!.id() }));
@@ -126,7 +132,15 @@ test("one key in two Groups, through Salix alone: the owner reaches it, no other
   // Another Group's owner, with a credential for a Workspace this station is not told of.
   const elsewhere = reach(member!, credential({ sub: "u_owner_a", ws: "wsC", role: "owner", device: member!.id() }));
   await assert.rejects(read(elsewhere), /another workspace/);
-  assert.deepEqual(new Set(asked), new Set(["u_owner_a GET /overview", "u_owner_b GET /overview"]));
+  assert.deepEqual(
+    new Set(asked),
+    new Set([
+      "u_owner_a GET /overview salix:wsA",
+      "u_owner_b GET /overview salix:wsB",
+      "u_owner_a GET /chats salix:wsA",
+      "u_owner_a POST /sessions salix:wsA",
+    ]),
+  );
 
   // A's credential taken back: told over the run, and the connection ends; B's stays.
   const closed = new Promise<void>((resolve) => {
@@ -141,7 +155,7 @@ test("one key in two Groups, through Salix alone: the owner reaches it, no other
   // Its request finds the connection gone, or a new one refused; a new one is refused either way.
   await assert.rejects(read(a));
   await assert.rejects(read(a), /credential revoked/);
-  assert.deepEqual(await read(b), [200, '{"who":"u_owner_b"}']);
+  assert.deepEqual(await read(b), [200, '{"who":"u_owner_b","host":"salix:wsB"}']);
 
   // A's run ends: nothing is admitted for its Group; Salix's null says the same of B's.
   admissions.set(runA, null);

@@ -427,19 +427,23 @@
   color: color-mix(in srgb, var(--comma-chat-user-bubble-foreground) 50%, transparent);
 }
 
-/* A model, skill or tool the person mentioned: its icon and its name in bold, in the bubble's text color. */
+/* A model, skill, person or tool the person mentioned: inline so CSS text-autospace
+   crosses between the mention label and adjacent Han/Latin prose; the icon sits in
+   the start padding so it stays paired with the label's first line without making
+   the mention an atomic inline-flex box. */
 .comma-chat-user-mention {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--spacing-xxs);
-  max-width: 100%;
-  vertical-align: baseline;
+  position: relative;
+  display: inline;
+  padding-inline-start: calc(16px + var(--spacing-xxs));
 }
 
 .comma-chat-user-mention-icon {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
   display: flex;
-  flex-shrink: 0;
-  align-self: center;
+  align-items: center;
+  justify-content: center;
   width: 16px;
   height: 16px;
   color: inherit;
@@ -955,20 +959,20 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 
 .comma-chat-assistant-source-avatar {
   display: inline-flex;
-  width: 16px;
-  height: 16px;
+  width: var(--spacing-3xl);
+  height: var(--spacing-3xl);
   align-items: center;
   justify-content: center;
-  margin: 4px;
+  overflow: hidden;
   border: 0.5px solid var(--color-border-primary);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--color-text-codex);
   color: white;
 }
 
 .comma-chat-assistant-source-avatar > svg {
-  width: 12px;
-  height: 12px;
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
 }
 
 .comma-chat-message-assistant > .comma-chat-assistant-source-avatar {
@@ -977,20 +981,32 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter));
 }
 
+/* Router wears the same 24px circular disc as Worker avatars so Router and
+   Workers share the exact same outer diameter, surface weight, and glyph scale. */
 .comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark {
-  border: none;
-  border-radius: 0;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: var(--radius-full);
   padding: 0;
-  outline: none;
-  background: transparent;
+  background: var(--color-main-panel-item-bg);
   color: var(--color-text-primary);
 }
 
-/* All agent marks share a 16px visual size in a 24px column. */
+.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark > svg {
+  width: 85%;
+  height: 85%;
+}
+
+/* CommaLogoAnimation fills its full 730×730 viewBox without CommaProductMark's
+   2/20 padding, so 68% matches the static mark's 85% × (16/20) circle diameter. */
 .comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark
-  > :is(svg, .comma-logo-animation) {
-  width: 16px;
-  height: 16px;
+  > .comma-logo-animation {
+  width: 68%;
+  height: 68%;
+}
+
+.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark
+  .comma-logo-animation__nested-aperture {
+  fill: var(--color-main-panel-item-bg);
 }
 
 .comma-chat-assistant-source-label {
@@ -1798,17 +1814,21 @@ button.comma-chat-attachment-pill:hover {
 
 .comma-chat-reply-preview > .comma-chat-reply-preview-avatar {
   position: absolute;
-  inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter) + 2px);
-  inset-block-end: 3px;
-  width: 12px;
-  height: 12px;
+  inset-inline-start: calc(-1 * var(--comma-chat-avatar-gutter) + var(--spacing-xs));
+  inset-block-end: var(--spacing-sm);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   opacity: 0.55;
 }
 
-.comma-chat-reply-preview-avatar > svg,
+.comma-chat-reply-preview-avatar > svg {
+  width: 11px;
+  height: 11px;
+}
+
 .comma-chat-reply-preview-avatar.comma-chat-assistant-router-mark > svg {
-  width: 12px;
-  height: 12px;
+  width: 85%;
+  height: 85%;
 }
 
 .comma-chat-reply-preview-avatar[data-unavailable] {
@@ -1824,6 +1844,11 @@ button.comma-chat-attachment-pill:hover {
 .comma-chat-user-source-avatar > .comma-user-avatar > :is(img, span) {
   width: 100%;
   height: 100%;
+}
+
+.comma-chat-reply-preview-avatar.comma-chat-user-source-avatar
+  > .comma-user-avatar
+  > :is(img, span) {
   font-size: 8px;
   line-height: 1;
 }

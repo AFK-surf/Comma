@@ -11,9 +11,9 @@ comma_ui = { workspace = true }
 comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }
-mbt_compat = { workspace = true }
 player = { workspace = true }
 signals = { workspace = true }
+hostapi = { workspace = true }
 view = { workspace = true }
 headless = { workspace = true }
 ui = { workspace = true }

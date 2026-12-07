@@ -69,10 +69,12 @@ import { SwarmSettingsPage } from "./SwarmSettingsPage";
 import { SwarmStillfailPage } from "./SwarmStillfailPage";
 import { SwarmSkillsPage } from "./SwarmSkillsPage";
 import { SwarmsPage } from "./SwarmsPage";
+import { OrgSchedulesPage } from "./OrgSchedulesPage";
 import { scheduledView, SwarmTasksPage } from "./SwarmTasksPage";
 import { AlwaysOnSandboxesPage } from "./AlwaysOnSandboxesPage";
 import { TaskDetailPage, taskTitle } from "./TaskDetailPage";
 import { TriagePage } from "./TriagePage";
+import { UsagePage } from "./UsagePage";
 import {
   ErrorState,
   Forbidden,
@@ -127,6 +129,35 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
               />
             ))
           }
+        </OrgRoute>
+      );
+    case "org-usage":
+      return (
+        <OrgRoute title={messages.usage.title}>
+          {(context) =>
+            adminPage(context, "usage", route.org, (ready) => (
+              <UsagePage org={route.org} orgName={ready.org.name} />
+            ))
+          }
+        </OrgRoute>
+      );
+    case "project-usage":
+      return (
+        <OrgRoute title={messages.usage.title}>
+          {(context) => (
+            <UsagePage
+              key={route.project}
+              org={route.org}
+              orgName={context?.org.name}
+              project={route.project}
+            />
+          )}
+        </OrgRoute>
+      );
+    case "org-schedules":
+      return (
+        <OrgRoute title={messages.orgSchedules.title}>
+          {() => <OrgSchedulesPage key={route.org} org={route.org} />}
         </OrgRoute>
       );
     case "org-health":
@@ -461,6 +492,7 @@ function OrgOverview({ org }: { org: string }) {
       <OverviewPage
         canViewCoverage={ready?.capabilities.group_coverage ?? false}
         canViewHealth={ready?.capabilities.operations ?? false}
+        canViewUsage={ready?.capabilities.usage ?? false}
         onRetry={retryOverview}
         org={org}
         orgName={ready?.org.name}

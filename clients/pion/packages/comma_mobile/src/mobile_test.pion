@@ -427,7 +427,7 @@ test "Router: answering an inline question dispatches through the active model" 
   let card = comma_app_state::Card::Question("question-demo", "Choose a plan", [
     comma_app_state::Choice::{ id: "review", label: "Ask for review", detail: "", recommended: true },
     comma_app_state::Choice::{ id: "later", label: "Decide later", detail: "", recommended: false },
-  ])
+  ], comma_app_state::question_plain)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=[], chat=[
     comma_app_state::Message::{ id: "answer-demo", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Card(card)] },
   ])
@@ -793,5 +793,168 @@ test "Task: Jump to latest returns from history to the last reply" {
   debug_assert(t.query(view::Role::Button, label="Jump to latest").is_none(), "the button disappears at the end")
   t.run_shown(800.0)
   lg::assert_no_nested_glass(t, label="Task timeline back at its end")
+  t.dispose()
+}
+
+test "Settings: Shared heading is localized, Router API keys opens InboundApi, Signed-in devices manages sessions, and Workspace switches" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  m.version = mobile_bundle_version
+  let effects : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme Team" },
+  ], "ws-personal")))
+  let nav = MobileNav::new(tab=Tab::Settings)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Heading, label="settings_group_shared").is_none(), "raw i18n key settings_group_shared must never render")
+  debug_assert(t.query(view::Role::Heading, label=comma_app::msg("settings_shared")) is Some(_), "Shared section heading is localized")
+  // Language row displays "English" in En and "简体中文" in ZhCn (never "English" in ZhCn).
+  debug_assert(shows(t, "English"), "Settings Language row displays English in En")
+  comma_app::choose_language(m, "zh-CN")
+  t.run_shown(250.0)
+  debug_assert(shows(t, "简体中文") && !shows(t, "English"), "Settings Language row displays 简体中文 in ZhCn")
+  comma_app::choose_language(m, "en")
+  t.run_shown(250.0)
+  // Version row renders "1.0 (1)" bundle version (never leaks internal "-pion" tag)
+  debug_assert(shows(t, "1.0 (1)") && !shows(t, "0.1.0-pion"), "Settings Version row displays bundle version 1.0 (1)")
+  // Personal System section keeps hairline gap between Voice settings and Permissions (no wrapper box eating gap)
+  let vr = t.get(view::Role::Button, label="Voice settings").rect
+  let pr = t.get(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions)).rect
+  debug_assert(pr.1 > vr.1 + vr.3 + 0.1, "hairline gap preserved between Voice settings and Permissions: voice_bottom=\{vr.1 + vr.3}, perm_top=\{pr.1}")
+  // Workspace switcher opens and switches workspace
+  t.click(view::Role::Button, label="Workspace")
+  t.run_shown(600.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Workspaces], "Workspace row pushes Workspaces page")
+  need(t, ["Acme Team"], "Workspaces page lists other workspaces")
+  t.click(view::Role::Button, label="Acme Team")
+  t.run_shown(600.0)
+  debug_assert(effects.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SelectWorkspace("ws-team"))), "selecting a workspace dispatches SelectWorkspace")
+  debug_assert(nav.settings_path.get().length() == 0, "selecting a workspace pops back to Settings root")
+  // Router API keys opens InboundApi (not Models)
+  t.act(view::Role::Button, view::Action::Activate, label="Router API keys")
+  t.run_shown(600.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Category(comma_app_state::SettingsTab::InboundApi)], "Router API keys opens InboundApi")
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::InboundApi), "model settings tab synced to InboundApi")
+  let _ = nav.pop()
+  t.run_shown(600.0)
+  // Signed-in devices opens Sessions page, loads sessions, and revokes a non-current device
+  t.act(view::Role::Button, view::Action::Activate, label="Signed-in devices")
+  t.run_shown(600.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Sessions], "Signed-in devices pushes Sessions page")
+  debug_assert(effects.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("privacy"))), "Sessions page requests privacy/sessions area from core")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    sessions: Some([
+      comma_app_state::DeviceSession::{ id: "s-cur", label: "iPhone 16 Pro", platform: "ios", last_seen_ms: 0L, current: true },
+      comma_app_state::DeviceSession::{ id: "s-mac", label: "MacBook Pro", platform: "macos", last_seen_ms: 0L, current: false },
+      comma_app_state::DeviceSession::{ id: "s-ipad", label: "iPad Air", platform: "ios", last_seen_ms: 0L, current: false },
+    ]),
+  })))
+  t.run_shown(400.0)
+  need(t, ["iPhone 16 Pro", "MacBook Pro", "Sign out other devices"], "Sessions page renders devices and sign-out-others")
+  t.click(view::Role::Button, label="MacBook Pro")
+  t.run_shown(300.0)
+  debug_assert(effects.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RevokeSession("s-mac"))), "tapping another device revokes its session")
+  t.click(view::Role::Button, label="Sign out other devices")
+  t.run_shown(300.0)
+  debug_assert(effects.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RevokeOtherSessions)), "Sign out other devices dispatches RevokeOtherSessions")
+  t.dispose()
+}
+
+test "Settings Team Workspace & host version: hides personal-only rows, keeps redirected category header in lockstep with m.settings, and shows host version" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  m.version = "2.4.0 (42)"
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  let nav = MobileNav::new(tab=Tab::Settings)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(400.0)
+  debug_assert(shows(t, "2.4.0 (42)") && !shows(t, "1.0 (1)"), "host-provided m.version renders in Settings Version row")
+  debug_assert(t.query(view::Role::Button, label="Models").is_none() && t.query(view::Role::Button, label="Routines").is_none() && t.query(view::Role::Button, label="Voice settings").is_none(), "Team Workspace hides personal-only rows in mobile Settings")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamUsage)) is Some(_), "Team Workspace exposes Organization Usage in mobile Settings")
+  // Pushing a personal-only category (Models) in a Team Workspace redirects m.settings AND category_page header/body to TeamPermissions
+  nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Models))
+  t.run_shown(800.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamPermissions), "m.settings redirected Models -> TeamPermissions")
+  debug_assert(shows(t, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamPermissions)) && shows(t, comma_app::msg("team_settings_cap_appoint_admins")), "category_page header and body match redirected TeamPermissions")
+  t.dispose()
+}
+
+test "Settings mobile parity: Devices, Tailscale, Debug, Meetings & Condensed Debug gates, Task requests, and Team Organization" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let nav = MobileNav::new(tab=Tab::Settings)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices)) is Some(_), "My devices row shown")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale)) is Some(_), "Tailscale row shown")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Debug)) is Some(_), "Debug row shown")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Meeting)).is_none(), "Meetings hidden until personalMeetingBotEnabled")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::CondensedWorkspace)).is_none(), "Condensed hidden until condensedWorkspaceSettingsVisible")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("condensedWorkspaceSettingsVisible", "true"))))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Meeting)) is Some(_), "Meetings revealed when personalMeetingBotEnabled")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::CondensedWorkspace)) is Some(_), "Condensed revealed when condensedWorkspaceSettingsVisible")
+  t.act(view::Role::Button, view::Action::Activate, label="Task requests")
+  t.run_shown(700.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Category(comma_app_state::SettingsTab::TaskRequests)] && m.settings.get() == Some(comma_app_state::SettingsTab::TaskRequests), "Task requests opens TaskRequests category")
+  let _ = nav.pop()
+  t.run_shown(700.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamMembers)) is Some(_), "Team Organization rows shown in Team Workspace")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices)) is Some(_), "My devices stays visible in Team Workspace (matching iOS)")
+  debug_assert(t.query(view::Role::Button, label=comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale)).is_none(), "Tailscale hidden in Team Workspace")
+  t.dispose()
+}
+
+test "Mobile Drive tab requests ListSystemFiles on entry and renders System Files reactively" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let nav = MobileNav::new(tab=Tab::Drive)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "Opening Drive tab dispatches ListSystemFiles(\"/\")")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "SOUL.md", size: 128L, hash: "h1" }] }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "SOUL.md"), "System Files rendered reactively on mobile Drive tab")
+  t.dispose()
+}
+
+test "Mobile People tab shows honest loading/empty/error states (never fixture contacts) and formats blocked/auto/team roles" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let nav = MobileNav::new(tab=Tab::People)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(400.0)
+  // Loading (None) must NOT show fake fixture contacts like "Kai Chen" or "lin@example.com".
+  debug_assert(shows(t, comma_app::msg("common_loading")) && !shows(t, "Kai Chen") && !shows(t, "lin@example.com"), "Loading state never leaks fixture contacts")
+  // Empty (Some([])) shows empty message, never fixture contacts.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([]) })))
+  t.run_shown(250.0)
+  debug_assert(shows(t, comma_app::msg("task_requests_senders_empty")) && !shows(t, "Kai Chen") && !shows(t, "lin@example.com"), "Empty state never leaks fixture contacts")
+  // Real senders: auto-accept vs blocked with {name} substituted.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([
+      comma_app_state::PersonRow::{ id: "u1", name: "Alex", email: "alex@example.com", sends: Some(("g1", true)), receives: "", blocked: false },
+      comma_app_state::PersonRow::{ id: "u2", name: "Sam", email: "sam@example.com", sends: Some(("g2", false)), receives: "", blocked: true },
+    ]),
+  })))
+  t.run_shown(250.0)
+  debug_assert(shows(t, comma_app::msg("task_requests_mode_auto")) && shows(t, comma_app::msg("people_blocked", args=[("name", "Sam")])) && !shows(t, "{name}"), "Auto-accept and blocked labels render accurately")
+  // Team Workspace with empty members stays on loading (never falls back to personal/fixture) and shows error+retry on team failure.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  t.run_shown(250.0)
+  debug_assert(shows(t, comma_app::msg("common_loading")) && !shows(t, "Alex"), "Team People with loading members never falls back to personal")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, failed: "team_load_failed" }))))
+  t.run_shown(250.0)
+  debug_assert(shows(t, comma_app::msg("people_load_failed")) && !shows(t, "team_load_failed") && shows(t, comma_app::msg("tasks_archive_retry")), "Team People shows localized error and retry when team load fails")
   t.dispose()
 }

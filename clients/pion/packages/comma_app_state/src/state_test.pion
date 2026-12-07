@@ -305,7 +305,7 @@ test "drive, plugins, apps, people: listing, preview, add and take out, run, rol
   debug_assert(installed_plugins(ps).length() == 4 && plugin_categories(ps, "").length() == 2, "installed, categories")
   debug_assert(plugin_categories(ps, "linear")[0].1.length() == 1, "search")
   debug_assert(m.dispatch(AppAction::SetPlugin("github", true)) == [Effect::SetPlugin("github", true)], "added")
-  debug_assert(match find_plugin(m.plugins.get(), "github") { Some(p) => p.status == PluginStatus::Connected; None => false }, "connected")
+  debug_assert(match find_plugin(m.plugins.get(), "github") { Some(p) => p.status == PluginStatus::Available; None => false }, "where it was until the host lists it")
   debug_assert(filter_apps(fixture_apps(), "trip").length() == 1, "apps search")
   debug_assert(m.dispatch(AppAction::RunApp(Some("a-standup"))) == [Effect::RunApp("a-standup")] && m.app_running.get() == Some("a-standup"), "an app runs")
   debug_assert(people_listed("lin@example.com").length() == 2 && role_of_person("p-kai") == Role::Editor, "people")
@@ -463,4 +463,82 @@ test "new task: ⌘N opens the panel, Create asks once under its key, a refusal 
   let _ = m.dispatch(AppAction::SignedOut)
   let _ = m.dispatch(AppAction::OpenNewTask)
   debug_assert(m.new_task.get() == None, "signed out: no panel")
+}
+
+test "deep link LinkTask preserves workspace and group across same-workspace, cross-workspace, and cold sign-in" {
+  let ws_list = [
+    WorkspaceRef::{ id: "ws-personal", name: "Personal" },
+    WorkspaceRef::{ id: "ws-team", name: "Acme Team" },
+  ]
+  // 1) Same workspace opens route and emits OpenTaskIn(group, task) immediately
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  let fx1 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-personal", "g-deep", "t-deep")))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "same-ws route opened")
+  debug_assert(fx1 == [Effect::More(MoreCmd::OpenTaskIn("g-deep", "t-deep"))], "same-ws emits OpenTaskIn")
+  // 2) Cross-workspace switches workspace first, then opens route + OpenTaskIn once WorkspacesLoaded matches
+  let fx2 = m.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-team", "g-team", "t-team")))
+  debug_assert(fx2 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))], "cross-ws requests SelectWorkspace")
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-deep")), "cross-ws waits for workspace switch before navigating")
+  let fx3 = m.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
+  debug_assert(m.route.get() == Route::Tasks(TasksView::Board, None, Some("t-team")), "arriving on target workspace opens task route")
+  debug_assert(fx3 == [Effect::More(MoreCmd::OpenTaskIn("g-team", "t-team"))], "arriving on target workspace emits OpenTaskIn")
+  // 3) Cold sign-in before WorkspacesLoaded: does not emit premature OpenTaskIn; switches once workspaces arrive
+  let cold = AppModel::new(route=Route::Login)
+  let _ = cold.dispatch(AppAction::OpenLink(AppLink::LinkTask("ws-team", "g-cold", "t-cold")))
+  let fx_si = cold.dispatch(AppAction::SignedIn)
+  debug_assert(cold.route.get() == Route::Tasks(TasksView::Board, None, Some("t-cold")) && fx_si == [], "cold sign-in opens route and defers OpenTaskIn until workspaces arrive")
+  let fx_ws1 = cold.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  debug_assert(fx_ws1 == [Effect::Surface(SurfaceFx::SelectWorkspace("ws-team"))], "cold sign-in switches from default workspace to link workspace")
+  let fx_ws2 = cold.dispatch(AppAction::Surface(SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
+  debug_assert(fx_ws2 == [Effect::More(MoreCmd::OpenTaskIn("g-cold", "t-cold"))], "cold sign-in opens group/task once on link workspace")
+}
+
+test "settings platform & canonical IDs: Permissions shown on macOS and Web only; React kebab-case tab IDs resolve" {
+  let has_permissions = fn(p : Platform, web : Bool) -> Bool {
+    for g in settings_groups(platform=p, web~) {
+      if g.1.contains(SettingsTab::Permissions) {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(has_permissions(Platform::MacOS, false), "Permissions shown on macOS desktop")
+  debug_assert(!has_permissions(Platform::Windows, false), "Permissions hidden on Windows desktop")
+  debug_assert(!has_permissions(Platform::Linux, false), "Permissions hidden on Linux desktop")
+  debug_assert(has_permissions(Platform::Linux, true), "Permissions shown on Web to offer the Mac app")
+  debug_assert(settings_tab_of("usage-billing") == SettingsTab::UsageBilling, "usage-billing alias")
+  debug_assert(settings_tab_of("archived-tasks") == SettingsTab::ArchivedTasks, "archived-tasks alias")
+  debug_assert(settings_tab_of("shared-tasks") == SettingsTab::SharedTasks, "shared-tasks alias")
+  debug_assert(settings_tab_of("recommendations") == SettingsTab::Briefing, "recommendations alias")
+  // Team Workspace policy filtering: excludes localComputers tabs (Devices, Tailscale) and redirects personal-only tabs
+  let team_groups = settings_groups(team=true)
+  debug_assert(!team_groups[2].1.contains(SettingsTab::Devices) && !team_groups[2].1.contains(SettingsTab::Tailscale), "Team Workspace omits Devices and Tailscale")
+  let mt = AppModel::new()
+  let _ = mt.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true })))
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  debug_assert(mt.settings.get() == Some(SettingsTab::TeamSecurity), "Devices redirects to TeamSecurity in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Models))
+  debug_assert(mt.settings.get() == Some(SettingsTab::TeamPermissions), "Models redirects to TeamPermissions in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::UsageBilling))
+  debug_assert(mt.settings.get() == Some(SettingsTab::TeamUsage), "UsageBilling redirects to TeamUsage in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Briefing))
+  debug_assert(mt.settings.get() == Some(SettingsTab::General), "Briefing redirects to General in Team Workspace")
+  let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::SharedTasks))
+  debug_assert(mt.settings.get() == Some(SettingsTab::General), "SharedTasks redirects to General in Team Workspace")
+  // Opening a personal-only tab first, then receiving SettingsAction::Loaded(team=true), redirects it in place
+  let mt2 = AppModel::new()
+  let _ = mt2.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
+  debug_assert(mt2.settings.get() == Some(SettingsTab::Devices), "Devices allowed before team feed arrives")
+  let _ = mt2.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true })))
+  debug_assert(mt2.settings.get() == Some(SettingsTab::TeamSecurity), "Loaded(team=true) redirects already-open Devices to TeamSecurity")
+  // ThreadTitleLoaded populates fallback title and clears on WorkspaceSwitched and SignedOut
+  let _ = mt.dispatch(AppAction::ThreadTitleLoaded("t-unpaged", "Deep-linked Task Title"))
+  debug_assert(mt.thread_title("t-unpaged") == "Deep-linked Task Title", "thread title stored")
+  let _ = mt.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(mt.thread_title("t-unpaged") == "", "thread title cleared on workspace switch")
+  let _ = mt.dispatch(AppAction::ThreadTitleLoaded("t-unpaged-2", "Before Sign Out"))
+  debug_assert(mt.thread_title("t-unpaged-2") == "Before Sign Out", "thread title stored again")
+  let _ = mt.dispatch(AppAction::SignedOut)
+  debug_assert(mt.thread_title("t-unpaged-2") == "", "thread title cleared on sign out")
 }

@@ -411,7 +411,7 @@ defmodule SalixAgent.CollaborationPolicy do
   def host_command!(ctx) do
     unless host_command?(ctx) do
       raise "Only the host of this Task together can start, change or stop its Loop. " <>
-              "Ask the host to confirm in the Task; when the host asks you, do it then."
+              "Ask the host to directly mention @Comma or reply to you in the Task to confirm; when the host asks you, do it then."
     end
 
     :ok
@@ -431,7 +431,7 @@ defmodule SalixAgent.CollaborationPolicy do
 
   defp host_only_message(action) do
     "Only the host of this Collaborative Task can #{action}. " <>
-      "Members may discuss and review results; ask the host to confirm in the Task."
+      "Members may discuss and review results; ask the host to directly mention @Comma or reply to you in this Task to confirm."
   end
 
   @doc "Whether this round runs a Collaborative Task's Worker or sandbox sub-task Worker."

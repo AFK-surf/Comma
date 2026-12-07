@@ -1,0 +1,233 @@
+// Plugins through the bridge, over a `FakeHost` whose answers the test gives (P1-245 to P1-249): the toasts, a sign-in in
+// the browser from the press to Connected, the channels kept out of the list, the catalog's read and Retry, and a plugin
+// that moves once.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct PcbRun {
+  h : comma_core::FakeHost
+  b : Bridge
+  opened : Array[String]
+  settle : () -> Unit
+}
+
+let PCB_AT : String = "/v1/comma/workspaces/ws_1/plugins"
+
+fn pcb_plugin(id : String, installed : Bool) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"summary\":\"s\",\"category\":\"dev\",\"installed\":" + (if installed { "true" } else { "false" }) + ",\"locked\":false,\"mcps\":[],\"skills\":[]}"
+}
+
+fn pcb_catalog(github : Bool, linear : Bool) -> String {
+  "{\"data\":[" + pcb_plugin("github", github) + "," + pcb_plugin("linear", linear) + "]}"
+}
+
+// Signed in at Plugins, its catalog asked for and not answered.
+fn pcb_run() -> PcbRun {
+  let h = comma_core::FakeHost::new(test_info())
+  let s = comma_core::CoreSignals::new(h.core)
+  let opened : Array[String] = []
+  let held : Array[Bridge] = []
+  let settle = fn() {
+    let _ = s.apply(h.core)
+    for b in held {
+      b.sync()
+    }
+  }
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: s,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      h.cmd(c)
+      let _ = s.apply(h.core)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  })
+  held.push(b)
+  h.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  settle()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"V\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"W\"}}")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  settle()
+  PcbRun::{ h, b, opened, settle }
+}
+
+fn PcbRun::answer(self : PcbRun, method : String, path : String, status : Int, body : String) -> Unit {
+  debug_assert(self.h.respond(method, path, status, body), "asked: " + method + " " + path)
+  (self.settle)()
+}
+
+fn PcbRun::wait(self : PcbRun, ms : Int64) -> Unit {
+  self.h.advance(ms)
+  (self.settle)()
+}
+
+fn PcbRun::asks(self : PcbRun, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in self.h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn PcbRun::status(self : PcbRun, id : String) -> Option[comma_app_state::PluginStatus] {
+  match comma_app_state::find_plugin(self.b.model.plugins.get(), id) {
+    Some(p) => Some(p.status)
+    None => None
+  }
+}
+
+// (the toast shown: its title, words and tone)
+fn PcbRun::toast(self : PcbRun) -> (String, String, Bool) {
+  match self.b.model.ui.notice.get() {
+    Some(n) => (n.title, n.detail, n.tone == comma_app_state::NoticeTone::NoticeFailed)
+    None => ("", "", false)
+  }
+}
+
+test "plugins P1-245: an install refused and an uninstall failed are said in a failed toast, and nothing moves" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
+  debug_assert(r.toast() == (comma_app::msg("plugins_install_failed"), comma_app::msg("plugins_error_forbidden"), true), "refused: " + r.toast().0 + " / " + r.toast().1)
+  debug_assert(r.status("github") == Some(comma_app_state::PluginStatus::Available) && r.b.model.plugins_feed.get().acting.length() == 0, "as it was, its button back")
+  r.b.act(comma_app_state::AppAction::SetPlugin("linear", false))
+  r.answer("DELETE", PCB_AT + "/linear", 500, "{\"error\":\"internal\"}")
+  debug_assert(r.toast().0 == comma_app::msg("plugins_uninstall_failed") && r.toast().2, "the uninstall: " + r.toast().0)
+  debug_assert(r.status("linear") == Some(comma_app_state::PluginStatus::Connected), "still connected")
+}
+
+test "plugins P1-246: the page opens once, the sign-in is checked within 2 s, and the plugin is Connected once it is done" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
+  debug_assert(r.opened == ["https://github.example/auth"] && r.status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "its page opened; waited on")
+  r.wait(2000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "checked")
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
+  debug_assert(r.opened.length() == 1 && r.status("github") == Some(comma_app_state::PluginStatus::NeedsSetup), "still waited on, the page not opened again")
+  // Left: nothing asked. Shown again: at once.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  (r.settle)()
+  r.wait(30000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "not checked while away")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  (r.settle)()
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 3, "checked as it shows again")
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", true) + ",\"authorization\":null}")
+  debug_assert(r.status("github") == Some(comma_app_state::PluginStatus::Connected) && r.h.core.plugins().authorization.is_none(), "connected")
+  r.wait(200000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 3 && r.toast().0 == "", "and nothing more")
+  // Not done in 120 s: said.
+  let g = pcb_run()
+  g.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  g.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  g.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
+  g.wait(121000L)
+  debug_assert(g.toast() == (comma_app::msg("plugins_install_authorization_timed_out"), "", true) && g.status("github") == Some(comma_app_state::PluginStatus::Available), "given up: " + g.toast().0)
+}
+
+test "plugins P1-246: a sign-in waited on is not checked for a workspace left" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  (r.settle)()
+  debug_assert(r.h.core.current_workspace() == Some("ws_2") && r.h.core.plugins().authorization.is_none(), "let go as it switches")
+  r.wait(200000L)
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 1, "nothing asked for it")
+}
+
+test "plugins P1-247: WeChat and Signal connected are no plugins: the list is the catalog's" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  r.answer("GET", "/v1/comma/workspaces/ws_1/integrations/wechat", 200, "{\"connection\":{\"connect_id\":\"wx\",\"status\":\"connected\",\"login_status\":\"confirmed\",\"connection_active\":true,\"qrcode_url\":null,\"expires_at\":1},\"pending\":null}")
+  r.answer("GET", "/v1/comma/workspaces/ws_1/integrations/signal", 200, "{\"bindings\":[{\"binding_id\":\"b1\",\"kind\":\"user\",\"peer\":\"p\"}],\"pending_claims\":[]}")
+  let v = r.h.core.plugins()
+  debug_assert(v.wechat.is_some() && v.signal.is_some(), "both read")
+  let ids : Array[String] = []
+  for p in r.b.model.plugins.get() {
+    ids.push(p.id)
+  }
+  debug_assert(ids == ["github", "linear"], "the catalog's own: " + ids.join(","))
+}
+
+test "plugins P1-248: the window shows the read, its failure and Retry, which asks again and brings the list" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let shown = fn(words : String) -> Bool {
+    for d in t.drawn() {
+      if d.words == words && d.alpha > 0.5 {
+        return true
+      }
+    }
+    false
+  }
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=comma_app::msg("common_loading")) is Some(_) && !shown(comma_app::msg("plugins_no_results")), "being read")
+  r.answer("GET", PCB_AT, 500, "")
+  t.run_shown(300.0)
+  debug_assert(shown(comma_app::msg("plugins_load_failed")) && !shown(comma_app::msg("plugins_no_results")), "failed")
+  let asks = r.asks("GET", PCB_AT)
+  t.click(view::Role::Button, label=comma_app::msg("common_retry"))
+  (r.settle)()
+  debug_assert(r.asks("GET", PCB_AT) == asks + 1, "asked once more")
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  t.run_shown(300.0)
+  debug_assert(shown("github") && shown("linear") && !shown(comma_app::msg("plugins_load_failed")), "the list")
+  t.dispose()
+}
+
+test "plugins P1-249: a plugin stays where it is while asked, then moves once, added or taken out" {
+  let r = pcb_run()
+  r.answer("GET", PCB_AT, 200, pcb_catalog(false, true))
+  // (every state the model is given, as a frame would see it)
+  let seen : Array[String] = []
+  let held = signals::effect(fn() {
+    let (added, _) = comma_app_state::parted_plugins(r.b.model.plugins.get(), r.b.model.plugins_feed.get())
+    let ids : Array[String] = []
+    for p in added {
+      ids.push(p.id)
+    }
+    let now = ids.join("+")
+    if seen.length() == 0 || seen[seen.length() - 1] != now {
+      seen.push(now)
+    }
+  })
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  debug_assert(r.b.model.plugins_feed.get().activity("github") == Some(comma_app_state::PluginActivity::PluginInstalling), "installing as it is pressed")
+  r.b.act(comma_app_state::AppAction::SetPlugin("github", true))
+  debug_assert(r.asks("POST", PCB_AT + "/github/install") == 1 && seen == ["linear"], "asked once, unmoved")
+  r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", true) + ",\"authorization\":null}")
+  debug_assert(seen == ["linear", "github+linear"], "moved once: " + seen.join(" "))
+  r.b.act(comma_app_state::AppAction::SetPlugin("linear", false))
+  debug_assert(r.b.model.plugins_feed.get().activity("linear") == Some(comma_app_state::PluginActivity::PluginUninstalling) && seen.length() == 2, "uninstalling, unmoved")
+  r.answer("DELETE", PCB_AT + "/linear", 200, pcb_plugin("linear", false))
+  debug_assert(seen == ["linear", "github+linear", "github"], "taken out once: " + seen.join(" "))
+  held()
+}

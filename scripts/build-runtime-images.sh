@@ -129,6 +129,15 @@ build_archive() {
     if length == 1 then .[0] else error("missing or duplicate runtime input") end
   ' "${output_dir}/inputs.json")"
   local work_dir="${erofs_work_root}/${image_class}"
+  # EROFS-internal zstd level. The station archive is rebuilt whenever the station
+  # changes: at level 15 mkfs.erofs ran past 600 s on 4 CPUs for its tree, while
+  # level 6 with the outer pass took about 93 s for an archive about 7% larger.
+  # The shell is reused on most runs and keeps level 15. The outer zstd below
+  # stays at level 15 for download size.
+  local erofs_zstd_level=15
+  if [[ "${image_class}" == station ]]; then
+    erofs_zstd_level=6
+  fi
   rm -rf "${work_dir}"
   mkdir -p "${work_dir}"
 
@@ -150,9 +159,9 @@ build_archive() {
     --oci "${work_dir}/${image_class}.oci.tar" \
     --tar-out - \
     --meta-out "${work_dir}/${image_class}.meta.json" |
-    docker run --rm -i -v "${work_dir}:/work" comma-runtime-erofs-tools sh -euc '
+    docker run --rm -i -e "EROFS_ZSTD_LEVEL=${erofs_zstd_level}" -v "${work_dir}:/work" comma-runtime-erofs-tools sh -euc '
       if mkfs.erofs --help 2>&1 | grep -q "zstd"; then
-        compress="-zzstd,level=15"
+        compress="-zzstd,level=${EROFS_ZSTD_LEVEL}"
       elif mkfs.erofs --help 2>&1 | grep -q "lzma"; then
         compress="-zlzma,level=6"
       else

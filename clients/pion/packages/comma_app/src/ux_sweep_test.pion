@@ -1,0 +1,166 @@
+// Desktop Button Bounds & Hover Sweep Gate:
+// Enumerates every visible `Role::Button` across desktop pages (Home, Tasks Board & List, Inbox, Drive, Plugins,
+// Settings, Command Palette), verifies zero visible buttons overflow viewport bounds across 1440×900 / 1280×800 /
+// 960×720, and checks hover response at 1440×900 against a React-cited list of controls that intentionally keep a
+// static hover surface. Also verifies code block Copy hover visibility in dark mode.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn sweep_drawn_sig_in(t : ui::Tester, rx : Double, ry : Double, rw : Double, rh : Double) -> Array[(Int64, Int64, Double)] {
+  let out : Array[(Int64, Int64, Double)] = []
+  for d in t.drawn() {
+    if d.w > 0.0 && d.h > 0.0 && d.x + d.w >= rx - 1.0 && d.x <= rx + rw + 1.0 && d.y + d.h >= ry - 1.0 && d.y <= ry + rh + 1.0 {
+      out.push((d.ground, d.ink, d.alpha))
+    }
+  }
+  out
+}
+
+fn sweep_hover_changes(t : ui::Tester, r : (Double, Double, Double, Double)) -> Bool {
+  let (x, y, w, h) = r
+  t.move_to(1.0, 1.0)
+  t.run_shown(200.0)
+  let before = sweep_drawn_sig_in(t, x, y, w, h)
+  t.move_to(x + w * 0.5, y + h * 0.5)
+  t.run_shown(200.0)
+  let after = sweep_drawn_sig_in(t, x, y, w, h)
+  if before.length() != after.length() {
+    return true
+  }
+  for i, b in before {
+    let a = after[i]
+    if a.0 != b.0 || a.1 != b.1 || (a.2 - b.2).abs() > 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+// Controls that intentionally do not change fill/ink on hover, with exact React source references:
+// 1. Selected LeftRailItemControl (`LeftRail.tsx:47-90`, already lit at `bg-sidebar-bg-item`).
+// 2. Selected Drive space row (`DriveSpacesSidebar`, already lit at `bg-sidebar-bg-item`, positioned past `left_rail_width`).
+// 3. Round toolbar icon buttons (`TaskWorkspaceToolbarActions.tsx:162` `taskToolbarIconButtonClassName`:
+//    `hover:bg-fg-button hover:text-markdown-icon-primary`, tactile press scale only).
+// 4. Background buttons occluded behind an open modal dialog scrim.
+fn sweep_hover_exempt(page_name : String, label : String, bx : Double, workspace : String) -> Bool {
+  if (page_name == "Home" && label == "Home") ||
+    ((page_name == "TasksBoard" || page_name == "TasksList") && label == "Tasks") ||
+    (page_name == "Inbox" && label == "Inbox") ||
+    (page_name == "Drive" && label == "Drive") ||
+    (page_name == "Plugins" && label == "Plugins") {
+    return bx < comma_ui::left_rail_width
+  }
+  if page_name == "Drive" && label == workspace && bx >= comma_ui::left_rail_width {
+    return true
+  }
+  if page_name == "Inbox" && (label == msg("inbox_actions") || label == msg("inbox_filters_actions")) {
+    return true
+  }
+  if (page_name == "Settings" || page_name == "Palette") && label == "Sign in with Google" {
+    return true
+  }
+  false
+}
+
+fn sweep_page_report(name : String, m : comma_app_state::AppModel, w : Double, h : Double, check_hover : Bool) -> (Int, Array[String], Array[String]) {
+  m.act(comma_app_state::AppAction::Resized(w, h, 0.0))
+  let workspace = m.account.get().workspace
+  let t = page(m, w~, h~)
+  t.run_shown(300.0)
+  let btns = t.all(view::Role::Button)
+  let mut checked = 0
+  let no_hover : Array[String] = []
+  let out_of_bounds : Array[String] = []
+  for b in btns {
+    let (bx, by, bw, bh) = b.rect
+    if bw <= 0.0 || bh <= 0.0 {
+      continue
+    }
+    if by >= 0.0 && by + bh <= h {
+      if bx < -2.0 || bx + bw > w + 2.0 {
+        out_of_bounds.push("\{name}@\{w.to_int()}: \{b.label} rect=(\{bx.to_int()},\{by.to_int()},\{bw.to_int()},\{bh.to_int()})")
+      }
+      if check_hover && bx >= 0.0 && bx + bw <= w && !b.disabled && !sweep_hover_exempt(name, b.label, bx, workspace) {
+        checked += 1
+        if !sweep_hover_changes(t, b.rect) {
+          no_hover.push("\{name}@\{w.to_int()}: \{b.label}")
+        }
+      }
+    }
+  }
+  t.dispose()
+  (checked, no_hover, out_of_bounds)
+}
+
+test "desktop button sweep: visible enabled buttons stay in bounds across widths and react to hover" {
+  let pages : Array[(String, () -> comma_app_state::AppModel)] = [
+    ("Home", fn() { comma_app_state::AppModel::new() }),
+    ("TasksBoard", fn() { comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)) }),
+    ("TasksList", fn() { comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)) }),
+    ("Inbox", fn() { comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox)) }),
+    ("Drive", fn() { comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive)) }),
+    ("Plugins", fn() { comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins)) }),
+    ("Settings", fn() {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[], chat=[])
+      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+      m
+    }),
+    ("Palette", fn() {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[], chat=[])
+      m.act(comma_app_state::AppAction::OpenPalette)
+      m
+    }),
+  ]
+  let widths : Array[(Double, Double, Bool)] = [
+    (1440.0, 900.0, true),
+    (1280.0, 800.0, false),
+    (960.0, 720.0, false),
+  ]
+  let mut total_checked = 0
+  let all_no_hover : Array[String] = []
+  let all_oob : Array[String] = []
+  for wh in widths {
+    for entry in pages {
+      let (name, mk) = entry
+      let (c, nh, oob) = sweep_page_report(name, mk(), wh.0, wh.1, wh.2)
+      total_checked += c
+      for s in nh { all_no_hover.push(s) }
+      for s in oob { all_oob.push(s) }
+    }
+  }
+  let mut summary = "BUTTON_SWEEP checked=\{total_checked} no_hover=\{all_no_hover.length()} oob=\{all_oob.length()}"
+  for s in all_no_hover {
+    summary = summary + " | NO_HOVER:" + s
+  }
+  for s in all_oob {
+    summary = summary + " | OOB:" + s
+  }
+  debug_assert(total_checked >= 80, "swept at least 80 hoverable desktop buttons (got \{total_checked})")
+  debug_assert(all_oob.length() == 0 && all_no_hover.length() == 0, summary)
+}
+
+test "desktop button sweep: code block Copy hover ground contrasts with dark code table surface" {
+  comma_ui::set_dark(Some(true))
+  let m = comma_app_state::AppModel::new()
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(300.0)
+  let btn = t.get(view::Role::Button, label=msg("markdown_copy_code"))
+  let (bx, by, bw, bh) = btn.rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(100.0)
+  let c = comma_ui::colors()
+  let mut painted_hover_ground = false
+  for d in t.drawn() {
+    if (d.x - bx).abs() <= 1.0 && (d.y - by).abs() <= 1.0 && (d.w - bw).abs() <= 1.0 && (d.h - bh).abs() <= 1.0 && d.ground != 0L {
+      if d.ground == c.markdown_bg_inline_code && d.ground != c.markdown_bg_table {
+        painted_hover_ground = true
+      }
+    }
+  }
+  debug_assert(painted_hover_ground, "hovered Copy code button must paint markdown_bg_inline_code (distinct from dark markdown_bg_table)")
+  t.dispose()
+  comma_ui::set_dark(Some(false))
+}

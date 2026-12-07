@@ -90,6 +90,61 @@ func TestCopySkipsLegacyBundleWithoutInputIdentity(t *testing.T) {
 	}
 }
 
+func TestCopyDownloadsOnlyUnchangedInputsAndRejectsCorruptBytes(t *testing.T) {
+	approvedDir, outputDir, transportDir := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("PATH", transportDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("RUNTIME_TEST_TRANSPORT", transportDir)
+	curl := `#!/bin/sh
+while [ "$1" != "--output" ]; do
+  [ "$#" -gt 0 ] || exit 1
+  shift
+done
+archive=${4##*/}
+touch "$RUNTIME_TEST_TRANSPORT/$archive.requested"
+cp "$RUNTIME_TEST_TRANSPORT/$archive" "$2"
+`
+	if err := os.WriteFile(filepath.Join(transportDir, "curl"), []byte(curl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := runtimeinputs.Manifest{SchemaVersion: 1}
+	manifest := approvedManifest{SchemaVersion: 4}
+	for _, class := range []string{"shell", "station", "changed", "missing"} {
+		body := class + "-approved"
+		image := approvedImage{Class: class, InputDigest: digest(class), ArchiveSize: int64(len(body)),
+			ArchiveSHA256: strings.TrimPrefix(digest(body), "sha256:")}
+		manifest.Images = append(manifest.Images, image)
+		inputs.Images = append(inputs.Images, runtimeinputs.Image{Class: class, InputDigest: image.InputDigest})
+		if class == "station" {
+			body = strings.Repeat("x", len(body))
+		}
+		if class != "missing" {
+			if err := os.WriteFile(filepath.Join(transportDir, image.ArchiveSHA256+".erofs.zst"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	inputs.Images[2].InputDigest = digest("new inputs")
+	writeManifest(t, approvedDir, manifest)
+
+	reused, err := CopyWithDownload(inputs, approvedDir, outputDir, "https://example.test/runtime-bundles/sha256")
+	if err != nil || strings.Join(reused, ",") != "shell" {
+		t.Fatalf("reused = %v, error = %v", reused, err)
+	}
+	body, err := os.ReadFile(filepath.Join(outputDir, "shell.erofs.zst"))
+	if err != nil || string(body) != "shell-approved" {
+		t.Fatalf("restored shell archive = %q, error = %v", body, err)
+	}
+	entries, err := os.ReadDir(outputDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("output entries = %v, error = %v", entries, err)
+	}
+	request := filepath.Join(transportDir, manifest.Images[2].ArchiveSHA256+".erofs.zst.requested")
+	if _, err := os.Stat(request); !os.IsNotExist(err) {
+		t.Fatalf("changed runtime should not be downloaded: %v", err)
+	}
+}
+
 func writeManifest(t *testing.T, dir string, manifest approvedManifest) {
 	t.Helper()
 	data, err := json.Marshal(manifest)

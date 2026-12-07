@@ -345,7 +345,7 @@ TestFlight builds override both values in a temporary project. The workflow does
 After a TestFlight version bump, update `project.yml` and regenerate the Xcode project to keep local marketing versions equal.
 
 The `ios-testflight` GitHub environment requires one secret: `IOS_TESTFLIGHT_CONFIG`.
-It contains Base64-encoded gzip JSON with the app identifiers, API key, signing files, and tester group.
+It contains a Base64-encoded compressed configuration package with the app identifiers, API key, signing files, and tester group.
 Separate GitHub Variables are not required. The configuration helper checks GitHub's 48 KiB secret limit.
 
 Put these files in a private directory:

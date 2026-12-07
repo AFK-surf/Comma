@@ -84,7 +84,7 @@ export interface ColdStorage {
   pack(key: string): void | Promise<void>;
 }
 
-/// The most of a shared file the station fetches, as much as an agent may attach.
+/// The most of a shared inbound file the station fetches.
 const MAX_INBOUND_FILE = 50 * 1024 * 1024;
 
 const NOTHING_COLD: ColdStorage = { isCold: () => false, restore: () => {}, pack: () => {} };
@@ -174,7 +174,7 @@ export class Hub {
       running: () => [...this.actors.values()].filter((a) => a.processState() !== "cold").flatMap((a) => this.store.getSession(a.key)?.profile ?? []),
       clock: this.clock,
       eligible: options.eligible,
-      hostOf: (key) => this.store.taskHostOf(key),
+      hostOf: (key) => this.store.taskHostOf(key) ?? this.store.sessionHostOf(key),
     });
     this.live = new LiveHub((key) => this.transcripts(key), this.clock);
     this.deps = this.sessionDeps();

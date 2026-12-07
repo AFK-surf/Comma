@@ -131,7 +131,7 @@ defmodule Salix.Telemetry do
     "salix_analytics" => ~w(
       run_outcomes round_trends unknown_trends failed_rounds unconverged_sessions
       tool_rates tool_latency tool_error_types tool_top_sessions
-      llm_overview llm_reliability llm_speed llm_trends
+      llm_overview llm_reliability llm_speed llm_trends usage_hours
       error_overview deploy_rates session_costs routing_calls session_trace activity_trace
       convergence_drift trajectory_eval slack_mirror_search other
       slack_mirror_tail slack_mirror_changes slack_mirror_latest_states

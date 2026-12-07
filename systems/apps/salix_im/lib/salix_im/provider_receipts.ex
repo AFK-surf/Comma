@@ -477,15 +477,11 @@ defmodule SalixIM.ProviderReceipts do
           "addressing_kind" => addressing_kind,
           "trigger_kind" => trigger_kind,
           "fast_path" => trigger_kind != "none",
-          "bucket" =>
-            %{
-              "workspace_id" => workspace_id,
-              "channel_id" => channel_id,
-              "thread_ts" => root_thread_ts
-            }
-            |> then(fn bucket ->
-              if directed?, do: bucket, else: Map.put(bucket, "scope_kind", "channel")
-            end),
+          "bucket" => %{
+            "workspace_id" => workspace_id,
+            "channel_id" => channel_id,
+            "thread_ts" => root_thread_ts
+          },
           "endpoint_provenance" => %{
             "schema" => "comma.slack-clickhouse-etl-provenance.v1",
             "table" => "slack_messages",

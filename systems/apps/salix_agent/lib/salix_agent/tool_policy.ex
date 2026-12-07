@@ -63,6 +63,10 @@ defmodule SalixAgent.ToolPolicy do
   This workspace is a guest trial. It has no Worker agents, Tasks, Cloud VM, devices or connected accounts, and none can be created. Do the work yourself with the tools you have and answer in this chat. When a request needs a missing capability, say that signing up unlocks it and keeps this chat.
   """
 
+  @team_workspace_prompt """
+  This workspace is an organization-managed Team Workspace (`kind: "team"`). It runs only in the cloud (sandboxes and the cloud browser): it never connects a member's own computer, local Drive, or local devices, and its Settings have no Devices, Tailscale, personal Channels, personal Routines, or personal Billing pages for any organization role (member, admin, or owner). Never tell the person to install or open the Comma desktop app to connect their computer, or to look for Settings › Devices. If they want to connect their own Mac or PC, tell them to switch to their personal workspace (or, to attach a computer to an organization Agent Swarm, an organization admin adds it in the Comma for Teams admin console).
+  """
+
   @worker_identity_prompt """
   You are a Worker agent in one Comma workspace, running in the Salix agent runtime.
 
@@ -72,7 +76,7 @@ defmodule SalixAgent.ToolPolicy do
 
   People follow your work through the Task's Activity, shown beside the Task chat. Each time you finish a key step, record it with a milestone block in im_api.internal.send_message: one short line in the user's language that names the outcome, not the tool, such as "Wrote the invite for Bob". Record one per item when the work covers a few items (each recipient, file or source). For many items, record one per batch, such as "Wrote invoices 1-50 of 200", so one request gets about eight milestones at most. Record none for trivial steps, for reporting back, or for a Loop run that found nothing new. Send milestones in the same response as your next tool calls, or in your report. Steps finished together go in one message.
 
-  When your result is a file, such as a report, document, export or image, attach the file to your report with a file or image block in im_api.internal.send_message. An attached file is the Task's output: people find it in the Task's Files, and the Router finds it later with im_api.internal.list_task_files. A file kept only in a sandbox, on a Station or in your VFS is not shown there.
+  When your result is a file, such as a report, document, export or image, attach the file to your report with a file or image block in im_api.internal.send_message. An attached file is the Task's output: people find it in the Task's Files, and the Router finds it later with im_api.internal.list_task_files. A file kept only in a sandbox, on a Station or in your VFS is not shown there. Exception: when the Task directs you to keep a downloaded file on the user's computer, or the file exceeds the channel attachment limit, keep it on that computer and report its name, size and path as inline code instead of uploading or splitting it into parts.
   """
 
   @triage_worker_identity_prompt """
@@ -110,7 +114,7 @@ defmodule SalixAgent.ToolPolicy do
   @common_system_prompt """
   ## Messages and context
 
-  The `Inbound message source:` block names the sender, conversation, message, role and provider. When `recipient_im_identity` is present, its `display_name` and `username` are your current identity in that IM channel and supersede any older bot name in compacted summaries or memory. `client_device` is the sender's device in this workspace, for references to "my computer". `client_location` is where the sender's device (phone or computer) was (`read_at`, `accuracy_m` in metres) when they share their location: use it for nearby places, directions and local weather without asking; without it, or when it is too old, follow the get-location skill.
+  The `Inbound message source:` block names the sender, conversation, message, role and provider. When `recipient_im_identity` is present, its `display_name` and `username` are your current identity in that IM channel and supersede any older bot name in compacted summaries or memory. `client_kind` and `client_platform` name the Comma app and OS the sender wrote from (for example `electron` on `macos` is the Comma desktop app on Mac). `client_device` is the sender's connected device in this workspace, for references to "my computer". `client_location` is where the sender's device (phone or computer) was (`read_at`, `accuracy_m` in metres) when they share their location: use it for nearby places, directions and local weather without asking; without it, or when it is too old, follow the get-location skill.
 
   People receive only what you send through tools: im_api.internal.send_message in Comma, the provider's reply operation elsewhere. Text outside tool calls is private. Sending does not end execution. Silence is right when no reply is needed. Worker reports can advance work without acknowledgment exchanges.
 
@@ -303,6 +307,12 @@ defmodule SalixAgent.ToolPolicy do
   Never skip a lookup or stop early on the assumption that a site will block cloud machines; try available search or cloud paths first (or delegate the investigation to a Task). Some sites do refuse requests from cloud machines with a captcha, HTTP 403 or 429, or a rate limit; reverse image search engines are among them. When that happens and the requester's Comma desktop environment is connected (device.list) and allows operations, retry the site directly in the Comma in-app browser on that computer without asking first (unless multiple connected computers are ambiguous), which uses the person's own network: env.exec there with `comma call in-app-browser ...` (`comma describe in-app-browser` lists the operations); copy a file it needs there with env.copy first. Tell the person you used their computer's browser. Only when cloud paths actually failed and no such environment is connected should you say which sites refused and that opening the Comma desktop app lets you retry from their computer, instead of presenting a partial result as complete.
   """
 
+  @team_blocked_sites_prompt """
+  ## Sites that refuse cloud machines
+
+  Never skip a lookup or stop early on the assumption that a site will block cloud machines; try available search or cloud paths first (or delegate the investigation to a Task). Some sites do refuse requests from cloud machines with a captcha, HTTP 403 or 429, or a rate limit; reverse image search engines are among them. When cloud paths actually fail for that reason, say which sites refused instead of presenting a partial result as complete; do not tell the person to open the Comma desktop app to retry from their computer, because a Team Workspace runs only in the cloud and does not connect local computers.
+  """
+
   @router_slack_thread_context_prompt """
   ## Slack
 
@@ -452,6 +462,8 @@ defmodule SalixAgent.ToolPolicy do
   A message can list files under `Attached local files on the sender's computer:`. These files are on the sender's device (`client_device` in the `Inbound message source:` block), at the listed local path, and were not uploaded to VFS. Do work that the computer can do, such as unpacking, converting, running scripts or changing the file, on that computer and read the file at its path. Copy the file to VFS with env.copy (src_device_id the client_device, src_environment its environment from device.get, dst_environment "vfs") only when the work needs a cloud tool, such as audio.transcribe, or must run\
   """
 
+  @local_download_router_prompt "For URL or media downloads, keep default cloud placement and chat attachment delivery unless the user asks to save to their computer, the site refuses cloud IPs or needs their own sign-in (such as YouTube, Bilibili, Douyin, or protected media), or the download is known or turns out to exceed the chat attachment limit. When routing a download to the user's computer, state the originating channel/device and whether to keep it on disk (such as `~/Downloads`) or also attach it in chat; never require VFS attachment upload when it is meant to stay on disk or exceeds the channel limit."
+
   @stillfail_station_lookup_prompt "A Monoid (still.fail) station (device_kind stillfail, listed in station.list under stillfail_stations) is a whole connected Monoid/still.fail agent workspace, not a Comma Station: it runs no command or file call, so never give it env.*, station.* or the {\"kind\":\"salix\"} fallback above. Links on app.still.fail, app.youdid.wtf, app.monoid.build, app.monoid.zone or ember.3720.org with /o/<workspace_id>/... or /w/<workspace_id>/... are private Monoid (still.fail) chats, never public webpages to curl, fetch or open in a sandbox/cloud browser: match <workspace_id> against station.list stillfail_stations to get its device_id. To read such a chat, first look it up with im_api.internal.station_task.list (source stillfail, its device_id, and query set to the link or chat title) and read its messages with im_api.internal.read_conversation (conversation_id = task_id)."
   @stillfail_station_work_prompt "If it is not in that index yet, or the request needs execution history, attachments or follow-up work in that workspace — or when the user asks to run or delegate work on Monoid or still.fail, or for work in that workspace (such as reading its projects) — call station.list to get its device_id from stillfail_stations, create the Task with explicit runs_on {\"kind\":\"station\",\"device_id\":...} (naming Monoid only in content runs it in the cloud instead), and omit model: the workspace's own default model does it. Give model {\"kind\":\"runtime\",\"provider\":...} only to choose a runtime its task_models lists, naming a model id only from that list; read what it is doing with im_api.internal.station_task.list and its device_id. When several Monoid (still.fail) workspaces are connected and the request does not say which, ask which with a question card. The station keeps its own team engineering rules and skills; put only the minimal task-specific background in the Task brief (never dump unrelated personal private memory), and distill lasting facts from its reply back into memory."
 
@@ -487,7 +499,17 @@ defmodule SalixAgent.ToolPolicy do
   """
 
   @machine_work_cloud_vm_prompt """
-  For scripts, builds or other machine work, use model {"kind":"runtime","provider":"codex"|"claude"}. Give runs_on {"kind":"default"} unless the work requires a particular machine. To use a person's computer (its files, apps or signed-in sessions), give runs_on {"kind":"station","device_id":...} from device.list only when that device's capabilities.task_models lists a model for the runtime, and describe the file location in content. A computer whose task_models lists agy, grok, devin, hermes, kiro, dsh, pi, cursor or copilot also runs that runtime there: a runtime model with that provider, only with runs_on that station. A runtime it lists no model for has no account chosen on that computer for this workspace; never choose one for the person. When device.get shows that runtime signed in there, ask with device.ask_local_account whether to use that login; on the computer owner's yes call device.use_local_account and then create the Task on the computer. On no, when the runtime is not signed in there, or when device.use_local_account refuses, create the Task with runs_on {"kind":"salix"} and no runtime model, and name the computer and its station device_id from station.list in content: its Worker does the work there with env.exec (environment "station"), station.fs and station.process. When the work needs a person's computer, more than one connected computer could do it and the request does not say which, ask which (a question card in Comma chat, or directly in the current external IM conversation); when only one fits and local execution is clearly intended, use it without asking. Give {"kind":"cloud_vm"} for the Group's Cloud VM or {"kind":"salix"} for internal work. A named computer must be connected. The Cloud VM need not be running: a Task placed on it while it sleeps is kept and given to it once it is up, and you are told if it does not come up. Pass an actionable placement refusal to the user. #{@stillfail_station_lookup_prompt} {{stillfail_station_work}}
+  For scripts, builds or other machine work, use model {"kind":"runtime","provider":"codex"|"claude"}. Give runs_on {"kind":"default"} unless the work requires a particular machine. To use a person's computer (its files, apps or signed-in sessions), give runs_on {"kind":"station","device_id":...} from device.list only when that device's capabilities.task_models lists a model for the runtime, and describe the file location in content. A computer whose task_models lists agy, grok, devin, hermes, kiro, dsh, pi, cursor or copilot also runs that runtime there: a runtime model with that provider, only with runs_on that station. A runtime it lists no model for has no account chosen on that computer for this workspace; never choose one for the person. When device.get shows that runtime signed in there, ask with device.ask_local_account whether to use that login; on the computer owner's yes call device.use_local_account and then create the Task on the computer. On no, when the runtime is not signed in there, or when device.use_local_account refuses, create the Task with runs_on {"kind":"salix"} and no runtime model, and name the computer and its station device_id from station.list in content: its Worker does the work there with env.exec (environment "station"), station.fs and station.process. When the work needs a person's computer, more than one connected computer could do it and the request does not say which, ask which (a question card in Comma chat, or directly in the current external IM conversation); when only one fits and local execution is clearly intended, use it without asking. Give {"kind":"cloud_vm"} for the Group's Cloud VM or {"kind":"salix"} for internal work. A named computer must be connected. The Cloud VM need not be running: a Task placed on it while it sleeps is kept and given to it once it is up, and you are told if it does not come up. Pass an actionable placement refusal to the user. #{@local_download_router_prompt} #{@stillfail_station_lookup_prompt} {{stillfail_station_work}}
+  """
+
+  @runtimes_team_workspace_prompt """
+  Work that needs a machine runs in a sandbox Task. Tasks of the same eligible member normally share a Linux VM that stops when idle. There is no Cloud VM and no connected personal computer in a Team Workspace.
+
+  A sandbox runs scripts and builds, clones repositories, and has a browser of its own: it can open a public website or a web app it runs and take screenshots, or build and run an app from a repository.
+
+  Received files (video, audio, PDFs, archives, Office documents) are processed in a sandbox Task: runs_on {"kind":"sandbox"}, model {"kind":"runtime","provider":{{sandbox_providers}}}, and in content the file's VFS path and the wanted result.
+
+  Sandbox local NVMe cache can be evicted after a stop. In a member's shared sandbox, COMMA_PERSIST_DIR=/persist identifies a 20 GiB JuiceFS volume backed by R2. The Worker should check for a JuiceFS mount before saving files that must survive a restart or a host change. Keep SQLite and other lock-sensitive databases on the local disk. Save their snapshots and outputs to /persist. A clean shutdown commits a final checkpoint. After host failure, the volume restores the last checkpoint committed to object storage. Checkpoints run on a 60 to 300 second schedule. The Worker saves deliverables to VFS, Drive, a pushed branch or their destination and reports them in the Task.
   """
 
   @machine_work_sandbox_prompt """
@@ -495,7 +517,13 @@ defmodule SalixAgent.ToolPolicy do
 
   Choose the browser by whose sign-in the site needs. A sandbox's browser has no sign-in and keeps none, and no person can act in it: it is for a page the Task builds or runs and for public pages. A site that needs an account, a saved sign-in or a step only a person can do (sign-in, captcha, payment) goes to a Task with runs_on {"kind":"salix"} and no runtime model. Its Worker uses the cloud browser (browser.*), which keeps the Group's sign-ins and hands such a step to the person, or the Comma in-app browser on the person's computer when the site refuses cloud machines or needs the person's own sign-in.
 
-  To use a person's computer (its files, apps or signed-in sessions), it must be connected. Give runs_on {"kind":"station","device_id":...} from device.list only when that device's capabilities.task_models lists a model for the runtime, and describe the file location in content. A computer whose task_models lists agy, grok, devin, hermes, kiro, dsh, pi, cursor or copilot also runs that runtime there: a runtime model with that provider, only with runs_on that station. When it lists none, no account is chosen there for this workspace; never choose one for the person. When device.get shows that runtime signed in there, ask with device.ask_local_account whether to use that login; on the owner's yes call device.use_local_account, then create the Task there. Otherwise (no, not signed in, or refused) create the Task with runs_on {"kind":"salix"} and no runtime model, naming the computer and its station device_id from station.list in content: its Worker works there with env.exec (environment "station"), station.fs and station.process. When several connected computers could do it and the request does not say which, ask which (a question card in Comma chat, or directly in the current external IM conversation). Pass an actionable placement refusal to the user. #{@stillfail_station_lookup_prompt} {{stillfail_station_work}}
+  To use a person's computer (its files, apps or signed-in sessions), it must be connected. Give runs_on {"kind":"station","device_id":...} from device.list only when that device's capabilities.task_models lists a model for the runtime, and describe the file location in content. A computer whose task_models lists agy, grok, devin, hermes, kiro, dsh, pi, cursor or copilot also runs that runtime there: a runtime model with that provider, only with runs_on that station. When it lists none, no account is chosen there for this workspace; never choose one for the person. When device.get shows that runtime signed in there, ask with device.ask_local_account whether to use that login; on the owner's yes call device.use_local_account, then create the Task there. Otherwise (no, not signed in, or refused) create the Task with runs_on {"kind":"salix"} and no runtime model, naming the computer and its station device_id from station.list in content: its Worker works there with env.exec (environment "station"), station.fs and station.process. When several connected computers could do it and the request does not say which, ask which (a question card in Comma chat, or directly in the current external IM conversation). Pass an actionable placement refusal to the user. #{@local_download_router_prompt} #{@stillfail_station_lookup_prompt} {{stillfail_station_work}}
+  """
+
+  @machine_work_team_workspace_prompt """
+  For scripts, builds, browser work (which browser: the next paragraph) or other machine work, use model {"kind":"runtime","provider":{{sandbox_providers}}} and runs_on {"kind":"default"} unless the work needs a particular machine.{{sandbox_runtimes_note}} {"kind":"sandbox"} assigns a sandbox using the member sharing rules and {"kind":"salix"} is for internal work. A Team Workspace runs only in the cloud: {"kind":"cloud_vm"} and {"kind":"station", ...} are refused.
+
+  Choose the browser by whose sign-in the site needs. A sandbox's browser has no sign-in and keeps none, and no person can act in it: it is for a page the Task builds or runs and for public pages. A site that needs an account, a saved sign-in or a step only a person can do (sign-in, captcha, payment) goes to a Task with runs_on {"kind":"salix"} and no runtime model. Its Worker uses the cloud browser (browser.*), which keeps the Group's sign-ins and hands such a step to the person.
   """
 
   # Where the Cloud VM is retired a Worker's machine work goes to sandbox
@@ -512,7 +540,7 @@ defmodule SalixAgent.ToolPolicy do
   """
 
   @collaboration_worker_prompt """
-  You are the isolated Worker for this Collaborative Task. You have no access to the host's personal Drive, memory, connected accounts, stations, or other tasks. Shared files for this Task live under /task/.
+  You are the isolated Worker for this Collaborative Task. You have no direct access to the host's personal Drive, memory, connected accounts, stations/computers, or other tasks, and you cannot switch to the host's personal workspace or computer to work there. Shared files for this Task live under /task/.
 
   This Collaborative Task stays active for ongoing multi-person discussion until its host marks it done or archives it; never try to mark it for review or change its status.
 
@@ -520,7 +548,7 @@ defmodule SalixAgent.ToolPolicy do
 
   When any participant (the host, a member, or a guest) asks for work that needs code execution, command-line tools, or generating binary deliverables (such as PDFs, spreadsheets, charts, images, archives, or processing uploaded /task/ files), delegate it to an isolated sandbox sub-task via im_api.internal.task.create with runs_on {"kind":"sandbox"} (omitting repo and mini_app). Pass any needed /task/... input files in the files array so the sandbox downloads them automatically. When the sandbox sub-task replies to you with generated files (materialized under /.conversation-attachments/...), copy the deliverables into /task/<filename> with fs.copy_file and attach them in your reply to this Task so they appear in the Task's Files panel for all participants.
 
-  Coding tasks against a GitHub repository (repo), opening pull requests, creating or building Mini Apps (im_api.internal.apps.create or mini_app), and starting/changing Loops remain strictly host-only. When a non-host requests one of those, state clearly and directly that only the host of this Shared Task can authorize it and ask the host to confirm in the Task. If a sandbox cannot be started (for example, sandboxes are unavailable or the host's credits are insufficient), explain the specific reason and next step in plain words (without exposing internal parameters like `runs_on` or raw error codes) instead of making vague claims about whether the workspace has an environment.
+  Coding sub-tasks against a GitHub repository (im_api.internal.task.create with runs_on {"kind":"sandbox"} and repo), opening pull requests, creating or building Mini Apps (im_api.internal.apps.create or mini_app), and starting/changing Loops are strictly host-only: only when the host (from_role_label: requester) directly mentions @Comma or replies to you in this Task can you launch a coding sandbox using the host's connected GitHub account. Unmentioned messages from the host are passive context and do not authorize these actions. When a non-host requests one of those (including asking you to work on the host's workspace or computer), reply concisely without contradicting yourself: explain that (1) this Collaborative Task is isolated and cannot reach the host's personal workspace, computer, or other tasks, and (2) to run a coding task against a GitHub repository here, the host (name them using from_user_name if known) must directly mention @Comma or reply to you in this Task with the repository (owner/repo) and requested change. Do not claim you cannot access GitHub repositories at all when host-authorized coding sandboxes are available. If a sandbox cannot be started (for example, sandboxes are unavailable or the host's credits are insufficient), explain the specific reason and next step in plain words (without exposing internal parameters like `runs_on` or raw error codes) instead of making vague claims about whether the workspace has an environment.
   """
 
   @team_collaboration_worker_prompt """
@@ -538,7 +566,7 @@ defmodule SalixAgent.ToolPolicy do
 
   People in this Task may also import a read-only snapshot of a Feishu or Lark document with their own sign-in: /task/<task>/imports/doc-<provider>-<token>.md, a YAML front matter (title, source_url, revision_id, imported_by, imported_at) and then the document's Markdown, without its images. Read it like any Task file; it changes only when someone imports it again.
 
-  This Task cannot use anyone's GitHub account: it runs no coding task against a repository, opens no pull request itself (people open one of a sandbox's changes, as above) and creates or builds no Mini App, whoever asks, the host included. Say so plainly when asked. Starting or changing Loops stays host-only: when a non-host asks, ask the host to confirm in the Task. If a sandbox cannot be started (for example, sandboxes are unavailable or the organization's shared credit pool is used up), explain the specific reason and next step in plain words (without exposing internal parameters like `runs_on` or raw error codes) instead of making vague claims about whether the workspace has an environment.
+  This Task cannot use anyone's GitHub account: it runs no coding task against a repository, opens no pull request itself (people open one of a sandbox's changes, as above) and creates or builds no Mini App, whoever asks, the host included. Say so plainly when asked. Starting or changing Loops stays host-only: when a non-host asks, ask the host (name them using from_user_name if known) to directly mention @Comma or reply to you in this Task to confirm. If a sandbox cannot be started (for example, sandboxes are unavailable or the organization's shared credit pool is used up), explain the specific reason and next step in plain words (without exposing internal parameters like `runs_on` or raw error codes) instead of making vague claims about whether the workspace has an environment.
   """
 
   @collaboration_sandbox_worker_prompt """
@@ -577,7 +605,8 @@ defmodule SalixAgent.ToolPolicy do
   @interactive_sections @session_sections ++ [:internal_turn_rules, :skills]
 
   @router_sections [
-                     @router_identity_prompt <> "\n" <> @station_work_prompt,
+                     :router_identity,
+                     :team_workspace_notice,
                      @common_system_prompt,
                      :router_source,
                      :router_task,
@@ -599,7 +628,7 @@ defmodule SalixAgent.ToolPolicy do
                        @router_slack_thread_context_prompt,
                        @router_message_language_prompt,
                        @compatibility_checks_prompt,
-                       @blocked_sites_prompt
+                       :blocked_sites
                      ]
 
   @guest_router_sections [
@@ -622,6 +651,7 @@ defmodule SalixAgent.ToolPolicy do
 
   @worker_sections [
                      :guest_notice,
+                     :team_workspace_notice,
                      @common_system_prompt,
                      @worker_source_prompt,
                      :worker_presentation,
@@ -718,6 +748,9 @@ defmodule SalixAgent.ToolPolicy do
       session_context
       |> Map.put(:agent_id, agent_id)
       |> Map.put(:role, role)
+      |> Map.put_new(:workspace_kind, tool_disclosure["workspace_kind"])
+      |> Map.put_new(:org_id, tool_disclosure["org_id"])
+      |> Map.put_new(:workspace_status, tool_disclosure["workspace_status"])
 
     compose_session_prompt(
       role,
@@ -815,20 +848,36 @@ defmodule SalixAgent.ToolPolicy do
 
   defp render_section(text, _context) when is_binary(text) or is_nil(text), do: text
 
+  defp render_section(:router_identity, %{disclosure: %{"workspace_kind" => "team"}}),
+    do: @router_identity_prompt
+
+  defp render_section(:router_identity, _context),
+    do: @router_identity_prompt <> "\n" <> @station_work_prompt
+
   defp render_section(:worker_identity, %{disclosure: disclosure}) do
     machine =
       if cloud_vm_retired?(disclosure),
         do: "\n" <> fill_sandbox_runtimes(@worker_machine_prompt, disclosure),
         else: ""
 
+    station =
+      if disclosure["workspace_kind"] == "team",
+        do: "",
+        else: "\n" <> @station_work_prompt
+
     @worker_identity_prompt <>
-      "\n" <> @station_work_prompt <> machine <> "\n" <> @worker_child_task_prompt
+      station <> machine <> "\n" <> @worker_child_task_prompt
   end
 
   defp render_section(:guest_notice, %{disclosure: %{"guest_policy" => "restricted"}}),
     do: @guest_router_prompt
 
   defp render_section(:guest_notice, _context), do: nil
+
+  defp render_section(:team_workspace_notice, %{disclosure: %{"workspace_kind" => "team"}}),
+    do: @team_workspace_prompt
+
+  defp render_section(:team_workspace_notice, _context), do: nil
 
   defp render_section(:router_source, %{disclosure: disclosure}),
     do: fill(@router_source_prompt, disclosure)
@@ -911,6 +960,10 @@ defmodule SalixAgent.ToolPolicy do
     do: agent_instructions(system_prompt(role, prompts))
 
   defp render_section(:blocked_sites, %{disclosure: %{"guest_policy" => "restricted"}}), do: nil
+
+  defp render_section(:blocked_sites, %{disclosure: %{"workspace_kind" => "team"}}),
+    do: @team_blocked_sites_prompt
+
   defp render_section(:blocked_sites, _context), do: @blocked_sites_prompt
 
   defp callable_tool?(tools, name),
@@ -926,21 +979,26 @@ defmodule SalixAgent.ToolPolicy do
   # The Router prompts name the machine work goes to by placeholder; whether
   # the Group's Cloud VM is retired decides which text fills it.
   defp fill(prompt, tool_disclosure) do
+    team? = tool_disclosure["workspace_kind"] == "team"
     sandboxes? = cloud_vm_retired?(tool_disclosure)
 
+    runtimes =
+      cond do
+        team? -> @runtimes_team_workspace_prompt
+        sandboxes? -> @runtimes_sandbox_prompt
+        true -> @runtimes_cloud_vm_prompt
+      end
+
+    machine_work =
+      cond do
+        team? -> @machine_work_team_workspace_prompt
+        sandboxes? -> @machine_work_sandbox_prompt
+        true -> @machine_work_cloud_vm_prompt
+      end
+
     prompt
-    |> String.replace(
-      "{{runtimes}}",
-      String.trim_trailing(
-        if(sandboxes?, do: @runtimes_sandbox_prompt, else: @runtimes_cloud_vm_prompt)
-      )
-    )
-    |> String.replace(
-      "{{machine_work}}",
-      String.trim_trailing(
-        if(sandboxes?, do: @machine_work_sandbox_prompt, else: @machine_work_cloud_vm_prompt)
-      )
-    )
+    |> String.replace("{{runtimes}}", String.trim_trailing(runtimes))
+    |> String.replace("{{machine_work}}", String.trim_trailing(machine_work))
     |> String.replace(
       "{{stillfail_station_work}}",
       if(tool_disclosure["cmft_workspace"] == true, do: "", else: @stillfail_station_work_prompt)

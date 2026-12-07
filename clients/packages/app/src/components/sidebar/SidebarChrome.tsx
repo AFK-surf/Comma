@@ -1,4 +1,4 @@
-import { useCall, useTopic } from "@comma/core-client";
+import { useCall, useTopic, useWarmTopic } from "@comma/core-client";
 import {
   getWorkspaceCapabilities,
   workspaceLabel,
@@ -53,8 +53,10 @@ import {
 } from "../inbox/TaskRequestInbox";
 import {
   useActiveWorkspace,
+  useActiveWorkspaceId,
   usePeopleEnabled,
   useSelectWorkspace,
+  useWorkspacePreference,
   useWorkspaces,
 } from "../activeWorkspace";
 import { useCommaAuth } from "../auth-context";
@@ -362,6 +364,10 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
 
   const reviewingBusy = reviewing !== null && busyBindingId === reviewing.bindingId;
   const switcher = teamCapable || others !== undefined;
+  const warmTopic = useWarmTopic();
+  const prepareAccount = useCallback(() => {
+    if (!auth.isGuest) warmTopic({ topic: "profile" });
+  }, [auth.isGuest, warmTopic]);
 
   return (
     <>
@@ -381,6 +387,7 @@ function SidebarAccountMenu({ onCreateTeam }: { onCreateTeam?: () => void }) {
             ),
             id: "settings",
             label,
+            onPrepare: prepareAccount,
             selected: open || menuOpen,
           }}
         />
@@ -651,6 +658,45 @@ function SidebarNavLink({
   const router = useRouter();
   const messages = useCommaMessages();
   const navigate = useNavigate();
+  const warmTopic = useWarmTopic();
+  const activeWorkspaceId = useActiveWorkspaceId();
+  const workspacePreference = useWorkspacePreference();
+  const prepareItem = useCallback(() => {
+    if (active) return;
+    switch (item.id) {
+      case "drive":
+        warmTopic({ topic: "drive" });
+        return;
+      case "people":
+        warmTopic({ topic: "collaborations" });
+        if (workspacePreference !== undefined) {
+          warmTopic({ topic: "taskRequests", prefer: workspacePreference });
+        }
+        return;
+      case "apps":
+        if (activeWorkspaceId) {
+          warmTopic({ topic: "miniApps", workspace: activeWorkspaceId });
+        }
+        return;
+      case "plugins":
+        if (workspacePreference !== undefined) {
+          warmTopic({ topic: "plugins", prefer: workspacePreference });
+        }
+        return;
+      case "tasks":
+        warmTopic({ topic: "tasks", workspace: activeWorkspaceId ?? "", hosted: "1" });
+        return;
+      case "inbox":
+        warmTopic({ topic: "tasks", workspace: activeWorkspaceId ?? "" });
+        warmTopic({ topic: "collaborations" });
+        if (workspacePreference !== undefined) {
+          warmTopic({ topic: "taskRequests", prefer: workspacePreference });
+        }
+        return;
+      default:
+        return;
+    }
+  }, [active, activeWorkspaceId, item.id, warmTopic, workspacePreference]);
   const label = {
     home: messages.nav_home(),
     inbox: messages.nav_inbox(),
@@ -689,6 +735,7 @@ function SidebarNavLink({
           iconRef,
           id: item.to,
           label,
+          onPrepare: prepareItem,
           onPress: () => {
             if (router.state.location.pathname === item.to) return;
             void navigate({ to: item.to });

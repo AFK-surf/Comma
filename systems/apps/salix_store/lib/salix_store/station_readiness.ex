@@ -39,6 +39,23 @@ defmodule SalixStore.StationReadiness do
     end
   end
 
+  @doc """
+  `check/1` as the `tasks_readiness` a connected device shows to its pages and
+  to Agents: "ready", or why its station cannot take Tasks
+  ("device_needs_station", "station_outdated").
+
+  A station whose computer is below Full access reports no `tasks`, so this
+  says "device_needs_station" of it. A caller that shows the reason reads the
+  device's `access` capability first.
+  """
+  @spec tasks_readiness(map() | nil) :: String.t()
+  def tasks_readiness(capabilities) do
+    case check(capabilities) do
+      :ready -> "ready"
+      {reason, _info} -> Atom.to_string(reason)
+    end
+  end
+
   @doc "Whether a device's capabilities map declares `multi_session_tasks: true`."
   @spec multi_session_ready?(map() | nil) :: boolean()
   def multi_session_ready?(%{"multi_session_tasks" => true}), do: true

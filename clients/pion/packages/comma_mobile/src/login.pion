@@ -104,7 +104,7 @@ pub fn capsule_button(
     comma_ui::press_scale(b, 0.98)
     lead(b)
     let _ = comma_app::words_node(b, label, type_body, fn() {
-      if disabled() { ink_placeholder() } else if primary { 0xFFFFFFFFL } else { ink_secondary() }
+      if disabled() { ink_placeholder() } else if primary { comma_ui::colors().text_white } else { ink_secondary() }
     })
   })
 }
@@ -137,14 +137,14 @@ fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       focus_email.set(signals::untracked(fn() { focus_email.get() }) + 1)
     }, fn(b : view::View) {
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(touch))).fills_across(view::Live::Is(true))
-      comma_ui::face(b, fn() { touch / 2.0 }, fn() { 0xFFFFFFFFL }, edge=fn() { if comma_ui::is_dark() { (0.0, 0L) } else { (comma_tokens::border_width_default, 0x000000FFL) } })
+      comma_ui::face(b, fn() { touch / 2.0 }, fn() { comma_ui::colors().text_white }, edge=fn() { if comma_ui::is_dark() { (0.0, 0L) } else { (comma_tokens::border_width_default, 0x000000FFL) } })
       let _ = comma_ui::icon_node(b, comma_icons::outlined_apple, comma_tokens::space_xl, fn() { 0x000000FFL })
       let _ = comma_app::words_node(b, fn() { comma_app::en_zh("Sign in with Apple", "通过 Apple 登录") }, type_body, fn() { 0x000000FFL }, weight=weight_medium)
     })
     // (the Email field: its label 6 over the filled capsule; only an invalid address draws a border)
     let _ = st.box(fn(f : view::View) -> Unit {
       let _ = f.gap(view::Live::Is(comma_tokens::space_sm)).fills_across(view::Live::Is(true))
-      let _ = comma_app::words_node(f, fn() { comma_app::en_zh("Email", "邮箱") }, type_subheadline, ink_secondary, weight=weight_medium)
+      let _ = comma_app::words_node(f, fn() { comma_app::msg("auth_email_label") }, type_subheadline, ink_secondary, weight=weight_medium)
       let _ = f.box(fn(cap : view::View) -> Unit {
         let _ = cap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(touch))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
         comma_ui::face(cap, fn() { touch / 2.0 }, surface, edge=fn() {
@@ -154,7 +154,7 @@ fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
           cap,
           field,
           placeholder=comma_app::msg("auth_email_address_placeholder"),
-          label=comma_app::en_zh("Email", "邮箱"),
+          label=comma_app::msg("auth_email_label"),
           min_lines=1,
           max_lines=1,
           enter_sends=true,
@@ -168,7 +168,7 @@ fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
         t.reacts(fn() { focus_email.get() }, fn(n : Int) { if n > 0 { let _ = t.ask_focus() } }, at_start=false)
       })
       f.show(fn() { m.trouble.get() == comma_app_state::LoginTrouble::BadEmail }, fn(e : view::View) -> Unit {
-        let _ = comma_app::words_node(e, fn() { comma_app::en_zh("Please enter a valid email address.", "请输入有效的邮箱地址。") }, type_subheadline, error, wrap=true)
+        let _ = comma_app::words_node(e, fn() { comma_app::msg("auth_email_invalid") }, type_subheadline, error, wrap=true)
       })
     })
     let _ = capsule_button(st, fn() { comma_app::msg("auth_continue_email") }, fn() { m.act(comma_app_state::AppAction::SubmitEmail) }, disabled=fn() { m.email.get().trim(" ").to_string() == "" })
@@ -206,7 +206,7 @@ fn code_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
         let _ = cells.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).fills_across(view::Live::Is(true))
         let _ = cells.box(fn(h : view::View) -> Unit {
           let _ = h.over(view::Live::Is(true)).alpha(view::Live::Is(0.02))
-          let t = ui::field(h, field, label=comma_app::en_zh("Verification code", "验证码"), min_lines=1, max_lines=1, edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeCode(s)) }, size_by=fn() { type_body.size }, line=type_body.line, colors_by=fn() { (0L, 0L, 0L) })
+          let t = ui::field(h, field, label=comma_app::msg("auth_verification_code_label"), min_lines=1, max_lines=1, edited=fn(s : String) { m.act(comma_app_state::AppAction::TypeCode(s)) }, size_by=fn() { type_body.size }, line=type_body.line, colors_by=fn() { (0L, 0L, 0L) })
           let _ = t.fill()
           let _ = t.ask_focus()
         })

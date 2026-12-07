@@ -448,14 +448,21 @@ defmodule SalixStore.TriageRecords do
     end
   end
 
+  @bucket_recovery_scan_window 200
+
   defp recovery_bucket_page(namespace_key, opts, limit) do
     with {:ok, after_key, offset} <- bucket_recovery_cursor(opts),
          {:ok, %{rows: rows}} <- recovery_bucket_rows(namespace_key, after_key, offset, limit) do
       case rows do
-        [] ->
-          {:ok, %{records: [], next: nil}}
+        [[nil, nil, _total, _start_offset, _has_next, _invalid, last_scanned_key, scanned_count]] ->
+          next =
+            if scanned_count >= @bucket_recovery_scan_window and is_binary(last_scanned_key),
+              do: encode_bucket_recovery_cursor(last_scanned_key, 0),
+              else: nil
 
-        [[key, record, total, start_offset, has_next_bucket, invalid_history]] ->
+          {:ok, %{records: [], next: next}}
+
+        [[key, record, total, start_offset, has_next_bucket, invalid_history, _last_key, _count]] ->
           next_offset = start_offset + limit
 
           next =
@@ -468,6 +475,9 @@ defmodule SalixStore.TriageRecords do
           if invalid_history,
             do: {:ok, %{records: [], next: next, record_errors: 1}},
             else: {:ok, %{records: [{key, record}], next: next}}
+
+        [] ->
+          {:ok, %{records: [], next: nil}}
       end
     else
       {:error, :invalid} -> {:error, :invalid}
@@ -509,17 +519,58 @@ defmodule SalixStore.TriageRecords do
   end
 
   defp recovery_bucket_rows(namespace_key, after_key, offset, limit) do
-    # The cursor includes a generation offset: even one long-lived bucket can
-    # inspect at most `limit` generations per turn. Indexed JSON array access
-    # avoids expanding the complete history before filtering fence membership.
+    # Inspect at most `@bucket_recovery_scan_window` buckets per query so each
+    # statement stays bounded even as history grows, while skipping settled
+    # buckets inside that window instead of returning one empty bucket per turn.
+    # For any selected bucket, the cursor offset still caps returned generations
+    # to `limit` per turn.
     Repo.query(
       """
-      WITH keys AS MATERIALIZED (
-        SELECT record_key
-        FROM triage_buckets
-        WHERE namespace_key = $1 AND record_key >= COALESCE($2::text, '')
-          AND (record_key <> COALESCE($2::text, '') OR $3::int > 0)
-        ORDER BY record_key
+      WITH scanned AS MATERIALIZED (
+        SELECT b.namespace_key, b.bucket_key, b.record_key, b.body
+        FROM triage_buckets AS b
+        WHERE b.namespace_key = $1
+          AND b.record_key >= COALESCE($2::text, '')
+          AND (b.record_key <> COALESCE($2::text, '') OR $3::int > 0)
+        ORDER BY b.record_key
+        LIMIT $5
+      ), pending AS MATERIALIZED (
+        SELECT b.record_key
+        FROM scanned AS b
+        WHERE COALESCE(jsonb_typeof(b.body -> 'sealed_generations') NOT IN ('array', 'null'), false)
+          OR EXISTS (
+            SELECT 1
+            FROM generate_series(
+              CASE WHEN b.record_key = $2 THEN $3::int ELSE 0 END,
+              COALESCE(
+                jsonb_array_length(
+                  CASE WHEN jsonb_typeof(b.body -> 'sealed_generations') = 'array'
+                    THEN b.body -> 'sealed_generations' ELSE '[]'::jsonb END
+                ),
+                0
+              ) - 1
+            ) AS ordinal
+            WHERE NOT EXISTS (
+              SELECT 1 FROM triage_run_fences AS fence
+              WHERE fence.namespace_key = b.namespace_key
+                AND fence.bucket_key = b.bucket_key
+                AND fence.generation_key =
+                  encode(
+                    sha256(
+                      convert_to(
+                        (CASE WHEN jsonb_typeof(b.body -> 'sealed_generations') = 'array'
+                          THEN b.body -> 'sealed_generations' ELSE '[]'::jsonb END)
+                          -> ordinal ->> 'generation',
+                        'UTF8'
+                      )
+                    ),
+                    'hex'
+                  )
+                AND NOT fence.body @>
+                  '{"terminal": null, "identity_observation": {"state": "released"}}'::jsonb
+            )
+          )
+        ORDER BY b.record_key
         LIMIT 2
       ), bucket AS MATERIALIZED (
         SELECT b.namespace_key, b.bucket_key, b.record_key,
@@ -529,36 +580,100 @@ defmodule SalixStore.TriageRecords do
           COALESCE(jsonb_typeof(b.body -> 'sealed_generations') NOT IN ('array', 'null'), false)
             AS invalid_history,
           CASE WHEN b.record_key = $2 THEN $3::int ELSE 0 END AS start_offset
-        FROM triage_buckets AS b
-        WHERE b.record_key = (SELECT record_key FROM keys ORDER BY record_key LIMIT 1)
+        FROM scanned AS b
+        WHERE b.record_key = (SELECT record_key FROM pending ORDER BY record_key LIMIT 1)
+      ), window_meta AS (
+        SELECT count(*) AS scanned_count, max(record_key) AS last_scanned_key
+        FROM scanned
       )
       SELECT bucket.record_key,
-        jsonb_build_object(
-          'bucket_scope', bucket.scope,
-          'sealed_generations', COALESCE((
-            SELECT jsonb_agg(bucket.history -> ordinal ORDER BY ordinal)
-            FROM generate_series(bucket.start_offset,
-              LEAST(COALESCE(jsonb_array_length(bucket.history), 0) - 1,
-                bucket.start_offset + $4::int - 1))
-              AS ordinal
-            WHERE NOT EXISTS (
-              SELECT 1 FROM triage_run_fences AS fence
-              WHERE fence.namespace_key = bucket.namespace_key
-                AND fence.bucket_key = bucket.bucket_key
-                AND fence.generation_key =
-                  encode(sha256(convert_to(bucket.history -> ordinal ->> 'generation', 'UTF8')), 'hex')
-                -- A released fence returns its generation to this lane.
-                AND NOT fence.body @>
-                  '{"terminal": null, "identity_observation": {"state": "released"}}'::jsonb
-            )
-          ), '[]'::jsonb)
-        ), COALESCE(jsonb_array_length(bucket.history), 0), bucket.start_offset,
-        (SELECT count(*) > 1 FROM keys), bucket.invalid_history
-      FROM bucket
+        CASE WHEN bucket.record_key IS NULL THEN NULL ELSE
+          jsonb_build_object(
+            'bucket_scope', bucket.scope,
+            'sealed_generations', COALESCE((
+              SELECT jsonb_agg(bucket.history -> ordinal ORDER BY ordinal)
+              FROM generate_series(bucket.start_offset,
+                LEAST(COALESCE(jsonb_array_length(bucket.history), 0) - 1,
+                  bucket.start_offset + $4::int - 1))
+                AS ordinal
+              WHERE NOT EXISTS (
+                SELECT 1 FROM triage_run_fences AS fence
+                WHERE fence.namespace_key = bucket.namespace_key
+                  AND fence.bucket_key = bucket.bucket_key
+                  AND fence.generation_key =
+                    encode(sha256(convert_to(bucket.history -> ordinal ->> 'generation', 'UTF8')), 'hex')
+                  -- A released fence returns its generation to this lane.
+                  AND NOT fence.body @>
+                    '{"terminal": null, "identity_observation": {"state": "released"}}'::jsonb
+              )
+            ), '[]'::jsonb)
+          )
+        END,
+        COALESCE(jsonb_array_length(bucket.history), 0),
+        COALESCE(bucket.start_offset, 0),
+        (SELECT count(*) > 1 FROM pending) OR window_meta.scanned_count >= $5,
+        COALESCE(bucket.invalid_history, false),
+        window_meta.last_scanned_key,
+        window_meta.scanned_count
+      FROM window_meta
+      LEFT JOIN bucket ON true
       """,
-      [namespace_key, after_key, offset, limit]
+      [namespace_key, after_key, offset, limit, @bucket_recovery_scan_window]
     )
   end
+
+  @doc """
+  Returns the subset of `receipt_refs` that are already projected into
+  PostgreSQL admission tables, recorded in `triage_intake_events`, and not
+  belonging to an open (unsealed) bucket generation.
+  """
+  @spec settled_receipt_refs(String.t(), [String.t()]) ::
+          {:ok, MapSet.t(String.t())} | {:error, :unavailable}
+  def settled_receipt_refs(namespace, receipt_refs)
+      when is_binary(namespace) and namespace != "" and is_list(receipt_refs) do
+    refs =
+      receipt_refs
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    if refs == [] do
+      {:ok, MapSet.new()}
+    else
+      namespace_key = SalixStore.TriageKeys.namespace_key(namespace)
+      receipt_keys = Enum.map(refs, &SalixStore.Crypto.hex/1)
+
+      case Repo.query(
+             """
+             SELECT p.receipt_ref
+             FROM triage_receipt_projections AS p
+             INNER JOIN triage_intake_events AS i
+               ON i.receipt_ref = p.receipt_ref
+             WHERE p.namespace_key = $1
+               AND p.receipt_key = ANY($2::text[])
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM triage_bucket_memberships AS m
+                 INNER JOIN triage_buckets AS b
+                   ON b.namespace_key = m.namespace_key
+                  AND b.bucket_key = m.bucket_key
+                 WHERE m.namespace_key = p.namespace_key
+                   AND m.canonical_receipt_ref = p.receipt_ref
+                   AND b.body ->> 'open_generation' = m.generation
+               )
+             """,
+             [namespace_key, receipt_keys]
+           ) do
+        {:ok, %{rows: rows}} -> {:ok, MapSet.new(rows, &hd/1)}
+        {:error, _reason} -> {:error, :unavailable}
+      end
+    end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def settled_receipt_refs(_namespace, _receipt_refs), do: {:ok, MapSet.new()}
 
   @spec list_all(String.t(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def list_all(prefix, opts \\ []), do: do_list_all(prefix, opts, [])

@@ -14,36 +14,6 @@ defmodule Salix.Control.Plugins do
   @canonical_ref_re ~r/^[a-z0-9][a-z0-9_.-]*(\.\*)?$/
   @max_refs 500
 
-  @feishu_mcp_scopes ~w(
-    mcp-tool:common:get-user
-    mcp-tool:common:search-user
-    mcp-tool:docs:search-doc
-    mcp-tool:docs:fetch-doc
-    mcp-tool:docs:get-comments
-    mcp-tool:docs:list-docs-v2
-    mcp-tool:im:search-groups
-    mcp-tool:im:get-group-members
-    mcp-tool:im:get-messages
-    mcp-tool:im:get-thread-messages
-    mcp-tool:im:search-messages
-    mcp-tool:im:get-read-status
-    offline_access
-  )
-  @lark_mcp_scopes ~w(
-    mcp-tool:common:get-user
-    mcp-tool:common:search-user
-    mcp-tool:docs:search-doc
-    mcp-tool:docs:fetch-doc
-    mcp-tool:docs:get-comments
-    mcp-tool:docs:list-docs-v2
-    mcp-tool:im:search-groups
-    mcp-tool:im:get-group-members
-    mcp-tool:im:get-messages
-    mcp-tool:im:get-thread-messages
-    mcp-tool:im:search-messages
-    mcp-tool:im:get-read-status
-    offline_access
-  )
   @github_mcp_scopes ~w(repo read:org read:user user:email)
   @google_colab_scopes ~w(
     openid
@@ -297,31 +267,15 @@ defmodule Salix.Control.Plugins do
         "default_connection" => "feishu-im",
         "connections" => [
           %{
-            "id" => "feishu-native",
-            "kind" => "native_mcp_oauth",
-            "label" => "Feishu MCP OAuth",
-            "scopes" => @feishu_mcp_scopes
-          },
-          %{
             "id" => "feishu-im",
             "kind" => "im_connect",
             "label" => "Feishu messaging",
             "provider" => "feishu"
           }
-        ],
-        "mcps" => [
-          %{
-            "mcp_id" => "mcp1_0000000000000000005",
-            "alias" => "feishu",
-            "target_ref" => "remote:feishu",
-            "placement" => "server",
-            "auth_refs" => ["feishu-native"]
-          }
         ]
       },
       "refs" => %{
-        "tool_refs" => ["im_api.feishu.*", "mcp.feishu.*"],
-        "mcp_refs" => [%{"mcp_id" => "mcp1_0000000000000000005"}],
+        "tool_refs" => ["im_api.feishu.*"],
         "im_connect_requirements" => [%{"provider" => "feishu"}]
       }
     },
@@ -336,31 +290,15 @@ defmodule Salix.Control.Plugins do
         "default_connection" => "lark-im",
         "connections" => [
           %{
-            "id" => "lark-native",
-            "kind" => "native_mcp_oauth",
-            "label" => "Lark MCP OAuth",
-            "scopes" => @lark_mcp_scopes
-          },
-          %{
             "id" => "lark-im",
             "kind" => "im_connect",
             "label" => "Lark messaging",
             "provider" => "lark"
           }
-        ],
-        "mcps" => [
-          %{
-            "mcp_id" => "mcp1_0000000000000000010",
-            "alias" => "lark",
-            "target_ref" => "remote:lark",
-            "placement" => "server",
-            "auth_refs" => ["lark-native"]
-          }
         ]
       },
       "refs" => %{
-        "tool_refs" => ["im_api.lark.*", "mcp.lark.*"],
-        "mcp_refs" => [%{"mcp_id" => "mcp1_0000000000000000010"}],
+        "tool_refs" => ["im_api.lark.*"],
         "im_connect_requirements" => [%{"provider" => "lark"}]
       }
     },

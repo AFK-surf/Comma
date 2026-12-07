@@ -1,13 +1,14 @@
 // What agents do in their own conversations (the Rust station's hub.rs: chat_post, chat_state, chat_history, slack_api and
 // what they rest on): post (with files and a card, ending the turn or not), record how the turn ends, read a thread,
 // and call Slack as their bot. What a tool says of the turn reaches its session's actor, in turn with the rest.
-import { copyFileSync, mkdirSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { constants, mkdirSync, statSync } from "node:fs";
+import { copyFile, rm, stat } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { formatHistory, parseThreadAddress, threadAddress } from "../agents/instructions.ts";
 import { log } from "../ops/log.ts";
-import { iso } from "../read/transcript.ts";
 import { type Attachment, COMMA_STATION_SURFACE, type SessionThread, type ThreadRow, milestoneTitles } from "../store/store.ts";
-import { TASK_SURFACE } from "../tasks/names.ts";
+import { MAX_TASK_FILE, TASK_SURFACE } from "../tasks/names.ts";
 import type { DeclaredState } from "./actor.ts";
 import {
   type Args,
@@ -57,15 +58,27 @@ export function target(hub: Hub, key: string, to: Json): SessionThread {
   return thread;
 }
 
+const MAX_ATTACH_FILES = 10;
+const MAX_COMMA_ATTACH_BYTES = MAX_TASK_FILE;
+const MAX_SLACK_ATTACH_BYTES = 50 * 1024 * 1024;
+
 /// Copies files the agent attaches into the session's uploads, so the message keeps them even if the originals
 /// change, and measures images so pages can hold their place.
-function attach(hub: Hub, key: string, paths: string[]): Attachment[] {
+async function attach(hub: Hub, key: string, paths: string[], surface: string): Promise<Attachment[]> {
   const row = hub.store.getSession(key);
   if (!row) throw new Error("unknown session");
-  if (paths.length > 10) throw new Error("at most 10 files per message");
+  if (paths.length > MAX_ATTACH_FILES) throw new Error(`at most ${MAX_ATTACH_FILES} files per message`);
+  const comma = surface === COMMA_STATION_SURFACE || surface === TASK_SURFACE;
+  const maxBytes = comma ? MAX_COMMA_ATTACH_BYTES : MAX_SLACK_ATTACH_BYTES;
+  const maxLabel = comma ? "1 GiB" : "50 MB";
+  const tooLarge = (given: string, totalExceeded = false) => {
+    if (!comma) return `too large (over ${maxLabel}): ${given}`;
+    const head = totalExceeded ? "too large (over 1 GiB total)" : `too large (over ${maxLabel}): ${given}`;
+    return `${head}; on the user's computer, keep the file on disk and report its path as inline code (or give a direct download link / save to a shared location) instead of splitting it into parts`;
+  };
   const dir = join(row.workspace, "uploads");
-  mkdirSync(dir, { recursive: true });
-  return paths.map((given) => {
+  let total = 0;
+  const planned = paths.map((given) => {
     const path = isAbsolute(given) ? given : join(row.workspace, given);
     let meta;
     try {
@@ -74,21 +87,47 @@ function attach(hub: Hub, key: string, paths: string[]): Attachment[] {
       throw new Error(`no such file: ${given}`);
     }
     if (!meta.isFile()) throw new Error(`not a file: ${given}`);
-    if (meta.size > 50 * 1024 * 1024) throw new Error(`too large (over 50 MB): ${given}`);
+    if (meta.size > maxBytes) throw new Error(tooLarge(given));
+    total += meta.size;
+    if (comma && total > MAX_COMMA_ATTACH_BYTES) throw new Error(tooLarge(given, true));
     const name = basename(path);
-    const stamp = iso(hub.now()).slice(0, 19).replace(/[:.]/g, "-");
     const safe = Array.from(name)
       .map((c) => (c === "\\" || c === "/" || c.codePointAt(0)! < 0x20 ? "_" : c))
       .join("");
-    const copy = join(dir, `${stamp}-${safe}`);
-    copyFileSync(path, copy);
-    const lower = name.toLowerCase();
-    const image = [".png", ".jpg", ".jpeg", ".gif", ".webp"].some((e) => lower.endsWith(e));
-    const size = image ? imageSize(copy) : null;
-    const attachment: Attachment = { name, path: copy, size: meta.size };
-    if (size) [attachment.width, attachment.height] = size;
-    return attachment;
+    const id = randomBytes(6).toString("hex");
+    return { given, path, name, copy: join(dir, `${id}-${safe}`) };
   });
+  mkdirSync(dir, { recursive: true });
+  const copied: string[] = [];
+  const attachments: Attachment[] = [];
+  let copiedTotal = 0;
+  try {
+    for (const item of planned) {
+      try {
+        await copyFile(item.path, item.copy, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+          await rm(item.copy, { force: true }).catch(() => {});
+        }
+        throw error;
+      }
+      copied.push(item.copy);
+      const actualSize = (await stat(item.copy)).size;
+      if (actualSize > maxBytes) throw new Error(tooLarge(item.given));
+      copiedTotal += actualSize;
+      if (comma && copiedTotal > MAX_COMMA_ATTACH_BYTES) throw new Error(tooLarge(item.given, true));
+      const lower = item.name.toLowerCase();
+      const image = [".png", ".jpg", ".jpeg", ".gif", ".webp"].some((e) => lower.endsWith(e));
+      const size = image ? imageSize(item.copy) : null;
+      const attachment: Attachment = { name: item.name, path: item.copy, size: actualSize };
+      if (size) [attachment.width, attachment.height] = size;
+      attachments.push(attachment);
+    }
+  } catch (error) {
+    await Promise.all(copied.map((c) => rm(c, { force: true }).catch(() => {})));
+    throw error;
+  }
+  return attachments;
 }
 
 /// chat_post: a message to one of the session's conversations, maybe with files and a card, maybe ending its turn.
@@ -152,22 +191,27 @@ export async function chatPost(hub: Hub, key: string, args: Args): Promise<strin
     if (link === undefined) throw new Error("files cannot be shown from Slack until this station is in a Comma workspace; mention their paths in the text instead");
     return link;
   };
-  const files = await keep(paths.length === 0 ? [] : attach(hub, key, paths), thumbsDir(hub.config().dataDir));
+  const files = await keep(paths.length === 0 ? [] : await attach(hub, key, paths, thread.thread.surface), thumbsDir(hub.config().dataDir));
   const here = { channel: thread.thread.channel, threadTs: thread.thread.threadTs };
   const chat = hub.chat(thread.connect);
   const from = { session: key, declared: kind ? declaredStr(kind) : null, milestones };
   let posted: string;
-  if (slack) {
-    try {
-      posted = await chat.post(here, text, files);
-      text = placeFigures(text, files);
-    } catch (error) {
-      if (!String((error as Error).message).includes("missing_scope")) throw error;
-      const [sent, kept] = slackWithFiles(text, files, link());
-      posted = await chat.post(here, sent, []);
-      text = kept;
-    }
-  } else posted = await chat.post(here, text, files, from);
+  try {
+    if (slack) {
+      try {
+        posted = await chat.post(here, text, files);
+        text = placeFigures(text, files);
+      } catch (error) {
+        if (!String((error as Error).message).includes("missing_scope")) throw error;
+        const [sent, kept] = slackWithFiles(text, files, link());
+        posted = await chat.post(here, sent, []);
+        text = kept;
+      }
+    } else posted = await chat.post(here, text, files, from);
+  } catch (error) {
+    await Promise.all(files.map((f) => rm(f.path, { force: true }).catch(() => {})));
+    throw error;
+  }
   const offered = card !== null ? cardSaid(card) : "";
   // On multi-session TASK_SURFACE threads, restrict locally-echoed posts to the author's
   // own slot until the authoritative `task.put` for the same seq updates `visible_to_slots`.

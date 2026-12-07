@@ -3,7 +3,9 @@
 // - The system's file picker (comma_host's, the phone's too: `hostapi::pick`, the open panel, IFileOpenDialog, the GTK
 //   chooser), its answer read each frame until the system gives it; the files and their bytes go to the bridge
 //   (`Bridge::picked`).
-// - Saving a Drive file where the system keeps downloads (`hostapi::save_file`: ~/Downloads).
+// - Saving a Drive file where the system keeps downloads (`hostapi::keep`: ~/Downloads, a name already taken given
+//   " (2)", " (3)"…), its row told the file's path once the system has it (looked at before each frame till then), so
+//   Reveal in Finder shows that file; a chat's file the same folder (`hostapi::save_file`).
 // - Voice: this build takes no microphone (Invar's host has no audio capture), said at once in a notice.
 // - The Chat Sidebar's browser: a web view of the app's own (`ui::NativeView::page`) framing the address in a
 //   sandboxed iframe (no access to the app, its scripts its own); a link that leaves it goes to the system's browser.
@@ -45,9 +47,103 @@ pub fn framed_page(url : String, allow~ : String = "") -> String {
 }
 
 ///|
+/// `data` kept as `name` where the system keeps downloads (`hostapi::keep`), looked at as it goes: None where the host
+/// keeps nothing.
+pub fn host_keep(name : String, data : Bytes) -> Option[() -> hostapi::Kept] {
+  match hostapi::keep(name, "", data) {
+    Some(k) =>
+      Some(fn() {
+        let now = k.kept()
+        match now {
+          hostapi::Kept::Keeping => ()
+          // (answered: the host lets go of it)
+          _ => k.end()
+        }
+        now
+      })
+    None => None
+  }
+}
+
+// The keeps the system has not answered yet: how each is looked at and whom its answer is told.
+let keeps_waiting : Array[(() -> hostapi::Kept, (Result[String, String]) -> Unit)] = []
+
+let keeps_hooked : Array[Bool] = []
+
+fn kept_words(k : hostapi::Kept) -> Option[Result[String, String]] {
+  match k {
+    hostapi::Kept::Keeping => None
+    hostapi::Kept::KeptAt(path) => Some(Ok(path))
+    hostapi::Kept::CalledOff => Some(Err(comma_app::en_zh("The download was called off", "下载已取消")))
+    hostapi::Kept::Failed => Some(Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件")))
+  }
+}
+
+///|
+/// One look at the keeps the system has not answered: each answered is told (where the file is, or why not).
+pub fn tick_keeps() -> Unit {
+  let left : Array[(() -> hostapi::Kept, (Result[String, String]) -> Unit)] = []
+  let answered : Array[((Result[String, String]) -> Unit, Result[String, String])] = []
+  for w in keeps_waiting {
+    match kept_words((w.0)()) {
+      Some(r) => answered.push((w.1, r))
+      None => left.push(w)
+    }
+  }
+  keeps_waiting.clear()
+  for w in left {
+    keeps_waiting.push(w)
+  }
+  for a in answered {
+    (a.0)(a.1)
+  }
+  if keeps_waiting.length() > 0 {
+    hostapi::request_frame()
+  }
+}
+
+///|
+/// Whether a keep waits on the system's answer.
+pub fn keeps_wait() -> Bool {
+  keeps_waiting.length() > 0
+}
+
+///|
+/// A Drive file kept where downloads go through `keep`, `told` where it landed (its path) or why not; a host that
+/// keeps nothing saves it there all the same (`hostapi::save_file`), its path unsaid then.
+pub fn keep_download(name : String, data : Bytes, told : (Result[String, String]) -> Unit, keep~ : (String, Bytes) -> Option[() -> hostapi::Kept] = host_keep) -> Unit {
+  match keep(name, data) {
+    Some(look) => {
+      keeps_waiting.push((look, told))
+      if keeps_hooked.length() == 0 {
+        keeps_hooked.push(true)
+        let _ = ui::on_before_frame(fn() {
+          if keeps_wait() {
+            tick_keeps()
+          }
+        })
+      }
+      tick_keeps()
+    }
+    None =>
+      told(if hostapi::save_file(name, data) { Ok("") } else { Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件")) })
+  }
+}
+
+// (a path's last part: the file's name as the system has it)
+fn last_part(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F && path.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  if i < 0 { path } else { path.slice(i + 1, path.length()) }
+}
+
+///|
 /// The surfaces' host on the desktop, for `bridge`: the picker's answers each frame, saving, and the browser's web
-/// view. `waits` the picks under way.
-pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait], saved~ : (String) -> Unit = fn(_n : String) { () }) -> Unit {
+/// view. `waits` the picks under way; `saved` the name each file saved to Downloads has there; `keep` how a Drive file
+/// is kept there (`host_keep`).
+pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait], saved~ : (String) -> Unit = fn(_n : String) { () }, keep~ : (String, Bytes) -> Option[() -> hostapi::Kept] = host_keep) -> Unit {
   bridge.on_save(fn(name : String, data : Bytes) -> Result[String, String] {
     if hostapi::save_file(name, data) {
       saved(name)
@@ -55,6 +151,16 @@ pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host:
     } else {
       Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件"))
     }
+  })
+  // (a Drive file: its row told the path it landed at, which Reveal in Finder shows)
+  bridge.on_keep(fn(name : String, data : Bytes, told : (Result[String, String]) -> Unit) {
+    keep_download(name, data, fn(r : Result[String, String]) {
+      match r {
+        Ok(path) => saved(if path != "" { last_part(path) } else { name })
+        Err(_) => ()
+      }
+      told(r)
+    }, keep~)
   })
   comma_host::follow_picks(bridge, waits)
   comma_app::set_browser_view(Some(fn(slot : view::View, url : String) -> Bool {

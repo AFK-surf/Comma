@@ -323,6 +323,7 @@ defmodule CommaWeb.StationsTest do
     settle_receive({:station_task_delivery, ^worker, worker_payload})
     worker_ctx = task_context(f, worker, worker_payload)
     assert SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(worker_ctx)) == nil
+    assert SalixAgent.OAuthCredentials.acting_for(worker_ctx) == "comma_user|" <> f.owner["id"]
 
     stub_gateway(&Req.Test.json(&1, %{"ok" => true, "result" => %{"stdout" => "task"}}))
 
@@ -341,6 +342,8 @@ defmodule CommaWeb.StationsTest do
         ] do
       assert {:error, :requester_required} =
                Stations.call(invalid, @station, "exec", %{"command" => "pwd"})
+
+      assert SalixAgent.OAuthCredentials.acting_for(invalid) == nil
     end
 
     assert {:ok, _} =
@@ -354,11 +357,60 @@ defmodule CommaWeb.StationsTest do
              })
 
     settle_receive({:station_task_delivery, ^worker, follow_up})
+    follow_up_ctx = task_context(f, worker, follow_up)
 
     assert {:error, :requester_required} =
-             Stations.call(task_context(f, worker, follow_up), @station, "exec", %{
+             Stations.call(follow_up_ctx, @station, "exec", %{
                "command" => "pwd"
              })
+
+    # Personal OAuth credentials still resolve on follow-up Worker turns and Router callback turns
+    # of the same active non-collaborative Task.
+    assert SalixAgent.OAuthCredentials.acting_for(follow_up_ctx) == "comma_user|" <> f.owner["id"]
+
+    assert {:ok, _} =
+             SalixIM.Provider.call_api(worker, "internal", "internal.send_message", %{
+               "connect_id" => "internal",
+               "tool_context" => worker_ctx,
+               "params" => %{
+                 "conversation_id" => task["conversation_id"],
+                 "content" => [%{"type" => "text", "text" => "Need Feishu auth"}]
+               }
+             })
+
+    settle_receive({:station_task_delivery, ^router, router_callback})
+    callback_ctx = task_context(f, router, router_callback)
+    assert SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(callback_ctx)) == nil
+    assert SalixAgent.OAuthCredentials.acting_for(callback_ctx) == "comma_user|" <> f.owner["id"]
+
+    # Collaborative Tasks never delegate a single requester's personal OAuth credentials.
+    pg_scope = SalixIM.ConversationPGStore.new(f.group, task["conversation_id"])
+    {:ok, _rec, rev} = SalixIM.ConversationPGStore.read(pg_scope)
+
+    assert :ok ==
+             elem(
+               SalixIM.ConversationPGStore.update(pg_scope, rev, fn rec ->
+                 put_in(
+                   rec,
+                   ["metadata"],
+                   Map.put(rec["metadata"] || %{}, "collaboration", %{"mode" => "shared"})
+                 )
+               end),
+               0
+             )
+
+    assert SalixAgent.OAuthCredentials.acting_for(worker_ctx) == nil
+    assert SalixAgent.OAuthCredentials.acting_for(callback_ctx) == nil
+
+    {:ok, _rec, rev2} = SalixIM.ConversationPGStore.read(pg_scope)
+
+    assert :ok ==
+             elem(
+               SalixIM.ConversationPGStore.update(pg_scope, rev2, fn rec ->
+                 put_in(rec, ["metadata"], Map.delete(rec["metadata"] || %{}, "collaboration"))
+               end),
+               0
+             )
 
     assert {:ok, _} =
              SalixCluster.TaskSchedules.update_task_schedule(f.group, task["conversation_id"], %{

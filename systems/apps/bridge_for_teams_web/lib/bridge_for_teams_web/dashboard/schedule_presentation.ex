@@ -69,6 +69,15 @@ defmodule BridgeForTeamsWeb.Dashboard.SchedulePresentation do
       is_integer(schedule["interval_minutes"]) and schedule["interval_minutes"] > 0 ->
         Map.merge(base, interval_form_values(schedule["interval_minutes"]))
 
+      is_integer(schedule["run_at"]) ->
+        timezone = schedule["timezone"] || "UTC"
+
+        Map.merge(base, %{
+          "mode" => "once",
+          "run_at" => local_minute(schedule["run_at"], timezone),
+          "timezone" => timezone
+        })
+
       true ->
         base
     end
@@ -76,14 +85,42 @@ defmodule BridgeForTeamsWeb.Dashboard.SchedulePresentation do
 
   def form_values(_schedule), do: form_values(%{})
 
+  # `YYYY-MM-DD HH:MM` of a unix-ms instant in `timezone`; UTC for an unknown zone.
+  defp local_minute(ms, timezone) do
+    utc = DateTime.from_unix!(ms, :millisecond)
+
+    local =
+      case DateTime.shift_zone(utc, timezone) do
+        {:ok, shifted} -> shifted
+        {:error, _} -> utc
+      end
+
+    Calendar.strftime(local, "%Y-%m-%d %H:%M")
+  end
+
   def recurrence(%{"mode" => "interval"} = params), do: interval_recurrence(params)
   def recurrence(%{"mode" => "cron"} = params), do: cron_recurrence(params)
+
+  def recurrence(%{"mode" => "once"} = params) do
+    case once_run_at(params) do
+      {:ok, _run_at, _timezone} ->
+        gettext("Once at %{time} (%{zone})",
+          time: String.trim(params["run_at"]),
+          zone: String.trim(params["timezone"])
+        )
+
+      {:error, _reason} ->
+        gettext("Set a valid schedule")
+    end
+  end
 
   def recurrence(%{"interval_minutes" => minutes}) when is_integer(minutes) and minutes > 0,
     do: interval_description(minutes)
 
   def recurrence(%{"cron" => cron} = schedule) when is_binary(cron) and cron != "",
     do: cron_description(cron, schedule["timezone"])
+
+  def recurrence(%{"run_at" => run_at}) when is_integer(run_at), do: gettext("Once")
 
   def recurrence(_schedule), do: gettext("Schedule not configured")
 
@@ -103,6 +140,49 @@ defmodule BridgeForTeamsWeb.Dashboard.SchedulePresentation do
   end
 
   def to_recurrence(_params), do: {:error, :invalid_schedule}
+
+  @doc """
+  As `to_recurrence/1`, and also mode `"once"`: `run_at` (`YYYY-MM-DD HH:MM`)
+  in `timezone`, still to come; the time zone is kept so the form shows the
+  same wall time again. Only an agent schedule runs once; a Task's schedule
+  repeats. Refusals name what is wrong: `:invalid_run_at`, `:invalid_timezone`,
+  `:run_at_passed`, or `:invalid_schedule`.
+  """
+  def to_agent_recurrence(%{"mode" => "once"} = params) do
+    with {:ok, run_at, timezone} <- once_run_at(params) do
+      {:ok, %{"run_at" => run_at, "timezone" => timezone}}
+    end
+  end
+
+  def to_agent_recurrence(%{"mode" => "cron"} = params) do
+    if valid_zone?(String.trim(params["timezone"] || "")),
+      do: to_recurrence(params),
+      else: {:error, :invalid_timezone}
+  end
+
+  def to_agent_recurrence(params), do: to_recurrence(params)
+
+  defp once_run_at(params) do
+    text = (params["run_at"] || "") |> String.trim() |> String.replace("T", " ")
+    timezone = String.trim(params["timezone"] || "")
+
+    with {:naive, {:ok, naive}} <- {:naive, NaiveDateTime.from_iso8601(text <> ":00")},
+         {:zone, true} <- {:zone, valid_zone?(timezone)},
+         {:local, {:ok, at}} <- {:local, DateTime.from_naive(naive, timezone)},
+         ms = DateTime.to_unix(at, :millisecond),
+         {:future, true} <- {:future, ms > SystemsClock.system_time(:millisecond)} do
+      {:ok, ms, timezone}
+    else
+      {:naive, _} -> {:error, :invalid_run_at}
+      {:zone, _} -> {:error, :invalid_timezone}
+      # A wall time a clock change skips or repeats.
+      {:local, _} -> {:error, :invalid_run_at}
+      {:future, _} -> {:error, :run_at_passed}
+    end
+  end
+
+  defp valid_zone?(""), do: false
+  defp valid_zone?(timezone), do: match?({:ok, _}, DateTime.now(timezone))
 
   defp interval_form_values(minutes) do
     {value, unit} = interval_parts(minutes)

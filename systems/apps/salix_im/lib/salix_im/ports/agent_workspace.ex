@@ -86,9 +86,9 @@ defmodule SalixIM.Ports.AgentWorkspace do
 
   @doc """
   Maps an existing blob into the Agent VFS. Provider callers retain the original
-  human-readable errors. Only Conversation attachment materialization requests
-  `preserve_error: true` so its existing delivery owner can classify failures;
-  this option does not change the write, authorization, or retry owner.
+  human-readable errors. Conversation attachment materialization and provider
+  attachment staging request `preserve_error: true` so they can classify
+  failures; this option does not change the write, authorization, or retry owner.
   """
   @spec put_ref(String.t() | nil, term(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def put_ref(agent_id, path, ref, opts \\ []) do

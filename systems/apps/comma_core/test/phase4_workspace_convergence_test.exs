@@ -82,6 +82,10 @@ defmodule Comma.Phase4WorkspaceConvergenceTest do
 
         :terminal ->
           {:error, :invalid_workspace_configuration}
+
+        fun when is_function(fun, 1) ->
+          record_effect(workspace)
+          fun.(workspace)
       end
     end
 
@@ -697,6 +701,31 @@ defmodule Comma.Phase4WorkspaceConvergenceTest do
     refute_received {:synch_provision, ^workspace_id}
   end
 
+  test "convergence supersedes without provisioning when a personal standard Workspace is deleted" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{"email" => "#{unique("deleted-personal")}@comma.test"})
+
+    workspace_id = unique("wsp")
+
+    assert {:ok, _} =
+             Comma.Workspaces.create_for_user(user["id"], %{"workspace_id" => workspace_id})
+
+    operation = operation_for!(workspace_id, 1)
+
+    Comma.Repo.get!(Workspace, workspace_id)
+    |> Ecto.Changeset.change(status: "deleted")
+    |> Comma.Repo.update!()
+
+    calls_before = Provider.calls()
+
+    assert {:complete, superseded} =
+             Comma.Workers.WorkspaceConvergence.run(operation.operation_id)
+
+    assert superseded.status == "superseded"
+    assert Provider.calls() == calls_before
+    assert Comma.Repo.get!(Workspace, workspace_id).status == "deleted"
+  end
+
   test "release recovery preserves failed operations and identities and rechecks core provisioning" do
     with_synchronicity({:error, {:retryable, :timeout}})
     {:ok, user} = Comma.Accounts.create_user(%{"email" => "#{unique("recover")}@comma.test"})
@@ -817,6 +846,45 @@ defmodule Comma.Phase4WorkspaceConvergenceTest do
       assert Comma.Repo.get!(Workspace, workspace.id) == workspace
       assert operation_for!(workspace.id, 1).status == "pending"
     end
+  end
+
+  test "personal workspace deleted mid-convergence stays deleted, supersedes, and enqueues SalixTenantErasure" do
+    {:ok, user} = Comma.Accounts.create_user(%{"email" => "#{unique("delrace")}@comma.test"})
+    workspace_id = unique("wsp")
+
+    assert {:ok, pending} =
+             Comma.Workspaces.create_for_user(user["id"], %{"workspace_id" => workspace_id})
+
+    assert pending["status"] == "provisioning"
+    operation = operation_for!(workspace_id, 1)
+
+    # Flip the personal workspace to `deleted` while provisioning is in flight
+    # (via on_provision callback) so acknowledge_success hits the deleted race.
+    Provider.plan([
+      fn _payload ->
+        Comma.Repo.update_all(
+          from(w in Workspace, where: w.id == ^workspace_id),
+          set: [status: "deleted"]
+        )
+
+        :ok
+      end
+    ])
+
+    assert {:complete, %ExternalOperation{status: "superseded"}} =
+             Comma.Workers.WorkspaceConvergence.run(operation.operation_id)
+
+    ws = Comma.Repo.get!(Workspace, workspace_id)
+    assert ws.status == "deleted"
+
+    assert Comma.Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "Comma.Workers.SalixTenantErasure" and
+                   fragment("?->>'workspace_id'", j.args) == ^workspace_id and
+                   fragment("?->>'pass'", j.args) == "primary"
+             )
+           )
   end
 
   defp run_workspace_generation(workspace_id, generation) do

@@ -3,7 +3,7 @@
 // (comma_desktop: Invar's `ui::NativeView`, WKWebView, WebView2, WebKitGTK) says how to mount one (`set_web_views`);
 // a slot whose host mounts nothing (the pictures, the tests, a host without web views) keeps its placeholder.
 
-import "mbt_compat"
+import "signals"
 import "view"
 
 ///|
@@ -15,7 +15,7 @@ pub enum WebSlot {
   DocumentSlot(String)
 }
 
-let web_mount : mbt_compat::Ref[Option[(view::View, WebSlot) -> Bool]] = mbt_compat::ref_new(None)
+let web_mount : signals::Ref[Option[(view::View, WebSlot) -> Bool]] = signals::ref_new(None)
 
 ///|
 /// How the host mounts a web view in a slot: `mount(slot, what)` makes it in `slot` (the slot's whole box) and says

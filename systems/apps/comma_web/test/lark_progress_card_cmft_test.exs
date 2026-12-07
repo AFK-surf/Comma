@@ -183,7 +183,7 @@ defmodule CommaWeb.LarkProgressCardCmftTest do
     refute_received {:lark_api, "DELETE", _, _}
   end
 
-  test "a machine that stays silent in the chat takes its card back", c do
+  test "a machine that stays silent in the chat collapses its card, never takes it back", c do
     sock = setup_cmft_station!(c.project)
     {sock, _frame} = send_lark_message!(c, sock, "om_quiet_src", "收到")
 
@@ -191,7 +191,18 @@ defmodule CommaWeb.LarkProgressCardCmftTest do
     sock = draft!(sock, c, %{"status" => "working"})
     _sock = draft!(sock, c, %{"status" => "idle"})
 
-    settle_receive({:lark_api, "DELETE", "/open-apis/im/v1/messages/om_card_1", _})
+    done =
+      settle_until(fn ->
+        receive do
+          {:lark_api, "PATCH", "/open-apis/im/v1/messages/om_card_1", body} ->
+            if card_text(body) =~ "已完成", do: body
+        after
+          0 -> nil
+        end
+      end)
+
+    assert card_text(done) =~ "已完成"
+    refute_received {:lark_api, "DELETE", _, _}
   end
 
   test "a machine's working heartbeat keeps a long silent turn's card live", c do

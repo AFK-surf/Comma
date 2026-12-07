@@ -20,14 +20,9 @@ A change to these bounds requires cardinality evidence and consumer and config r
 
 ## Comma product analytics
 
-[Comma.Analytics](../systems/apps/comma_core/lib/comma/analytics.ex) exports Users and activity by client User ID.
-Profiles contain email, creation time, kind, status, locale and `is_internal`. Guests and content are not exported.
+[Comma.Analytics](../systems/apps/comma_core/lib/comma/analytics.ex) exports Users/activity by User ID (email, created, kind, status, locale, `is_internal`; no guests, content, or `deleted` sweeps). With `comma.analytics.personal_api_key` + `project_id` (`api_host` default `host`), account deletion calls PostHog Delete Person (`delete_events=true`) instead of `$identify`.
 
-Before erasure:
-
-1. Set `comma.analytics.excluded_user_ids` (an ID or a list, non-strings ignored) on all pods.
-2. Let in-flight attempts finish.
-3. Delete the PostHog data.
+Manual erasure: set `comma.analytics.excluded_user_ids` on pods, drain in-flight, delete PostHog data.
 
 Request DNT suppresses route observations, including Tasks, but not account imports.
 

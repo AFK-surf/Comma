@@ -1,0 +1,49 @@
+// The command palette through the bridge over the demo core: the words typed go to the core's search, what the server
+// found comes back as the palette lists it (a Message hit's excerpt and its span, its Message, a file by its Task),
+// and a preview's Messages come back as the thread shows them.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+test "bridge palette: the words searched after 180 ms, the hit's excerpt and Message, a file under its Task; Enter on the hit searches its Messages" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenPalette)
+  r.b.act(comma_app_state::AppAction::PaletteType("deploy"))
+  r.b.sync()
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/search") == 0, "not asked before 180 ms")
+  r.app.host.advance(180L)
+  r.app.settle()
+  r.b.sync()
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/search?limit=20&q=deploy") == 1 && asked(r, "GET", "/v1/comma/groups/g_demo/task-files?limit=20&q=deploy") == 1, "both asked once")
+  match signals::untracked(fn() { m.more.palette_found.get() }) {
+    Some(f) => {
+      debug_assert(f.query == "deploy" && f.status == "ready" && f.hits.length() == 1, "found")
+      let h = f.hits[0]
+      debug_assert(h.id == "t-smoke" && h.message == "m2" && h.excerpt == "Deploy the smoke build" && h.excerpt_marks == [(0, 6)], "the excerpt, its span and Message")
+      debug_assert(f.files.length() == 1 && f.files[0].name == "deploy-notes.md" && f.files[0].task_title == "冒烟任务", "the file under its Task")
+    }
+    None => debug_assert(false, "found")
+  }
+  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-smoke")))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.search_for.get() }) == "t-smoke", "its find bar")
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/search?q=deploy") == 1, "its Messages searched")
+  debug_assert(signals::untracked(fn() { m.search_hit() }) == Some("m2"), "the hit's Message shown")
+}
+
+test "bridge palette: a preview's Messages read for a Task never opened come back as its thread" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview("t-smoke"))))
+  r.app.settle()
+  r.b.sync()
+  let mut msgs = 0
+  for x in signals::untracked(fn() { m.more.preview_threads.get() }) {
+    if x.0 == "t-smoke" {
+      msgs = x.1.length()
+    }
+  }
+  debug_assert(msgs > 0, "its Messages: \{msgs}")
+}

@@ -49,19 +49,39 @@ pub enum ExtraCmd {
   Unarchive(String)
   // A Task of the list archived (tasks-archive.ts `tasks.archive`): it leaves the list once the server took it.
   Archive(String)
+  // A Task's review accepted from Home's deck (tasks-archive.ts `tasks.accept`) at the review version the list shows
+  // (`review_version`, else `updated_at`): the Task is done once the server took it, and the list is read again.
+  // Its key `accept:<id>` is busy meanwhile and `failed` names it when refused.
+  AcceptTask(String)
   MoreArchived
   StopSharing(String)
   MoreShared
   // A briefing setting: member, schedule, auto_sources, time (`HH:MM`), source:<connection> ("true" or "false").
   SetBriefing(String, String)
   RemoveVoiceNumber(String)
+  VoiceVerifyStart(String, String)
+  VoiceVerifyCheck(String, String, String)
+  ClearVoiceVerify
+  VoiceSetPin(String, String)
+  VoiceSetPreferences(Option[(String, String)], Option[Bool])
+  VoiceCreateCustom(String, String)
+  VoicePreview(String, String, String)
+  VoiceCreateKey(String)
+  VoiceSetKeyActive(String, Bool)
+  ClearVoiceCreatedKey
   DeleteVoiceKey(String)
-  // (router | task, the model ("" Comma's own), its profile)
-  SetModel(String, String, String)
+  // (router | task, the model ("" Comma's own), its profile ("" the system's choice), its effort ("" its default), whether
+  // pay-per-use keys may run it)
+  SetModel(String, String, String, String, Bool)
   SetTaskPlace(String)
   SetReplyStyle(String)
   // (source, API key, name)
   AddProfile(String, String, String)
+  // A profile's one change at the version read (id, disabled | name | api_key, its value), its removal, and its quota
+  // read again (a plan's from its provider; a key's with the list); each under `account:<id>`.
+  ChangeProfile(String, String, String)
+  DeleteProfile(String)
+  CheckProfile(String)
   SaveInstructions(String)
   // People: a grant's mode (auto), a grant revoked, a person blocked or unblocked, a request sent (grant, key, words).
   SetRequestMode(String, Bool)
@@ -69,8 +89,18 @@ pub enum ExtraCmd {
   Block(String)
   Unblock(String)
   SendRequest(String, String, String)
+  AcceptTaskRequest(String)
+  DeclineTaskRequest(String, String)
   // A preference of this device's (`comma.client-prefs`).
   SetPref(String, String)
+  // Condensed Workspace (`condensed.ts`).
+  SetCondensedEnabled(Bool)
+  AddCondensed(String)
+  ReplaceCondensed(String, String)
+  RemoveCondensed(String)
+  // Settings › Devices › Add device (`devices.enroll`).
+  EnrollDevice
+  ClearEnrollment
 }
 
 #derive(Eq)
@@ -95,6 +125,7 @@ enum ExtraReq {
   Archived(String, Bool)
   Unarchive(String, String)
   Archive(String, String)
+  Accept(String, String)
   Shared(String, Bool)
   StopSharing(String, String)
   Briefing(String)
@@ -102,15 +133,27 @@ enum ExtraReq {
   VoiceLine(String)
   VoiceKeys(String)
   VoiceChange(String, String)
+  VoiceVerifyStart(String, String, Int)
+  VoicePreview(String)
+  VoiceKeyCreated(String)
   AgentModels(String)
   Profiles(String)
+  Catalog(String)
   ModelChange(String, String)
+  // (workspace, profile): a profile answered, or removed
+  ProfileSaved(String, String)
+  ProfileRemoved(String, String)
   Instructions(String)
   SaveInstructions(String)
   Grants(String)
   Targets(String)
   Blocks(String)
+  IncomingRequests(String)
+  TaskRequestAction(String, String)
   PeopleChange(String, String)
+  Condensed(String)
+  CondensedChange(String, String)
+  EnrollDevice(String, Int)
 }
 
 ///|
@@ -130,6 +173,10 @@ pub struct ExtraView {
   pub redeemed : String
   pub models : Option[comma_protocol::AgentModels]
   pub profiles : Array[comma_protocol::ModelProfile]
+  // The catalog, and whether the profiles were read: the models page's choices wait for both.
+  pub catalog : Option[comma_protocol::ModelCatalog]
+  pub profiles_read : Bool
+  // A read of the models page refused (the Agents', the profiles' or the catalog's): the server's code.
   pub models_error : Option[String]
   pub instructions : Option[String]
   pub labels : Option[comma_protocol::LabelCatalog]
@@ -145,8 +192,17 @@ pub struct ExtraView {
   pub voice_line : Option[comma_protocol::VoiceLine]
   pub voice_keys : Option[Array[comma_protocol::VoiceKey]]
   pub voice_error : Bool
+  pub voice_verify_sent : String
+  pub voice_created_key : Option[comma_protocol::VoiceKeyCreated]
+  pub voice_preview : Option[comma_protocol::VoicePreview]
   pub contacts : Option[Array[comma_protocol::Contact]]
   pub people_error : Option[String]
+  pub condensed : Option[comma_protocol::CondensedWorkspace]
+  pub condensed_error : Bool
+  pub enrollment : Option[comma_protocol::StationEnrollment]
+  pub enrollment_error : Bool
+  pub incoming_requests : Option[Array[comma_protocol::IncomingTaskRequest]]
+  pub incoming_requests_error : Bool
   pub team : Bool
   // The changes in flight, by their key (`session:<id>`, `label:<id>`, `unarchive:<id>`, `share:<id>`, …).
   pub busy : Array[String]
@@ -174,6 +230,8 @@ struct ExtraState {
   mut redeemed : String
   mut models : Option[comma_protocol::AgentModels]
   mut profiles : Array[comma_protocol::ModelProfile]
+  mut catalog : Option[comma_protocol::ModelCatalog]
+  mut profiles_read : Bool
   mut models_error : Option[String]
   mut instructions : Option[(String, Option[String])]
   mut labels : Option[comma_protocol::LabelCatalog]
@@ -189,12 +247,25 @@ struct ExtraState {
   mut voice_line : Option[comma_protocol::VoiceLine]
   mut voice_keys : Option[Array[comma_protocol::VoiceKey]]
   mut voice_error : Bool
+  mut voice_verify_sent : String
+  mut voice_verify_gen : Int
+  mut voice_created_key : Option[comma_protocol::VoiceKeyCreated]
+  mut voice_preview : Option[comma_protocol::VoicePreview]
   mut grants : Option[Array[comma_protocol::RequestGrant]]
   mut targets : Option[Array[comma_protocol::RequestTarget]]
   mut blocked : Array[comma_protocol::RequestPerson]
   mut people_error : Option[String]
+  mut condensed : Option[comma_protocol::CondensedWorkspace]
+  mut condensed_error : Bool
+  mut enrollment : Option[comma_protocol::StationEnrollment]
+  mut enrollment_error : Bool
+  mut enrollment_gen : Int
+  mut incoming_requests : Option[Array[comma_protocol::IncomingTaskRequest]]
+  mut incoming_requests_error : Bool
   // Reads in flight, by area.
   reading : Map[String, Bool]
+  // An Agent's model chosen while its last save is in flight, by its key: saved once that one is answered.
+  waiting : Map[String, ExtraCmd]
   busy : Array[String]
   mut failed : Option[(String, String)]
   mut pages : Int
@@ -220,6 +291,8 @@ fn new_extra_state() -> ExtraState {
     redeemed: "",
     models: None,
     profiles: [],
+    catalog: None,
+    profiles_read: false,
     models_error: None,
     instructions: None,
     labels: None,
@@ -235,11 +308,23 @@ fn new_extra_state() -> ExtraState {
     voice_line: None,
     voice_keys: None,
     voice_error: false,
+    voice_verify_sent: "",
+    voice_verify_gen: 0,
+    voice_created_key: None,
+    voice_preview: None,
     grants: None,
     targets: None,
     blocked: [],
     people_error: None,
+    condensed: None,
+    condensed_error: false,
+    enrollment: None,
+    enrollment_error: false,
+    enrollment_gen: 0,
+    incoming_requests: None,
+    incoming_requests_error: false,
     reading: Map::new(),
+    waiting: Map::new(),
     busy: [],
     failed: None,
     pages: 0,
@@ -272,6 +357,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
     redeemed: x.redeemed,
     models: x.models,
     profiles: x.profiles,
+    catalog: x.catalog,
+    profiles_read: x.profiles_read,
     models_error: x.models_error,
     instructions: match x.instructions { Some((c, _)) => Some(c); None => None },
     labels: x.labels,
@@ -287,11 +374,20 @@ pub fn Core::extra(self : Core) -> ExtraView {
     voice_line: x.voice_line,
     voice_keys: x.voice_keys,
     voice_error: x.voice_error,
+    voice_verify_sent: x.voice_verify_sent,
+    voice_created_key: x.voice_created_key,
+    voice_preview: x.voice_preview,
     contacts: match (x.grants, x.targets) {
       (None, None) => None
       (g, t) => Some(comma_protocol::contacts_of(g.unwrap_or([]), t.unwrap_or([]), x.blocked))
     },
     people_error: x.people_error,
+    condensed: x.condensed,
+    condensed_error: x.condensed_error,
+    enrollment: x.enrollment,
+    enrollment_error: x.enrollment_error,
+    incoming_requests: x.incoming_requests,
+    incoming_requests_error: x.incoming_requests_error,
     team: match x.summary { Some(s) => s.workspace_kind == Some("team"); None => false },
     busy: x.busy.copy(),
     failed: x.failed,
@@ -370,6 +466,16 @@ fn Core::extra_read(self : Core, area : String, path : String, req : ExtraReq) -
   if self.extra_request("GET", path, None, req) {
     self.extra.reading.set(area, true)
   }
+}
+
+// A profile of the list, by id.
+fn Core::extra_profile(self : Core, id : String) -> Option[comma_protocol::ModelProfile] {
+  for p in self.extra.profiles {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
 }
 
 fn Core::extra_done(self : Core, area : String) -> Unit {
@@ -572,14 +678,48 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         None => ()
       }
     ExtraCmd::Archive(id) => {
+      let mut asked = false
       for t in self.tasks.items {
         if t.id == id {
           match t.updated_at {
-            Some(v) => self.extra_change("archive:" + id, "POST", comma_protocol::archive_path(group, id), Some(comma_protocol::unarchive_body(v)), ExtraReq::Archive(group, id))
+            Some(v) => {
+              self.extra_change("archive:" + id, "POST", comma_protocol::archive_path(group, id), Some(comma_protocol::unarchive_body(v)), ExtraReq::Archive(group, id))
+              asked = true
+            }
             None => ()
           }
           break
         }
+      }
+      // (a Task not in the list, or without the version the server checks, cannot be archived: said as a failed change,
+      // never dropped (useTaskArchive.ts `tasks_archive_unavailable`))
+      if !asked {
+        self.extra.failed = Some(("archive:" + id, "unavailable"))
+        self.bump_extra()
+      }
+    }
+    ExtraCmd::AcceptTask(id) => {
+      let mut found = false
+      for t in self.tasks.items {
+        if t.id == id {
+          let version = match t.review_version {
+            Some(v) => v
+            None =>
+            match t.updated_at {
+              Some(u) => u.to_int64()
+              None => 0L
+            }
+          }
+          if version > 0L {
+            found = true
+            self.extra_change("accept:" + id, "POST", comma_protocol::task_accept_path(group, id), Some(comma_protocol::task_accept_body(version)), ExtraReq::Accept(group, id))
+          }
+          break
+        }
+      }
+      // (no review to accept here: said as refused, so the deck opens the Task instead)
+      if !found {
+        self.extra_settled("accept:" + id, Some("not_found"))
       }
     }
     ExtraCmd::MoreArchived =>
@@ -595,40 +735,81 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         None => ()
       }
     ExtraCmd::SetBriefing(what, value) => {
-      let on = value == "true"
-      let patch = if what == "member" {
-        comma_protocol::jobj([("relevanceMode", comma_protocol::jstr(if on { "member" } else { "generic" }))])
-      } else if what == "auto_sources" {
-        comma_protocol::jobj([("autoEnableNewSources", json::Json::Bool(on))])
-      } else if what == "schedule" {
-        comma_protocol::jobj([("schedule", comma_protocol::jobj([("enabled", json::Json::Bool(on))]))])
-      } else if what == "time" {
-        let (h, mi) = clock_of(value, 9, 0)
-        comma_protocol::jobj([("schedule", comma_protocol::jobj([("hour", comma_protocol::jint(h.to_int64())), ("minute", comma_protocol::jint(mi.to_int64()))]))])
-      } else if what.starts_with("source:") {
-        let id = what.slice(7, what.length())
-        let rows : Array[json::Json] = []
-        match self.extra.briefing {
-          Some(b) => {
-            for s in b.sources {
-              rows.push(comma_protocol::jobj([("connectionId", comma_protocol::jstr(s.connection_id)), ("enabled", json::Json::Bool(if s.connection_id == id { on } else { s.enabled }))]))
-            }
-          }
-          None => ()
-        }
-        comma_protocol::jobj([("sources", json::Json::Array(rows))])
-      } else {
+      // (the server takes the whole settings each time: no control changes before they were read)
+      let before = match self.extra.briefing {
+        Some(b) => b
+        None => return
+      }
+      if what != "member" && what != "auto_sources" && what != "schedule" && what != "time" && !what.starts_with("source:") {
         return
       }
+      let after = briefing_with(before, what, value)
       // (shown at once)
-      match self.extra.briefing {
-        Some(b) => self.extra.briefing = Some(briefing_with(b, what, value))
-        None => ()
-      }
+      self.extra.briefing = Some(after)
+      let patch = briefing_patch(after, what, value == "true", self.info.timezone.unwrap_or(""))
       self.extra_change("briefing:" + what, "PATCH", comma_protocol::recommendation_settings_path(ws), Some(patch), ExtraReq::BriefingSave(ws))
     }
     ExtraCmd::RemoveVoiceNumber(e164) =>
       self.extra_change("voice:" + e164, "DELETE", comma_protocol::voice_number_path(ws, e164), None, ExtraReq::VoiceChange(ws, "voice:" + e164))
+    ExtraCmd::VoiceVerifyStart(e164, line) => {
+      let clean = e164.trim(" \t\r\n").to_string()
+      if clean != "" {
+        self.extra.voice_verify_sent = ""
+        self.extra.voice_verify_gen = self.extra.voice_verify_gen + 1
+        let gen = self.extra.voice_verify_gen
+        let opt_line = if line.trim(" \t\r\n").to_string() == "" { None } else { Some(line.trim(" \t\r\n").to_string()) }
+        self.extra_change("voice:verify_start", "POST", comma_protocol::voice_verify_start_path(ws), Some(comma_protocol::voice_verify_start_body(clean, opt_line)), ExtraReq::VoiceVerifyStart(ws, clean, gen))
+      }
+    }
+    ExtraCmd::VoiceVerifyCheck(e164, code, line) => {
+      let clean = e164.trim(" \t\r\n").to_string()
+      let c = code.trim(" \t\r\n").to_string()
+      if clean != "" && c != "" {
+        let opt_line = if line.trim(" \t\r\n").to_string() == "" { None } else { Some(line.trim(" \t\r\n").to_string()) }
+        self.extra_change("voice:verify_check", "POST", comma_protocol::voice_verify_check_path(ws), Some(comma_protocol::voice_verify_check_body(clean, c, opt_line)), ExtraReq::VoiceChange(ws, "voice:verify_check"))
+      }
+    }
+    ExtraCmd::ClearVoiceVerify => {
+      self.extra.voice_verify_gen = self.extra.voice_verify_gen + 1
+      if self.extra.voice_verify_sent != "" {
+        self.extra.voice_verify_sent = ""
+        self.bump_extra()
+      }
+    }
+    ExtraCmd::VoiceSetPin(e164, pin) =>
+      if e164 != "" {
+        self.extra_change("voice:pin:" + e164, "PUT", comma_protocol::voice_pin_path(ws), Some(comma_protocol::voice_pin_body(e164, pin)), ExtraReq::VoiceChange(ws, "voice:pin:" + e164))
+      }
+    ExtraCmd::VoiceSetPreferences(voice, router_calls) =>
+      self.extra_change("voice:prefs", "PUT", comma_protocol::voice_preferences_path(ws), Some(comma_protocol::voice_preferences_body(voice, router_calls)), ExtraReq::VoiceChange(ws, "voice:prefs"))
+    ExtraCmd::VoiceCreateCustom(desc, name) => {
+      let d = desc.trim(" \t\r\n").to_string()
+      if d != "" {
+        let opt_n = if name.trim(" \t\r\n").to_string() == "" { None } else { Some(name) }
+        self.extra_change("voice:custom", "POST", comma_protocol::voice_custom_voice_path(ws), Some(comma_protocol::voice_custom_voice_body(d, opt_n)), ExtraReq::VoiceChange(ws, "voice:custom"))
+      }
+    }
+    ExtraCmd::VoicePreview(kind, name, lang) => {
+      self.extra.voice_preview = None
+      let opt_l = if lang == "" { None } else { Some(lang) }
+      self.extra_change("voice:preview", "POST", comma_protocol::voice_preview_path(ws), Some(comma_protocol::voice_preview_body(kind, name, opt_l)), ExtraReq::VoicePreview(ws))
+    }
+    ExtraCmd::VoiceCreateKey(name) => {
+      let n = name.trim(" \t\r\n").to_string()
+      if n != "" {
+        self.extra.voice_created_key = None
+        self.extra_change("voicekey:new", "POST", comma_protocol::voice_keys_path(ws), Some(comma_protocol::voice_create_key_body(n)), ExtraReq::VoiceKeyCreated(ws))
+      }
+    }
+    ExtraCmd::VoiceSetKeyActive(key, active) =>
+      if key != "" {
+        self.extra_change("voicekey:" + key, "PATCH", comma_protocol::voice_key_path(ws, key), Some(comma_protocol::voice_update_key_body(None, Some(active))), ExtraReq::VoiceChange(ws, "voicekey:" + key))
+      }
+    ExtraCmd::ClearVoiceCreatedKey =>
+      if self.extra.voice_created_key.is_some() {
+        self.extra.voice_created_key = None
+        self.bump_extra()
+      }
     ExtraCmd::DeleteVoiceKey(key) => {
       match self.extra.voice_keys {
         Some(ks) => self.extra.voice_keys = Some(keep(ks, fn(k : comma_protocol::VoiceKey) { k.key_id != key }))
@@ -636,13 +817,20 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
       self.extra_change("voicekey:" + key, "DELETE", comma_protocol::voice_key_path(ws, key), None, ExtraReq::VoiceChange(ws, "voicekey:" + key))
     }
-    ExtraCmd::SetModel(which, model, profile) => {
-      let choice = if model == "" { comma_protocol::ModelChoice::Builtin } else { comma_protocol::ModelChoice::Catalog(model, if profile == "" { None } else { Some(profile) }) }
+    ExtraCmd::SetModel(which, model, profile, effort, paid) => {
+      let some = fn(v : String) { if v == "" { None } else { Some(v) } }
+      let choice = if model == "" { comma_protocol::ModelChoice::Builtin } else { comma_protocol::ModelChoice::Catalog(model, some(effort), some(profile), paid) }
       match self.extra.models {
         Some(mm) => {
           self.extra.models = Some(if which == "router" { comma_protocol::AgentModels::{ ..mm, router: choice } } else { comma_protocol::AgentModels::{ ..mm, task: choice } })
           let body = comma_protocol::jobj([("selection", comma_protocol::model_choice_json(choice))])
-          if which == "router" {
+          // (one save per Agent at a time: a choice made meanwhile is saved after it, the last one only, so the server
+          // ends on the last choice (models.ts `#setAgentModel`))
+          let key = "model:" + (if which == "router" { "router" } else { "task" })
+          if self.extra.busy.contains(key) {
+            self.extra.waiting.set(key, cmd)
+            self.bump_extra()
+          } else if which == "router" {
             self.extra_change("model:router", "PUT", comma_protocol::agent_model_path(ws, mm.router_agent), Some(body), ExtraReq::ModelChange(ws, "model:router"))
           } else {
             self.extra_change("model:task", "PUT", comma_protocol::task_model_path(ws), Some(body), ExtraReq::ModelChange(ws, "model:task"))
@@ -667,9 +855,70 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::AddProfile(source, key, name) =>
       self.extra_change("model:profile", "POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, key.trim(" ").to_string(), name.trim(" ").to_string())), ExtraReq::ModelChange(ws, "model:profile"))
+    ExtraCmd::ChangeProfile(id, field, value) =>
+      match self.extra_profile(id) {
+        Some(p) => {
+          let v = if field == "disabled" { json::Json::Bool(value == "true") } else { comma_protocol::jstr(value.trim(" ").to_string()) }
+          self.extra_change("account:" + id, "PATCH", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::profile_change_body(p.version, field, v)), ExtraReq::ProfileSaved(ws, id))
+        }
+        None => ()
+      }
+    ExtraCmd::DeleteProfile(id) =>
+      match self.extra_profile(id) {
+        Some(p) => self.extra_change("account:" + id, "DELETE", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::jobj([("version", comma_protocol::jstr(p.version))])), ExtraReq::ProfileRemoved(ws, id))
+        None => ()
+      }
+    // (a key's state is the list's: read again)
+    ExtraCmd::CheckProfile(id) =>
+      match self.extra_profile(id) {
+        Some(p) if p.subscription => self.extra_change("account:" + id, "POST", comma_protocol::model_profile_path(ws, id) + "/quota", Some(comma_protocol::jobj([])), ExtraReq::ProfileSaved(ws, id))
+        Some(_) => self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+        None => ()
+      }
     ExtraCmd::SaveInstructions(text) => {
       let hash = match self.extra.instructions { Some((_, h)) => h; None => None }
       self.extra_change("instructions", "PUT", comma_protocol::router_instructions_path(group), Some(comma_protocol::instructions_body(text, hash)), ExtraReq::SaveInstructions(group))
+    }
+    ExtraCmd::SetCondensedEnabled(enabled) =>
+      self.extra_change("condensed:enabled", "PUT", comma_protocol::condensed_workspace_settings_path(group), Some(comma_protocol::condensed_enabled_body(enabled)), ExtraReq::CondensedChange(group, "condensed:enabled"))
+    ExtraCmd::AddCondensed(text) => {
+      let t = text.trim(" ").to_string()
+      if t != "" {
+        self.extra_change("condensed:add", "POST", comma_protocol::condensed_workspace_ops_path(group), Some(comma_protocol::condensed_add_body(t)), ExtraReq::CondensedChange(group, "condensed:add"))
+      }
+    }
+    ExtraCmd::ReplaceCondensed(id, text) => {
+      let t = text.trim(" ").to_string()
+      if id != "" && t != "" {
+        self.extra_change("condensed:" + id, "POST", comma_protocol::condensed_workspace_ops_path(group), Some(comma_protocol::condensed_replace_body(id, t)), ExtraReq::CondensedChange(group, "condensed:" + id))
+      }
+    }
+    ExtraCmd::RemoveCondensed(id) =>
+      if id != "" {
+        self.extra_change("condensed:" + id, "POST", comma_protocol::condensed_workspace_ops_path(group), Some(comma_protocol::condensed_remove_body(id)), ExtraReq::CondensedChange(group, "condensed:" + id))
+      }
+    ExtraCmd::EnrollDevice => {
+      self.extra.enrollment = None
+      self.extra.enrollment_error = false
+      self.extra.enrollment_gen = self.extra.enrollment_gen + 1
+      let gen = self.extra.enrollment_gen
+      if !self.extra.busy.contains("devices:enroll") {
+        if self.extra_request("POST", comma_protocol::station_enrollments_path(ws), Some(comma_protocol::jobj([])), ExtraReq::EnrollDevice(ws, gen)) {
+          self.extra.busy.push("devices:enroll")
+          self.extra.failed = None
+        } else {
+          self.extra.enrollment_error = true
+        }
+        self.bump_extra()
+      }
+    }
+    ExtraCmd::ClearEnrollment => {
+      self.extra.enrollment_gen = self.extra.enrollment_gen + 1
+      if self.extra.enrollment.is_some() || self.extra.enrollment_error {
+        self.extra.enrollment = None
+        self.extra.enrollment_error = false
+        self.bump_extra()
+      }
     }
     ExtraCmd::SetRequestMode(grant, auto) =>
       self.extra_change("grant:" + grant, "PATCH", comma_protocol::task_request_grant_path(ws, grant), Some(comma_protocol::request_mode_body(auto)), ExtraReq::PeopleChange(ws, "grant:" + grant))
@@ -682,9 +931,18 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::SendRequest(grant, key, words) => {
       let w = words.trim(" ").to_string()
       if w != "" {
-        self.extra_change("request:" + grant, "POST", comma_protocol::task_request_send_path(grant), Some(comma_protocol::send_request_body(w, key, ws)), ExtraReq::PeopleChange(ws, "request:" + grant))
+        let crid = if key == "" { self.random_id("people-req") } else { key }
+        self.extra_change("request:" + grant, "POST", comma_protocol::task_request_send_path(grant), Some(comma_protocol::send_request_body(w, crid, ws)), ExtraReq::PeopleChange(ws, "request:" + grant))
       }
     }
+    ExtraCmd::AcceptTaskRequest(req_id) =>
+      if req_id != "" {
+        self.extra_change("task_request:" + req_id, "POST", comma_protocol::incoming_task_request_accept_path(ws, req_id), Some(comma_protocol::accept_task_request_body()), ExtraReq::TaskRequestAction(ws, "task_request:" + req_id))
+      }
+    ExtraCmd::DeclineTaskRequest(req_id, reason) =>
+      if req_id != "" {
+        self.extra_change("task_request:" + req_id, "POST", comma_protocol::incoming_task_request_decline_path(ws, req_id), Some(comma_protocol::decline_task_request_body(reason)), ExtraReq::TaskRequestAction(ws, "task_request:" + req_id))
+      }
     _ => ()
   }
 }
@@ -695,6 +953,31 @@ fn channel_name(c : comma_protocol::CommaChannel) -> String {
     comma_protocol::CommaChannel::Staging => "staging"
     _ => "production"
   }
+}
+
+// A briefing change as the PATCH the server takes (recommendations.ex `normalize_settings`: `schedule.enabled`, `hour`,
+// `minute` and `timezone` and `autoEnableNewSources` every time, else 400), as AppSettingsRoute.tsx sends it from the
+// settings `b` already changed: the schedule's own changes say this device's timezone (`device`, the held one when
+// the host knows none), the others keep the held one; Personalization adds `relevanceMode`; a source names only that
+// connection, so a list read before discovery ran never puts stale flags back.
+fn briefing_patch(b : comma_protocol::BriefingSettings, what : String, on : Bool, device : String) -> json::Json {
+  let zone = if (what == "schedule" || what == "time") && device != "" { device } else { b.timezone }
+  let fields : Array[(String, json::Json)] = [
+    ("autoEnableNewSources", json::Json::Bool(b.auto_sources)),
+    ("schedule", comma_protocol::jobj([
+      ("enabled", json::Json::Bool(b.schedule_on)),
+      ("hour", comma_protocol::jint(b.hour.to_int64())),
+      ("minute", comma_protocol::jint(b.minute.to_int64())),
+      ("timezone", comma_protocol::jstr(zone)),
+    ])),
+  ]
+  if what == "member" {
+    fields.push(("relevanceMode", comma_protocol::jstr(if on { "member" } else { "generic" })))
+  } else if what.starts_with("source:") {
+    let id = what.slice(7, what.length())
+    fields.push(("sources", json::Json::Array([comma_protocol::jobj([("connectionId", comma_protocol::jstr(id)), ("enabled", json::Json::Bool(on))])])))
+  }
+  comma_protocol::jobj(fields)
 }
 
 // The briefing as a change shows it before the server answers.
@@ -745,8 +1028,11 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
     self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
   } else if area == "models" {
+    // (each read again; a refusal before is said again only if one is refused again)
+    self.extra.models_error = None
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
-    self.extra_read("profiles", comma_protocol::model_profiles_path(ws), ExtraReq::Profiles(ws))
+    self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
+    self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws))
   } else if area == "general" {
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
     self.extra_read("instructions", comma_protocol::router_instructions_path(group), ExtraReq::Instructions(group))
@@ -761,6 +1047,14 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("archived", comma_protocol::archived_tasks_path(group, None), ExtraReq::Archived(group, false))
   } else if area == "shared" {
     self.extra_read("shared", comma_protocol::task_shares_path(group, None), ExtraReq::Shared(group, false))
+  } else if area == "condensed" {
+    self.extra_read("condensed", comma_protocol::condensed_workspace_path(group), ExtraReq::Condensed(group))
+  } else if area == "incoming_requests" {
+    self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+  } else if area == "task_requests" {
+    self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+    self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
+    self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
   } else if area == "people" {
     self.extra_read("grants", comma_protocol::task_request_grants_path(ws), ExtraReq::Grants(ws))
     self.extra_read("targets", comma_protocol::task_request_targets_path(ws), ExtraReq::Targets(ws))
@@ -1077,6 +1371,21 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("archive:" + id, Some(e))
       }
+    ExtraReq::Accept(_group, id) =>
+      match r {
+        Ok(_) => {
+          // (done: out of the review bucket at once; the list read again says where it is now)
+          let next : Array[comma_protocol::TaskConversation] = []
+          for t in self.tasks.items {
+            next.push(if t.id == id { comma_protocol::TaskConversation::{ ..t, status: "done", review_version: None } } else { t })
+          }
+          self.tasks.items = next
+          self.ver_tasks = self.ver_tasks + 1
+          self.extra_settled("accept:" + id, None)
+          self.refresh_tasks()
+        }
+        Err(e) => self.extra_settled("accept:" + id, Some(e))
+      }
     ExtraReq::Shared(group, more) => {
       self.extra_done("shared")
       if group != x.group {
@@ -1165,15 +1474,49 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     ExtraReq::VoiceChange(ws, key) => {
       if key.starts_with("voice:") {
         match then(r, comma_protocol::decode_voice_line) {
-          Ok(l) => if ws == x.workspace { x.voice_line = Some(l) }
+          Ok(l) =>
+            if ws == x.workspace {
+              x.voice_line = Some(l)
+              if key == "voice:verify_check" {
+                x.voice_verify_sent = ""
+              }
+            }
           Err(_) => ()
         }
       }
       self.extra_settled(key, err_of(r))
-      if err_of(r).is_some() && ws == x.workspace {
+      if (key.starts_with("voicekey:") || err_of(r).is_some()) && ws == x.workspace {
         self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
       }
     }
+    ExtraReq::VoiceVerifyStart(ws, e164, gen) => {
+      match r {
+        Ok(_) => if ws == x.workspace && gen == x.voice_verify_gen { x.voice_verify_sent = e164 }
+        Err(_) => ()
+      }
+      self.extra_settled("voice:verify_start", err_of(r))
+    }
+    ExtraReq::VoicePreview(ws) =>
+      match then(r, comma_protocol::decode_voice_preview) {
+        Ok(p) => {
+          if ws == x.workspace {
+            x.voice_preview = Some(p)
+          }
+          self.extra_settled("voice:preview", None)
+        }
+        Err(e) => self.extra_settled("voice:preview", Some(e))
+      }
+    ExtraReq::VoiceKeyCreated(ws) =>
+      match then(r, comma_protocol::decode_voice_key_created) {
+        Ok(k) => {
+          if ws == x.workspace {
+            x.voice_created_key = Some(k)
+            self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+          }
+          self.extra_settled("voicekey:new", None)
+        }
+        Err(e) => self.extra_settled("voicekey:new", Some(e))
+      }
     ExtraReq::AgentModels(ws) => {
       self.extra_done("models")
       if ws != x.workspace {
@@ -1192,10 +1535,51 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       if ws != x.workspace {
         return
       }
-      match then(r, fn(j : json::Json, p : String) { comma_protocol::decode_page(j, p, comma_protocol::decode_model_profile) }) {
-        Ok(pg) => x.profiles = pg.data
-        Err(_) => ()
+      match then(r, comma_protocol::decode_profile_page) {
+        Ok(pg) => {
+          x.profiles = pg.0
+          x.profiles_read = true
+        }
+        Err(e) => x.models_error = Some(e)
       }
+    }
+    ExtraReq::Catalog(ws) => {
+      self.extra_done("catalog")
+      if ws != x.workspace {
+        return
+      }
+      match then(r, comma_protocol::decode_model_catalog) {
+        Ok(c) => x.catalog = Some(c)
+        Err(e) => x.models_error = Some(e)
+      }
+    }
+    ExtraReq::ProfileSaved(ws, id) | ExtraReq::ProfileRemoved(ws, id) => {
+      // (the answer: the profile as it is now, or None where it is gone)
+      let answer = match (req, r) {
+        (_, Err(e)) => Err(e)
+        (ExtraReq::ProfileRemoved(_, _), Ok(_)) => Ok(None)
+        (_, Ok(v)) => match decode_or(v, comma_protocol::decode_model_profile) { Ok(p) => Ok(Some(p)); Err(e) => Err(e) }
+      }
+      match answer {
+        Ok(now) =>
+          if ws == x.workspace {
+            let kept : Array[comma_protocol::ModelProfile] = []
+            for p in x.profiles {
+              if p.id != id {
+                kept.push(p)
+              } else {
+                match now {
+                  Some(n) => kept.push(n)
+                  None => ()
+                }
+              }
+            }
+            x.profiles = kept
+          }
+        // (changed elsewhere: what holds is read again)
+        Err(e) => if e == "conflict" && ws == x.workspace { self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws)) }
+      }
+      self.extra_settled("account:" + id, match answer { Err(e) => Some(e); Ok(_) => None })
     }
     ExtraReq::ModelChange(ws, key) => {
       if key == "model:profile" {
@@ -1205,9 +1589,18 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
       }
       self.extra_settled(key, err_of(r))
-      // (a refusal shows what holds again)
-      if err_of(r).is_some() && ws == x.workspace {
-        self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+      match x.waiting.get(key) {
+        Some(next) => {
+          x.waiting.remove(key)
+          if ws == x.workspace {
+            self.on_ws_extra_cmd(next)
+          }
+        }
+        // (a refusal shows what holds again)
+        None =>
+          if err_of(r).is_some() && ws == x.workspace {
+            self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
+          }
       }
     }
     ExtraReq::Instructions(group) => {
@@ -1269,6 +1662,25 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Err(_) => ()
       }
     }
+    ExtraReq::IncomingRequests(ws) => {
+      self.extra_done("incoming_requests")
+      if ws != x.workspace {
+        return
+      }
+      match then(r, comma_protocol::decode_incoming_task_requests) {
+        Ok(rows) => {
+          x.incoming_requests = Some(rows)
+          x.incoming_requests_error = false
+        }
+        Err(_) => x.incoming_requests_error = true
+      }
+    }
+    ExtraReq::TaskRequestAction(ws, key) => {
+      self.extra_settled(key, err_of(r))
+      if ws == x.workspace {
+        self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+      }
+    }
     ExtraReq::PeopleChange(ws, key) => {
       self.extra_settled(key, err_of(r))
       // (every change reads the people again)
@@ -1280,6 +1692,46 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
       }
     }
+    ExtraReq::Condensed(group) => {
+      self.extra_done("condensed")
+      if group != x.group {
+        return
+      }
+      match then(r, comma_protocol::decode_condensed_workspace) {
+        Ok(c) => {
+          x.condensed = Some(c)
+          x.condensed_error = false
+        }
+        Err(_) => x.condensed_error = true
+      }
+    }
+    ExtraReq::CondensedChange(group, key) =>
+      match then(r, comma_protocol::decode_condensed_workspace) {
+        Ok(c) => {
+          if group == x.group {
+            x.condensed = Some(c)
+            x.condensed_error = false
+          }
+          self.extra_settled(key, None)
+        }
+        Err(e) => self.extra_settled(key, Some(e))
+      }
+    ExtraReq::EnrollDevice(ws, gen) =>
+      match then(r, comma_protocol::decode_station_enrollment) {
+        Ok(en) => {
+          if ws == x.workspace && gen == x.enrollment_gen {
+            x.enrollment = Some(en)
+            x.enrollment_error = false
+          }
+          self.extra_settled("devices:enroll", None)
+        }
+        Err(e) => {
+          if ws == x.workspace && gen == x.enrollment_gen {
+            x.enrollment_error = true
+          }
+          self.extra_settled("devices:enroll", Some(e))
+        }
+      }
   }
   self.bump_extra()
 }

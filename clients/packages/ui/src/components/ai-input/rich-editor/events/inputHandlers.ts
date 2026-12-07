@@ -7,7 +7,11 @@ import type {
   KeyboardEvent,
 } from "react";
 import { uiClock } from "../../../../clock";
-import { placeSelectionAtPoint } from "../dom/caret";
+import {
+  placeCaretAtEnd,
+  placeSelectionAtPoint,
+  snapCaretPastTrailingTokenSpacer,
+} from "../dom/caret";
 import { insertTextAtSelection } from "../dom/editing";
 import {
   readEditorSnapshot,
@@ -78,7 +82,18 @@ export function createInputHandlers(
       editorContentRevisionRef.current += 1;
       return;
     }
-    if (event.currentTarget.textContent === "") event.currentTarget.replaceChildren();
+    if (
+      event.currentTarget.textContent === "" &&
+      event.currentTarget.childNodes.length > 0
+    ) {
+      event.currentTarget.replaceChildren();
+      if (
+        !composingRef.current &&
+        event.currentTarget.ownerDocument.activeElement === event.currentTarget
+      ) {
+        placeCaretAtEnd(event.currentTarget);
+      }
+    }
     if (composingRef.current) {
       editorSnapshotRef.current = null;
       editorContentRevisionRef.current += 1;
@@ -102,9 +117,12 @@ export function createInputHandlers(
       event.preventDefault();
       return;
     }
+    const nativeEvent = event.nativeEvent;
+    if (nativeEvent.inputType?.startsWith("insert")) {
+      snapCaretPastTrailingTokenSpacer(event.currentTarget);
+    }
     if (effectiveMaxLength === undefined) return;
 
-    const nativeEvent = event.nativeEvent;
     if (!nativeEvent.inputType?.startsWith("insert") || !nativeEvent.data) return;
     const editor = event.currentTarget;
     const currentLength = composingRef.current
@@ -124,6 +142,9 @@ export function createInputHandlers(
       suppressedKeyUpRef.current = null;
     }
     if (event.defaultPrevented || wasSuppressed) return;
+    if (!immutable && !event.shiftKey && event.key !== "ArrowLeft") {
+      snapCaretPastTrailingTokenSpacer(event.currentTarget);
+    }
     refreshMenu();
   };
 
@@ -132,6 +153,7 @@ export function createInputHandlers(
     if (event.defaultPrevented) return;
     event.preventDefault();
     if (immutable) return;
+    snapCaretPastTrailingTokenSpacer(event.currentTarget);
     insertTextAtSelection(event.clipboardData.getData("text/plain"));
     commitEditor();
   };
@@ -149,6 +171,7 @@ export function createInputHandlers(
   const handleCompositionStart = (event: CompositionEvent<HTMLDivElement>) => {
     onCompositionStartProp?.(event);
     if (event.defaultPrevented || immutable) return;
+    snapCaretPastTrailingTokenSpacer(event.currentTarget);
     composingRef.current = true;
     setActiveTokenId(null);
     // The menu stays open through the composition: an IME query ("@任务")

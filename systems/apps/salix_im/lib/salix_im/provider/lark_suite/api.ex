@@ -532,14 +532,40 @@ defmodule SalixIM.Provider.LarkSuite.API do
 
   def external_chat_rejected?(_reason), do: false
 
+  # Scopes a refusal still lists among its alternatives that no app can be given any more.
+  # Feishu lists `im:message.history:readonly` for the message history
+  # (`GET /open-apis/im/v1/messages`) and marks it a retired scope ("历史版本", tags
+  # `history,offline`): `im:message` or `im:message:readonly` serve in its place.
+  @retired_scopes ~w(im:message.history:readonly)
+
+  @doc """
+  A scope the refusal in `reason` asks for that an app can be given: of a list of
+  alternatives ("One of the following scopes is required: [...]"), the first that is not
+  retired. Nil when the refusal names none.
+  """
   def missing_scope(reason) when is_binary(reason) do
-    case Regex.run(~r/(?:need scope: |scopes is required: \[)([\w:\-]+(?:\.[\w:\-]+)*)/, reason) do
-      [_match, scope] -> scope
-      nil -> nil
-    end
+    reason |> missing_scope_alternatives() |> Enum.find(&(&1 not in @retired_scopes))
   end
 
   def missing_scope(_reason), do: nil
+
+  @doc "Every scope the refusal in `reason` names, any one of which serves, as the platform lists them."
+  def missing_scope_alternatives(reason) when is_binary(reason) do
+    case Regex.run(~r/scopes is required: \[([^\]]*)\]/, reason) do
+      [_match, listed] ->
+        listed |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.filter(&scope_name?/1)
+
+      nil ->
+        case Regex.run(~r/need scope: ([\w:\-]+(?:\.[\w:\-]+)*)/, reason) do
+          [_match, scope] -> [scope]
+          nil -> []
+        end
+    end
+  end
+
+  def missing_scope_alternatives(_reason), do: []
+
+  defp scope_name?(name), do: name =~ ~r/^[\w:\-]+(?:\.[\w:\-]+)*$/
 
   def provider_error(code, msg, status, log_id \\ nil, region) do
     action =

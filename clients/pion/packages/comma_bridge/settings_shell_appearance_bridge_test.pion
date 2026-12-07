@@ -1,0 +1,63 @@
+// Settings' shell and Appearance through the bridge (Wave E-5k): Escape over Settings goes to what is topmost first
+// through the window's own key handler (a dialog, then a dropdown's menu, then Settings: P1-061); Theme Studio's sample
+// and the font family are kept on the device and drawn again after a restart (P1-251, P1-252).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "P1-061: Escape through the window's keys closes Settings' dialog, then its dropdown's menu, Settings kept; then Settings" {
+  let r = signed_in()
+  let m = r.b.model
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, r.b)
+    install_keys(root, r.b)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(800.0)
+  // (General's System prompt dialog over Settings (put there by the model, so it is there at once), its field taking
+  // what is typed)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::SystemPrompt)))
+  t.run_shown(400.0)
+  t.type_text("abc")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog, "the dialog closed")
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General), "Settings kept")
+  t.click(view::Role::Button, label=comma_app::msg("settings_default_home_view") + ": " + comma_app::msg("settings_default_home_view_home"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=comma_app::msg("settings_default_home_view")) is Some(_), "the menu open")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=comma_app::msg("settings_default_home_view")) is None, "the menu closed")
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General), "Settings kept")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == None, "then Settings closes")
+  t.dispose()
+}
+
+test "P1-251, P1-252: Theme Studio's sample, its scheme and the font family come back after a restart, drawn" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: comma_app_state::Scheme::Dark }))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontFamily", "Menlo"))))
+  r.b.sync()
+  // (what this window drew let go: the restart draws it again from what the device kept)
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
+  let r2 = signed_in_on(r.app.host.store)
+  let m2 = r2.b.model
+  debug_assert(signals::untracked(fn() { m2.theme.get() }) == comma_app_state::ThemeChoice::Custom, "Custom again")
+  let st = signals::untracked(fn() { m2.studio.get() })
+  debug_assert(st == comma_app_state::Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: comma_app_state::Scheme::Dark }, "the sample kept")
+  debug_assert(comma_ui::theme_sample() == Some(comma_tokens::Theme::{ h: 145.0, c: 0.02, l: 0.6 }), "drawn in it")
+  debug_assert(comma_ui::is_dark(), "dark")
+  debug_assert(signals::untracked(fn() { m2.pref("fontFamily", "") }) == "Menlo", "the font family kept")
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
+}

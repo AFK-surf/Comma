@@ -749,7 +749,7 @@ export class Billing {
       const running = this.#reading.get(key);
       if (join && running) return yield* Deferred.await(running);
       this.#reading.set(key, done);
-      yield* this.#load(topic, priority).pipe(
+      yield* this.#load(topic, priority, join).pipe(
         Effect.ensuring(
           Effect.suspend(() => {
             if (this.#reading.get(key) === done) this.#reading.delete(key);
@@ -761,25 +761,42 @@ export class Billing {
   }
 
   /** Reads what a `billing` topic shows: the workspaces, the plans and the chosen workspace's summary. */
-  #load(topic: Topic, priority: number): Effect.Effect<void> {
+  #load(
+    topic: Topic,
+    priority: number,
+    refreshWorkspaces = false
+  ): Effect.Effect<void> {
     const key = String(topic.prefer ?? "");
     return Effect.gen({ self: this }, function* () {
       const account = yield* this.#ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
       const read = Effect.gen({ self: this }, function* () {
-        yield* Effect.all(
-          [this.#workspaces.refresh(priority), this.#readPlans(priority)],
-          {
-            concurrency: "unbounded",
-          }
-        );
-        const workspace = this.#workspaceOf(topic, account.value);
-        if (!workspace)
-          return yield* Effect.fail(new CoreError("not_found", "no workspace"));
-        yield* Effect.all(
-          [this.#readSummary(workspace.id, priority), this.#readStorePrices()],
-          { concurrency: "unbounded" }
-        );
+        const cachedWorkspace = this.#workspaceOf(topic, account.value);
+        if (cachedWorkspace) {
+          yield* Effect.all(
+            [
+              ...(refreshWorkspaces ? [this.#workspaces.refresh(priority)] : []),
+              this.#readPlans(priority),
+              this.#readSummary(cachedWorkspace.id, priority),
+              this.#readStorePrices(),
+            ],
+            { concurrency: "unbounded" }
+          );
+        } else {
+          yield* Effect.all(
+            [this.#workspaces.refresh(priority), this.#readPlans(priority)],
+            {
+              concurrency: "unbounded",
+            }
+          );
+          const workspace = this.#workspaceOf(topic, account.value);
+          if (!workspace)
+            return yield* Effect.fail(new CoreError("not_found", "no workspace"));
+          yield* Effect.all(
+            [this.#readSummary(workspace.id, priority), this.#readStorePrices()],
+            { concurrency: "unbounded" }
+          );
+        }
       });
       const ok = yield* read.pipe(
         Effect.as(true),

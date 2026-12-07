@@ -1,0 +1,386 @@
+// Automated runtime UX interaction, geometry, hover-contrast, drag, scroll, and detail-completeness gates.
+// Verifies actual pointer/wheel/layout outcomes via Invar `ui::Tester` (never relying on static code presence alone).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn ux_drawn_sig_in(t : ui::Tester, rx : Double, ry : Double, rw : Double, rh : Double) -> Array[(Int64, Int64, Double)] {
+  let out : Array[(Int64, Int64, Double)] = []
+  for d in t.drawn() {
+    if d.w > 0.0 && d.h > 0.0 && d.x + d.w >= rx - 1.0 && d.x <= rx + rw + 1.0 && d.y + d.h >= ry - 1.0 && d.y <= ry + rh + 1.0 {
+      out.push((d.ground, d.ink, d.alpha))
+    }
+  }
+  out
+}
+
+fn ux_assert_hover_visible(t : ui::Tester, rect : (Double, Double, Double, Double), name : String) -> Unit {
+  let (x, y, w, h) = rect
+  debug_assert(w > 0.0 && h > 0.0, "hover target `\{name}` has non-zero rect: (\{x},\{y},\{w},\{h})")
+  t.move_to(2.0, 2.0)
+  t.run_shown(220.0)
+  let before = ux_drawn_sig_in(t, x, y, w, h)
+  t.move_to(x + w * 0.5, y + h * 0.5)
+  t.run_shown(220.0)
+  let after = ux_drawn_sig_in(t, x, y, w, h)
+  let mut changed = before.length() != after.length()
+  if !changed {
+    for i, b in before {
+      let a = after[i]
+      if a.0 != b.0 || a.1 != b.1 || (a.2 - b.2).abs() > 0.01 {
+        changed = true
+        break
+      }
+    }
+  }
+  debug_assert(changed, "hover on `\{name}` at (\{x + w * 0.5}, \{y + h * 0.5}) must change rendered fill/ink/alpha")
+}
+
+fn ux_word_rect(t : ui::Tester, needle : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+test "UX Gate 1: compact composer leaves visible padding between + button and text field" {
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  t.run_shown(300.0)
+  let plus_btn = t.get(view::Role::Button, label=msg("ui_ai_add_attachment"))
+  let field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let gap = field.rect.0 - (plus_btn.rect.0 + plus_btn.rect.2)
+  debug_assert(gap >= 8.0, "composer field must sit at least 8px right of + button (got \{gap}px; plus_right=\{plus_btn.rect.0 + plus_btn.rect.2}, field_x=\{field.rect.0})")
+  t.dispose()
+}
+
+test "UX Gate 2: reply connector lines align to bubble left+13 in Home (!sender) and avatar/user-bubble center in Task (sender)" {
+  let captured : Map[String, (Double, Double, Double, Double)] = Map::new()
+  reply_line_probe[0] = Some(fn(mid : String, x0 : Double, y0 : Double, x1 : Double, y1 : Double) {
+    captured.set(mid, (x0, y0, x1, y1))
+  })
+  // 2a. Home (!sender): assistant bubbles have no gutter avatar, so connector X must anchor at bubble.left + 13
+  // (MessageReplyLines.tsx:101) — never floating in the empty left avatar gutter.
+  let msgs_home = [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("First question")] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("First answer from Comma.")] },
+    comma_app_state::Message::{ id: "a2", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Markdown("Follow-up reply from Comma.")] },
+    comma_app_state::Message::{ id: "u2", from: "", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Said("User reply to follow-up")] },
+  ]
+  let links_home = [
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "a1", thread_root: "a1" },
+    comma_app_state::ReplyLink::{ message: "u2", reply_to: "a2", thread_root: "a1" },
+  ]
+  let m_home = comma_app_state::AppModel::new(chat=msgs_home)
+  m_home.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links_home))))
+  let t_home = page(m_home)
+  t_home.run_shown(300.0)
+  let r_a1 = match ux_word_rect(t_home, "First answer from Comma.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_a2 = match ux_word_rect(t_home, "Follow-up reply from Comma.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_u2 = match ux_word_rect(t_home, "User reply to follow-up") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let ep_a2 = match captured.get("a2") { Some(e) => e; None => { debug_assert(false, "Home a2->a1 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  let ep_u2 = match captured.get("u2") { Some(e) => e; None => { debug_assert(false, "Home u2->a2 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  // Assistant bubble has horizontal padding ~13px, so `bubble.left + 13` aligns with the drawn text's left X (±4px).
+  debug_assert((ep_a2.0 - r_a1.0).abs() <= 4.0 && (ep_a2.2 - r_a2.0).abs() <= 4.0, "Home (!sender) a2->a1 X anchors at bubble.left+13 (line_x=\{ep_a2.0}, text_x=\{r_a1.0})")
+  debug_assert(ep_a2.1 > r_a1.1 + r_a1.3 && ep_a2.3 < r_a2.1, "Home a2->a1 vertical span sits between a1 bottom and a2 top")
+  debug_assert((ep_u2.0 - r_a2.0).abs() <= 4.0 && (ep_u2.3 - (r_u2.1 + r_u2.3 * 0.5)).abs() <= 4.0, "Home u2->a2 drops from a2 bubble.left+13 to u2 bubble vertical center (end_y=\{ep_u2.3}, u2_cy=\{r_u2.1 + r_u2.3 * 0.5})")
+  t_home.dispose()
+  captured.clear()
+
+  // 2b. Task (sender) with Part::Quote + Part::Said user message: connector must anchor at the blue user bubble's
+  // vertical center (BELOW the Quote pill!), and avatar-side X must sit in the left gutter (left of text).
+  let msgs_task = [
+    comma_app_state::Message::{
+      id: "mq1",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::Quote("Quoted release checklist header"),
+        comma_app_state::Part::Said("Please verify the release bundle."),
+      ],
+    },
+    comma_app_state::Message::{ id: "ma1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Verified bundle and uploaded report.")] },
+    comma_app_state::Message::{ id: "mu2", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("Looks clean, ship it.")] },
+  ]
+  let links_task = [
+    comma_app_state::ReplyLink::{ message: "ma1", reply_to: "mq1", thread_root: "mq1" },
+    comma_app_state::ReplyLink::{ message: "mu2", reply_to: "ma1", thread_root: "mq1" },
+  ]
+  let m_task = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs_task)])
+  m_task.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links_task))))
+  let t_task = page(m_task)
+  t_task.run_shown(300.0)
+  let r_quote = match ux_word_rect(t_task, "Quoted release checklist header") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_ubub = match ux_word_rect(t_task, "Please verify the release bundle.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_work = match ux_word_rect(t_task, "Verified bundle and uploaded report.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let r_mu2 = match ux_word_rect(t_task, "Looks clean, ship it.") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  let ep_ma1 = match captured.get("ma1") { Some(e) => e; None => { debug_assert(false, "Task ma1->mq1 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  let ep_mu2 = match captured.get("mu2") { Some(e) => e; None => { debug_assert(false, "Task mu2->ma1 line drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  reply_line_probe[0] = None
+  // Top arm Y must align with blue user bubble center (strictly below the Quote pill!).
+  debug_assert(ep_ma1.1 > r_quote.1 + r_quote.3 && (ep_ma1.1 - (r_ubub.1 + r_ubub.3 * 0.5)).abs() <= 4.0, "Task ma1->mq1 top arm aligns to blue user bubble center, not Quote pill (y0=\{ep_ma1.1}, quote_bottom=\{r_quote.1 + r_quote.3}, ubub_cy=\{r_ubub.1 + r_ubub.3 * 0.5})")
+  // Avatar gutter X sits strictly to the left of the Worker text (gutter offset ~28px).
+  debug_assert(ep_ma1.2 < r_work.0 - 16.0 && ep_mu2.0 < r_work.0 - 16.0, "Task (sender) connector X sits in avatar gutter left of text (x=\{ep_ma1.2}, text_x=\{r_work.0})")
+  debug_assert((ep_mu2.3 - (r_mu2.1 + r_mu2.3 * 0.5)).abs() <= 4.0, "Task mu2->ma1 bottom arm aligns to mu2 blue bubble center (end_y=\{ep_mu2.3}, mu2_cy=\{r_mu2.1 + r_mu2.3 * 0.5})")
+  t_task.dispose()
+}
+
+test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize and clamp dynamically on narrow viewports" {
+  // 3a. Chat Sidebar resize + anchor stability + narrow-viewport dynamic clamping
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  let t = page(m)
+  // Old: sidebar width was static during test frames; New: this test drags the splitter by 80px across animated frames.
+  ui::sizes_across_known([("", 16)])
+  t.run_shown(350.0)
+  let w0 = m.sidebar_width.get()
+  let side = t.get(view::Role::Group, label=msg("settings_toggle_right_sidebar"))
+  let edge_x = side.rect.0
+  let mid_y = side.rect.1 + side.rect.3 * 0.5
+  t.move_to(edge_x, mid_y)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "Chat Sidebar divider shows ResizeX cursor")
+  t.drag(edge_x, mid_y, edge_x - 80.0, mid_y)
+  t.run_shown(100.0)
+  let w1 = m.sidebar_width.get()
+  debug_assert(w1 >= w0 + 60.0, "Chat Sidebar drag resized width from \{w0} to \{w1}")
+  // Narrow window clamps sidebar dynamically so Inbox keeps >= 240px route width
+  m.act(comma_app_state::AppAction::ResizeSidebar(720.0))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  m.act(comma_app_state::AppAction::Resized(960.0, 700.0, 400.0))
+  debug_assert(m.clamped_sidebar_width() < 720.0 && m.route_width() >= 240.0, "narrow Inbox clamps sidebar dynamically: side=\{m.clamped_sidebar_width()}, route=\{m.route_width()}")
+  t.dispose()
+
+  // 3b. Home "To decide" decision deck drag-to-resize (positive-coordinate gutter handle + homeDeckWidth persistence)
+  let mh = comma_app_state::AppModel::new()
+  let fxh = effects_of(mh)
+  let th = page(mh)
+  // Old: Home deck was fixed width; New: this test drags the deck splitter by 90px across live layout frames.
+  ui::sizes_across_known([("", 16)])
+  th.run_shown(300.0)
+  let deck_sa = th.get(view::Role::ScrollArea, label=en_zh("To decide", "待拍板"))
+  let dw0 = deck_sa.rect.2
+  // Positive-coordinate 16px splitter occupies the `space_xl` (16px) left gutter directly left of `deck_sa`.
+  let dx = deck_sa.rect.0 - comma_tokens::space_md
+  let dy = deck_sa.rect.1 + deck_sa.rect.3 * 0.5
+  th.move_to(dx, dy)
+  th.run_shown(50.0)
+  debug_assert(th.cursor() == view::Cursor::ResizeX, "Home deck leading gutter shows ResizeX cursor")
+  th.drag(dx, dy, dx - 90.0, dy)
+  th.run_shown(150.0)
+  let dw1 = th.get(view::Role::ScrollArea, label=en_zh("To decide", "待拍板")).rect.2
+  debug_assert(dw1 >= dw0 + 60.0, "Home deck drag widened from \{dw0} to \{dw1}")
+  let mut saved_deck_pref_count = 0
+  for e in fxh {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, _)) if k == "homeDeckWidth" => saved_deck_pref_count += 1
+      _ => ()
+    }
+  }
+  debug_assert(saved_deck_pref_count == 1, "Home deck drag persists homeDeckWidth preference exactly once on release (got \{saved_deck_pref_count})")
+  th.dispose()
+
+  // 3c. Drive Preview Sidebar drag-to-resize
+  let md = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = md.files.get()
+  debug_assert(files.length() > 0, "fixture drive files exist")
+  md.act(comma_app_state::AppAction::PreviewFile(Some(files[0].id)))
+  let td = page(md)
+  // Old: Drive preview panel had no resize splitter; New: this test drags the splitter by 80px across layout frames.
+  ui::sizes_across_known([("", 16)])
+  td.run_shown(350.0)
+  let dw_before = md.sidebar_width.get()
+  // Leading edge of Drive preview panel sits at window_width - space_xs - sidebar_width
+  let drive_edge_x = 1440.0 - comma_tokens::space_xs - md.clamped_sidebar_width()
+  td.drag(drive_edge_x, 450.0, drive_edge_x - 80.0, 450.0)
+  td.run_shown(100.0)
+  debug_assert(md.sidebar_width.get() >= dw_before + 60.0, "Drive preview drag widened from \{dw_before} to \{md.sidebar_width.get()}")
+  td.dispose()
+}
+
+test "UX Gate 4: Task Kanban board scrolls horizontally at narrow width and drags cards vertically to reorder" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-ip-1", title: "Alpha task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-ip-2", title: "Beta task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 2, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-ip-3", title: "Gamma task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 3, updated_ms: comma_app_state::fixture_now_ms - 2000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev-1", title: "Review task", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-done-1", title: "Done task", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-can-1", title: "Cancelled task", state: comma_app_state::TaskState::Cancelled, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=tasks, w=960.0, h=700.0)
+  let fx = effects_of(m)
+  let t = page(m, w=960.0, h=700.0)
+  // Old: Kanban board cards were stationary; New: dragging a card vertically slides it over its sibling card during
+  // pointer drag before dropping into the reordered slot.
+  ui::words_over_known([("", 8)])
+  ui::sizes_across_known([("", 8)])
+  t.run_shown(300.0)
+  // 4a. Vertical drag card 0 ("Alpha task") down past card 1 ("Beta task") emits canonical SetTaskOrder("in_progress", ...)
+  let r0 = match ux_word_rect(t, "Alpha task") { Some(r) => r; None => { debug_assert(false, "Alpha task drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  let r1 = match ux_word_rect(t, "Beta task") { Some(r) => r; None => { debug_assert(false, "Beta task drawn"); (0.0, 0.0, 0.0, 0.0) } }
+  t.drag(r0.0 + r0.2 * 0.5, r0.1 + r0.3 * 0.5, r1.0 + r1.2 * 0.5, r1.1 + r1.3 + 28.0)
+  t.run_shown(200.0)
+  let mut saved_ids : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskOrder(b, ids)) if b == "in_progress" => saved_ids = ids
+      _ => ()
+    }
+  }
+  debug_assert(saved_ids.length() == 3 && saved_ids[0] == "t-ip-2", "vertical Kanban drag emits canonical SetTaskOrder for in_progress (got len=\{saved_ids.length()})")
+  // Verify React `arranged()` merge rule: a newly arrived unordered task appears FIRST, ahead of saved order.
+  let with_new = apply_board_order(
+    [
+      comma_app_state::TaskItem::{ id: "t-ip-new", title: "Newest task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms + 5000L, report: "" },
+      tasks[0],
+      tasks[1],
+      tasks[2],
+    ],
+    saved_ids,
+  )
+  debug_assert(with_new[0].id == "t-ip-new" && with_new[1].id == "t-ip-2", "apply_board_order puts unordered new tasks first, then saved order")
+  // 4b. Horizontal scroll at 960px reveals columns beyond viewport
+  let board_sa = t.get(view::Role::ScrollArea, label=msg("tasks_title"))
+  let before_x = match ux_word_rect(t, "Alpha task") { Some(r) => r.0; None => -999.0 }
+  t.wheel_with(board_sa.rect.0 + board_sa.rect.2 * 0.5, board_sa.rect.1 + 20.0, 320.0, 0.0, 0)
+  t.run_shown(250.0)
+  let after_x = match ux_word_rect(t, "Alpha task") { Some(r) => r.0; None => -999.0 }
+  debug_assert(after_x < before_x - 20.0, "Kanban board scrolls horizontally on 960px viewport: before_x=\{before_x}, after_x=\{after_x}")
+  t.dispose()
+}
+
+test "UX Gate 5: real pointer hover produces visible fill/ink changes across Home, Tasks, Plugins, Settings, and Command Palette" {
+  // 5a. Home buttons + Window bar icon button + Composer + button
+  let m = comma_app_state::AppModel::new()
+  let t = page(m)
+  t.run_shown(300.0)
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("settings_toggle_right_sidebar")).rect, "WindowBar PanelRightIcon")
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect, "Composer + button")
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=en_zh("Mark as done", "标记已处理")).rect, "Home Mark as done")
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("home_review_task_details")).rect, "Home Details")
+  // 5b. Settings sidebar rows
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(300.0)
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("settings_appearance")).rect, "Settings sidebar Appearance row")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(250.0)
+  // 5c. Command Palette non-active row + Close button
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_shown(300.0)
+  let closes = t.all(view::Role::Button, label=msg("search_palette_close"))
+  debug_assert(closes.length() >= 2, "Command Palette has scrim and close X button")
+  ux_assert_hover_visible(t, closes[1].rect, "Command Palette close X")
+  m.act(comma_app_state::AppAction::ClosePalette)
+  t.run_shown(250.0)
+  // 5d. Tasks New task button + Plugins View all
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(300.0)
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("tasks_create_new")).rect, "Tasks New task button")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+  t.run_shown(300.0)
+  ux_assert_hover_visible(t, t.get(view::Role::Button, label=msg("plugins_view_all_installed")).rect, "Plugins View all button")
+  t.dispose()
+}
+
+test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool Groups, Personal Sources, and hides Uninstall when locked" {
+  let monoid = comma_app_state::Plugin::{
+    id: "monoid",
+    name: "Monoid",
+    summary: "Run tasks on still.fail stations",
+    description: "Connect Monoid workspaces and stations to execute tasks remotely.",
+    icon: "brand:stillfail",
+    kind: comma_app_state::PluginKind::Mcp,
+    category: "plugins_category_integrations",
+    status: comma_app_state::PluginStatus::Connected,
+    tools: ["station_exec"],
+    skills: ["deploy-check"],
+    stations: true,
+    tool_groups: true,
+    locked: true,
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[monoid])
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("monoid")))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenPluginDetail("monoid"))), "opening Monoid detail requests OpenPluginDetail")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None, "locked plugin hides Uninstall button")
+  debug_assert(shows(t, "station_exec") && shows(t, "deploy-check") && shows(t, msg("plugins_skills")), "MCPs and Skills render in separate sections")
+  // Feed live stations, tool groups, and personal sources
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+    plugin_id: "monoid",
+    stations: [
+      comma_app_state::PluginStationRow::{ id: "st-1", workspace: "Lab Alpha", emoji: "🧪", station: "gt1", connected: true, connected_at: "2026-12-07T00:00:00Z", station_count: 3 },
+      comma_app_state::PluginStationRow::{ id: "st-2", workspace: "Backup Lab", emoji: "", station: "mac-0", connected: false, connected_at: "2026-12-06T00:00:00Z", station_count: 1 },
+    ],
+    stations_loaded: true,
+    stations_error: "",
+    stations_busy: false,
+    tool_groups: [
+      comma_app_state::PluginToolGroupRow::{ id: "tg-run", name: "Shell Execution", category: "Compute", enabled: true },
+    ],
+    tool_groups_error: "",
+    tool_groups_busy: false,
+    sources: [
+      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", missing_scopes: [] },
+    ],
+    sources_error: "",
+    sources_busy: "",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Lab Alpha") && shows(t, "via gt1") && shows(t, "3 stations") && shows(t, "Backup Lab") && shows(t, "via mac-0") && shows(t, "Offline"), "PluginStations renders connected and offline workspaces: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Compute") && shows(t, "Shell Execution"), "PluginToolGroups renders categorized tool group")
+  debug_assert(shows(t, msg("plugins_personal_sources")) && shows(t, msg("plugins_reconnect")), "PluginPersonalSources renders Reconnect control")
+  // Toggle tool group switch -> emits SetPluginToolGroup
+  t.click(view::Role::Switch, label=msg("plugins_tool_group_toggle_named", args=[("name", "Shell Execution")]))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SetPluginToolGroup("monoid", "tg-run", false))), "toggling tool group emits SetPluginToolGroup")
+  // Click Reconnect -> emits ReauthorizePluginSource
+  t.click(view::Role::Button, label=msg("plugins_reconnect"))
+  t.run_shown(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReauthorizePluginSource("monoid", "conn-1", "bind-1"))), "clicking Reconnect emits ReauthorizePluginSource")
+  t.dispose()
+}
+
+test "UX Gate 7: Home To Decide cards with empty report fetch preview eagerly (first 8) or on demand, and render Ready/Empty/Failed states" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  let mut i = 0
+  while i < 10 {
+    tasks.push(comma_app_state::TaskItem::{
+      id: "t-dec-\{i}",
+      title: "Decision \{i}",
+      state: comma_app_state::TaskState::NeedsReview,
+      assignee: "Lin",
+      priority: 1,
+      updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L,
+      report: "",
+    })
+    i += 1
+  }
+  let m = comma_app_state::AppModel::new(tasks=tasks)
+  let fx = effects_of(m)
+  let t = page(m)
+  // Old: Home review cards with empty report rendered zero body height; New: preview state transitions from Loading
+  // skeleton to Ready Markdown / Empty / Failed body copy, changing card height as previews arrive.
+  ui::sizes_steady_known([("", 6)])
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-dec-0"))), "card 0 eagerly requests LoadTaskPreview")
+  debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-dec-9"))), "card 9 waits for on-demand show")
+  // Feed Ready (with Markdown), Ready (empty), and Failed previews
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([
+    ("t-dec-0", comma_app_state::TaskPreviewState::PreviewReady("Release checklist **all green**.")),
+    ("t-dec-1", comma_app_state::TaskPreviewState::PreviewReady("")),
+    ("t-dec-2", comma_app_state::TaskPreviewState::PreviewFailed),
+  ]))))
+  t.run_shown(300.0)
+  let deck_words = joined(drawn_words(t))
+  debug_assert(deck_words.contains("Release checklist") && deck_words.contains("all green"), "Ready preview renders Markdown body in To decide card: \{deck_words}")
+  debug_assert(shows(t, msg("home_review_task_result_empty")), "empty preview renders honest empty note")
+  debug_assert(shows(t, msg("home_review_task_result_failed")), "failed preview renders retryable error note")
+  t.dispose()
+}

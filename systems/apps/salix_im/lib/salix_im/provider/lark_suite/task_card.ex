@@ -7,6 +7,8 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
   evidence.
 
   The card is one interactive message that replies to the source message.
+  It shows the Task's title, status and model. It does not show the Worker's
+  messages: the Router answers the source with the result.
   The first delivery posts it. Later deliveries update the same message with
   `PATCH /im/v1/messages/:message_id`. Feishu sends no message-metadata event,
   so write evidence comes from the API response only:
@@ -417,8 +419,11 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
       title: payload["title"],
       subtitle: status_label,
       status: surface_status(status),
-      details: TaskCardProjection.details(payload),
-      output: TaskCardProjection.output(payload)
+      # The card shows the Task's title, status and model only. The Router
+      # answers the source with the result, so the card does not repeat the
+      # Worker's messages.
+      details: TaskCardProjection.model_line(payload),
+      output: ""
     })
   end
 

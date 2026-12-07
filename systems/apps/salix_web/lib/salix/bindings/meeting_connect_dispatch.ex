@@ -3,8 +3,6 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
 
   @behaviour SalixMeet.Ports.MeetingDispatch
 
-  @vmm_station_wait_seconds 15
-
   alias SalixEnv.Connector.Live
   alias SalixEnv.Registry
   alias Salix.Bindings.MeetingNativeRuntime
@@ -22,7 +20,7 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
   defp join_unselected(payload) do
     case SalixMeet.MeetingRuntimePolicy.select(payload) do
       {:ok, "automatic"} ->
-        join_automatic(payload)
+        join_native(payload)
 
       {:ok, "connected_runtime"} ->
         group_id = to_string(payload["group_id"] || "")
@@ -51,95 +49,9 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
     end
   end
 
-  # Automatic placement prefers the Group's VMM Station, a station of the Group
-  # that runs meet-native beside it, then another connected meeting
-  # runtime, then native. A rejected station target leaves only native.
-  # Personal cloud meeting bots (`comma_ref.personal_bot == true`) go straight
-  # to server `native_runtime` so they avoid the 15s VMM wake wait and cannot be
-  # hijacked by a user's local Station runtime (which does not enforce guest
-  # mode or `max_duration_seconds` and caps artifact uploads at 30 MB).
-  defp join_automatic(payload) do
-    cond do
-      get_in(payload, ["comma_ref", "personal_bot"]) == true -> join_native(payload)
-      rejected_source?(payload, "connected_runtime") -> join_native(payload)
-      true -> join_vmm_station_or_connected(payload)
-    end
-  end
-
-  defp join_vmm_station_or_connected(payload) do
-    case vmm_station_record(payload) do
-      {:ok, record} ->
-        join_connected_record(payload, record)
-
-      {:error, reason} when reason in [:ambiguous_vmm_hosts, :ambiguous_vmm_environments] ->
-        {:error, reason}
-
-      {:error, _reason} ->
-        join_connected(payload)
-    end
-  end
-
-  # The Group's VMM Station, made and woken when the Group has an authorized
-  # Host, once it is connected with its meeting runtime: at most 15 seconds.
-  defp vmm_station_record(payload) do
-    tenant = payload["tenant_id"]
-    group = payload["group_id"]
-
-    with {:ok, workload} <- SalixStore.Compute.ensure_group_station(tenant, group) do
-      device = "dev-station-" <> workload.id
-      _ = SalixStore.ComputeGroupStation.wake_device(tenant, group, device)
-      await_meeting_device(tenant, group, device, @vmm_station_wait_seconds)
-    end
-  end
-
-  defp await_meeting_device(tenant, group, device, remaining) do
-    case Registry.get_device(tenant, group, device) do
-      {:ok, record} ->
-        if meeting_ready?(record),
-          do: {:ok, record},
-          else: wait_meeting_device(tenant, group, device, remaining)
-
-      _ ->
-        wait_meeting_device(tenant, group, device, remaining)
-    end
-  end
-
-  defp wait_meeting_device(_tenant, _group, _device, 0), do: {:error, :meeting_runtime_not_ready}
-
-  defp wait_meeting_device(tenant, group, device, remaining) do
-    SystemsClock.sleep(1_000)
-    await_meeting_device(tenant, group, device, remaining - 1)
-  end
-
-  defp rejected_source?(payload, source),
-    do: Enum.any?(payload["runtime_rejections"] || [], &(&1["source"] == source))
-
-  defp join_connected(payload) do
-    case select_meeting_record(payload["group_id"]) do
-      {:ok, record} -> join_connected_record(payload, record)
-      {:error, _reason} -> join_native(payload)
-    end
-  end
-
-  defp join_connected_record(payload, record) do
-    target = %{
-      "source" => "connected_runtime",
-      "device_id" => record["device_id"],
-      "connect_id" => get_in(record, ["meta", "connect_id"])
-    }
-
-    # Capability minting precedes selection and cannot send a join.
-    case add_llm_capability(payload, record["connector_run_id"]) do
-      {:ok, request} ->
-        with {:ok, selected} <- select_target(request, target) do
-          dispatch_connected(selected, target, record["connector_run_id"])
-        end
-
-      {:error, _reason} ->
-        join_native(payload)
-    end
-  end
-
+  # Automatic placement routes directly to the server's native runtime
+  # (`salix_meet_native`). Connected `meet-native` runtimes are retired from
+  # automatic placement.
   defp join_native(payload) do
     target = %{"source" => "native_runtime"}
 
@@ -423,20 +335,6 @@ defmodule Salix.Bindings.MeetingConnectDispatch do
       {:ok, %{records: [rec | _]}} -> {:ok, rec["connector_run_id"]}
       {:ok, %{records: []}} -> {:error, :no_meeting_runtime_available}
       {:error, _} = err -> err
-    end
-  end
-
-  defp select_meeting_record(group_id) do
-    with {:ok, %{records: records}} <-
-           Registry.page_by_group(group_id,
-             limit: 1,
-             coding_sandboxes: :exclude,
-             keep: &meeting_ready?/1
-           ) do
-      case records do
-        [record | _] -> {:ok, record}
-        [] -> {:error, :no_meeting_runtime_available}
-      end
     end
   end
 

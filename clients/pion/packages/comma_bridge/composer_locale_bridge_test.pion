@@ -1,0 +1,85 @@
+// The composer's and the language's chain through the bridge (Wave E-2d): unsent words typed in a thread reach the
+// core, are kept on the device for the account and come back into a new model after a restart, each thread's apart
+// (P1-202); "Follow system" (the core's default) speaks the system's language before sign-in and after it (P1-290).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "signals"
+
+fn draft_act(r : Run, thread : String, words : String) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, words))))
+}
+
+// The demo app signed in again on a device that kept `store` (a restart).
+fn signed_in_on(store : Map[String, String]) -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  for k in store.keys() {
+    app.host.store.set(k, store.get(k).unwrap_or(""))
+  }
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+test "bridge drafts: 未发送 in Task A is kept for A alone, on the device, and comes back after a restart; sent, it goes" {
+  let r = signed_in()
+  let m = r.b.model
+  draft_act(r, "t-a", "未")
+  draft_act(r, "t-a", "未发送")
+  draft_act(r, "home", "for the router")
+  debug_assert(signals::untracked(fn() { m.draft_for("t-a") }) == "未发送" && signals::untracked(fn() { m.draft_for("t-b") }) == "", "A's own, B's empty")
+  let ws = r.app.host.core.current_workspace().unwrap_or("")
+  let core_has = fn(core : comma_core::Core, k : String, v : String) { core.drafts().contains((k, v)) }
+  debug_assert(core_has(r.app.host.core, "t-a", "未发送") && core_has(r.app.host.core, "home:" + ws, "for the router"), "the core keeps them, Home's for this workspace")
+  r.app.host.advance(comma_core::DRAFT_FLUSH_MS)
+  let mut on_device = 0
+  for k in r.app.host.store.keys() {
+    if k.contains(":draft:") {
+      on_device = on_device + 1
+    }
+  }
+  debug_assert(on_device == 2, "written to the device once the typing paused (\{on_device})")
+  // (a restart: a new core and model on what the device kept)
+  let r2 = signed_in_on(r.app.host.store)
+  let m2 = r2.b.model
+  debug_assert(signals::untracked(fn() { m2.draft_for("t-a") }) == "未发送" && signals::untracked(fn() { m2.draft_for("home") }) == "for the router" && signals::untracked(fn() { m2.draft_for("t-b") }) == "", "back after the restart, each thread's")
+  // (sent: the composer lets its words go)
+  draft_act(r2, "t-a", "")
+  debug_assert(signals::untracked(fn() { m2.draft_for("t-a") }) == "" && !r2.app.host.core.drafts().contains(("t-a", "未发送")), "gone from the model and the core")
+  let mut left = false
+  for k in r2.app.host.store.keys() {
+    if k.ends_with(":draft:t-a") {
+      left = true
+    }
+  }
+  debug_assert(!left, "and from the device at once")
+}
+
+test "bridge locale: Follow system speaks the system's Chinese before sign-in and after it; a choice of English wins" {
+  comma_app::set_system_locale(comma_i18n::Locale::ZhCn)
+  let r = signed_in()
+  debug_assert(r.app.host.core.settings().locale == comma_core::LocalePref::SystemLocale, "Follow system is the default")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "signed in, still the system's Chinese")
+  settle_do(r, comma_app_state::SettingsCmd::SetLanguage("en"))
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "the person's English wins")
+  comma_app::set_system_locale(comma_i18n::Locale::En)
+}

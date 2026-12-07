@@ -128,6 +128,7 @@ defmodule CommaWeb.Application do
         CommaWeb.NativePushListener.child_specs() ++
         maybe_colab_install_reconciler() ++
         [
+          SalixWeb.EventStream.registry_child(CommaWeb.EventStreams),
           {Bandit,
            plug: CommaWeb.Router,
            port: port(),
@@ -143,6 +144,12 @@ defmodule CommaWeb.Application do
       strategy: :one_for_one,
       name: CommaWeb.Supervisor
     )
+  end
+
+  @impl true
+  def prep_stop(state) do
+    SalixWeb.EventStream.drain(CommaWeb.EventStreams)
+    state
   end
 
   defp maybe_pubsub_child(name) when is_atom(name) do

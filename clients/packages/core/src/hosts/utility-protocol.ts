@@ -220,6 +220,8 @@ export interface MeetingOps {
       lease: UtilityLease;
       meeting: MeetingPresenceMeeting;
       archiveAtMs?: number;
+      /** When set, Main stores the recording in its non-synced per-workspace local folder instead of personal Drive. */
+      localStorageWorkspaceId?: string;
     };
     output: MeetingCaptureState;
   };

@@ -4,6 +4,7 @@ description: Show the user a live screen in the chat, as a card they open and dr
 metadata:
   displayName: Show a screen
 prompt_summary: "Show a live screen card (never a screenshot) when asked to view a device/simulator/app (我要看 simulator, 跑起来给我看, 启动起来我看看, show me the app)."
+workspace_capability: local_computers
 ---
 
 # Show a screen

@@ -1,0 +1,103 @@
+// The command palette's search and its preview end to end through `FakeHost` (ported from
+// clients/packages/core/test/search.test.ts and AppCommandPalette's `useTaskSearch` / `useTaskFileSearch`): words
+// asked once they stay typed 180 ms, the Group's Tasks and Task files on the routes Comma serves
+// (comma_web router.ex `/conversations/search`, `/task-files`), only the words shown take their answer; a preview's
+// Messages kept for the palette.
+
+fn pal(h : FakeHost) -> PaletteSearch {
+  match h.core.palette_search() {
+    Some(p) => p
+    None => PaletteSearch::{ query: "", group: "", tasks: SearchStatus::SearchError, hits: [], files_status: SearchStatus::SearchError, files: [] }
+  }
+}
+
+fn pal_status(s : SearchStatus) -> String {
+  match s {
+    SearchStatus::Searching => "searching"
+    SearchStatus::SearchReady => "ready"
+    SearchStatus::SearchInvalid => "invalid"
+    SearchStatus::SearchError => "error"
+  }
+}
+
+test "palette search: asked 180 ms after the last word, a Message hit with its excerpt and Message, a Task file by name" {
+  let h = wx_host()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "  blue")))
+  h.advance(100L)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "bluebird ")))
+  debug_assert(pal(h).query == "bluebird" && pal_status(pal(h).tasks) == "searching", "the words trimmed, searching")
+  h.advance(179L)
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/search"), "nothing asked before the words stayed 180 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=bluebird"), "the Tasks asked")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/task-files?limit=20&q=bluebird"), "the Task files asked")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/conversations/search?limit=20&q=bluebird",
+      200,
+      "{\"data\":[{\"conversation_id\":\"c_weekly\",\"title\":\"周报\",\"snippet\":\"I saw a bluebird today\",\"matched_field\":\"content\",\"highlights\":[{\"start\":9,\"end\":17}],\"message_id\":\"m_7\",\"message_seq\":7,\"updated_at\":1700000000}]}",
+    ),
+    "answered",
+  )
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/task-files?limit=20&q=bluebird",
+      200,
+      "{\"data\":[{\"conversation_id\":\"c_t\",\"task_title\":\"T\",\"message_id\":\"m_1\",\"seq\":1,\"index\":2,\"type\":\"file\",\"file_name\":\"bluebird.xlsx\",\"mime_type\":null,\"size\":10,\"created_at\":1700000000}],\"next_cursor\":null}",
+    ),
+    "files answered",
+  )
+  let p = pal(h)
+  debug_assert(pal_status(p.tasks) == "ready" && p.hits.length() == 1, "one Task")
+  let hit = p.hits[0]
+  debug_assert(hit.conversation_id == "c_weekly" && hit.title == "周报" && hit.matched_field == "content" && hit.message_id == "m_7", "the hit and its Message")
+  debug_assert(hit.highlights.length() == 1 && hit.highlights[0].start == 9 && hit.highlights[0].end == 17 && hit.updated_at == Some(1700000000L), "its span and time")
+  debug_assert(pal_status(p.files_status) == "ready" && p.files.length() == 1 && p.files[0].file_name == "bluebird.xlsx" && p.files[0].index == 2L, "the file")
+  // (the words let go: nothing kept)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "")))
+  debug_assert(h.core.palette_search() is None, "let go")
+}
+
+test "palette search: an older query's late answer is not taken; refused is invalid, failed is an error" {
+  let h = wx_host()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "rep")))
+  h.advance(180L)
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=rep"), "rep asked")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "repo")))
+  debug_assert(
+    respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=rep", 200, "{\"data\":[{\"conversation_id\":\"c_old\",\"title\":\"Weekly report\",\"snippet\":\"Weekly report\",\"matched_field\":\"title\",\"highlights\":[{\"start\":7,\"end\":10}]}]}"),
+    "the older answered late",
+  )
+  debug_assert(pal(h).query == "repo" && pal(h).hits.length() == 0 && pal_status(pal(h).tasks) == "searching", "not taken")
+  h.advance(180L)
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=repo", 400, "{\"error\":{\"code\":\"invalid_query\",\"message\":\"no\"}}"), "refused")
+  debug_assert(pal_status(pal(h).tasks) == "invalid", "invalid")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "report")))
+  h.advance(180L)
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=report", 500, "{}"), "failed")
+  debug_assert(pal_status(pal(h).tasks) == "error", "an error")
+  // (a title hit keeping the whole title; one whose span leaves its snippet is no answer)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SearchPalette("g_1", "week")))
+  h.advance(180L)
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=week", 200, "{\"data\":[{\"conversation_id\":\"c_1\",\"title\":\"Weekly\",\"snippet\":\"Weekly\",\"matched_field\":\"title\",\"highlights\":[{\"start\":0,\"end\":40}]}]}"), "a bad span")
+  debug_assert(pal_status(pal(h).tasks) == "error" && pal(h).hits.length() == 0, "refused as an answer")
+}
+
+test "task preview: the Messages a preview read are kept for the palette, those a person never sees left out" {
+  let h = wx_host()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "c_new"))
+  debug_assert(h.core.task_previews().contains(("c_new", TaskPreviewStatus::Loading)), "loading")
+  let m1 = "{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}"
+  let m2 = "{\"message_id\":\"m2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"the bluebird report\"}]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_new/messages?limit=20", 200, "{\"data\":[" + m1 + "," + m2 + "]}"), "read")
+  let kept = h.core.task_preview_messages("c_new")
+  debug_assert(kept.length() == 2 && kept[0].message_id == "m1" && kept[1].message_id == "m2", "kept in order: \{kept.length()}")
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "c_bad"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_bad/messages?limit=20", 500, "{}"), "failed")
+  debug_assert(h.core.task_previews().contains(("c_bad", TaskPreviewStatus::Failed)) && h.core.task_preview_messages("c_bad").length() == 0, "failed, none kept")
+  // (Retry asks again)
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "c_bad"))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/c_bad/messages?limit=20"), "asked again")
+}

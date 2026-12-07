@@ -1,0 +1,451 @@
+// The New task window end to end over the demo core (comma_core's `FakeHost` and the scripted API), drawn as the
+// desktop draws it (`render_app`, the window's keys installed), as NewStationTaskDialog.tsx behaves: the Machine
+// chip's menu over the window (Escape closes the menu alone), the title's Task / Request / Together, files (the
+// paperclip, a drop's overlay) listed in the Task's first message, the cloud model menu, ⌘↵, a coding sandbox's
+// toasts with Retry and Edit, the place kept per workspace, and a Task made leaving the page where it was.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+struct NtHold {
+  mut on : Bool
+}
+
+// Signed in on macOS over the demo; while `hold.on` the core's commands go without the scripted API answering them
+// (the test answers); what the host is asked to do (the file picker) kept in `shell`.
+fn nt_run(hold : NtHold, shell : Array[comma_app_state::Effect]) -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      if hold.on {
+        app.host.cmd(c)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+// The window drawn, and its root (for the window's keys, `handle_window_key`, as the desktop host hands them on).
+fn nt_window(r : Run) -> (ui::Tester, view::View) {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    render_app(root, r.b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  (t, roots[0])
+}
+
+// (a key as the desktop host gives it: the window's shortcuts first, then the tree's own layers)
+fn nt_key(t : ui::Tester, root : view::View, r : Run, code : Int, mods~ : Int = 0) -> Unit {
+  if !handle_window_key(root, r.b, code, mods) {
+    t.key(code, mods~)
+  }
+  t.run_shown(400.0)
+}
+
+fn nt_drawn(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+fn nt_drawn_list(t : ui::Tester) -> String {
+  let mut s = ""
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      s = s + d.words + " | "
+    }
+  }
+  s
+}
+
+// (the semantic nodes named `label` that act: a button or a menu's row)
+fn nt_actors(t : ui::Tester, label : String) -> Array[ui::SemNode] {
+  let out : Array[ui::SemNode] = []
+  for s in t.semantics() {
+    if s.label == label && !s.hidden && (s.role == view::Role::Button || s.role == view::Role::MenuItem || s.role == view::Role::MenuItemCheckbox || s.role == view::Role::MenuItemRadio) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+fn nt_sem_list(t : ui::Tester) -> String {
+  let mut s = ""
+  for x in t.semantics() {
+    if x.label != "" && (x.role == view::Role::Button || x.role == view::Role::MenuItem || x.role == view::Role::MenuItemCheckbox || x.role == view::Role::Menu) {
+      s = s + x.label + (if x.hidden { "(hidden)" } else { "" }) + " | "
+    }
+  }
+  s
+}
+
+fn nt_tap(t : ui::Tester, s : ui::SemNode) -> Unit {
+  let (x, y, w, h) = s.rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+}
+
+// (the request bodies sent `method` to paths starting `prefix`)
+fn nt_bodies(r : Run, method : String, prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in r.app.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      out.push(s.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+fn nt_draft(m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskDraft] {
+  m.new_task.get()
+}
+
+fn nt_target(m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskTarget] {
+  match m.new_task.get() {
+    Some(d) => Some(d.target)
+    None => None
+  }
+}
+
+// (a JSON string field's value in `body`, "" none)
+fn nt_field(body : String, key : String) -> String {
+  let at = body.index_of("\"" + key + "\":\"")
+  if at < 0 {
+    return ""
+  }
+  let from = at + key.length() + 4
+  let mut i = from
+  while i < body.length() && body.code_unit_at(i) != 0x22 {
+    i = i + 1
+  }
+  body.slice(from, i)
+}
+
+fn nt_type(t : ui::Tester, words : String) -> Unit {
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text(words)
+  t.run_shown(200.0)
+}
+
+let ws_tasks : String = "/v1/comma/workspaces/ws_demo/tasks"
+let ws_coding : String = "/v1/comma/workspaces/ws_demo/coding/sessions"
+
+test "P1-056 New task: the Machine menu floats over the field; its first row picks the cloud, not the field; Escape closes the menu alone" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, root) = nt_window(r)
+  let _ = root
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  debug_assert(m.new_task_devices.get().length() == 1, "one Monoid workspace listed")
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetStation("dev_demo", "st_b")))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Lab · lab-b")
+  t.run_shown(400.0)
+  let cloud = comma_app::msg("station_task_cloud")
+  let rows = nt_actors(t, cloud)
+  debug_assert(rows.length() == 1, "the menu's cloud row: \{nt_sem_list(t)}")
+  nt_tap(t, rows[0])
+  debug_assert(nt_target(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the first row picks Comma's cloud")
+  debug_assert(nt_actors(t, "Lab · lab-a").length() == 0, "the menu closed")
+  match t.focused() {
+    Some(s) => debug_assert(s.role != view::Role::TextField, "the field under the menu not focused by the tap")
+    None => ()
+  }
+  // (Escape while the menu is open: the menu goes, the window stays)
+  t.click(view::Role::Button, label=cloud)
+  t.run_shown(400.0)
+  debug_assert(nt_actors(t, "Lab · lab-a").length() == 1, "the menu open again")
+  nt_key(t, root, r, ui::key_escape)
+  debug_assert(nt_actors(t, "Lab · lab-a").length() == 0, "Escape closed the menu")
+  debug_assert(nt_draft(m) is Some(_), "and only the menu: the New task window stays")
+  nt_key(t, root, r, ui::key_escape)
+  debug_assert(nt_draft(m) is None, "a second Escape closes the window")
+  t.dispose()
+}
+
+test "P1-057 New task: the title's chip offers Task, Request and Together; a request goes to the recipient's grant with content, client_request_id and sender_workspace_id" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+  debug_assert(m.settings_feed.get().people.unwrap_or([]).length() == 2, "Kai and Mia known")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let (t, root) = nt_window(r)
+  let _ = root
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("station_task_new"))
+  t.run_shown(400.0)
+  let request = comma_app::msg("station_task_new_request")
+  debug_assert(nt_actors(t, comma_app::msg("station_task_new")).length() == 2 && nt_actors(t, request).length() == 1 && nt_actors(t, comma_app::msg("people_task_together")).length() == 1, "Task, Request, Together: \{nt_sem_list(t)}")
+  nt_tap(t, nt_actors(t, request)[0])
+  debug_assert(nt_actors(t, "Mia").length() == 1, "the recipient chip names the one who takes requests: \{nt_drawn_list(t)}")
+  let send = comma_app::msg("task_requests_send")
+  debug_assert(t.query(view::Role::Button, label=send) is Some(_), "Send in place of Create")
+  nt_type(t, "Review the launch deck")
+  t.click(view::Role::Button, label=send)
+  t.run_shown(600.0)
+  let bodies = nt_bodies(r, "POST", "/v1/comma/task-request-targets/gt-mia/requests")
+  debug_assert(bodies.length() == 1, "one request to Mia's grant: \{bodies.length()}")
+  let b = bodies[0]
+  let crid = nt_field(b, "client_request_id")
+  debug_assert(b == "{\"content\":\"Review the launch deck\",\"client_request_id\":\"" + crid + "\",\"sender_workspace_id\":\"ws_demo\"}" && crid != "", "task-requests.ts send's fields, word for word: \{b}")
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 0, "no Task made")
+  debug_assert(nt_draft(m) is None, "sent: the window closes")
+  debug_assert(nt_drawn(t, comma_app::msg("task_requests_sent_to", args=[("name", "Mia")])), "its toast names whom it went to: \{nt_drawn_list(t)}")
+  t.dispose()
+}
+
+test "P1-122 New task: the paperclip's file is a tile with its picture that can be taken off; the Task's message lists it; files held over the window show the drop's overlay" {
+  let hold = NtHold::{ on: false }
+  let shell : Array[comma_app_state::Effect] = []
+  let r = nt_run(hold, shell)
+  let m = r.b.model
+  let (t, root) = nt_window(r)
+  let _ = root
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("chat_add_attachment"))
+  let mut asked_for : Option[comma_app_state::PickFor] = None
+  for e in shell {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => asked_for = Some(p)
+      _ => ()
+    }
+  }
+  match asked_for {
+    Some(p) => r.b.picked(p, [("a.png", "PNG".to_bytes())])
+    None => debug_assert(false, "the paperclip asks the host's picker")
+  }
+  t.run_shown(600.0)
+  debug_assert(nt_bodies(r, "POST", "/v1/comma/groups/g_demo/files").length() == 1, "sent into the workspace's files (chat.uploadTaskFile)")
+  let mut picture = false
+  for d in t.drawn() {
+    match d.image {
+      Some((k, _, _)) => if k.starts_with("mem:comma-attach/") { picture = true }
+      None => ()
+    }
+  }
+  debug_assert(picture, "its tile shows its picture")
+  let remove = comma_app::msg("ui_ai_remove_attachment", args=[("name", "a.png")])
+  debug_assert(t.query(view::Role::Button, label=remove) is Some(_), "its tile can be taken off")
+  nt_type(t, "Crop the screenshot")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(600.0)
+  let bodies = nt_bodies(r, "POST", ws_tasks)
+  debug_assert(bodies.length() == 1, "one Task: \{bodies.length()}")
+  // (chat.startTask composes `uploads` into the message (composeMessageWithAttachments); window_tasks.ex reads `text`)
+  debug_assert(bodies[0].contains("\"text\":\"Crop the screenshot\\n\\nAttached files in your workspace:\\n- a.png (workspace file: /uploads/demo-plan.txt)\""), "the file listed in its words: \{bodies[0]}")
+  // (another window: a file taken off goes; files held over it show the overlay)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  for e in shell {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => asked_for = Some(p)
+      _ => ()
+    }
+  }
+  match asked_for {
+    Some(p) => r.b.picked(p, [("b.png", "PNG".to_bytes())])
+    None => ()
+  }
+  t.run_shown(600.0)
+  let remove_b = comma_app::msg("ui_ai_remove_attachment", args=[("name", "b.png")])
+  // (its × comes out under the pointer)
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=remove_b).rect
+  t.move_to(bx + bw / 2.0, by + bh / 2.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=remove_b)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=remove_b) is None, "taken off")
+  let dialog = t.get(view::Role::Dialog, label=comma_app::msg("station_task_new"))
+  let (x, y, w, h) = dialog.rect
+  t.hold_files(Some((x + w / 2.0, y + h / 2.0)))
+  t.run_shown(400.0)
+  debug_assert(nt_drawn(t, comma_app::msg("ui_ai_drop_anything_here")), "the drop's overlay: \{nt_drawn_list(t)}")
+  t.hold_files(None)
+  t.dispose()
+  let _ = m
+}
+
+let nt_catalog : String = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"}},\"models\":[" +
+  "{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"anthropic\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}," +
+  "{\"id\":\"gpt-6-1\",\"name\":\"GPT-6.1\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{\"openai\":{\"model\":\"gpt-6.1\",\"protocol\":\"responses\"}}}]}"
+
+let nt_profiles : String = "{\"accounts\":[{\"id\":\"pf_a\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"disabled\":false,\"status\":\"ok\",\"version\":\"1\"}],\"next\":\"\"}"
+
+let nt_agents : String = "{\"workspace_id\":\"ws_demo\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"sandboxes\":true}}"
+
+test "P1-239 New task: the cloud model chip lists cloudTaskModels in a menu (not Settings); Opus 5.5 chosen is on the chip and in the Task's body" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, root) = nt_window(r)
+  let _ = root
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  let _ = r.app.host.respond("GET", "/v1/comma/model-catalog", 200, nt_catalog)
+  let _ = r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/subscription-accounts", 200, nt_profiles)
+  let _ = r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/agent-models", 200, nt_agents)
+  hold.on = false
+  r.app.settle()
+  t.run_shown(400.0)
+  let builtin = comma_app::msg("station_task_builtin_model")
+  t.click(view::Role::Button, label=builtin)
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() == None, "no Settings window")
+  debug_assert(nt_actors(t, "Opus 5.5").length() == 1 && nt_actors(t, builtin).length() == 2, "the menu lists the built-in model and Opus 5.5: \{nt_sem_list(t)}")
+  debug_assert(nt_actors(t, "GPT-6.1").length() == 0, "a model no profile serves is not offered")
+  nt_tap(t, nt_actors(t, "Opus 5.5")[0])
+  debug_assert(t.query(view::Role::Button, label="Opus 5.5") is Some(_) && nt_actors(t, builtin).length() == 0, "the chip says it")
+  nt_type(t, "Plan the offsite")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(400.0)
+  let bodies = nt_bodies(r, "POST", ws_tasks)
+  debug_assert(bodies.length() == 1 && bodies[0].contains("\"model\":{\"id\":\"claude-opus-5-5\"}"), "window_tasks.ex `model: {id}`: \{bodies.length()}")
+  t.dispose()
+}
+
+test "P2-121 New task: ⌘↵ makes the Task, ↵ alone is a new line, Create wears its ⌘↵ keys" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let (t, root) = nt_window(r)
+  let _ = root
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(400.0)
+  debug_assert(nt_drawn(t, "⌘"), "the ⌘ keycap on Create: \{nt_drawn_list(t)}")
+  nt_type(t, "First line")
+  t.key(ui::key_enter)
+  t.type_text("second line")
+  t.run_shown(200.0)
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 0, "↵ makes nothing")
+  debug_assert(t.field_words() == "First line\nsecond line", "↵ is a new line: \{t.field_words()}")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_shown(400.0)
+  let bodies = nt_bodies(r, "POST", ws_tasks)
+  debug_assert(bodies.length() == 1 && bodies[0].contains("\"text\":\"First line\\nsecond line\""), "⌘↵ made it: \{bodies.length()}")
+  t.dispose()
+}
+
+test "P2-211 New task: a sandbox's Create closes the window at once with a creating toast; a 500 says so with Retry (the same key) and Edit (its words again)" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  let (t, root) = nt_window(r)
+  let _ = root
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo("acme", "site", "")))
+  t.run_shown(400.0)
+  nt_type(t, "Fix the footer")
+  hold.on = true
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(400.0)
+  debug_assert(nt_draft(m) is None, "the window closed at once")
+  debug_assert(nt_drawn(t, comma_app::msg("station_task_creating")), "the creating toast: \{nt_drawn_list(t)}")
+  debug_assert(r.app.host.respond("POST", ws_coding, 500, "{\"error\":\"internal_error\"}"), "coding.start answered 500")
+  hold.on = false
+  r.app.settle()
+  t.run_shown(600.0)
+  let retry = comma_app::msg("common_retry")
+  let edit = comma_app::msg("station_task_edit")
+  debug_assert(!nt_drawn(t, comma_app::msg("station_task_creating")) && t.query(view::Role::Button, label=retry) is Some(_) && t.query(view::Role::Button, label=edit) is Some(_), "the failure with Retry and Edit: \{nt_drawn_list(t)}")
+  hold.on = true
+  t.click(view::Role::Button, label=retry)
+  t.run_shown(400.0)
+  let bodies = nt_bodies(r, "POST", ws_coding)
+  debug_assert(bodies.length() == 2, "sent again: \{bodies.length()}")
+  let k0 = nt_field(bodies[0], "client_request_id")
+  debug_assert(k0 != "" && nt_field(bodies[1], "client_request_id") == k0, "under the same idempotency key: \{bodies.length()}")
+  debug_assert(r.app.host.respond("POST", ws_coding, 500, "{\"error\":\"internal_error\"}"), "and refused again")
+  hold.on = false
+  r.app.settle()
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label=edit)
+  t.run_shown(400.0)
+  match nt_draft(m) {
+    Some(d) => debug_assert(d.text == "Fix the footer" && d.target == comma_app_state::NewTaskTarget::TargetRepo("acme", "site", ""), "Edit: the window again with its words and its repository: \{d.text}")
+    None => debug_assert(false, "Edit opens the window again")
+  }
+  t.dispose()
+}
+
+test "P2-329 New task: the place chosen is kept for the workspace and put back next time, a Bridge made again included" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetStation("dev_demo", "st_b")))
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.sync()
+  debug_assert(match nt_target(m) { Some(comma_app_state::NewTaskTarget::TargetStation(d, _)) => d == "dev_demo"; _ => false }, "opened again on the Monoid workspace")
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  // (the app started again over the same device's store: a new Bridge on the core)
+  let ports = BridgePorts::{
+    core: r.app.host.core,
+    signals: r.app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { r.app.dispatch(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b2 = Bridge::new(ports)
+  r.app.on_step(fn() { b2.sync() })
+  b2.sync()
+  b2.act(comma_app_state::AppAction::OpenNewTask)
+  b2.sync()
+  debug_assert(match nt_target(b2.model) { Some(comma_app_state::NewTaskTarget::TargetStation(d, _)) => d == "dev_demo"; _ => false }, "a Bridge made again puts it back")
+}
+
+test "P2-330 New task: made from Home with ⌘N, the page stays Home and a toast's Open goes to the Task" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let (t, root) = nt_window(r)
+  let _ = root
+  nt_key(t, root, r, 1000 + 110, mods=ui::mod_cmd)
+  debug_assert(nt_draft(m) is Some(_), "⌘N opens New task")
+  nt_type(t, "Summarize the week")
+  t.click(view::Role::Button, label=comma_app::msg("station_task_create"))
+  t.run_shown(600.0)
+  debug_assert(nt_bodies(r, "POST", ws_tasks).length() == 1, "made")
+  debug_assert(nt_draft(m) is None, "the window closed")
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "still Home")
+  debug_assert(nt_drawn(t, comma_app::msg("station_task_created")), "the created toast: \{nt_drawn_list(t)}")
+  t.click(view::Role::Button, label=comma_app::msg("chat_task_open"))
+  t.run_shown(400.0)
+  debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-new"; _ => false }, "Open goes to the Task")
+  t.dispose()
+}

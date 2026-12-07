@@ -27,6 +27,7 @@ defmodule Comma.Admin do
     update_free_router_models
     change_user_email
     create_user
+    delete_user
     update_user
     set_admin_access
     create_support_session
@@ -488,6 +489,46 @@ defmodule Comma.Admin do
   def change_user_email(user_id, email) do
     with {:ok, user} <- Comma.EmailChange.change(user_id, email) do
       {:ok, decorate_user(user)}
+    end
+  end
+
+  @doc """
+  Immediately executes personal account deletion for `user_id` inside the
+  audited human Admin transaction (`@comma_transaction_actions`), bypassing the
+  7-day self-service grace window while keeping sole-owner and active-subscription
+  safety checks. Disallowed for non-audited `:ops` callers. Returns
+  `{:ok, {response_body, post_commit_effects}}` so the caller runs post-commit
+  side effects strictly after the transaction commits.
+  """
+  def delete_user(:ops, _user_id), do: {:error, :forbidden}
+
+  def delete_user(actor_user, user_id) when is_map(actor_user) and is_binary(user_id) do
+    if actor_user["id"] == user_id do
+      {:error, :cannot_delete_self}
+    else
+      delete_user_in_tx(user_id)
+    end
+  end
+
+  def delete_user(_actor_user, _user_id), do: {:error, :not_found}
+
+  defp delete_user_in_tx(user_id) do
+    case Comma.AccountDeletion.delete_now_in_tx(user_id) do
+      {:ok, effects} ->
+        {:ok, user} = Accounts.get_user(user_id)
+
+        {:ok,
+         {%{
+            "deleted" => true,
+            "user" => decorate_user(user),
+            "operation_id" => effects.operation_id
+          }, effects}}
+
+      {:error, :sole_owner_must_transfer, orgs} ->
+        {:error, {:sole_owner_must_transfer, orgs}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -1872,6 +1913,7 @@ defmodule Comma.Admin do
 
   defp public_error_code(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp public_error_code({:revision_conflict, _current}), do: "revision_conflict"
+  defp public_error_code({:sole_owner_must_transfer, _orgs}), do: "sole_owner_must_transfer"
   defp public_error_code(%Ecto.Changeset{}), do: "validation_failed"
   defp public_error_code(_reason), do: "internal_error"
 

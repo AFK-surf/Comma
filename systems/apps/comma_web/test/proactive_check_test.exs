@@ -2104,6 +2104,90 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert get_in(code_item, ["assessment", "due"]) == "2026-12-05T06:54:44Z"
   end
 
+  test "attention_input strips open_threads for meeting_prep, filters stale Home history with minutesAgo, and blocks Comma self-echoes" do
+    now = ~U[2026-12-07 02:38:00Z]
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    notebook = """
+    # Comma 记事本
+
+    ## 你可能还没结的事（从你在 Slack 的发言里找的；已经结了或不归你，告诉我一声）
+
+    - [把 Chromium base 传 R2](https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000) — 你答应的；记录于 12-06
+
+    ## 我对你的了解（存在精简工作区里，说错了请告诉我）
+
+    - 关于你 · 职责: 负责浏览器底层 · 2026-12-06
+    """
+
+    home_messages = [
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "created_at" => now_ms - 15 * 60 * 60 * 1000,
+        "content" => [%{"type" => "text", "text" => "15 hours ago stale reminder"}]
+      },
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "created_at" => now_ms - 30 * 60 * 1000,
+        "content" => [%{"type" => "text", "text" => "30 min ago comma message"}]
+      },
+      %{
+        "kind" => "message",
+        "actor_type" => "user",
+        "created_at" => now_ms - 15 * 60 * 1000,
+        "content" => [%{"type" => "text", "text" => "15 min ago member note"}]
+      }
+    ]
+
+    meeting = %{
+      "id" => "mp:cal-1:1",
+      "meeting_prep" => true,
+      "app" => "Google Calendar",
+      "title" => "Cue Team's Stand-up Meeting",
+      "url" => "https://calendar.google.com/event?eid=standup"
+    }
+
+    prep_input = ProactiveCheck.attention_input([meeting], home_messages, [], now, [], notebook)
+    refute prep_input["notebook"] =~ "把 Chromium base 传 R2"
+    assert prep_input["notebook"] =~ "负责浏览器底层"
+
+    assert prep_input["conversation"] == [
+             %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
+           ]
+
+    # Stripped open-thread URLs cannot pass link verification on meeting_prep either.
+    sanitized =
+      ProactiveCheck.sanitize_message_links(
+        "你还欠 [R2 上传](https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000)",
+        meeting,
+        [],
+        notebook: notebook
+      )
+
+    refute sanitized =~ "https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000000"
+    assert sanitized =~ "R2 上传"
+
+    # Regular items keep fresh open_threads and both member + comma messages within 6h.
+    slack_item = %{
+      "id" => "i1",
+      "app" => "Slack",
+      "title" => "New Slack mention",
+      "url" => "https://team.slack.com/archives/C1/p2"
+    }
+
+    normal_input =
+      ProactiveCheck.attention_input([slack_item], home_messages, [], now, [], notebook)
+
+    assert normal_input["notebook"] =~ "把 Chromium base 传 R2"
+
+    assert normal_input["conversation"] == [
+             %{"from" => "comma", "text" => "30 min ago comma message", "minutesAgo" => 30},
+             %{"from" => "member", "text" => "15 min ago member note", "minutesAgo" => 15}
+           ]
+  end
+
   defp candidate(toolkit, facts) do
     item = %MemberSourceItem{
       id: "mail",

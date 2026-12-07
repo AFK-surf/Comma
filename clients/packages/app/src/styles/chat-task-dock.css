@@ -1100,8 +1100,7 @@
 .comma-chat-activity-avatar {
   position: absolute;
   inset: 0 auto auto 0;
-  margin: 4px;
-  outline: 2px solid var(--color-bg-primary);
+  outline: 2px solid var(--color-main-panel-bg);
   transform: translateX(calc(var(--comma-status-index) * 16px));
   transition:
     transform var(--motion-duration-state-change) var(--motion-easing-smooth-out),

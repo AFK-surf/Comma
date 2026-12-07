@@ -866,6 +866,87 @@ defmodule CommaWeb.IMessagePhotonTest do
     assert webhook(body, now, sign(body, now)).status == 503
   end
 
+  test "message.failed webhook logs content failures at warning and auxiliary failures at info" do
+    now = DateTime.to_unix(SystemsClock.utc_now())
+
+    text_failed =
+      Jason.encode!(%{
+        "type" => "message.failed",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_failed_text",
+            "platform" => "imessage",
+            "status" => "failed",
+            "space" => %{"id" => @space},
+            "content" => %{"type" => "text", "text" => "private user text must not be logged"},
+            "metadata" => %{"transport" => "sms"},
+            "failure" => %{
+              "code" => "message_submission_unknown",
+              "message" => "Photon could not confirm whether the message was sent."
+            }
+          }
+        }
+      })
+
+    assert {:failed,
+            %{
+              message_id: "pho_msg_failed_text",
+              space_id: @space,
+              content_type: "text",
+              failure_code: "message_submission_unknown",
+              message_transport: "sms"
+            }} = PhotonIMessage.webhook_event(text_failed)
+
+    warn_log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        assert webhook(text_failed, now, sign(text_failed, now)).status == 200
+      end)
+
+    assert warn_log =~ "imessage_photon_message_failed"
+    refute warn_log =~ "private user text must not be logged"
+
+    typing_failed =
+      Jason.encode!(%{
+        "type" => "message.failed",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_failed_typing",
+            "platform" => "imessage",
+            "status" => "failed",
+            "space" => %{"id" => @space},
+            "content" => %{"type" => "space.typing.update"},
+            "failure" => %{"code" => "message_failed"}
+          }
+        }
+      })
+
+    aux_warn_log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        assert webhook(typing_failed, now, sign(typing_failed, now)).status == 200
+      end)
+
+    refute aux_warn_log =~ "imessage_photon_message_failed"
+  end
+
+  test "to_event and burst merge carry Photon metadata.transport" do
+    at = DateTime.to_iso8601(SystemsClock.utc_now())
+
+    msg1 =
+      received("m-sms-1", @alice, %{"type" => "text", "format" => "plain", "text" => "hi"}, at)
+      |> Map.put("metadata", %{"transport" => "SMS"})
+
+    msg2 =
+      received("m-sms-2", @alice, %{"type" => "text", "format" => "plain", "text" => "there"}, at)
+      |> Map.put("metadata", %{"transport" => "sms"})
+
+    assert {:ok, ev1} = PhotonIMessage.to_event(msg1)
+    assert {:ok, ev2} = PhotonIMessage.to_event(msg2)
+    assert ev1["message"]["message_transport"] == "sms"
+
+    merged = IMessagePhotonRuntime.merge([{"m-sms-1", at, ev1}, {"m-sms-2", at, ev2}])
+    assert merged["message"]["message_transport"] == "sms"
+  end
+
   test "a pushed Message is handled before it is listed, and once", %{
     workspace: workspace,
     session: session

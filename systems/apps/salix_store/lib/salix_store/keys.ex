@@ -742,6 +742,9 @@ defmodule SalixStore.Keys do
   # The stored copy of a Feishu connect's Contacts data range.
   def ctl_im_feishu_directory(connect_id), do: "ctl/im_feishu_directory/#{connect_id}.json"
 
+  # Bounded org emoji_types observed from reactions on one Feishu connect.
+  def ctl_im_feishu_emojis(connect_id), do: "ctl/im_feishu_emojis/#{connect_id}.json"
+
   def ctl_im_lark_chat(connect_id, chat_id),
     do: "ctl/im_lark_chats/#{connect_id}/#{Crypto.hex(chat_id)}.json"
 
@@ -754,6 +757,9 @@ defmodule SalixStore.Keys do
 
   # The stored copy of a Lark connect's Contacts data range.
   def ctl_im_lark_directory(connect_id), do: "ctl/im_lark_directory/#{connect_id}.json"
+
+  # Bounded org emoji_types observed from reactions on one Lark connect.
+  def ctl_im_lark_emojis(connect_id), do: "ctl/im_lark_emojis/#{connect_id}.json"
 
   def ctl_mcp_system_definitions_prefix, do: "ctl/system/mcp/definitions/"
 

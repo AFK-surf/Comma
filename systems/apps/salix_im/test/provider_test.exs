@@ -952,6 +952,7 @@ defmodule SalixIM.ProviderTest do
             "msg" => "ok",
             "data" => %{
               "chat_id" => chat_id,
+              "chat_mode" => if(String.starts_with?(chat_id, "oc_p2p"), do: "p2p", else: "group"),
               "chat_type" => "group",
               "member_count" => 2,
               "owner_id" => "ou_owner"
@@ -9923,21 +9924,6 @@ defmodule SalixIM.ProviderTest do
                  }
                )
 
-      assert eventually(fn ->
-               case List.last(MockProviderRuntime.requests(:feishu_patch_card)) do
-                 %{message_id: "om_card", params: params} ->
-                   card = Jason.decode!(params["content"])
-
-                   feishu_card_text(card) == [
-                     "Model: Comma",
-                     "Drafted **the data** section. &#60;at id=all&#62;&#60;/at&#62;"
-                   ]
-
-                 _ ->
-                   false
-               end
-             end)
-
       assert {:ok, %{"status" => "ready_for_review"}} =
                ConversationServer.update_group_conversation(group_id, conversation_id, %{
                  "status" => "ready_for_review"
@@ -9949,7 +9935,8 @@ defmodule SalixIM.ProviderTest do
                    card = Jason.decode!(params["content"])
 
                    feishu_card_status(card) == "Ready for review" and
-                     get_in(card, ["header", "template"]) == "green"
+                     get_in(card, ["header", "template"]) == "green" and
+                     feishu_card_text(card) == ["Model: Comma"]
 
                  _ ->
                    false
@@ -10128,11 +10115,16 @@ defmodule SalixIM.ProviderTest do
                  %{"content" => "Progress after replay.", "client_request_id" => "replayed-card"}
                )
 
+      assert {:ok, %{"status" => "ready_for_review"}} =
+               ConversationServer.update_group_conversation(group_id, conversation_id, %{
+                 "status" => "ready_for_review"
+               })
+
       assert eventually(fn ->
                Enum.any?(MockProviderRuntime.requests(:feishu_patch_card), fn request ->
                  request.message_id == "om_card" and
-                   List.last(feishu_card_text(Jason.decode!(request.params["content"]))) ==
-                     "Progress after replay."
+                   feishu_card_status(Jason.decode!(request.params["content"])) ==
+                     "Ready for review"
                end)
              end)
 
@@ -10248,6 +10240,35 @@ defmodule SalixIM.ProviderTest do
       [_text, _image, direct] = MockProviderRuntime.requests(:feishu_message)
       assert direct.query["receive_id_type"] == "open_id"
       assert direct.params["receive_id"] == "ou_bob"
+    end
+
+    # A CMFT machine's call carries no Feishu source, and the Router may ask
+    # for a thread: a private chat still gets none, so the answer stays in the
+    # chat after the progress card.
+    test "feishu.send_message replies in a private chat without a thread", %{
+      agent_id: agent_id,
+      feishu_connect_id: connect_id
+    } do
+      MockProviderRuntime.feishu_messages([
+        %{"message_id" => "om_dm", "chat_id" => "oc_p2p_dm", "msg_type" => "text"}
+      ])
+
+      MockProviderRuntime.feishu_reply_response(200, %{
+        "code" => 0,
+        "msg" => "ok",
+        "data" => %{"message_id" => "om_answer", "chat_id" => "oc_p2p_dm"}
+      })
+
+      assert {:ok, _sent} =
+               call(agent_id, "feishu", "feishu.send_message", connect_id, %{
+                 "chat_id" => "oc_p2p_dm",
+                 "reply_to" => "om_dm",
+                 "reply_in_thread" => true,
+                 "text" => "Sunny."
+               })
+
+      assert [%{message_id: "om_dm", params: %{"reply_in_thread" => false}}] =
+               MockProviderRuntime.requests(:feishu_reply)
     end
 
     test "feishu.send_message names a chat or a person, and needs something to send", %{
@@ -16352,7 +16373,8 @@ defmodule SalixIM.ProviderTest do
         "bot_id" => bot_id,
         "user_id" => bot_user_id,
         "user" => bot_username,
-        "team_id" => "T-#{@suffix}"
+        "team_id" => "T-#{@suffix}",
+        "url" => "https://Backfill-Team.slack.com/"
       })
 
       assert {:ok, %{candidates: candidates}} =
@@ -16370,6 +16392,7 @@ defmodule SalixIM.ProviderTest do
 
       assert stored["bot_id"] == bot_id
       assert stored["bot_username"] == bot_username
+      assert stored["workspace_url"] == "https://backfill-team.slack.com"
 
       assert {:ok, %{candidates: candidates}} =
                SalixIM.ProviderConnects.list_slack_bot_identity_backfill_candidates()

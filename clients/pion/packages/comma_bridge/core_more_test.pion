@@ -79,7 +79,9 @@ test "bridge team: a Task's link published and revoked, the Team Workspace's ove
     Some(k) => debug_assert(k.active && k.until == Some("2030-01-08T00:00:00Z"), "kept on")
     None => debug_assert(false, "keepalive")
   }
-  r.b.team(comma_core::TeamCmd::ListSystemFiles("/memory", ""))
+  r.b.team(comma_core::TeamCmd::LoadSystemFiles)
+  let sf = "/v1/comma/groups/g_demo/system-files?path="
+  debug_assert(asked(r, "GET", sf + "%2Fmemory%2F") == 1 && asked(r, "GET", sf + "%2Fimports%2F") == 1 && asked(r, "GET", sf + "%2FComma%2F") == 1 && asked(r, "GET", sf) == 3, "each root listed, `/` never")
   r.b.team(comma_core::TeamCmd::ReadSystemFile("/memory/notes.md"))
   r.b.team(comma_core::TeamCmd::WriteSystemFile("/memory/notes.md", "# Notes\nmore\n", "h1"))
   debug_assert(core.system_file("/memory/notes.md") == Some(("# Notes\nmore\n", Some("h2"))), "the text written, under its hash")
@@ -123,23 +125,43 @@ test "bridge lost workspace: the team workspace worked in gone offers the person
 
 test "bridge attachments: a pasted image and dropped files go to the workspace's files once each; the message waits for them" {
   let r = signed_in()
-  r.b.attach([("p1", "shot.png", "PNG".to_bytes())], true)
-  r.b.attach([("p1", "shot.png", "PNG".to_bytes()), ("d1", "plan.txt", "plan".to_bytes()), ("d2", "empty.txt", "".to_bytes())], false)
+  r.b.attach("home", [("p1", "shot.png", "PNG".to_bytes())], true)
+  r.b.attach("home", [("p1", "shot.png", "PNG".to_bytes()), ("d1", "plan.txt", "plan".to_bytes()), ("d2", "empty.txt", "".to_bytes())], false)
   debug_assert(sent(r, "UploadGroupFile") == 2, "each once; an empty one refused")
-  let a = r.b.attachments()
+  let a = r.b.attachments().of("home")
   debug_assert(a.items.length() == 2 && a.refused == Some("empty"), "two kept, the refusal said")
   debug_assert(a.ready() && a.paths().length() == 2, "uploaded: ready to send")
   r.b.clear_attachments()
-  debug_assert(r.b.attachments().items.length() == 0, "sent: let go")
+  debug_assert(r.b.attachments().of("home").items.length() == 0, "sent: let go")
   // (another workspace, or another account: none of them carried over)
-  r.b.attach([("p2", "next.png", "PNG".to_bytes())], true)
+  r.b.attach("home", [("p2", "next.png", "PNG".to_bytes())], true)
   r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", ""))
-  debug_assert(r.b.attachments().items.length() == 0, "a workspace switch lets them go")
-  r.b.attach([("p3", "again.png", "PNG".to_bytes())], true)
+  debug_assert(r.b.attachments().by.length() == 0, "a workspace switch lets them go")
+  r.b.attach("home", [("p3", "again.png", "PNG".to_bytes())], true)
   r.b.sign_out()
   r.app.settle()
   r.b.sync()
-  debug_assert(r.b.attachments().items.length() == 0, "signed out: let go")
+  debug_assert(r.b.attachments().by.length() == 0, "signed out: let go")
+}
+
+test "bridge attachments: each composer's files stay its own; a paste in one never goes with another's message" {
+  let r = signed_in()
+  // (x.png pasted in conversation A's composer, then the person moves to B)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("cnv_a", [("paste-1", "x.png", "PNG".to_bytes())], true))))
+  r.b.sync()
+  let m = r.b.model
+  debug_assert(signals::untracked(fn() { m.pasted_for("cnv_a") }).items.length() == 1, "A holds x.png")
+  debug_assert(signals::untracked(fn() { m.pasted_for("cnv_b") }).items.length() == 0, "B's composer is empty")
+  // (a file dropped on B is B's; the same key pasted again on B does not take A's)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("cnv_b", [("drop-2", "y.txt", "y".to_bytes()), ("paste-1", "x.png", "PNG".to_bytes())], false))))
+  r.b.sync()
+  let b_now = signals::untracked(fn() { m.pasted_for("cnv_b") })
+  debug_assert(b_now.items.length() == 1 && b_now.items[0].name == "y.txt", "B holds only its own file")
+  debug_assert(signals::untracked(fn() { m.pasted_for("cnv_a") }).items.length() == 1, "A still holds x.png")
+  // (B's message sent: B's let go, A's stays for A's next message)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("drop-2"))))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.pasted_for("cnv_b") }).items.length() == 0 && signals::untracked(fn() { m.pasted_for("cnv_a") }).items.length() == 1, "only B's let go")
 }
 
 test "bridge channels: a sign-in page ended may be opened again" {

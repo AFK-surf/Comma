@@ -157,7 +157,7 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     write_script(w, bin + "/synch", "if [ \"$3\" = daemon ] && [ \"$4\" = status ]; then echo 'daemon running (smoke)'; exit 0; fi\nexit 2\n")
     write_script(w, bin + "/MacAppsHost", "while IFS= read -r l; do case \"$l\" in *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}';; *'\"id\":2'*) echo 'not json'; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_events\"}]}}';; esac; done\n")
     write_script(w, bin + "/avahi-browse", "printf '%s\\n' '=;lo;IPv4;Lin\\039s\\032Mac;_comma-nearby._tcp;local;lin.local;127.0.0.1;48123;\"id=r-1\" \"airDrop=ad-9\"' '=;lo;IPv4;Me;_comma-nearby._tcp;local;me.local;127.0.0.1;40000;\"id=smoke-self\"'\n")
-    write_script(w, bin + "/dns-sd", "case \"$1\" in -B) echo '10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin'\"'\"'s Mac'; sleep 5;; -L) echo \"$2._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\"; echo ' id=r-1 airDrop=ad-9'; sleep 5;; esac\n")
+    write_script(w, bin + "/dns-sd", "case \"$1\" in -B) echo '10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin'\"'\"'s Mac';; -L) echo \"$2._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\"; echo ' id=r-1 airDrop=ad-9';; esac\n")
   }
   let path = bin + (if posix { ":" } else { ";" }) + env_get(w, "PATH").unwrap_or("")
   desk_step(w, DeskCmd::Probe("", "", path, dir), fn(e : DeskEv) {

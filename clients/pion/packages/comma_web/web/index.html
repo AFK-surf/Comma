@@ -9,6 +9,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script>
+// Adopt path-based deep links (/im-claim/<token>, /a/<token>, /s/<43-char-token>) to hash routes BEFORE any relative ./ assets resolve.
+(function () {
+  var tok = /^[A-Za-z0-9_-]{8,256}$/;
+  var shareTok = /^[A-Za-z0-9_-]{43}$/;
+  var p = location.pathname;
+  var adopt = "";
+  if (p.indexOf("/im-claim/") === 0) {
+    var t1 = p.slice("/im-claim/".length).split("/")[0];
+    if (tok.test(t1)) adopt = "#/im-claim/" + t1;
+  } else if (p.indexOf("/a/") === 0) {
+    var t2 = p.slice("/a/".length).split("/")[0];
+    if (tok.test(t2)) adopt = "#/apps/link/" + t2;
+  } else if (p.indexOf("/s/") === 0) {
+    var t3 = p.slice("/s/".length).split("/")[0];
+    if (shareTok.test(t3)) adopt = "#/s/" + t3;
+  }
+  if (adopt) {
+    try { history.replaceState(null, "", "/" + location.search + adopt); } catch (e) {}
+  }
+})();
+</script>
 <link rel="icon" href="data:,">
 <title>Comma</title>
 <link rel="preload" href="./comma_web.wasm" as="fetch" crossorigin>
@@ -43,6 +65,177 @@ const now = () => performance.now();
 const since = (t) => +(now() - t).toFixed(2);
 const dark = q.get("dark");
 if (dark === "0" || dark === "1") document.documentElement.className = dark === "1" ? "d" : "l";
+
+// Expose location, user-agent, two-way hash sync, and GIS Google Sign-In bridge via host.env.
+{
+  const GIS_SCRIPT_ID = "comma-google-identity-services";
+  const GIS_SCRIPT_SRC = "https://accounts.google.com/gsi/client";
+  let gisLoader = null;
+  const gisResults = new Map();
+  let activeGis = null;
+
+  const loadGis = () => {
+    if (window.google?.accounts?.id) return Promise.resolve(window.google);
+    if (gisLoader) return gisLoader;
+    gisLoader = new Promise((resolve, reject) => {
+      const existing = document.getElementById(GIS_SCRIPT_ID);
+      const script = existing instanceof HTMLScriptElement ? existing : (() => {
+        const s = document.createElement("script");
+        s.id = GIS_SCRIPT_ID;
+        s.src = GIS_SCRIPT_SRC;
+        s.async = true;
+        s.defer = true;
+        return s;
+      })();
+      const cleanup = () => {
+        script.removeEventListener("load", onLoad);
+        script.removeEventListener("error", onErr);
+      };
+      const fail = (msg) => {
+        cleanup();
+        script.remove();
+        gisLoader = null;
+        reject(new Error(msg));
+      };
+      const onLoad = () => {
+        if (window.google?.accounts?.id) {
+          cleanup();
+          resolve(window.google);
+        } else {
+          fail("provider_unavailable");
+        }
+      };
+      const onErr = () => fail("provider_unavailable");
+      script.addEventListener("load", onLoad, { once: true });
+      script.addEventListener("error", onErr, { once: true });
+      if (!existing) document.head.append(script);
+    });
+    return gisLoader;
+  };
+
+  const closeGisOverlay = (id, errCode) => {
+    if (!activeGis) return;
+    if (id !== undefined && activeGis.id !== id) return;
+    const cur = activeGis;
+    activeGis = null;
+    window.removeEventListener("keydown", cur.onKey);
+    cur.backdrop.remove();
+    if (errCode) {
+      gisResults.set(String(cur.id), "err:" + errCode);
+      window.__mbhost?.requestFrame?.();
+    }
+  };
+
+  const startGis = (rawJson) => {
+    let spec;
+    try { spec = JSON.parse(rawJson); } catch { return ""; }
+    const id = String(spec?.id ?? "");
+    const clientId = String(spec?.client_id ?? "");
+    const nonce = String(spec?.nonce ?? "");
+    if (!id || !clientId || !nonce) return "";
+    closeGisOverlay(undefined, "cancelled");
+    gisResults.delete(id);
+
+    const isDark = document.documentElement.className === "d" || (document.documentElement.className !== "l" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+    const backdrop = document.createElement("div");
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.style.cssText = "position:fixed;inset:0;z-index:9999;display:grid;place-items:center;background:rgba(0,0,0,0.45);font-family:system-ui,-apple-system,sans-serif;";
+    const card = document.createElement("div");
+    card.style.cssText = `width:min(340px,calc(100vw - 32px));padding:20px;border-radius:14px;display:flex;flex-direction:column;align-items:center;gap:14px;box-shadow:0 12px 32px rgba(0,0,0,0.24);background:${isDark ? "#1c1c1e" : "#ffffff"};color:${isDark ? "#f5f5f7" : "#18181b"};`;
+    const heading = document.createElement("div");
+    heading.textContent = "Sign in with Google";
+    heading.style.cssText = "font-size:15px;font-weight:600;";
+    const slot = document.createElement("div");
+    slot.style.cssText = "min-height:44px;width:288px;display:flex;justify-content:center;align-items:center;";
+    slot.textContent = "Loading Google Sign-In…";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.style.cssText = `border:1px solid ${isDark ? "#3f3f46" : "#d4d4d8"};background:transparent;color:inherit;border-radius:8px;padding:6px 14px;font-size:13px;cursor:pointer;`;
+    cancel.addEventListener("click", () => closeGisOverlay(id, "cancelled"));
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) closeGisOverlay(id, "cancelled"); });
+    const onKey = (e) => { if (e.key === "Escape") closeGisOverlay(id, "cancelled"); };
+    window.addEventListener("keydown", onKey);
+    card.append(heading, slot, cancel);
+    backdrop.append(card);
+    document.body.append(backdrop);
+    activeGis = { id, backdrop, onKey };
+
+    loadGis()
+      .then((google) => {
+        if (!activeGis || activeGis.id !== id) return;
+        slot.replaceChildren();
+        google.accounts.id.initialize({
+          client_id: clientId,
+          nonce,
+          ux_mode: "popup",
+          callback: (resp) => {
+            if (!activeGis || activeGis.id !== id) return;
+            const cred = typeof resp?.credential === "string" ? resp.credential.trim() : "";
+            closeGisOverlay(id, null);
+            gisResults.set(id, cred ? "ok:" + cred : "err:cancelled");
+            window.__mbhost?.requestFrame?.();
+          },
+        });
+        google.accounts.id.renderButton(slot, {
+          shape: "rectangular",
+          size: "large",
+          text: "continue_with",
+          theme: isDark ? "filled_black" : "outline",
+          type: "standard",
+          width: 288,
+        });
+      })
+      .catch(() => {
+        closeGisOverlay(id, "provider_unavailable");
+      });
+    return "1";
+  };
+
+  const host = window.__mbhost;
+  if (host && typeof host.env === "function") {
+    const origEnv = host.env.bind(host);
+    host.env = (name) => {
+      if (name === "__pathname") return location.pathname || "";
+      if (name === "__hash") return location.hash || "";
+      if (name === "__ua") return navigator.userAgent || "";
+      if (name === "__google_available") return "1";
+      if (name.startsWith("__set_hash:")) {
+        const next = name.slice("__set_hash:".length);
+        if ((location.hash || "") !== next) {
+          try { history.pushState(null, "", location.pathname + location.search + next); } catch (e) {}
+        }
+        return location.hash || "";
+      }
+      if (name.startsWith("__replace_hash:")) {
+        const next = name.slice("__replace_hash:".length);
+        if ((location.hash || "") !== next) {
+          try { history.replaceState(null, "", location.pathname + location.search + next); } catch (e) {}
+        }
+        return location.hash || "";
+      }
+      if (name.startsWith("__google_start:")) {
+        return startGis(name.slice("__google_start:".length));
+      }
+      if (name.startsWith("__google_cancel:")) {
+        closeGisOverlay(name.slice("__google_cancel:".length), null);
+        gisResults.delete(name.slice("__google_cancel:".length));
+        return "";
+      }
+      if (name.startsWith("__google_poll:")) {
+        const id = name.slice("__google_poll:".length);
+        const res = gisResults.get(id) || "";
+        if (res) gisResults.delete(id);
+        return res;
+      }
+      return origEnv(name);
+    };
+  }
+  const repaint = () => window.__mbhost?.requestFrame?.();
+  window.addEventListener("hashchange", repaint);
+  window.addEventListener("popstate", repaint);
+}
 
 const perf = (window.__perf = { wasmFetchMs: 0, compileInstantiateMs: 0, fontsMs: 0, firstFrameMs: 0, navToFirstFrameMs: 0, wasmBytes: 0, memoryMB: 0, frameCount: 0, frameTimesMs: [] });
 window.__invarReady = false;

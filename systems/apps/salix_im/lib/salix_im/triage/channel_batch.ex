@@ -1,23 +1,72 @@
 defmodule SalixIM.Triage.ChannelBatch do
   @moduledoc """
-  Channel evaluation scope, distinct from each message's physical reply thread.
+  Channel-context read scope and legacy channel-wide bucketing compatibility.
 
-  Only newly admitted ambient ClickHouse receipts opt into this scope. Existing
-  receipts retain their original bucket and source identity during recovery.
+  Newly admitted ambient ClickHouse receipts bucket per `(workspace_id,
+  channel_id, root_thread_ts)` so unrelated threads in the same channel do not
+  coalesce or swallow each other's decision target. Their source read still uses
+  `clickhouse.channel_current` with a bounded 2-minute lookback window so
+  adjacent top-level channel messages remain visible as `prior_context` /
+  `after_target_context` while delegations remain anchored to the target thread.
+
+  Historical `"scope_kind" => "channel"` receipts keep their original `__channel__`
+  bucket identity and zero-lookback window during rolling deploys and replay.
   """
+
+  # Matches the default 2m channel batch ceiling so per-thread ambient evaluations
+  # keep adjacent top-level prior_context without widening truncation risk.
+  @adjacent_context_lookback_us 120_000_000
+  @v8_bundle_schema "comma.triage-private-source-bundle.v8"
 
   def channel?(%{"scope_kind" => "channel"}), do: true
   def channel?(_scope), do: false
 
-  def operation(authority),
-    do:
-      if(channel?(authority), do: "clickhouse.channel_current", else: "clickhouse.thread_current")
+  @doc """
+  Classifies a frozen private source bundle into its exact read/bucketing mode:
+  - `:legacy_channel` — historical `"scope_kind" => "channel"` channel batch
+  - `:thread_with_channel_context` — `v8` bundle for a per-thread bucket with adjacent channel context
+  - `:thread_only` — `v5`/`v6`/`v7` (or non-channel non-v8) thread-only bundle
+  """
+  def bundle_mode(%{"source_authority" => authority} = raw_bundle) do
+    cond do
+      channel?(authority) -> :legacy_channel
+      raw_bundle["schema"] == @v8_bundle_schema -> :thread_with_channel_context
+      true -> :thread_only
+    end
+  end
 
-  def window(events) do
+  def bundle_mode(_raw_bundle), do: :thread_only
+
+  def bundle_channel_context?(raw_bundle),
+    do: bundle_mode(raw_bundle) in [:legacy_channel, :thread_with_channel_context]
+
+  def channel_context?(authority, events) do
+    channel?(authority) or
+      (is_list(events) and Enum.any?(events, &ambient_clickhouse_event?/1))
+  end
+
+  def operation(authority, events \\ []) do
+    if channel_context?(authority, events),
+      do: "clickhouse.channel_current",
+      else: "clickhouse.thread_current"
+  end
+
+  def adjacent_window_oldest_us(min_ts) when is_integer(min_ts) and min_ts >= 0,
+    do: max(0, min_ts - @adjacent_context_lookback_us)
+
+  def window(events) when is_list(events), do: window(%{"scope_kind" => "channel"}, events)
+
+  def window(authority, events) when is_list(events) do
     timestamps = Enum.map(events, &micros(&1["message_ts"]))
+    min_ts = Enum.min(timestamps)
+
+    oldest_ts_us =
+      if channel?(authority),
+        do: min_ts,
+        else: adjacent_window_oldest_us(min_ts)
 
     %{
-      "oldest_ts_us" => Enum.min(timestamps),
+      "oldest_ts_us" => oldest_ts_us,
       "latest_ts_us" => Enum.max(timestamps),
       "thread_roots" =>
         events |> Enum.map(& &1["bucket"]["thread_ts"]) |> Enum.uniq() |> Enum.sort()
@@ -25,8 +74,27 @@ defmodule SalixIM.Triage.ChannelBatch do
   end
 
   def selector(authority, identity, events) do
-    base = %{
-      "operation" => operation(authority),
+    if channel_context?(authority, events),
+      do: channel_selector(authority, identity, events),
+      else: thread_selector(authority, identity)
+  end
+
+  def channel_selector(authority, identity, events) do
+    %{
+      "operation" => "clickhouse.channel_current",
+      "tenant_id" => identity["tenant_id"],
+      "workspace_id" => identity["workspace_id"],
+      "channel_id" => authority["channel_id"],
+      "thread_ts" => authority["thread_ts"],
+      "limit" => 200,
+      "max_bytes" => 1_048_576,
+      "source_window" => window(authority, events)
+    }
+  end
+
+  def thread_selector(authority, identity) do
+    %{
+      "operation" => "clickhouse.thread_current",
       "tenant_id" => identity["tenant_id"],
       "workspace_id" => identity["workspace_id"],
       "channel_id" => authority["channel_id"],
@@ -34,9 +102,15 @@ defmodule SalixIM.Triage.ChannelBatch do
       "limit" => 200,
       "max_bytes" => 1_048_576
     }
-
-    if channel?(authority), do: Map.put(base, "source_window", window(events)), else: base
   end
+
+  defp ambient_clickhouse_event?(%{
+         "source_mode" => "clickhouse_etl",
+         "addressing_kind" => "ambient"
+       }),
+       do: true
+
+  defp ambient_clickhouse_event?(_event), do: false
 
   def physical_authority(authority, %{"root_thread_ts" => root}),
     do: authority |> Map.put("thread_ts", root) |> Map.delete("scope_kind")

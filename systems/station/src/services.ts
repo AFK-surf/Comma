@@ -106,6 +106,8 @@ export class Events extends Context.Service<Events, EventStreams>()("comma-stati
         tail,
         outputAt,
         sessionExists: (key) => store.getSession(key) !== null,
+        sessionHostOf: (key) => store.sessionHostOf(key),
+        threadHostOf: (id) => store.threadHostOf(id),
       });
     }),
   );

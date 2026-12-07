@@ -8,6 +8,7 @@ defmodule SalixLlm.Http do
   alias SalixAgent.LLM.{Error, ReasoningDelta}
   alias SalixLlm.ProviderConfig
   alias SalixVerifiedKernel.Provider, as: Kernel
+  alias SystemsRuntime.NetworkGuard
 
   def post(%{transport: transport}, url, opts) when is_function(transport, 2),
     do: transport.(url, opts)
@@ -55,8 +56,11 @@ defmodule SalixLlm.Http do
     end
   end
 
-  defp env(name),
-    do: String.trim(System.get_env(name) || System.get_env(String.downcase(name)) || "")
+  defp env(name) do
+    String.trim(
+      NetworkGuard.proxy_env(name) || NetworkGuard.proxy_env(String.downcase(name)) || ""
+    )
+  end
 
   # A scheme-less value means an HTTP proxy, as in Go and curl. Credentials in
   # the URL become a Proxy-Authorization header.

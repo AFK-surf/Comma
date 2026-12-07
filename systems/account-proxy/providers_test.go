@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,8 +21,6 @@ const farExpiry = "2099-01-01T00:00:00Z"
 func providerCredentials(provider string) map[string]any {
 	expiry := farExpiry
 	switch provider {
-	case "gemini":
-		return map[string]any{"access_token": "synthetic-selected", "expired": expiry, "project_id": "project-1"}
 	case "kimi-code":
 		return map[string]any{"access_token": "synthetic-selected", "expired": expiry, "device_id": "device-1"}
 	case "github-copilot":
@@ -85,9 +82,6 @@ func TestSubscriptionProvidersExecuteSelectedCredential(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"id":"m","type":"message","role":"assistant","model":"kimi-for-coding","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
 		}},
-		{"gemini", "/v1/chat/completions", `{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}]}`, "", "Bearer synthetic-selected", func(w http.ResponseWriter, _ bool) {
-			sse(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3-flash"}}`)
-		}},
 		{"github-copilot", "/v1/chat/completions", `{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}`, "/chat/completions", "Bearer " + copilotToken, func(w http.ResponseWriter, stream bool) {
 			if stream {
 				sse(w, `{"id":"c","object":"chat.completion.chunk","model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`, `{"id":"c","object":"chat.completion.chunk","model":"gpt-4.1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`, `[DONE]`)
@@ -108,12 +102,6 @@ func TestSubscriptionProvidersExecuteSelectedCredential(t *testing.T) {
 					}
 					if tc.provider == "github-copilot" && (r.Header.Get("Copilot-Integration-Id") != "vscode-chat" || r.Header.Get("X-Initiator") != "user") {
 						t.Errorf("missing Copilot client headers: %v", r.Header)
-					}
-					if tc.provider == "gemini" {
-						body, _ := io.ReadAll(r.Body)
-						if !strings.Contains(string(body), `"project":"project-1"`) {
-							t.Errorf("project missing from Antigravity request: %s", body)
-						}
 					}
 					tc.respond(w, stream)
 				}))
@@ -140,8 +128,8 @@ func TestSubscriptionProvidersExecuteSelectedCredential(t *testing.T) {
 }
 
 func TestInferenceRejectsProviderOutsideItsProtocol(t *testing.T) {
-	call, rt := providerFixture(t, "gemini", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	if result := call("/v1/messages", `{"model":"gemini-3-flash","max_tokens":1,"messages":[]}`); result.ErrorCode != "provider_mismatch" {
+	call, rt := providerFixture(t, "github-copilot", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	if result := call("/v1/messages", `{"model":"gpt-4.1","max_tokens":1,"messages":[]}`); result.ErrorCode != "provider_mismatch" {
 		t.Fatalf("result %+v", result)
 	}
 	if len(rt.calls) != 0 {

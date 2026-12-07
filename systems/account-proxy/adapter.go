@@ -1,7 +1,6 @@
 package accountproxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -127,7 +126,7 @@ func execute(ctx context.Context, op string, body json.RawMessage, credential Cr
 		}
 		switch op {
 		case "/prepare":
-			if c.ForceRefresh || needsRefresh(a, refreshLead(c.Provider)) {
+			if c.ForceRefresh || needsRefresh(a, refreshLead) {
 				a, err = e.Refresh(ctx, a)
 			}
 			if err == nil && a != nil {
@@ -211,10 +210,6 @@ func queryQuota(ctx context.Context, c Credential, e auth.ProviderExecutor, a *a
 		endpoint = "https://chatgpt.com/backend-api/wham/usage"
 	case "claude":
 		endpoint = "https://api.anthropic.com" + claudeUsagePath
-	case "gemini":
-		project, _ := a.Metadata["project_id"].(string)
-		data, _ := json.Marshal(map[string]string{"project": project})
-		method, endpoint, body = "POST", "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", bytes.NewReader(data)
 	case "grok":
 		endpoint = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 	case "kimi-code":
@@ -233,8 +228,6 @@ func queryQuota(ctx context.Context, c Credential, e auth.ProviderExecutor, a *a
 		if id, ok := a.Metadata["account_id"].(string); ok {
 			req.Header.Set("Chatgpt-Account-Id", id)
 		}
-	case "gemini":
-		req.Header.Set("Content-Type", "application/json")
 	case "grok":
 		// Grok Build CLI headers for its billing endpoint.
 		req.Header.Set("X-XAI-Token-Auth", "xai-grok-cli")

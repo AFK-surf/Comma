@@ -17,6 +17,11 @@ defmodule SalixAgent.DependencyJob do
   nor take a slot. The owner receives a token-fenced result and an
   independent deadline message; completing, cancelling, timing out, or
   losing either process releases the admission exactly once.
+
+  A caller that passes `wait: true` gets a job even when no slot is free:
+  its function runs when admission later grants the job a slot, oldest
+  waiter first, and its deadline covers the wait. Waiters are bounded per
+  Tenant and per node; past either bound the start fails as saturated.
   """
 
   defstruct [
@@ -53,7 +58,13 @@ defmodule SalixAgent.DependencyJob do
 
     with true <- is_integer(timeout_ms) and timeout_ms > 0,
          {:ok, token, pid} <-
-           SalixAgent.DependencyAdmission.start(owner, tenant_id, kind, fun) do
+           SalixAgent.DependencyAdmission.start(
+             owner,
+             tenant_id,
+             kind,
+             fun,
+             Keyword.get(opts, :wait, false)
+           ) do
       timer_ref = SystemsClock.send_after(owner, {:dependency_job_timeout, token}, timeout_ms)
 
       {:ok,
@@ -258,6 +269,9 @@ defmodule SalixAgent.DependencyAdmission do
 
   @default_global_limit 64
   @default_per_tenant_limit 8
+  # Waiters hold a process and their function, not a slot.
+  @default_waiting_limit 256
+  @default_per_tenant_waiting_limit 32
   @kinds [:llm, :tool, :loop_control]
   # Kinds that do not take a foreground global or per-Tenant slot (see `DependencyJob`).
   @unmetered_kinds [:loop_control]
@@ -270,7 +284,10 @@ defmodule SalixAgent.DependencyAdmission do
             tenant_limits: %{},
             capacity_watches: %{},
             capacity_watch_refs: %{},
-            capacity_watch_order: 0
+            capacity_watch_order: 0,
+            waiting: %{},
+            waiting_counts: %{},
+            waiting_order: 0
 
   def start_link(opts \\ []),
     do: SystemsRuntime.Server.start_link(__MODULE__, opts, name: __MODULE__)
@@ -279,12 +296,12 @@ defmodule SalixAgent.DependencyAdmission do
   # the function to the job directly. Passing it through this server and the
   # task supervisor would copy it twice more, and a round's closure can hold
   # hundreds of kilobytes.
-  def start(owner, tenant_id, kind, fun) do
+  def start(owner, tenant_id, kind, fun, wait? \\ false) when is_boolean(wait?) do
     unless owner == SystemsRuntime.Proc.self(),
-      do: raise(FunctionClauseError, module: __MODULE__, function: :start, arity: 4)
+      do: raise(FunctionClauseError, module: __MODULE__, function: :start, arity: 5)
 
     with {:ok, token, pid} <-
-           SystemsRuntime.Server.call(__MODULE__, {:start, owner, tenant_id, kind}) do
+           SystemsRuntime.Server.call(__MODULE__, {:start, owner, tenant_id, kind, wait?}) do
       SystemsRuntime.Proc.send(pid, {:dependency_job_fun, token, fun})
       {:ok, token, pid}
     end
@@ -316,41 +333,17 @@ defmodule SalixAgent.DependencyAdmission do
   end
 
   @impl true
-  def handle_call({:start, owner, tenant_id, kind}, _from, state) do
-    if admitted?(state, tenant_id, kind) do
-      token = SystemsRuntime.Proc.make_ref()
+  def handle_call({:start, owner, tenant_id, kind, wait?}, _from, state) do
+    cond do
+      admitted?(state, tenant_id, kind) ->
+        start_job(state, owner, tenant_id, kind, :admitted)
 
-      case SystemsRuntime.TaskSupervisor.start_child(SalixAgent.DependencyTaskSup, fn ->
-             await_and_run(owner, token)
-           end) do
-        {:ok, pid} ->
-          task_ref = SystemsRuntime.Proc.monitor(pid)
-          owner_ref = SystemsRuntime.Proc.monitor(owner)
+      wait? and may_wait?(state, tenant_id) ->
+        start_job(state, owner, tenant_id, kind, :waiting)
 
-          job = %{
-            owner: owner,
-            owner_ref: owner_ref,
-            tenant_id: tenant_id,
-            kind: kind,
-            pid: pid,
-            task_ref: task_ref
-          }
-
-          state = put_job(state, token, job)
-          emit_active(kind, state)
-          {:reply, {:ok, token, pid}, state}
-
-        {:error, :max_children} ->
-          Salix.Telemetry.emit_dependency_job(kind, :saturated)
-          {:reply, {:error, :dependency_saturated}, state}
-
-        {:error, reason} ->
-          Salix.Telemetry.emit_dependency_job(kind, :error)
-          {:reply, {:error, {:dependency_start_failed, reason}}, state}
-      end
-    else
-      Salix.Telemetry.emit_dependency_job(kind, :saturated)
-      {:reply, {:error, :dependency_saturated}, state}
+      true ->
+        Salix.Telemetry.emit_dependency_job(kind, :saturated)
+        {:reply, {:error, :dependency_saturated}, state}
     end
   end
 
@@ -400,19 +393,72 @@ defmodule SalixAgent.DependencyAdmission do
     {:reply, :ok, state}
   end
 
+  defp start_job(state, owner, tenant_id, kind, admission) do
+    token = SystemsRuntime.Proc.make_ref()
+
+    case SystemsRuntime.TaskSupervisor.start_child(SalixAgent.DependencyTaskSup, fn ->
+           await_and_run(owner, token, admission)
+         end) do
+      {:ok, pid} ->
+        task_ref = SystemsRuntime.Proc.monitor(pid)
+        owner_ref = SystemsRuntime.Proc.monitor(owner)
+
+        job = %{
+          owner: owner,
+          owner_ref: owner_ref,
+          tenant_id: tenant_id,
+          kind: kind,
+          pid: pid,
+          task_ref: task_ref
+        }
+
+        state =
+          case admission do
+            :admitted ->
+              state = put_job(state, token, job)
+              emit_active(kind, state)
+              state
+
+            # A waiter holds no slot, so active pressure is unchanged.
+            :waiting ->
+              put_waiting_job(state, token, job)
+          end
+
+        {:reply, {:ok, token, pid}, state}
+
+      {:error, :max_children} ->
+        Salix.Telemetry.emit_dependency_job(kind, :saturated)
+        {:reply, {:error, :dependency_saturated}, state}
+
+      {:error, reason} ->
+        Salix.Telemetry.emit_dependency_job(kind, :error)
+        {:reply, {:error, {:dependency_start_failed, reason}}, state}
+    end
+  end
+
   # Admission also kills a job whose owner exits. The monitor covers an owner
   # that exits before it sends the function while admission is restarting.
-  defp await_and_run(owner, token) do
+  # A waiting job holds its function until admission grants it a slot.
+  defp await_and_run(owner, token, admission) do
     monitor = SystemsRuntime.Proc.monitor(owner)
 
     SystemsRuntime.Proc.receive do
       {:dependency_job_fun, ^token, fun} ->
-        SystemsRuntime.Proc.demonitor(monitor, [:flush])
-        result = fun.()
-        SystemsRuntime.Proc.send(owner, {:dependency_job_result, token, result})
+        if admission == :admitted or await_admission(token, monitor) do
+          SystemsRuntime.Proc.demonitor(monitor, [:flush])
+          result = fun.()
+          SystemsRuntime.Proc.send(owner, {:dependency_job_result, token, result})
+        end
 
       {:DOWN, ^monitor, :process, _pid, _reason} ->
         :ok
+    end
+  end
+
+  defp await_admission(token, monitor) do
+    SystemsRuntime.Proc.receive do
+      {:dependency_job_admitted, ^token} -> true
+      {:DOWN, ^monitor, :process, _pid, _reason} -> false
     end
   end
 
@@ -440,7 +486,7 @@ defmodule SalixAgent.DependencyAdmission do
   end
 
   def handle_info({:tenant_limits, limits}, state) when is_map(limits),
-    do: {:noreply, %{state | tenant_limits: limits}}
+    do: {:noreply, admit_waiting(%{state | tenant_limits: limits})}
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     cond do
@@ -479,8 +525,9 @@ defmodule SalixAgent.DependencyAdmission do
       Map.get(state.tenant_counts, tenant_id, 0) < tenant_limit
   end
 
+  # Waiters are in `jobs` for their monitors and deadlines but hold no slot.
   defp metered_count(state) do
-    map_size(state.jobs) -
+    map_size(state.jobs) - map_size(state.waiting) -
       Enum.reduce(@unmetered_kinds, 0, &(Map.get(state.kind_counts, &1, 0) + &2))
   end
 
@@ -515,6 +562,24 @@ defmodule SalixAgent.DependencyAdmission do
       {nil, _jobs} ->
         state
 
+      {%{waiting: order} = job, jobs} when is_integer(order) ->
+        # A waiter holds no slot, so dropping it frees none.
+        if kill? and SystemsRuntime.Proc.alive?(job.pid),
+          do: SystemsRuntime.Proc.exit(job.pid, :kill)
+
+        SystemsRuntime.Proc.demonitor(job.task_ref, [:flush])
+        SystemsRuntime.Proc.demonitor(job.owner_ref, [:flush])
+        Salix.Telemetry.emit_dependency_job(job.kind, outcome)
+
+        %{
+          state
+          | jobs: jobs,
+            task_refs: Map.delete(state.task_refs, job.task_ref),
+            owner_refs: Map.delete(state.owner_refs, job.owner_ref),
+            waiting: Map.delete(state.waiting, token),
+            waiting_counts: decrement_count(state.waiting_counts, job.tenant_id)
+        }
+
       {job, jobs} ->
         if kill? and SystemsRuntime.Proc.alive?(job.pid),
           do: SystemsRuntime.Proc.exit(job.pid, :kill)
@@ -540,7 +605,61 @@ defmodule SalixAgent.DependencyAdmission do
 
         Salix.Telemetry.emit_dependency_job(job.kind, outcome)
         emit_active(job.kind, state)
-        if job.kind in @unmetered_kinds, do: state, else: notify_capacity_watch(state)
+
+        if job.kind in @unmetered_kinds,
+          do: state,
+          else: state |> admit_waiting() |> notify_capacity_watch()
+    end
+  end
+
+  defp may_wait?(state, tenant_id) do
+    map_size(state.waiting) < limit(:dependency_max_waiting, @default_waiting_limit) and
+      Map.get(state.waiting_counts, tenant_id, 0) <
+        limit(:dependency_max_waiting_per_tenant, @default_per_tenant_waiting_limit)
+  end
+
+  defp put_waiting_job(state, token, job) do
+    order = state.waiting_order + 1
+
+    %{
+      state
+      | jobs: Map.put(state.jobs, token, Map.put(job, :waiting, order)),
+        task_refs: Map.put(state.task_refs, job.task_ref, token),
+        owner_refs: Map.put(state.owner_refs, job.owner_ref, token),
+        waiting: Map.put(state.waiting, token, order),
+        waiting_counts: Map.update(state.waiting_counts, job.tenant_id, 1, &(&1 + 1)),
+        waiting_order: order
+    }
+  end
+
+  # Grants freed slots to waiters, oldest eligible first. Waiters go before
+  # capacity watches: their round already chose the call. The scan is bounded
+  # by the waiting limit.
+  defp admit_waiting(state) do
+    state.waiting
+    |> Enum.filter(fn {token, _order} ->
+      job = state.jobs[token]
+      admitted?(state, job.tenant_id, job.kind)
+    end)
+    |> Enum.min_by(fn {_token, order} -> order end, fn -> nil end)
+    |> case do
+      nil ->
+        state
+
+      {token, _order} ->
+        job = Map.delete(state.jobs[token], :waiting)
+
+        state = %{
+          state
+          | jobs: Map.delete(state.jobs, token),
+            waiting: Map.delete(state.waiting, token),
+            waiting_counts: decrement_count(state.waiting_counts, job.tenant_id)
+        }
+
+        state = put_job(state, token, job)
+        SystemsRuntime.Proc.send(job.pid, {:dependency_job_admitted, token})
+        emit_active(job.kind, state)
+        admit_waiting(state)
     end
   end
 

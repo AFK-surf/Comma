@@ -2,6 +2,7 @@
 name: comma-client
 description: Discover and use the live Comma desktop Client API from a Comma-launched environment. Use for Comma client controls and AirDrop file receiving and sending with an iPhone or Mac. Query the runtime API catalog before claiming availability.
 prompt_summary: "Control Comma desktop/macOS client capabilities (AirDrop, browser, notes, etc.); query the runtime API catalog before claiming availability."
+workspace_capability: local_computers
 ---
 
 # Comma Client

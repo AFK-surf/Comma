@@ -79,6 +79,9 @@ const SettingsTab = ({ item }: { item: SettingsSidebarItem }) => {
       data-selected={item.selected ? "true" : "false"}
       data-slot="settings-tab"
       onClick={item.onPress}
+      {...(item.onPrepare
+        ? { onPointerEnter: item.onPrepare, onFocus: item.onPrepare }
+        : {})}
       ref={tabRef}
       type="button"
       {...(item.selected ? { "aria-current": "page" as const } : {})}

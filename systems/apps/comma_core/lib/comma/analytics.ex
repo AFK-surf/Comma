@@ -96,6 +96,28 @@ defmodule Comma.Analytics do
       config()[:api_key] != "" and is_binary(config()[:host]) and config()[:host] != ""
   end
 
+  def person_deletion_configured? do
+    cfg = config()
+    api_host = cfg[:api_host] || cfg[:host]
+
+    is_binary(api_host) and api_host != "" and
+      is_binary(cfg[:personal_api_key]) and cfg[:personal_api_key] != "" and
+      is_binary(cfg[:project_id]) and cfg[:project_id] != ""
+  end
+
+  @doc """
+  Deletes the PostHog person and their events for `user_id` when PostHog
+  personal API credentials (`personal_api_key`, `project_id`) are configured.
+  Returns `:ok` as a no-op when unconfigured or when the person is already absent.
+  """
+  def delete_person(user_id) when is_binary(user_id) and user_id != "" do
+    if person_deletion_configured?(),
+      do: Comma.Analytics.PostHog.delete_person(user_id),
+      else: :ok
+  end
+
+  def delete_person(_user_id), do: :ok
+
   def children, do: if(configured?(), do: [Worker], else: [])
 
   # Capture performs no DB, network, mailbox send, or telemetry handler call.

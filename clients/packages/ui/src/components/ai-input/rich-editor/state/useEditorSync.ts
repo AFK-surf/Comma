@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { AiInputRichValue } from "../../richText";
-import { isSelectionAtToken } from "../dom/caret";
+import { isSelectionAtToken, placeCaretAtEnd } from "../dom/caret";
 import { writeRichValue } from "../dom/writeEditor";
 import { findTokenElement } from "../tokens/tokenElement";
 import { syncTokenMap } from "../tokens/tokenMap";
@@ -101,6 +101,17 @@ export function useEditorSync(
       tokenTooltipId,
       immutable
     );
+    if (editor.ownerDocument.activeElement === editor) {
+      const selection = editor.ownerDocument.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (
+        !range ||
+        !editor.contains(range.startContainer) ||
+        !editor.contains(range.endContainer)
+      ) {
+        placeCaretAtEnd(editor);
+      }
+    }
     editorSnapshotRef.current = null;
     editorContentRevisionRef.current += 1;
     initializedRef.current = true;

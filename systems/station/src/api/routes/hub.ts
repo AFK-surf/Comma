@@ -197,13 +197,17 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       return error(500, (e as Error).message);
     }
   };
-  const session = (s: Store, key: string) => {
-    if (s.getSession(key) === null) throw new Refused(404, `unknown session ${key}`);
+  const session = (r: Request, s: Store, key: string) => {
+    if (s.getSession(key) === null || (r.host && s.sessionHostOf(key) !== r.host)) {
+      throw new Refused(404, `unknown session ${key}`);
+    }
   };
-  const thread = (s: Store, id: string) => {
+  const thread = (r: Request, s: Store, id: string) => {
     const n = /^[+-]?\d+$/.test(id) ? Number(id) : NaN;
     const found = Number.isSafeInteger(n) ? s.getThread(n) : null;
-    if (found === null) throw new Refused(404, `unknown thread ${id}`);
+    if (found === null || (r.host && s.threadHostOf(found.id) !== r.host)) {
+      throw new Refused(404, `unknown thread ${id}`);
+    }
     return found;
   };
   const threadView = (r: Request, id: number) => read(r, "thread", { id: String(id), viewer: r.viewer, lang: r.lang });
@@ -321,6 +325,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
                 title: typeof i.title === "string" ? chars(i.title, 120) : null,
                 createdBy: r.viewer.email,
                 clientKey: given("clientKey"),
+                host: r.host ?? null,
               },
               r.lang,
             ),
@@ -355,7 +360,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
         write((s, a) => {
           const i = input(r);
           const key = text(i.session);
-          session(s, key);
+          session(r, s, key);
           const t = typeof i.title === "string" ? i.title.trim() : "";
           const chat = openChat(a.hub, key, r.viewer.email, t === "" ? null : chars(t, 80));
           return threadView(r, chat.id);
@@ -394,7 +399,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       handle: (r, [k]) =>
         write(async (s, a) => {
           const key = segment(k!);
-          session(s, key);
+          session(r, s, key);
           await deleteSession(a.hub, key);
           log.info("admin", "session deleted from the admin page", { session: key, by: r.viewer.email });
           return ok({ ok: true });
@@ -406,7 +411,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       handle: (r, [k]) =>
         write((s, a) => {
           const key = segment(k!);
-          session(s, key);
+          session(r, s, key);
           const removed = a.jobs.clearEnded(key);
           log.info("admin", "ended jobs cleared from the admin page", { session: key, by: r.viewer.email, count: removed.length });
           return ok({ removed });
@@ -420,7 +425,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
         handle: (r, [k]) =>
           write(async (s, a) => {
             const key = segment(k!);
-            session(s, key);
+            session(r, s, key);
             await archive(a.hub, key, method === "POST");
             return read(r, "summary", { key, lang: r.lang });
           }),
@@ -440,7 +445,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
               await a.hub.evict(key);
               return ok({ ok: true });
             case "warm":
-              session(s, key);
+              session(r, s, key);
               a.hub.warm(key).catch((e) => log.warn("admin", "warming failed", { session: key, error: (e as Error).message }));
               return ok({ ok: true }, 202);
             // How the session runs from its next turn on: its runtime, profile, model, effort (configure).
@@ -471,7 +476,12 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       pattern: /^\/*jobs\/+([^/]+)\/+stop(?:\/.*)?$/,
       handle: (r, [id]) =>
         write(async (s, a) => {
-          const job = await a.jobs.stopFor(segment(id!), r.viewer.email);
+          const jobId = segment(id!);
+          if (r.host) {
+            const existing = s.getJob(jobId);
+            if (existing === null || s.sessionHostOf(existing.sessionKey) !== r.host) throw new Refused(404, `no job ${jobId}`);
+          }
+          const job = await a.jobs.stopFor(jobId, r.viewer.email);
           log.info("admin", "job stopped from the admin page", { job: job.id, by: r.viewer.email });
           return ok(shown(s, job));
         }),
@@ -482,7 +492,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       pattern: /^\/*threads\/+([^/]+)\/+messages(?:\/.*)?$/,
       handle: (r, [rawId]) =>
         write(async (s, a) => {
-          const t = thread(s, segment(rawId!));
+          const t = thread(r, s, segment(rawId!));
           if (t.surface !== COMMA_STATION_SURFACE) throw new Refused(400, tr(r.lang, "station.admin.postOnlyComma"));
           const i = input(r);
           const said = text(i.text).trim();
@@ -515,9 +525,9 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       pattern: /^\/*threads\/+([^/]+)\/+sessions(?:\/.*)?$/,
       handle: (r, [rawId]) =>
         write(async (s, a) => {
-          const t = thread(s, segment(rawId!));
+          const t = thread(r, s, segment(rawId!));
           const key = text(input(r).session);
-          session(s, key);
+          session(r, s, key);
           await as(400, () => addToThread(a.hub, t.id, key));
           return threadView(r, t.id);
         }),
@@ -530,7 +540,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
       pattern: /^\/*threads\/+([^/]+)\/+run(?:\/.*)?$/,
       handle: (r, [rawId]) =>
         write(async (s, a) => {
-          const t = thread(s, segment(rawId!));
+          const t = thread(r, s, segment(rawId!));
           if (t.surface !== COMMA_STATION_SURFACE) throw new Refused(400, tr(r.lang, "station.admin.postOnlyComma"));
           const i = input(r);
           const given = (k: string) => (typeof i[k] === "string" && i[k] !== "" ? (i[k] as string) : null);
@@ -559,7 +569,7 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
         pattern: /^\/*threads\/+([^/]+)\/+archive(?:\/.*)?$/,
         handle: (r, [rawId]) =>
           write(async (s, a) => {
-            const t = thread(s, segment(rawId!));
+            const t = thread(r, s, segment(rawId!));
             await as(400, () => archiveChat(a.hub, t.id, method === "POST"));
             return threadView(r, t.id);
           }),

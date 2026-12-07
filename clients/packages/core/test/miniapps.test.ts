@@ -1424,4 +1424,79 @@ describe("an opened app's calls", () => {
       version(t.api.seen("GET", "/v1/comma/apps/a1/storage/app/k")[1]!)
     ).toBeUndefined();
   });
+
+  it("never persists Mini App share link tokens to SQLite and clears detail cache on delete", async () => {
+    const t = setup();
+    const shareToken = "tok_live_secret_share_12345";
+    t.api.on("GET", `${appsPath}/a1`, { ...app("a1"), versions: [] });
+    t.api.on("GET", `${appsPath}/a1/link`, {
+      token: shareToken,
+      url: `https://example.invalid/apps/${shareToken}`,
+      created_at: "2026-10-01T00:00:00Z",
+    });
+    t.api.on("DELETE", `${appsPath}/a1`, { deleted: true });
+
+    const detail = t.watch<MiniAppValue>({
+      topic: "miniApp",
+      workspace: "wsp",
+      app: "a1",
+    });
+    await t.time.pass(100);
+    expect(detail()?.status).toBe("ready");
+    expect(detail()?.link?.token).toBe(shareToken);
+
+    // Inspect persisted SQLite database directly: share token must never be written to disk.
+    for (const db of t.host.dbs.values()) {
+      const rows = db.all("SELECT name, json FROM doc");
+      for (const [, rawJson] of rows) {
+        expect(String(rawJson)).not.toContain(shareToken);
+      }
+    }
+
+    // Restart core on the same host with held network: hydrated detail has app metadata and link: null.
+    t.client.close();
+    await t.core.close();
+    const releaseRead1 = t.api.hold("GET", `${appsPath}/a1`);
+    const restarted = startTestCore(t.host);
+    const client2 = new CoreClient(inProcessOpener(restarted, t.host), {
+      schedule: () => undefined,
+    });
+    let hydrated: MiniAppValue | undefined;
+    client2.subscribe(
+      { topic: "miniApp", workspace: "wsp", app: "a1" },
+      (v) => (hydrated = v as MiniAppValue),
+      () => undefined
+    );
+    restarted.observeSession(signedIn());
+    await t.time.pass(50);
+    expect(hydrated?.status).toBe("ready");
+    expect(hydrated?.app?.id).toBe("a1");
+    expect(hydrated?.link).toBeNull();
+
+    // Deleting the app removes the persisted detail doc so a subsequent restart does not restore it.
+    releaseRead1();
+    await t.time.pass(50);
+    await client2.call("miniApps.delete", { workspace: "wsp", app: "a1" });
+    client2.close();
+    await restarted.close();
+
+    const releaseRead2 = t.api.hold("GET", `${appsPath}/a1`);
+    const restarted2 = startTestCore(t.host);
+    const client3 = new CoreClient(inProcessOpener(restarted2, t.host), {
+      schedule: () => undefined,
+    });
+    let afterDelete: MiniAppValue | undefined;
+    client3.subscribe(
+      { topic: "miniApp", workspace: "wsp", app: "a1" },
+      (v) => (afterDelete = v as MiniAppValue),
+      () => undefined
+    );
+    restarted2.observeSession(signedIn());
+    await t.time.pass(50);
+    expect(afterDelete?.status).toBe("loading");
+    expect(afterDelete?.app).toBeNull();
+    releaseRead2();
+    client3.close();
+    await restarted2.close();
+  });
 });

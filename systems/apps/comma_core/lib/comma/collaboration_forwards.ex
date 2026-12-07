@@ -10,8 +10,11 @@ defmodule Comma.CollaborationForwards do
   Conversation references and local files stay behind. An `@` of those words
   becomes `＠`, so they name no one in the Task: only the person's own note
   can call its Worker. The files and images
-  an Agent attached to it are linked into the Task's own
-  `/task/<id>/uploads/` folder by reference to the same blob, under a name
+  an Agent attached to it are placed into the Task's own
+  `/task/<id>/uploads/` folder — copied into a target-owned blob when crossing
+  Tenant boundaries (e.g. personal Workspace into a Team Workspace) so later
+  source Tenant erasure never breaks Team attachments, and linked by reference
+  within the same Tenant — under a name
   that only the same person sending the same file again reaches. Nothing of
   the source Group, Conversation or Message is written in the Task, and
   nothing of the Task becomes readable to the source's Router.

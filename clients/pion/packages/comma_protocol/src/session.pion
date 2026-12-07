@@ -457,13 +457,14 @@ pub struct GoogleAttempt {
   pub platform : String
 }
 
+// Decodes `POST /v1/comma/auth/google/attempt` for desktop (`electron`), mobile (`ios`, `android`), and browser (`web`).
 pub fn decode_google_attempt(v : json::Json, path : String) -> Result[GoogleAttempt, DecodeError] {
   let _ = obj_of(v, path)?
   Ok(GoogleAttempt::{
     attempt_id: req_str_bounded(v, "attempt_id", path, 1, 256)?,
     client_id: req_str_bounded(v, "client_id", path, 1, 2048)?,
     nonce: req_str_bounded(v, "nonce", path, 1, 2048)?,
-    platform: req_enum(v, "platform", path, ["android", "electron", "ios"])?,
+    platform: req_enum(v, "platform", path, ["android", "electron", "ios", "web"])?,
   })
 }
 
@@ -497,17 +498,25 @@ pub fn decode_signed_out(v : json::Json, path : String) -> Result[Unit, DecodeEr
   }
 }
 
-// The Google grant the desktop's loopback window gave (`GoogleGrant` of utility-protocol.ts).
+// The Google grant from the desktop's loopback window (PKCE authorization code) or Web/mobile GIS (`id_token`).
 pub struct GoogleGrant {
   pub authorization_code : String
   pub code_verifier : String
   pub redirect_uri : String
+  pub id_token : String
   pub grant : String
+}
+
+///|
+/// Builds a GIS / native ID-token Google grant (Web, iOS, Android).
+pub fn GoogleGrant::from_id_token(token : String, grant~ : String = "") -> GoogleGrant {
+  GoogleGrant::{ authorization_code: "", code_verifier: "", redirect_uri: "", id_token: token, grant }
 }
 
 // --- Auth request bodies ----------------------------------------------------------------------------------------
 
 pub enum ClientKind {
+  Web
   Electron
   Android
   Ios
@@ -515,6 +524,7 @@ pub enum ClientKind {
 
 pub fn ClientKind::name(self : ClientKind) -> String {
   match self {
+    ClientKind::Web => "web"
     ClientKind::Electron => "electron"
     ClientKind::Android => "android"
     ClientKind::Ios => "ios"
@@ -545,20 +555,32 @@ pub fn google_attempt_body(kind : ClientKind) -> json::Json {
   jobj([("platform", jstr(kind.name()))])
 }
 
-// POST /v1/comma/auth/google with the window's authorization code.
+// POST /v1/comma/auth/google: desktop (`electron`) exchanges a PKCE authorization code; Web/iOS/Android send the GIS
+// or native ID token in `credential` (matching `Comma.GoogleAuth.google_completion_platform/1`).
 pub fn google_complete_body(attempt : GoogleAttempt, grant : GoogleGrant, kind : ClientKind, platform : String) -> json::Json {
-  let pairs : Array[(String, json::Json)] = [
-    ("attempt_id", jstr(attempt.attempt_id)),
-    ("nonce", jstr(attempt.nonce)),
-    ("authorization_code", jstr(grant.authorization_code)),
-    ("code_verifier", jstr(grant.code_verifier)),
-    ("redirect_uri", jstr(grant.redirect_uri)),
-  ]
+  let pairs : Array[(String, json::Json)] = match kind {
+    ClientKind::Electron => [
+      ("attempt_id", jstr(attempt.attempt_id)),
+      ("nonce", jstr(attempt.nonce)),
+      ("authorization_code", jstr(grant.authorization_code)),
+      ("code_verifier", jstr(grant.code_verifier)),
+      ("redirect_uri", jstr(grant.redirect_uri)),
+    ]
+    ClientKind::Web | ClientKind::Android | ClientKind::Ios => [
+      ("attempt_id", jstr(attempt.attempt_id)),
+      ("nonce", jstr(attempt.nonce)),
+      ("credential", jstr(grant.id_token)),
+    ]
+  }
   for p in client_metadata(kind, platform) {
     pairs.push(p)
   }
   jobj(pairs)
 }
+
+pub let AUTH_PATH_PREFIX : String = "/v1/comma/auth/"
+pub let SESSION_TRANSPORT_HEADER : String = "x-comma-session-transport"
+pub let SESSION_TRANSPORT_BEARER : String = "bearer"
 
 pub let AUTH_SESSION_PATH : String = "/v1/comma/auth/session"
 pub let AUTH_EMAIL_LOGIN_PATH : String = "/v1/comma/auth/email/login"

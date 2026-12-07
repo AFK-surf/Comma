@@ -153,6 +153,46 @@ defmodule Comma.OauthIdp.HashedTokensTest do
     assert {:error, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token)
   end
 
+  test "revoke_all_for_user revokes and invalidates all active tokens for that user only",
+       %{user: user, client: client} do
+    {:ok, other_user} = Comma.Accounts.get_or_create_user_by_email("idp-hash-other@example.com")
+
+    {_code_a, access_token_a} = run_flow!(user, client)
+    {_code_b, access_token_b} = run_flow!(other_user, client)
+
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_a)
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_b)
+
+    revoked = Comma.OauthIdp.HashedAccessTokens.revoke_all_for_user(user["id"])
+    assert length(revoked) >= 1
+    assert :ok = Comma.OauthIdp.HashedAccessTokens.invalidate_tokens(revoked)
+
+    assert {:error, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_a)
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_b)
+  end
+
+  test "delete_all_for_user hard-deletes and invalidates all tokens for that user only",
+       %{user: user, client: client} do
+    {:ok, other_user} =
+      Comma.Accounts.get_or_create_user_by_email("idp-hash-del-other@example.com")
+
+    {_code_a, access_token_a} = run_flow!(user, client)
+    {_code_b, access_token_b} = run_flow!(other_user, client)
+
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_a)
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_b)
+
+    deleted = Comma.OauthIdp.HashedAccessTokens.delete_all_for_user(user["id"])
+    assert length(deleted) == 2
+    assert :ok = Comma.OauthIdp.HashedAccessTokens.invalidate_tokens(deleted)
+
+    refute Comma.Repo.exists?(from(t in Boruta.Ecto.Token, where: t.sub == ^user["id"]))
+    assert Comma.Repo.exists?(from(t in Boruta.Ecto.Token, where: t.sub == ^other_user["id"]))
+
+    assert {:error, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_a)
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token_b)
+  end
+
   test "an authorization code is consumed atomically on first lookup",
        %{user: user, client: client} do
     # The claim is a single UPDATE ... WHERE revoked_at IS NULL, so the

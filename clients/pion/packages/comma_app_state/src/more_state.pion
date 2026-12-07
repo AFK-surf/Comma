@@ -32,7 +32,7 @@ pub struct ChannelRow {
 }
 
 ///|
-/// An Inbound API key: id, name, prefix, on, where a service posts with it.
+/// An Inbound API key: id, name, prefix, on, where a service posts with it, and Unix-ms timestamps (0 when absent).
 #derive(Eq, Debug)
 pub struct InboundKey {
   pub id : String
@@ -40,6 +40,9 @@ pub struct InboundKey {
   pub prefix : String
   pub active : Bool
   pub url : String
+  pub created_ms : Int64
+  pub last_used_ms : Int64
+  pub expires_ms : Int64
 }
 
 ///|
@@ -127,11 +130,13 @@ pub struct TeamMemberRow {
   pub role : String
   pub is_self : Bool
   pub pending : Bool
+  pub cap_credits : Option[Int64]
+  pub monthly_used_credits : Option[Int64]
 }
 
 ///|
-/// The Team Workspace's directory and governance as read: name, slug, the person's role, whether they may manage it,
-/// its members and seats; the changes under way; a slug checked (slug, free, why not); a Team Workspace just made.
+/// The Team Workspace's directory, governance, and usage as read: name, slug, the person's role, whether they may
+/// manage it, its members and seats, team pool & personal usage, changes under way, slug check, and newly created org.
 #derive(Eq, Debug)
 pub struct TeamFeed {
   pub workspace : String
@@ -146,12 +151,60 @@ pub struct TeamFeed {
   pub slug_check : Option[(String, Bool, String)]
   pub created : Option[(String, String)]
   pub failed : String
+  pub leave_failed : String
+  pub pool_balance : Option[Int64]
+  pub pool_expiring : Option[Int64]
+  pub pool_prepaid : Option[Int64]
+  pub pool_period : String
+  pub my_used : Option[Int64]
+  pub my_cap : Option[Int64]
+  pub my_cap_custom : Bool
+  pub sso_enabled : Bool
+  pub sso_provider : String
+  pub sso_domains : Array[String]
+  pub sso_default_role : String
+  pub sso_secret_configured : Bool
+  pub sso_last_verified_at : String
+  pub sso_manage_url : String
+  pub loaded : Bool
+  pub load_error : String
 }
 
-pub let team_none : TeamFeed = TeamFeed::{ workspace: "", name: "", slug: "", role: "", can_manage: false, member_count: 0, seat_limit: 0, members: [], busy: [], slug_check: None, created: None, failed: "" }
+pub let team_none : TeamFeed = TeamFeed::{
+  workspace: "",
+  name: "",
+  slug: "",
+  role: "",
+  can_manage: false,
+  member_count: 0,
+  seat_limit: 0,
+  members: [],
+  busy: [],
+  slug_check: None,
+  created: None,
+  failed: "",
+  leave_failed: "",
+  pool_balance: None,
+  pool_expiring: None,
+  pool_prepaid: None,
+  pool_period: "",
+  my_used: None,
+  my_cap: None,
+  my_cap_custom: false,
+  sso_enabled: false,
+  sso_provider: "",
+  sso_domains: [],
+  sso_default_role: "",
+  sso_secret_configured: false,
+  sso_last_verified_at: "",
+  sso_manage_url: "",
+  loaded: false,
+  load_error: "",
+}
 
 ///|
-/// A System File (the workspace's Group's own files: memory, skills).
+/// A System File (the workspace's Group's own files): a path under one of `system_file_roots`, a skill's under
+/// `system_skills_dir`, or `system_instructions_path` (system-files.ts:5-:9).
 #derive(Eq, Debug)
 pub struct SystemFileRow {
   pub path : String
@@ -161,7 +214,9 @@ pub struct SystemFileRow {
 
 ///|
 /// System Files listed and the one open (path, its text, the hash it was read under); a write refused because the file
-/// changed since (`conflict`); a write or delete under way.
+/// changed since (`conflict`); a write or delete under way. `loading` while they are read, `load_failed` why they could
+/// not be ("" they were: then `files` is all there is); `read_failed` why the open file could not be read; `existed`:
+/// the file asked to be made was already there, and is the one open.
 #derive(Eq, Debug)
 pub struct SystemFilesFeed {
   pub files : Array[SystemFileRow]
@@ -169,9 +224,96 @@ pub struct SystemFilesFeed {
   pub saving : Bool
   pub conflict : Bool
   pub failed : String
+  pub loading : Bool
+  pub load_failed : String
+  pub read_failed : String
+  pub existed : Bool
 }
 
-pub let system_files_none : SystemFilesFeed = SystemFilesFeed::{ files: [], open: None, saving: false, conflict: false, failed: "" }
+pub let system_files_none : SystemFilesFeed = SystemFilesFeed::{ files: [], open: None, saving: false, conflict: false, failed: "", loading: false, load_failed: "", read_failed: "", existed: false }
+
+///|
+/// The folders System Files shows, in order: the Router's VFS roots, then the skills (system-files.ts:5-:8).
+pub let system_file_roots : Array[String] = ["/memory/", "/imports/", "/Comma/", "/Skills/"]
+
+///|
+/// The skills' folder, each file read-only (comma_core's `SYSTEM_SKILLS_DIR`).
+pub let system_skills_dir : String = "/Skills/"
+
+///|
+/// The Router's instructions as a file (comma_core's `SYSTEM_INSTRUCTIONS_PATH`); a save replaces them.
+pub let system_instructions_path : String = "/Instructions.md"
+
+// (a single `.md` file name right under `dir`)
+fn md_under(path : String, dir : String) -> Bool {
+  if !path.starts_with(dir) || !path.ends_with(".md") {
+    return false
+  }
+  let rest = path.slice(dir.length(), path.length())
+  if rest.length() <= 3 {
+    return false
+  }
+  let mut i = 0
+  while i < rest.length() {
+    if rest.code_unit_at(i) == 0x2F {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+///|
+/// Whether the server takes a write of `path`: the instructions, or a memory file `memory.write` could write
+/// (`SalixAgent.Tools.Memory.allowed_write_path?/1`, memory.ex:628-:678): `index.md`, the semantic notes, an
+/// environment's or a scoped note, a day's episode. Everything else (imports, Comma, skills) is read-only.
+pub fn system_file_writable(path : String) -> Bool {
+  if path == system_instructions_path || path == "/memory/index.md" || path == "/memory/semantic/user.md" ||
+    path == "/memory/semantic/agent.md" || path == "/memory/semantic/people.md" ||
+    path == "/memory/semantic/glossary.md" {
+    return true
+  }
+  if md_under(path, "/memory/semantic/environments/") || md_under(path, "/memory/scoped/") {
+    return true
+  }
+  // (`/memory/episodes/YYYY-MM-DD.md`: a date `Date.from_iso8601` takes)
+  let ep = "/memory/episodes/"
+  if path.starts_with(ep) && path.length() == ep.length() + 13 && path.ends_with(".md") {
+    let d = path.slice(ep.length(), ep.length() + 10)
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9]
+    for i in digits {
+      if !is_digit(d.code_unit_at(i)) {
+        return false
+      }
+    }
+    if d.code_unit_at(4) != 0x2D || d.code_unit_at(7) != 0x2D {
+      return false
+    }
+    let num = fn(a : Int, b : Int) -> Int {
+      let mut n = 0
+      let mut i = a
+      while i < b {
+        n = n * 10 + (d.code_unit_at(i) - 0x30)
+        i = i + 1
+      }
+      n
+    }
+    let y = num(0, 4)
+    let mo = num(5, 7)
+    let day = num(8, 10)
+    if mo < 1 || mo > 12 || day < 1 {
+      return false
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let days = if mo == 2 { if leap { 29 } else { 28 } } else if mo == 4 || mo == 6 || mo == 9 || mo == 11 { 30 } else { 31 }
+    return day <= days
+  }
+  false
+}
 
 ///|
 /// A skill the composer's `/` offers.
@@ -220,8 +362,9 @@ pub enum MediaState {
 }
 
 ///|
-/// A file a message of the open thread carries: the message, its index, name, media type, and image | video | audio |
-/// file.
+/// A file a message of the open thread carries: the message, its index (-1 for workspace/local files parsed from
+/// user message text), name, media type, presentation kind (`image | video | audio | file`), optional workspace/local
+/// path, byte size (0 when unknown), and whether it is a local path on the sender's machine.
 #derive(Eq, Debug)
 pub struct ChatFile {
   pub message : String
@@ -229,12 +372,32 @@ pub struct ChatFile {
   pub name : String
   pub mime : String
   pub kind : String
+  pub path : String
+  pub size : Int64
+  pub local : Bool
 }
 
 ///|
-/// The media key of a message's file (the key `MoreCmd::LoadMedia` and `MediaState` go by).
+/// A reply relationship between two messages in the active chat thread (matching React `messageRelationships.ts`).
+#derive(Eq, Debug)
+pub struct ReplyLink {
+  pub message : String
+  pub reply_to : String
+  pub thread_root : String
+}
+
+///|
+/// The media key of a message's file (the key `MoreCmd::LoadMedia` and `MediaState` go by):
+/// structured message content attachments (`index >= 0`, including Worker VFS `file` blocks) always use
+/// `att:<message>:<index>`; workspace files parsed from user message text (`index < 0`) use `file:<path>`.
 pub fn chat_file_key(f : ChatFile) -> String {
-  "att:" + f.message + ":" + f.index.to_string()
+  if f.index >= 0 {
+    "att:" + f.message + ":" + f.index.to_string()
+  } else if f.path != "" && !f.local {
+    path_media_key(f.path)
+  } else {
+    "att:" + f.message + ":" + f.index.to_string()
+  }
 }
 
 ///|
@@ -294,7 +457,8 @@ pub enum ClaimState {
   ClaimUnavailable
   ClaimReady(ClaimPreview)
   ClaimConnecting(ClaimPreview)
-  ClaimDone(ClaimPreview, Bool)
+  // (preview, already_redeemed, return_url, import_status)
+  ClaimDone(ClaimPreview, Bool, String, String)
   ClaimFailed(ClaimPreview, String)
 }
 
@@ -314,9 +478,30 @@ pub struct HelperRow {
 pub let web_sign_in : String = "web_sign_in"
 
 ///|
+/// The ability a browser host tells the model when Google Identity Services (GIS) is wired in the host page,
+/// turning the web sign-in slot into an active Google Sign-In button.
+pub let web_google_sign_in : String = "web_google_sign_in"
+
+///|
+/// The ability the desktop app tells the model: it has the application menu, whose enabled commands the command
+/// palette offers (useEnabledApplicationMenuCommands: none outside the desktop app).
+pub let app_menu : String = "app_menu"
+
+///|
 /// The app's release channel ("dev", "staging", or "prod"), fed from `CommaChannel` via `MoreFeed::Channel`.
 pub fn AppModel::app_channel(self : AppModel) -> String {
   self.more.channel.get()
+}
+
+///|
+/// A pending Team Workspace invitation for the signed-in account.
+#derive(Eq, Debug)
+pub struct TeamInvitationRow {
+  pub binding_id : String
+  pub binding_version : Int64
+  pub org_name : String
+  pub invited_by : String
+  pub comma_email : String
 }
 
 ///|
@@ -327,19 +512,28 @@ pub enum MoreFeed {
   Share(ShareRow)
   KeepaliveRead(Option[Keepalive])
   Team(TeamFeed)
+  // Pending invitations and any `"invite:<binding_id>"` keys still in flight.
+  Invitations(Array[TeamInvitationRow], Array[String])
   SystemFiles(SystemFilesFeed)
   // the skills, being read
   Skills(Array[SkillRow], Bool)
   Mentions(Array[MentionRow])
+  // The workspace's Tasks together (ids).
+  Together(Array[String])
   Search(Option[SearchFeed])
   Media(String, MediaState)
   ChatFiles(Array[ChatFile])
+  ChatReplies(Array[ReplyLink])
   Targets(Array[CollabTarget])
   Roster(Array[CollabMember])
   // a send or change by its key: sending | sent | failed:<why>
   Change(String, String)
   Lost(LostWorkspace)
-  Attachments(Attachments)
+  Attachments(ThreadAttachments)
+  // The pictures among the composers' files, for their tiles and the preview: (the file's key, its bytes).
+  AttachPictures(Array[(String, Bytes)])
+  // The composer's unsent words kept for this account, each thread's: (thread, words).
+  Drafts(Array[(String, String)])
   // What this host can do (`reset`, `meeting`): what it cannot is not offered.
   Abilities(Array[String])
   // The app's release channel ("dev", "staging", "prod"), from `CommaChannel::name()`.
@@ -348,6 +542,178 @@ pub enum MoreFeed {
   Helpers(Array[HelperRow])
   // An IM guest claim's page as the host knows it.
   Claim(ClaimState)
+  // Worker session execution history in the Chat Sidebar.
+  SessionHistory(Option[SessionHistoryFeed])
+  // Credential-free Public Task / Document Share page state.
+  PublicShare(PublicShareState)
+  // Canonical participant activity / error status for the open conversation.
+  ParticipantStatus(Option[ParticipantStatusFeed])
+  // Real participants reported by `task_participant_statuses` SSE across workspace tasks.
+  TaskParticipants(Array[TaskParticipantRow])
+  // Local WAV file path retained for the current/failed meeting recording (for RevealPath / offline recovery).
+  MeetingLocalPath(String)
+  // Installed plugin detail resources (stations, tool groups, personal sources).
+  PluginDetail(PluginDetailFeed)
+  // Home "To decide" lightweight per-task message previews.
+  TaskPreviews(Array[(String, TaskPreviewState)])
+  // The Messages those previews read, for the command palette's (task, its thread; the core keeps the latest 16).
+  PreviewThreads(Array[(String, Array[Message])])
+  // What the server found for the command palette's words (None: nothing typed).
+  PaletteFound(Option[PaletteFound])
+  // Per-group canonical Task board order (`GET/PUT /v1/comma/groups/{group}/task-order`).
+  TaskOrders(Array[(String, Array[String])])
+}
+
+///|
+/// A connected still.fail station row inside an installed plugin's detail page (`PluginStations.tsx`).
+#derive(Eq, Debug)
+pub struct PluginStationRow {
+  pub id : String
+  pub workspace : String
+  pub emoji : String
+  pub station : String
+  pub connected : Bool
+  pub connected_at : String
+  pub station_count : Int
+}
+
+///|
+/// A toggleable MCP tool group row inside an installed plugin's detail page (`PluginToolGroups.tsx`).
+#derive(Eq, Debug)
+pub struct PluginToolGroupRow {
+  pub id : String
+  pub name : String
+  pub category : String
+  pub enabled : Bool
+}
+
+///|
+/// A personal connection source row inside an installed plugin's detail page (`PluginPersonalSources.tsx`).
+#derive(Eq, Debug)
+pub struct PluginSourceRow {
+  pub connection_id : String
+  pub binding_id : String
+  pub toolkit : String
+  pub kind : String
+  pub state : String
+  pub missing_scopes : Array[String]
+}
+
+///|
+/// Live detail resources loaded for one plugin (`PluginStations`, `PluginToolGroups`, `PluginPersonalSources`).
+#derive(Eq, Debug)
+pub struct PluginDetailFeed {
+  pub plugin_id : String
+  pub stations : Array[PluginStationRow]
+  pub stations_loaded : Bool
+  pub stations_error : String
+  pub stations_busy : Bool
+  pub tool_groups : Array[PluginToolGroupRow]
+  pub tool_groups_error : String
+  pub tool_groups_busy : Bool
+  pub sources : Array[PluginSourceRow]
+  pub sources_error : String
+  pub sources_busy : String
+}
+
+///|
+/// Lightweight one-shot preview state for a review Task card on Home (`HomeTaskReviewPreview.tsx`).
+#derive(Eq, Debug)
+pub enum TaskPreviewState {
+  PreviewLoading
+  PreviewReady(String)
+  PreviewFailed
+}
+
+///|
+/// A real participant known from `task_participant_statuses` SSE (never guessed).
+#derive(Eq, Debug)
+pub struct TaskParticipantRow {
+  pub conversation : String
+  pub participant_id : String
+  pub name : String
+  pub state : String
+}
+
+///|
+/// One execution record in a Worker's Session History timeline.
+#derive(Eq, Debug)
+pub struct SessionHistoryRecord {
+  pub id : String
+  pub kind : String
+  pub summary : String
+  pub input_text : String
+  pub timestamp_ms : Int64
+  pub lane : String
+  pub duration_ms : Int64
+  pub live : Bool
+}
+
+///|
+/// Live Session History state for one conversation participant.
+#derive(Eq, Debug)
+pub struct SessionHistoryFeed {
+  pub conversation : String
+  pub participant : String
+  pub records : Array[SessionHistoryRecord]
+  pub loading : Bool
+  pub has_more : Bool
+  pub next_before : String
+  // "" | "forbidden" | "unavailable"
+  pub error : String
+}
+
+///|
+/// One artifact in a Public Task Share.
+#derive(Eq, Debug)
+pub struct PublicShareArtifactRow {
+  pub seq : Int64
+  pub index : Int
+  pub file_name : String
+  pub mime_type : String
+  pub size : Int64
+}
+
+///|
+/// One message in a Public Task Share.
+#derive(Eq, Debug)
+pub struct PublicShareMessageRow {
+  pub seq : Int64
+  pub role : String
+  pub created_ms : Int64
+  pub text : String
+  pub has_task_ref : Bool
+  // (index, file_name, mime_type, size)
+  pub attachments : Array[(Int, String, String, Int64)]
+}
+
+///|
+/// State of the credential-free `/s/<token>` Public Share viewer.
+#derive(Eq, Debug)
+pub enum PublicShareState {
+  PublicShareLoading
+  // (title, shared_ms, message_count, messages, next_after_seq, loading_more, artifacts, artifacts_truncated)
+  PublicShareTask(String, Int64, Int, Array[PublicShareMessageRow], Option[Int64], Bool, Array[PublicShareArtifactRow], Bool)
+  // (file_name, size, shared_ms, bytes, mime_type, loading)
+  PublicShareDocument(String, Int64, Int64, Bytes, String, Bool)
+  // "not_found" | "rate_limited" | "unavailable"
+  PublicShareFailed(String)
+}
+
+///|
+/// Canonical participant status for a conversation thread (`participantStatusLabel.ts` parity).
+#derive(Eq, Debug)
+pub struct ParticipantStatusFeed {
+  pub thread : String
+  pub participant_id : String
+  // active | error | stopped
+  pub state : String
+  pub issue : String
+  pub trigger : String
+  pub source : String
+  pub profile_name : String
+  pub reset_at_ms : Int64
+  pub updated_ms : Int64
 }
 
 ///|
@@ -405,13 +771,25 @@ pub enum MoreCmd {
   Invite(String, String)
   SetRole(String, String)
   RemoveTeamMember(String)
+  LeaveTeam
+  ReadInvitations
+  // (binding_id, binding_version)
+  AcceptInvitation(String, Int64)
+  DeclineInvitation(String, Int64)
+  // Opens a Task directly by (group, conversation) from a deep link even when not in the paged task list.
+  OpenTaskIn(String, String)
+  // All of System Files read again (the folder asked for is `/`: every root, the skills and the instructions).
   ListSystemFiles(String)
   ReadSystemFile(String)
   // (path, text, the hash it was read under; "" a new file)
   WriteSystemFile(String, String, String)
+  // A new, empty memory file at a path, made only where none is: one already there is opened instead.
+  CreateSystemFile(String)
   DeleteSystemFile(String, String)
   // --- The chat (ChatMoreCmd) ---
   LoadMedia(String)
+  // Download a chat attachment or workspace file to Downloads: (media_key, file_name).
+  DownloadChatFile(String, String)
   // (thread, query)
   Search(String, String)
   SearchStep(String, Int)
@@ -428,9 +806,22 @@ pub enum MoreCmd {
   ResendInvite(String, String)
   // A send that failed sent again (thread, its client request id).
   RetrySend(String, String)
-  // --- The composer's files from a paste or a drop: (key, name, bytes) each; pasted ---
-  Attach(Array[(String, String, Bytes)], Bool)
+  // --- The composer's files from a paste or a drop: the thread they go with, (key, name, bytes) each; pasted ---
+  Attach(String, Array[(String, String, Bytes)], Bool)
   RemoveAttachment(String)
+  // A composer's file whose upload failed, sent again (its key: a paste's or a drop's own, a pick's `picked_key`).
+  RetryAttachment(String)
+  // The composer's unsent words for a thread ("" none): kept apart per thread and on the device until sent.
+  SetDraft(String, String)
+  // A text staged for a thread's next message (draftSnippets.ts `createChatDraftSnippet`, kind `routine`): the thread,
+  // the text, the app it comes from ("" none: `source.appName`), its app id (the tile's mark) and its link ("" none).
+  // The same text again stages nothing new (RouteScreens.tsx:578).
+  StageSnippet(String, String, String, String, String)
+  // A staged text taken off (its id): removed, sent, or shown in the text field.
+  RemoveSnippet(Int)
+  // A Drive file named in a composer's `@` menu: read, then sent into the workspace's files as the thread's attachment
+  // (Composer.tsx:679-695: `entry.read()`, then `onAttachFiles`): the thread, the file's id, its name.
+  AttachDriveFile(String, String, String)
   // --- The host's own ---
   // a Drive file shown in the system's file manager; a document or a preview in a window of its own
   Reveal(String)
@@ -443,15 +834,38 @@ pub enum MoreCmd {
   StopDictation
   ResetStep(String)
   LostAct
-  // the meeting recorder: start, stop, paused (true) or going on
+  // the meeting recorder: start, stop, paused (true) or going on, retry failed cloud upload, discard retained recording
   RecordMeeting
   StopMeeting
   PauseMeeting(Bool)
+  RetryMeeting
+  DiscardMeeting
   // a recording kept on this device shown in the system's file manager (its path)
   RevealPath(String)
   // an IM guest claim: its link checked, the account connected (its token)
   CheckClaim(String)
   ConfirmClaim(String)
+  // worker session history (conversation, participant, optional before cursor); close viewer
+  LoadSessionHistory(String, String, Option[String])
+  CloseSessionHistory
+  // credential-free Public Task Share (`/s/<token>`): initial load, load next page, download document/attachment
+  LoadPublicShare(String)
+  LoadPublicShareMore(String, Int64)
+  DownloadPublicDocument(String)
+  DownloadPublicAttachment(String, Int64, Int)
+  // Installed plugin detail resources: open/load, disconnect station, toggle tool group, reauthorize personal source.
+  OpenPluginDetail(String)
+  DisconnectPluginStation(String, String)
+  SetPluginToolGroup(String, String, Bool)
+  // (plugin_id, connection_id, binding_id)
+  ReauthorizePluginSource(String, String, String)
+  // Home "To decide" lightweight per-task message preview load/retry (task_id).
+  LoadTaskPreview(String)
+  // The command palette's words searched in the workspace's Group ("" let go).
+  SearchPalette(String)
+  // Per-group canonical Task board order (`core/src/task-order.ts`): load or set one bucket's visible order.
+  LoadTaskOrder
+  SetTaskOrder(String, Array[String])
 }
 
 ///|
@@ -506,6 +920,8 @@ pub struct MoreState {
   shares : signals::Signal[Array[ShareRow]]
   keepalive : signals::Signal[Option[Keepalive]]
   team : signals::Signal[TeamFeed]
+  invitations : signals::Signal[Array[TeamInvitationRow]]
+  mut pending_task_link : Option[(String, String, String, Bool)]
   system_files : signals::Signal[SystemFilesFeed]
   skills : signals::Signal[Array[SkillRow]]
   skills_loading : signals::Signal[Bool]
@@ -514,15 +930,32 @@ pub struct MoreState {
   search_for : signals::Signal[String]
   search_query : signals::Signal[String]
   search : signals::Signal[Option[SearchFeed]]
+  // The Message a search shown in a Task should show first, once its matches come (a palette hit's; "" none).
+  search_reveal : signals::Signal[String]
+  // The command palette: what the server found for its words, the Task its preview shows (where the pointer settled
+  // or the keys lit; "" the lit row's or the first), and the Messages its previews read.
+  palette_found : signals::Signal[Option[PaletteFound]]
+  palette_preview : signals::Signal[String]
+  preview_threads : signals::Signal[Array[(String, Array[Message])]]
+  // The names of the files opened from the palette, by their preview tab's key, before their Task's files are read.
+  preview_names : signals::Signal[Array[(String, String)]]
   media : signals::Signal[Array[(String, MediaState)]]
   chat_files : signals::Signal[Array[ChatFile]]
+  chat_replies : signals::Signal[Array[ReplyLink]]
   targets : signals::Signal[Array[CollabTarget]]
   roster : signals::Signal[Array[CollabMember]]
   changes : signals::Signal[Array[(String, String)]]
   // Commands asked whose read has not come back (their keys).
   busy : signals::Signal[Array[String]]
   lost : signals::Signal[LostWorkspace]
-  attachments : signals::Signal[Attachments]
+  attachments : signals::Signal[ThreadAttachments]
+  attach_pictures : signals::Signal[Array[(String, Bytes)]]
+  // The composer's unsent words, each thread's ("home" Home's Router chat, else the task's or conversation's id).
+  drafts : signals::Signal[Array[(String, String)]]
+  // The texts staged for each thread's next message (a Home card's Edit in chat), as tiles over its words.
+  snippets : signals::Signal[Array[DraftSnippet]]
+  // The Tasks together among the workspace's (their ids): a chat of one mentions its Worker alone (`@Comma`).
+  together : signals::Signal[Array[String]]
   preview_tabs : signals::Signal[PreviewTabs]
   dictation : signals::Signal[Dictation]
   // Words dictation gave the composer (one more serial each time), taken once.
@@ -533,6 +966,7 @@ pub struct MoreState {
   quick : signals::Signal[QuickChat]
   onboarding : signals::Signal[Option[Onboarding]]
   meeting_paused : signals::Signal[Bool]
+  meeting_local_path : signals::Signal[String]
   abilities : signals::Signal[Array[String]]
   channel : signals::Signal[String]
   helpers : signals::Signal[Array[HelperRow]]
@@ -541,7 +975,222 @@ pub struct MoreState {
   route : signals::Signal[Option[WebRoute]]
   claim : signals::Signal[ClaimState]
   claim_signing : signals::Signal[Bool]
+  session_history : signals::Signal[Option[SessionHistoryFeed]]
+  public_share : signals::Signal[PublicShareState]
+  participant_status : signals::Signal[Option[ParticipantStatusFeed]]
+  task_participants : signals::Signal[Array[TaskParticipantRow]]
+  plugin_detail : signals::Signal[Option[PluginDetailFeed]]
+  task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
+  task_orders : signals::Signal[Array[(String, Array[String])]]
   mut serial : Int
+}
+
+///|
+/// The composer's pasted and dropped files, each thread's apart ("home" Home's Router chat, else the task's or the
+/// conversation's id): what one thread holds never shows in, nor goes with, another's message.
+#derive(Eq, Debug)
+pub struct ThreadAttachments {
+  pub by : Array[(String, Attachments)]
+}
+
+pub fn ThreadAttachments::new() -> ThreadAttachments {
+  ThreadAttachments::{ by: [] }
+}
+
+///|
+/// What `thread` holds (none: empty).
+pub fn ThreadAttachments::of(self : ThreadAttachments, thread : String) -> Attachments {
+  for t in self.by {
+    if t.0 == thread {
+      return t.1
+    }
+  }
+  Attachments::new()
+}
+
+///|
+/// `thread` holding `a` now (one holding nothing and refusing nothing is let go).
+pub fn ThreadAttachments::with(self : ThreadAttachments, thread : String, a : Attachments) -> ThreadAttachments {
+  let by : Array[(String, Attachments)] = []
+  for t in self.by {
+    if t.0 != thread {
+      by.push(t)
+    }
+  }
+  if a.items.length() > 0 || a.refused != None {
+    by.push((thread, a))
+  }
+  ThreadAttachments::{ by }
+}
+
+///|
+/// The thread holding the file `key`.
+pub fn ThreadAttachments::thread_of(self : ThreadAttachments, key : String) -> Option[String] {
+  for t in self.by {
+    for it in t.1.items {
+      if it.key == key {
+        return Some(t.0)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// The file `key` taken off whichever thread holds it.
+pub fn ThreadAttachments::remove(self : ThreadAttachments, key : String) -> ThreadAttachments {
+  match self.thread_of(key) {
+    Some(t) => self.with(t, self.of(t).remove(key))
+    None => self
+  }
+}
+
+///|
+/// The pasted and dropped files waiting to go with `thread`'s next message.
+pub fn AppModel::pasted_for(self : AppModel, thread : String) -> Attachments {
+  self.more.attachments.get().of(thread)
+}
+
+///|
+/// A text staged for a thread's next message (draftSnippets.ts `ChatDraftSnippet`, kind `routine`): its id, thread,
+/// text, the app it comes from ("" none), that app's id and the link it came with ("" none).
+#derive(Eq, Debug)
+pub struct DraftSnippet {
+  pub id : Int
+  pub thread : String
+  pub text : String
+  pub source : String
+  pub app_id : String
+  pub source_url : String
+}
+
+///|
+/// Whether `thread` is a Task together's chat (ConversationView.tsx `togetherRole !== undefined`).
+pub fn AppModel::is_together(self : AppModel, thread : String) -> Bool {
+  self.more.together.get().contains(thread)
+}
+
+///|
+/// The texts staged for `thread`'s next message, in the order they were staged.
+pub fn AppModel::snippets_for(self : AppModel, thread : String) -> Array[DraftSnippet] {
+  let out : Array[DraftSnippet] = []
+  for x in self.more.snippets.get() {
+    if x.thread == thread {
+      out.push(x)
+    }
+  }
+  out
+}
+
+///|
+/// A staged text's title on its tile (draftSnippets.ts `chatSnippetTitle`): its first line with words in it, its runs
+/// of white space one space.
+pub fn snippet_title(text : String) -> String {
+  for part in text.split("\n") {
+    let line = part.to_string()
+    let b = StringBuilder::new()
+    let mut gap = false
+    let mut any = false
+    for i in 0..<line.length() {
+      let c = line.code_unit_at(i)
+      if c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0C || c == 0x0B || c == 0xA0 {
+        gap = true
+      } else {
+        if gap && any {
+          b.write_string(" ")
+        }
+        gap = false
+        any = true
+        b.write_string(line.slice(i, i + 1).to_string())
+      }
+    }
+    if any {
+      return b.to_string()
+    }
+  }
+  ""
+}
+
+// (protocol.ts `quoteLines`: every line `>`-prefixed, an empty one a bare `>`)
+fn quote_lines(text : String) -> String {
+  let out = StringBuilder::new()
+  for i, line in text.split("\n") {
+    if i > 0 {
+      out.write_string("\n")
+    }
+    let l = line.to_string()
+    out.write_string(if l == "" { ">" } else { "> " + l })
+  }
+  out.to_string()
+}
+
+///|
+/// `words` led by the staged texts as the message carries them (draftSnippets.ts `snippetAttachedTexts`, protocol.ts
+/// `composeMessageWithAttachedTexts`): each `Attached text[ from <app>]:` over its lines quoted, a blank line apart,
+/// then the words trimmed. No staged text: the words as they are.
+pub fn compose_with_snippets(words : String, snippets : Array[DraftSnippet]) -> String {
+  if snippets.length() == 0 {
+    return words
+  }
+  let blocks = StringBuilder::new()
+  for i, x in snippets {
+    if i > 0 {
+      blocks.write_string("\n\n")
+    }
+    blocks.write_string("Attached text" + (if x.source != "" { " from " + x.source } else { "" }) + ":\n" + quote_lines(x.text))
+  }
+  let body = words.trim(" \t\r\n").to_string()
+  if body == "" {
+    blocks.to_string()
+  } else {
+    blocks.to_string() + "\n\n" + body
+  }
+}
+
+///|
+/// The key a file picked for a composer (`AppModel::attachments_for`) goes by where its bytes are (its upload, its
+/// picture, `MoreCmd::RetryAttachment`).
+pub fn picked_key(id : Int) -> String {
+  "attach-" + id.to_string()
+}
+
+///|
+/// The picture of the composer's file `key` (None: not a picture, or its bytes are not here).
+pub fn AppModel::attach_picture(self : AppModel, key : String) -> Option[Bytes] {
+  for p in self.more.attach_pictures.get() {
+    if p.0 == key {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+///|
+/// The words `thread`'s composer holds unsent ("" none).
+pub fn AppModel::draft_for(self : AppModel, thread : String) -> String {
+  draft_in(self.more.drafts.get(), thread)
+}
+
+fn draft_in(ds : Array[(String, String)], thread : String) -> String {
+  for d in ds {
+    if d.0 == thread {
+      return d.1
+    }
+  }
+  ""
+}
+
+fn with_draft(ds : Array[(String, String)], thread : String, words : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for d in ds {
+    if d.0 != thread {
+      out.push(d)
+    }
+  }
+  if words != "" {
+    out.push((thread, words))
+  }
+  out
 }
 
 pub fn MoreState::new() -> MoreState {
@@ -550,6 +1199,8 @@ pub fn MoreState::new() -> MoreState {
     shares: signals::signal([]),
     keepalive: signals::signal(None),
     team: signals::signal(team_none),
+    invitations: signals::signal([]),
+    pending_task_link: None,
     system_files: signals::signal(system_files_none),
     skills: signals::signal([]),
     skills_loading: signals::signal(false),
@@ -557,14 +1208,24 @@ pub fn MoreState::new() -> MoreState {
     search_for: signals::signal(""),
     search_query: signals::signal(""),
     search: signals::signal(None),
+    search_reveal: signals::signal(""),
+    palette_found: signals::signal(None),
+    palette_preview: signals::signal(""),
+    preview_threads: signals::signal([]),
+    preview_names: signals::signal([]),
     media: signals::signal([]),
     chat_files: signals::signal([]),
+    chat_replies: signals::signal([]),
     targets: signals::signal([]),
     roster: signals::signal([]),
     changes: signals::signal([]),
     busy: signals::signal([]),
     lost: signals::signal(LostWorkspace::Clear),
-    attachments: signals::signal(Attachments::new()),
+    attachments: signals::signal(ThreadAttachments::new()),
+    attach_pictures: signals::signal([]),
+    drafts: signals::signal([]),
+    snippets: signals::signal([]),
+    together: signals::signal([]),
     preview_tabs: signals::signal(PreviewTabs::new()),
     dictation: signals::signal(Dictation::DictationIdle),
     dictated: signals::signal((0, "")),
@@ -574,12 +1235,20 @@ pub fn MoreState::new() -> MoreState {
     quick: signals::signal(QuickChat::new()),
     onboarding: signals::signal(None),
     meeting_paused: signals::signal(false),
+    meeting_local_path: signals::signal(""),
     abilities: signals::signal([]),
     channel: signals::signal("prod"),
     helpers: signals::signal([]),
     route: signals::signal(None),
     claim: signals::signal(ClaimState::ClaimLoading),
     claim_signing: signals::signal(false),
+    session_history: signals::signal(None),
+    public_share: signals::signal(PublicShareState::PublicShareLoading),
+    participant_status: signals::signal(None),
+    task_participants: signals::signal([]),
+    plugin_detail: signals::signal(None),
+    task_previews: signals::signal([]),
+    task_orders: signals::signal([]),
     serial: 0,
   }
 }
@@ -590,30 +1259,50 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.shares.set([])
   self.keepalive.set(None)
   self.team.set(team_none)
+  self.invitations.set([])
   self.system_files.set(system_files_none)
   self.skills.set([])
   self.skills_loading.set(false)
   self.mentions.set([])
+  self.snippets.set([])
+  self.together.set([])
   self.search_for.set("")
   self.search_query.set("")
   self.search.set(None)
+  self.search_reveal.set("")
+  self.palette_found.set(None)
+  self.palette_preview.set("")
+  self.preview_threads.set([])
+  self.preview_names.set([])
   self.media.set([])
   self.chat_files.set([])
+  self.chat_replies.set([])
   self.targets.set([])
   self.roster.set([])
   self.changes.set([])
   self.busy.set([])
   self.lost.set(LostWorkspace::Clear)
-  self.attachments.set(Attachments::new())
+  self.attachments.set(ThreadAttachments::new())
+  self.attach_pictures.set([])
+  // (another workspace's Router chat or another account: their words come again from what the device kept)
+  self.drafts.set([])
   self.preview_tabs.set(PreviewTabs::new())
   self.dictation.set(Dictation::DictationIdle)
   self.quick.set(QuickChat::new())
   self.call.set(VoiceCall::NoCall)
+  self.session_history.set(None)
+  self.participant_status.set(None)
+  self.task_participants.set([])
+  self.plugin_detail.set(None)
+  self.task_previews.set([])
+  self.task_orders.set([])
   if all {
     self.reset.set(AppReset::Idle)
     self.meeting.set(MeetingRecorder::NotRecording)
     self.meeting_paused.set(false)
+    self.meeting_local_path.set("")
     self.onboarding.set(None)
+    self.pending_task_link = None
   }
 }
 
@@ -637,7 +1326,9 @@ pub fn more_busy_key(c : MoreCmd) -> Option[String] {
     MoreCmd::CreateTeam(_, _) => Some("team:create")
     MoreCmd::Invite(e, _) => Some("team:invite:" + e)
     MoreCmd::SetRole(id, _) | MoreCmd::RemoveTeamMember(id) => Some("team:" + id)
-    MoreCmd::WriteSystemFile(p, _, _) | MoreCmd::DeleteSystemFile(p, _) => Some("sysfile:" + p)
+    MoreCmd::LeaveTeam => Some("team:leave")
+    MoreCmd::AcceptInvitation(id, _) | MoreCmd::DeclineInvitation(id, _) => Some("invite:" + id)
+    MoreCmd::WriteSystemFile(p, _, _) | MoreCmd::DeleteSystemFile(p, _) | MoreCmd::CreateSystemFile(p) => Some("sysfile:" + p)
     MoreCmd::AddPeople(t, _) => Some("collab:add:" + t)
     MoreCmd::RemoveCollabMember(t, id) | MoreCmd::ResendInvite(t, id) => Some("collab:" + t + ":" + id)
     _ => None
@@ -673,6 +1364,17 @@ pub fn AppModel::media_of(self : AppModel, key : String) -> Option[MediaState] {
 }
 
 ///|
+/// The Home "To decide" lightweight message preview state for `task_id` (None: not requested yet).
+pub fn AppModel::task_preview_of(self : AppModel, task_id : String) -> Option[TaskPreviewState] {
+  for p in self.more.task_previews.get() {
+    if p.0 == task_id {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+///|
 /// The files the message `id` of the open thread carries.
 pub fn AppModel::files_of(self : AppModel, id : String) -> Array[ChatFile] {
   let out : Array[ChatFile] = []
@@ -682,6 +1384,28 @@ pub fn AppModel::files_of(self : AppModel, id : String) -> Array[ChatFile] {
     }
   }
   out
+}
+
+///|
+/// The chat file whose media key is `key`, if any.
+pub fn AppModel::chat_file_by_key(self : AppModel, key : String) -> Option[ChatFile] {
+  for f in self.more.chat_files.get() {
+    if chat_file_key(f) == key {
+      return Some(f)
+    }
+  }
+  None
+}
+
+///|
+/// The reply link for message `id` in the active thread, if it replies to another message.
+pub fn AppModel::reply_of(self : AppModel, id : String) -> Option[ReplyLink] {
+  for r in self.more.chat_replies.get() {
+    if r.message == id {
+      return Some(r)
+    }
+  }
+  None
 }
 
 ///|
@@ -780,6 +1504,16 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
       s.busy.set(kept)
     }
+    MoreFeed::Invitations(xs, still_busy) => {
+      s.invitations.set(xs)
+      let kept : Array[String] = []
+      for b in busy {
+        if !b.starts_with("invite:") || still_busy.contains(b) {
+          kept.push(b)
+        }
+      }
+      s.busy.set(kept)
+    }
     MoreFeed::SystemFiles(x) => {
       s.system_files.set(x)
       if !x.saving {
@@ -792,11 +1526,32 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     }
     MoreFeed::Mentions(xs) => s.mentions.set(xs)
     MoreFeed::Search(x) =>
-      // (a search the bar no longer shows is not taken up)
+      // (a search the bar no longer shows is not taken up; one opened from a palette hit shows that hit's Message
+      // first (TaskMessageFind's `current`), the core told to step there)
       match x {
-        Some(r) => if r.thread == signals::untracked(fn() { s.search_for.get() }) { s.search.set(x) }
+        Some(r) =>
+          if r.thread == signals::untracked(fn() { s.search_for.get() }) {
+            let want = signals::untracked(fn() { s.search_reveal.get() })
+            let mut at = -1
+            if want != "" && r.status == "ready" {
+              for i, h in r.hits {
+                if h == want {
+                  at = i
+                  break
+                }
+              }
+              s.search_reveal.set("")
+            }
+            if at >= 0 && r.at >= 0 && at != r.at {
+              s.search.set(Some(SearchFeed::{ ..r, at }))
+              return [Effect::More(MoreCmd::SearchStep(r.thread, at - r.at))]
+            }
+            s.search.set(x)
+          }
         None => s.search.set(None)
       }
+    MoreFeed::PaletteFound(x) => if signals::untracked(fn() { s.palette_found.get() }) != x { s.palette_found.set(x) }
+    MoreFeed::PreviewThreads(x) => if signals::untracked(fn() { s.preview_threads.get() }) != x { s.preview_threads.set(x) }
     MoreFeed::Media(key, st) => {
       let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
       let drop = if now.length() > media_kept { now.length() - media_kept } else { 0 }
@@ -809,6 +1564,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       s.media.set(kept)
     }
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
+    MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
     MoreFeed::Targets(xs) => s.targets.set(xs)
     MoreFeed::Roster(xs) => {
       s.roster.set(xs)
@@ -817,10 +1573,21 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Change(key, st) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, st))
     MoreFeed::Lost(l) => s.lost.set(l)
     MoreFeed::Attachments(a) => s.attachments.set(a)
+    MoreFeed::Together(xs) => if signals::untracked(fn() { s.together.get() }) != xs { s.together.set(xs) }
+    MoreFeed::AttachPictures(xs) => s.attach_pictures.set(xs)
+    MoreFeed::Drafts(ds) => s.drafts.set(ds)
     MoreFeed::Abilities(xs) => if signals::untracked(fn() { s.abilities.get() }) != xs { s.abilities.set(xs) }
     MoreFeed::Channel(ch) => if signals::untracked(fn() { s.channel.get() }) != ch { s.channel.set(ch) }
     MoreFeed::Helpers(xs) => if signals::untracked(fn() { s.helpers.get() }) != xs { s.helpers.set(xs) }
     MoreFeed::Claim(c) => s.claim.set(c)
+    MoreFeed::SessionHistory(h) => s.session_history.set(h)
+    MoreFeed::PublicShare(ps) => s.public_share.set(ps)
+    MoreFeed::ParticipantStatus(ps) => s.participant_status.set(ps)
+    MoreFeed::TaskParticipants(ps) => s.task_participants.set(ps)
+    MoreFeed::MeetingLocalPath(p) => s.meeting_local_path.set(p)
+    MoreFeed::PluginDetail(pd) => s.plugin_detail.set(Some(pd))
+    MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
+    MoreFeed::TaskOrders(to) => s.task_orders.set(to)
   }
   []
 }
@@ -873,8 +1640,86 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       s.shares.set(rows)
     }
     MoreCmd::ForgetCreatedKey => s.channels.set(ChannelsFeed::{ ..signals::untracked(fn() { s.channels.get() }), created: None })
+    MoreCmd::LeaveTeam => s.team.set(TeamFeed::{ ..signals::untracked(fn() { s.team.get() }), leave_failed: "" })
     MoreCmd::RemoveAttachment(key) => s.attachments.set(signals::untracked(fn() { s.attachments.get() }).remove(key))
+    MoreCmd::StageSnippet(thread, text, source, app_id, url) => {
+      let now = signals::untracked(fn() { s.snippets.get() })
+      let mut known = false
+      for x in now {
+        if x.thread == thread && x.text == text {
+          known = true
+        }
+      }
+      if !known && text != "" {
+        s.serial = s.serial + 1
+        let next = now.copy()
+        next.push(DraftSnippet::{ id: s.serial, thread, text, source, app_id, source_url: url })
+        s.snippets.set(next)
+      }
+      return []
+    }
+    MoreCmd::RemoveSnippet(id) => {
+      let keep : Array[DraftSnippet] = []
+      for x in signals::untracked(fn() { s.snippets.get() }) {
+        if x.id != id {
+          keep.push(x)
+        }
+      }
+      s.snippets.set(keep)
+      return []
+    }
+    MoreCmd::SetDraft(thread, words) => {
+      let now = signals::untracked(fn() { s.drafts.get() })
+      if draft_in(now, thread) != words {
+        s.drafts.set(with_draft(now, thread, words))
+      }
+    }
     MoreCmd::Forward(_, _, _, key) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
+    MoreCmd::CloseSessionHistory => s.session_history.set(None)
+    MoreCmd::SetTaskOrder(bucket, visible) => {
+      // Optimistically update bucket order matching `core/src/task-order.ts` (`placed`) while the PUT is in flight.
+      let cur = signals::untracked(fn() { s.task_orders.get() })
+      let mut stored : Array[String] = []
+      for kv in cur {
+        if kv.0 == bucket {
+          stored = kv.1
+        }
+      }
+      let shown : Map[String, Bool] = Map::new()
+      for id in visible {
+        shown.set(id, true)
+      }
+      let merged : Array[String] = []
+      let mut vi = 0
+      for id in stored {
+        if shown.contains(id) {
+          if vi < visible.length() {
+            merged.push(visible[vi])
+            vi += 1
+          }
+        } else {
+          merged.push(id)
+        }
+      }
+      while vi < visible.length() {
+        merged.push(visible[vi])
+        vi += 1
+      }
+      let next : Array[(String, Array[String])] = []
+      let mut replaced = false
+      for kv in cur {
+        if kv.0 == bucket {
+          next.push((bucket, merged))
+          replaced = true
+        } else {
+          next.push(kv)
+        }
+      }
+      if !replaced {
+        next.push((bucket, merged))
+      }
+      s.task_orders.set(next)
+    }
     _ => ()
   }
   [Effect::More(c)]
@@ -924,6 +1769,7 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
         None => []
       }
     MoreAct::SearchClose => {
+      s.search_reveal.set("")
       s.search_for.set("")
       s.search_query.set("")
       s.search.set(None)
@@ -993,8 +1839,20 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
       match (before, next) {
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Recording(_, _)) => []
-        (_, MeetingRecorder::Recording(_, _)) => [Effect::More(MoreCmd::RecordMeeting)]
+        (_, MeetingRecorder::Recording(_, _)) => {
+          s.meeting_local_path.set("")
+          [Effect::More(MoreCmd::RecordMeeting)]
+        }
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::StopMeeting)]
+        (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::RetryMeeting)]
+        (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::NotRecording) => {
+          s.meeting_local_path.set("")
+          [Effect::More(MoreCmd::DiscardMeeting)]
+        }
+        (MeetingRecorder::Saved(_), MeetingRecorder::NotRecording) => {
+          s.meeting_local_path.set("")
+          []
+        }
         _ => []
       }
     }
@@ -1075,6 +1933,10 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
               s.claim.set(ClaimState::ClaimLoading)
               [Effect::More(MoreCmd::CheckClaim(t))]
             }
+            WebRoute::PublicShare(t) => {
+              s.public_share.set(PublicShareState::PublicShareLoading)
+              [Effect::More(MoreCmd::LoadPublicShare(t))]
+            }
             _ => self.follow_route()
           }
         }
@@ -1084,6 +1946,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       s.route.set(None)
       s.claim.set(ClaimState::ClaimLoading)
       s.claim_signing.set(false)
+      s.public_share.set(PublicShareState::PublicShareLoading)
       []
     }
     MoreAct::ClaimSignIn => {
@@ -1147,6 +2010,8 @@ fn AppModel::more_thread_left(self : AppModel) -> Unit {
   s.chat_files.set([])
   s.roster.set([])
   s.keepalive.set(None)
+  s.session_history.set(None)
+  s.participant_status.set(None)
 }
 
 // (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its status
@@ -1186,4 +2051,59 @@ fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : 
     return Some([])
   }
   Some(self.dispatch(AppAction::Navigate(Route::Tasks(view, filter, Some(listed[next].id)))))
+}
+
+// --- What a composer's `@` writes for a thing named (mentionSerialization.ts) ----------------------------------------
+
+///|
+/// A mention's words (mentionSerialization.ts:18 `mentionLabel`): brackets as parentheses, runs of white space one
+/// space, trimmed; `fallback` where nothing is left.
+pub fn mention_label(text : String, fallback : String) -> String {
+  let b = StringBuilder::new()
+  let mut gap = false
+  let mut any = false
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C || c == 0x0B || c == 0xA0 || c == 0x3000 {
+      gap = true
+    } else {
+      if gap && any {
+        b.write_string(" ")
+      }
+      gap = false
+      any = true
+      b.write_string(if c == 0x5B { "(" } else if c == 0x5D { ")" } else { text.slice(i, i + 1).to_string() })
+    }
+  }
+  if any { b.to_string() } else { fallback }
+}
+
+///|
+/// A Task named (`taskMentionPlainText`, :26): `[title](comma:task/<conversation id>)`.
+pub fn task_mention_text(title : String, conversation_id : String) -> String {
+  "[" + mention_label(title, conversation_id) + "](comma:task/" + conversation_id + ")"
+}
+
+///|
+/// A link named (`linkMentionPlainText`, :35): its parentheses escaped in the address.
+pub fn link_mention_text(label : String, href : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<href.length() {
+    let c = href.code_unit_at(i)
+    b.write_string(if c == 0x28 { "%28" } else if c == 0x29 { "%29" } else { href.slice(i, i + 1).to_string() })
+  }
+  let safe = b.to_string()
+  "[" + mention_label(label, safe) + "](" + safe + ")"
+}
+
+///|
+/// A model named in the Router chat (`modelMentionPlainText`, :48; its default effort: no query): a Task started with it.
+pub fn model_mention_text(name : String, model_id : String) -> String {
+  "[" + mention_label(name, model_id) + "](comma:model/" + model_id + ")"
+}
+
+///|
+/// A person named to collaborate with (`shareMentionPlainText`, :141).
+pub fn share_mention_text(name : String, user_id : String) -> String {
+  "[" + mention_label(name, user_id) + "](comma:share/" + user_id + ")"
 }

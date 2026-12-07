@@ -424,3 +424,22 @@ test("the machine's own sessions are read only for a runtime whose local sign-in
     process.env.HOME = was;
   }
 });
+
+test("enrolled station salix:device lent profiles are eligible for station-hosted sessions while multi-workspace instances stay isolated", async () => {
+  const data = temp("enrolled-device-lent");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [
+      lentBy("cloud-device", "salix:device"),
+      lentBy("cloud-ws-a", "salix:inst-a"),
+    ],
+    connects: [],
+  }));
+  const a = accounts(data, { env: {} });
+  try {
+    assert.deepEqual(a.sources.eligible(a.profiles(), "claude", null, "en").map((p) => p.id), ["cloud-device"]);
+    assert.deepEqual(a.sources.eligible(a.profiles(), "claude", "salix:inst-a", "en").map((p) => p.id), ["cloud-ws-a"]);
+    assert.deepEqual(a.profilesView("salix:inst-a").map((p) => p.id), ["cloud-ws-a"]);
+  } finally {
+    await a.close();
+  }
+});

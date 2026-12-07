@@ -8,7 +8,17 @@ test "settings search: labels and keywords filter the categories; an empty searc
   for g in all {
     n += g.1.length()
   }
-  debug_assert(n == 23, "a personal workspace's 23 categories: \{n}")
+  debug_assert(n == 24, "a desktop personal workspace's 24 categories (including About): \{n}")
+  let mut n_web = 0
+  for g in settings_groups_for("", label, web=true) {
+    n_web += g.1.length()
+  }
+  debug_assert(n_web == 23, "a web personal workspace's 23 categories (no About): \{n_web}")
+  let mut n_cond = 0
+  for g in settings_groups_for("", label, condensed=true) {
+    n_cond += g.1.length()
+  }
+  debug_assert(n_cond == 25, "with Condensed Workspace visible: \{n_cond}")
   let team = settings_groups_for("", label, team=true)
   debug_assert(team.length() == 3 && team[1].0 == "settings_group_team_workspace" && team[1].1.length() == 7 && !team[2].1.contains(SettingsTab::UsageBilling), "a Team Workspace: its account's, the organization's seven, its own")
   let billing = settings_groups_for("Invoice", label)
@@ -40,7 +50,7 @@ test "settings: a preference shows at once and goes to the host; a dialog closes
 test "settings: a session signed out, a policy and a model chosen show at once; the host's read replaces them" {
   let m = AppModel::new()
   let s = fn(id : String, current : Bool) { DeviceSession::{ id, label: id, platform: "", last_seen_ms: 0L, current } }
-  let models = ModelsView::{ router: ("", ""), task: ("", ""), place: "salix", sandboxes: false, reply_style: "default", profiles: [] }
+  let models = models_view_empty
   m.act(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, sessions: Some([s("a", true), s("b", false), s("c", false)]), models: Some(models) })))
   m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::RevokeSession("b"))))
   debug_assert(m.settings_feed.get().sessions.unwrap_or([]).length() == 2, "gone at once")
@@ -48,10 +58,10 @@ test "settings: a session signed out, a policy and a model chosen show at once; 
   debug_assert(m.settings_feed.get().sessions.unwrap_or([]) == [s("a", true)], "only this one")
   m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetLabelPolicy(true))))
   debug_assert(m.settings_feed.get().label_auto, "policy at once")
-  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetModel("task", "gpt-x", "pf1"))))
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetModel("task", "gpt-x", "pf1", "high", true))))
   m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetReplyStyle("concise"))))
-  let v = m.settings_feed.get().models.unwrap_or(ModelsView::{ router: ("?", "?"), task: ("?", "?"), place: "", sandboxes: false, reply_style: "", profiles: [] })
-  debug_assert(v.task == ("gpt-x", "pf1") && v.reply_style == "concise", "model and style at once")
+  let v = m.settings_feed.get().models.unwrap_or(ModelsView::{ ..models_view_empty, reply_style: "?" })
+  debug_assert(v.task == ("gpt-x", "pf1", "high", true) && v.reply_style == "concise", "model and style at once")
   m.act(AppAction::Settings(SettingsAction::Loaded(settings_feed_empty)))
   debug_assert(m.settings_feed.get() == settings_feed_empty, "the host's read replaces it")
   debug_assert(SettingsTab::ArchivedTasks.area() == "archived" && SettingsTab::Appearance.area() == "", "areas")
@@ -96,7 +106,7 @@ test "device preferences: notifications off post none; Router replies need both 
   let _ = r.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
   let _ = r.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
   debug_assert(r.route.get() == Route::Home, "a Router reply's notification opens Home")
-  debug_assert(font_scale_for("small") == 0.9 && font_scale_for("large") == 1.12 && font_scale_for("default") == 1.0, "font sizes")
+  debug_assert(font_scale_for("small") == 0.9 && font_scale_for("large") == 1.1 && font_scale_for("default") == 1.0, "font sizes")
 }
 
 test "sign-in: Try again sends the refused code once more; with fewer characters it clears them" {

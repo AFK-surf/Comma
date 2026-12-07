@@ -2,10 +2,10 @@ import type { ReactNode } from "react";
 import type { ButtonHierarchy } from "../Button";
 import type { InputFieldProps } from "../input";
 
-export type DialogShortcut = "esc" | "enter";
+export type DialogShortcut = "esc" | "enter" | "mod+enter";
 
-/** Keycap palette — `onPrimary` is the white overlay used on brand-filled buttons. */
-export type DialogShortcutTone = "default" | "onPrimary";
+/** Keycap palette — `onPrimary` is the white overlay used on brand-filled buttons; `disabled` reads on disabled fills. */
+export type DialogShortcutTone = "default" | "onPrimary" | "disabled";
 
 export interface DialogAction {
   label: string;

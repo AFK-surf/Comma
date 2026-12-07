@@ -137,6 +137,28 @@ ignores `--merge-output-format`. Check the result with `ffprobe`:
 - Video is not H.264 or audio is not AAC: convert it with
   `ffmpeg -i <in> -c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -movflags +faststart <out>.mp4`.
 
+Choose how to deliver a downloaded file based on where the user is messaging
+(`Inbound message source:` or the Task brief):
+- On the user's computer (the user asked to save on that computer, or the site
+  required running on their device): save into a visible folder such as
+  `~/Downloads` (for example `yt-dlp -P ~/Downloads ...`) or the folder the
+  user named, and report its name, size, and path as inline code (never a
+  Markdown link to a local path; omit host paths in public shares). Unless the
+  user asked to keep it disk-only, also attach it in chat when it fits the
+  originating channel's limit so it plays inline or opens on another device.
+- Another device, mobile, external IM (such as iMessage, Slack, or Telegram),
+  or `client_device: unknown`: copy the file to VFS with `env.copy` and send it
+  through the originating channel's file action when it fits that channel's
+  limit (check the originating channel's file-send tool or provider manual for
+  its size and media limits before copying).
+- When a file exceeds the channel limit (discovered before or after download),
+  or runs in a cloud sandbox whose disk is ephemeral: never treat a cloud
+  sandbox path as delivered, and never split a file into archive parts
+  (`part00`, `part01`, ...) to bypass a limit. Give a direct public download URL
+  so the user's browser can download it, save it to a persistent shared
+  location the user can access, or explain where the full file is saved on
+  their computer.
+
 ## 2. Cloud browser (`browser.*`)
 
 Browser work follows the Router's routing rules for Tasks.

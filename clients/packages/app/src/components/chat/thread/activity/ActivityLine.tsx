@@ -476,6 +476,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
                   // Beside Worker discs the Router's mark is one more still disc.
                   <WorkerModelMark
                     className="comma-chat-thinking-worker"
+                    data-actor-role="router"
                     data-participant-key={presentations[0]?.key}
                     vendor="comma"
                   />

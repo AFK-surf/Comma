@@ -187,7 +187,7 @@ export class MeetingRecorderMain implements MeetingRecorderWindowProvider {
     const deps = this.#deps;
     switch (call.op) {
       case "start": {
-        const { lease, meeting, archiveAtMs } = call.input;
+        const { lease, meeting, archiveAtMs, localStorageWorkspaceId } = call.input;
         if (!deps.preferences().meetingHideRecorder) await deps.prepareWindow?.();
         const input = {
           session: lease,
@@ -211,6 +211,7 @@ export class MeetingRecorderMain implements MeetingRecorderWindowProvider {
                     ? "Meeting"
                     : meeting.name,
                 archiveAtMs,
+                localStorageWorkspaceId,
               }),
           });
           if (state.status !== "recording") this.#captureMeeting = undefined;
@@ -292,7 +293,11 @@ export class MeetingRecorderMain implements MeetingRecorderWindowProvider {
         return deps.guard.runLease(lease, async (assertCurrent) => {
           const result = await deps.write({ space, path, content });
           if (result.status !== "done")
-            throw new Error("Drive did not accept the meeting output.");
+            throw new Error(
+              space.startsWith("local:")
+                ? "Could not save the meeting output locally."
+                : "Drive did not accept the meeting output."
+            );
           assertCurrent();
           return null;
         });

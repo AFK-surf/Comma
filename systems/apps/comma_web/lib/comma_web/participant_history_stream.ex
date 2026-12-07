@@ -21,21 +21,18 @@ defmodule CommaWeb.ParticipantHistoryStream do
     :ok = Phoenix.PubSub.subscribe(pubsub, topic)
     deadline = SystemsClock.monotonic_time(:millisecond) + window_ms
 
-    conn =
-      conn
-      |> put_resp_header("cache-control", "private, no-store")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> put_resp_content_type("text/event-stream")
-      |> send_chunked(200)
+    conn = put_resp_header(conn, "cache-control", "private, no-store")
 
     try do
-      with {:ok, conn, recent_head} <- catch_up(conn, context, nil, "recent", deadline),
-           {:ok, conn, head} <-
-             catch_up(conn, context, after_id || recent_head, "update", deadline) do
-        loop(conn, context, head, deadline)
-      else
-        _ -> conn
-      end
+      SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+        with {:ok, conn, recent_head} <- catch_up(conn, context, nil, "recent", deadline),
+             {:ok, conn, head} <-
+               catch_up(conn, context, after_id || recent_head, "update", deadline) do
+          loop(conn, context, head, deadline)
+        else
+          _ -> conn
+        end
+      end)
     after
       Phoenix.PubSub.unsubscribe(pubsub, topic)
     end
@@ -107,6 +104,12 @@ defmodule CommaWeb.ParticipantHistoryStream do
       conn
     else
       SystemsRuntime.Proc.receive do
+        {SalixWeb.EventStream, :draining} ->
+          conn
+
+        {:EXIT, _parent, :shutdown} = exit_message ->
+          SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
         {:salix_agent_event, agent_id, {:execution_history_updated, session_id}} ->
           if agent_id == context.agent["agent_id"] and session_id == context.session_id do
             case frame(conn, with_live(context), [], "checkpoint", head) do

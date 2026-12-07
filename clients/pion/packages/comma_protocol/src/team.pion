@@ -355,6 +355,33 @@ pub struct TeamCapabilities {
   pub is_sole_owner : Bool
 }
 
+pub struct TeamPoolUsage {
+  pub status : String
+  pub period_start : Option[String]
+  pub period_end : Option[String]
+  pub remaining_credits : Option[Int64]
+  pub expiring_credits : Option[Int64]
+  pub prepaid_credits : Option[Int64]
+  pub default_member_cap_credits : Option[Int64]
+}
+
+pub struct TeamMyUsage {
+  pub cap_credits : Option[Int64]
+  pub cap_is_custom : Bool
+  pub monthly_used_credits : Int64
+  pub remaining_credits : Option[Int64]
+}
+
+pub struct TeamSecurity {
+  pub sso_enabled : Bool
+  pub provider : Option[String]
+  pub allowed_domains : Array[String]
+  pub default_role : Option[String]
+  pub client_secret_configured : Bool
+  pub last_verified_at : Option[String]
+  pub cft_security_url : Option[String]
+}
+
 // The overview's parts Settings shows; the whole answer is kept in `raw`. The server shapes it by the viewer's role:
 // the client never derives a role or a capability itself.
 pub struct TeamOverview {
@@ -367,14 +394,18 @@ pub struct TeamOverview {
   pub my_role : String
   pub member_count : Int64
   pub seat_limit : Option[Int64]
+  pub cft_dashboard_url : Option[String]
   pub capabilities : TeamCapabilities
   // The model policy (None: not the viewer's to see): allowed models, default Router and Task models, as given.
   pub allowed_models : Option[Array[json::Json]]
   pub default_router_model : Option[json::Json]
   pub default_task_model : Option[json::Json]
   pub sso_enabled : Bool
+  pub security : TeamSecurity
   // none | team_pool_exhausted | member_cap_exhausted
   pub exhaustion_state : Option[String]
+  pub usage_pool : Option[TeamPoolUsage]
+  pub usage_me : Option[TeamMyUsage]
   pub raw : json::Json
 }
 
@@ -413,6 +444,64 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
       (Some(allowed), pick("default_router_model"), pick("default_task_model"))
     }
   }
+  let usage_path = path + ".usage"
+  let usage_pool = match usage.get("pool") {
+    None | Some(json::Json::Null) => None
+    Some(po) => {
+      let pp_u = usage_path + ".pool"
+      let _ = obj_of(po, pp_u)?
+      Some(TeamPoolUsage::{
+        status: opt_str(po, "status", pp_u)?.unwrap_or(""),
+        period_start: nullish_str(po, "period_start", pp_u)?,
+        period_end: nullish_str(po, "period_end", pp_u)?,
+        remaining_credits: nullish_int(po, "remaining_credits", pp_u)?,
+        expiring_credits: nullish_int(po, "expiring_credits", pp_u)?,
+        prepaid_credits: nullish_int(po, "prepaid_credits", pp_u)?,
+        default_member_cap_credits: nullish_int(po, "default_member_cap_credits", pp_u)?,
+      })
+    }
+  }
+  let usage_me = match usage.get("me") {
+    None | Some(json::Json::Null) => None
+    Some(mo) => {
+      let mp_u = usage_path + ".me"
+      let _ = obj_of(mo, mp_u)?
+      Some(TeamMyUsage::{
+        cap_credits: nullish_int(mo, "cap_credits", mp_u)?,
+        cap_is_custom: opt_bool(mo, "cap_is_custom", mp_u)?.unwrap_or(false),
+        monthly_used_credits: nullish_int(mo, "monthly_used_credits", mp_u)?.unwrap_or(0L),
+        remaining_credits: nullish_int(mo, "remaining_credits", mp_u)?,
+      })
+    }
+  }
+  let sp = path + ".security"
+  let sso_enabled = req_bool(security, "sso_enabled", sp)?
+  let allowed_domains : Array[String] = []
+  match security.get("allowed_domains") {
+    None | Some(json::Json::Null) => ()
+    Some(arr) => {
+      let dp = sp + ".allowed_domains"
+      let items = match arr {
+        json::Json::Array(xs) => xs
+        _ => return Err(DecodeError::new(dp, "expected array"))
+      }
+      for i, item in items {
+        match item {
+          json::Json::Str(s) => allowed_domains.push(s)
+          _ => return Err(DecodeError::new(dp + "[" + i.to_string() + "]", "expected string"))
+        }
+      }
+    }
+  }
+  let team_security = TeamSecurity::{
+    sso_enabled,
+    provider: nullish_str(security, "provider", sp)?,
+    allowed_domains,
+    default_role: nullish_str(security, "default_role", sp)?,
+    client_secret_configured: opt_bool(security, "client_secret_configured", sp)?.unwrap_or(false),
+    last_verified_at: nullish_str(security, "last_verified_at", sp)?,
+    cft_security_url: nullish_str(security, "cft_security_url", sp)?,
+  }
   Ok(TeamOverview::{
     workspace_id: req_str(v, "workspace_id", path)?,
     org_id: req_str(g, "org_id", gp)?,
@@ -423,6 +512,7 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
     my_role: req_enum(g, "my_role", gp, TEAM_ROLES)?,
     member_count: req_int(g, "member_count", gp)?,
     seat_limit: nullish_int(g, "seat_limit", gp)?,
+    cft_dashboard_url: nullish_str(g, "cft_dashboard_url", gp)?,
     capabilities: TeamCapabilities::{
       can_update_org: req_bool(caps, "can_update_org", cp)?,
       can_manage_members: req_bool(caps, "can_manage_members", cp)?,
@@ -433,8 +523,11 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
     allowed_models: allowed,
     default_router_model: router,
     default_task_model: task,
-    sso_enabled: req_bool(security, "sso_enabled", path + ".security")?,
-    exhaustion_state: nullish_str(usage, "exhaustion_state", path + ".usage")?,
+    sso_enabled,
+    security: team_security,
+    exhaustion_state: nullish_str(usage, "exhaustion_state", usage_path)?,
+    usage_pool,
+    usage_me,
     raw: v,
   })
 }
@@ -676,6 +769,11 @@ pub fn keepalive_body(days : Option[Int]) -> Result[json::Json, String] {
 
 // --- System Files ---------------------------------------------------------------------------------------------------------
 
+// The directories the server lists (`Comma.SystemFiles` @roots, system_files.ex:24; `ROOTS`, system-files.ts:28): it
+// refuses any other, `/` included. Each is listed in at most `SYSTEM_FILES_MAX_PAGES` pages (`MAX_PAGES`, :29).
+pub let SYSTEM_FILE_ROOTS : Array[String] = ["/memory/", "/imports/", "/Comma/"]
+pub let SYSTEM_FILES_MAX_PAGES : Int = 20
+
 pub fn system_files_path(group : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/system-files"
 }
@@ -729,4 +827,15 @@ pub fn system_file_write_body(file : String, content : String, expected_hash : O
 pub fn decode_system_file_written(v : json::Json, path : String) -> Result[SystemFile, DecodeError] {
   let _ = obj_of(v, path)?
   Ok(SystemFile::{ path: req_str(v, "path", path)?, size: req_num(v, "size", path)?, hash: nullish_str(v, "hash", path)?, modified_at: None })
+}
+
+// A skill's own text, shown read-only under System Files' `Skills/` (`skillDetailSchema` comma/schemas.ts:1720; GET
+// /v1/comma/workspaces/:workspace_id/skills/:skill_id, router.ex:5143; system-files.ts:175-:183).
+pub fn skill_detail_path(workspace : String, skill : String) -> String {
+  skills_path(workspace) + "/" + enc(skill)
+}
+
+pub fn decode_skill_content(v : json::Json, path : String) -> Result[String, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_str(v, "content", path)
 }

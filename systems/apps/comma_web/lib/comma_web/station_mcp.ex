@@ -54,6 +54,17 @@ defmodule CommaWeb.StationMcp do
       none is bound (a station call without a token, a token without signed
       ids, or no common id), however they are reached.
 
+  Product-authored Triage handoffs (`provider_system`, non-person) and
+  non-person inputs in a mixed Router turn are selected from the authenticated
+  station's `_meta.source_message_ids` intersected with this Session's
+  admitted dedupe rows rather than requiring the latest dispatch token to sign
+  them. Turn membership on CMFT is a station declaration; Comma does not track
+  external turn boundaries independently, and downstream
+  `SalixIM.Triage.DelegationAuthorization` remains the authority for PG
+  obligations, target ownership, Slack freshness and `request_id` idempotency.
+  If `_meta.source_message_ids` exceeds the gateway's cap (`@max_source_ids`)
+  and is truncated, mixed-turn `own_work` fails closed.
+
   A token minted for a Swarm Task Request's own thread (`cft_req:<srq_id>`,
   `CommaWeb.CmftSwarmRequests`) signs that request: `task_request.report`
   (direct or through `cft_tool_call`, listed with its `request_id` and
@@ -481,7 +492,8 @@ defmodule CommaWeb.StationMcp do
     params = if is_map(req["params"]), do: req["params"], else: %{}
     requested_name = params["name"]
     arguments = if is_map(params["arguments"]), do: params["arguments"], else: %{}
-    source_message_ids = call_source_ids(ctx, params)
+    {source_message_ids, truncated?} = call_source_ids_with_truncation(ctx, params)
+    ctx = if truncated?, do: Map.put(ctx, :source_message_ids_truncated, true), else: ctx
 
     case call_tool(requested_name, arguments, source_message_ids, ctx) do
       {:unknown, _name} ->
@@ -630,8 +642,11 @@ defmodule CommaWeb.StationMcp do
   # the request itself (its thread key), never an input of the Router Session
   # the thread shares: with none, the Session would take its current inputs,
   # and a send without a destination would default to their IM chat.
-  defp call_source_ids(%{swarm_request: %{thread_key: key}}, _params), do: [key]
-  defp call_source_ids(_ctx, params), do: extract_source_message_ids(params)
+  defp call_source_ids_with_truncation(%{swarm_request: %{thread_key: key}}, _params),
+    do: {[key], false}
+
+  defp call_source_ids_with_truncation(_ctx, params),
+    do: extract_source_message_ids_with_truncation(params)
 
   @doc false
   # Like a round's context, but with the bound ids and their origins only,
@@ -1111,7 +1126,11 @@ defmodule CommaWeb.StationMcp do
 
           exec_opts =
             if(ids == [], do: [], else: [source_message_ids: ids]) ++
-              [requester_source_message_ids: bound]
+              [requester_source_message_ids: bound] ++
+              if(ctx[:source_message_ids_truncated] == true,
+                do: [source_message_ids_truncated: true],
+                else: []
+              )
 
           execute_tool(ctx, canonical_name, arguments, exec_opts)
         end
@@ -1163,6 +1182,10 @@ defmodule CommaWeb.StationMcp do
             platform: ctx[:platform],
             materialize_mcp_images: true
           ] ++
+            if(Keyword.get(exec_opts, :source_message_ids_truncated, false),
+              do: [source_message_ids_truncated: true],
+              else: []
+            ) ++
             if(is_map(ctx[:runtime_config]) and bound != [] and ids in [[], bound],
               do: [config: ctx.runtime_config],
               else: []
@@ -1221,6 +1244,11 @@ defmodule CommaWeb.StationMcp do
   # `_meta.metadata.source_message_id`. Model-supplied tool arguments are never
   # trusted for provenance; trusted origin is always derived server-side.
   defp extract_source_message_ids(params) do
+    {ids, _truncated?} = extract_source_message_ids_with_truncation(params)
+    ids
+  end
+
+  defp extract_source_message_ids_with_truncation(params) do
     meta = if is_map(params["_meta"]), do: params["_meta"], else: %{}
     nested_meta = if is_map(meta["metadata"]), do: meta["metadata"], else: %{}
 
@@ -1231,11 +1259,14 @@ defmodule CommaWeb.StationMcp do
           nested_meta["source_message_id"]
         ]
 
-    merge_source_ids([], candidates)
+    unique = normalize_source_ids(candidates)
+    truncated? = length(unique) > @max_source_ids or meta["source_message_ids_truncated"] == true
+    {Enum.take(unique, @max_source_ids), truncated?}
   end
 
-  defp merge_source_ids(ids, more) do
-    (ids ++ List.wrap(more))
+  defp normalize_source_ids(candidates) do
+    candidates
+    |> List.wrap()
     |> Enum.flat_map(fn
       id when is_binary(id) ->
         case String.trim(id) do
@@ -1247,7 +1278,6 @@ defmodule CommaWeb.StationMcp do
         []
     end)
     |> Enum.uniq()
-    |> Enum.take(@max_source_ids)
   end
 
   defp format_tool_result({:ok, %{"is_error" => true, "content" => content, "status" => _}})

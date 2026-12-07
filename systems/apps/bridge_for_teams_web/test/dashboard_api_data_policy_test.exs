@@ -32,6 +32,17 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
       do:
         called({:describe_people, group_id, connect_id, ids}, {:ok, Process.get(:described, %{})})
 
+    def data_policy_departments(_tenant, group_id, connect_id),
+      do:
+        called(
+          {:departments, group_id, connect_id},
+          {:ok,
+           %{
+             "departments" => Process.get(:departments, []),
+             "complete" => true
+           }}
+        )
+
     # Same argument order as the behaviour and `BridgeForTeams.Salix.Erpc`.
     def update_group(group_id, tenant_id, attrs) when is_binary(tenant_id) and is_map(attrs),
       do: called({:update_group, group_id, attrs}, {:ok, %{}})
@@ -271,13 +282,168 @@ defmodule BridgeForTeamsWeb.DashboardAPIDataPolicyTest do
                )
              )
 
-      # A person of another connect, or no switch, is refused.
+      # A person of another connect, invalid deny_external, or no switch, is refused.
       for invalid <- [
             %{"restricted" => true, "members" => [%{"connect_id" => "elsewhere", "id" => "ou"}]},
+            %{"restricted" => false, "members" => [], "deny_external" => "yes"},
             %{"members" => []}
           ] do
         assert conn
                |> patch(policy_path(org, project), %{"inbound_whitelist" => invalid})
+               |> json_response(422)
+      end
+
+      refute_received {:update_group, _, _}
+
+      # Turning deny_external on writes it, and omitting it on a later write preserves it.
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(project.salix_group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => false,
+             "members" => [],
+             "deny_external" => true
+           },
+           "connects" => [%{"connect_id" => "cnx1", "provider" => "feishu"}]
+         })}
+      )
+
+      assert %{
+               "inbound_whitelist" => %{
+                 "restricted" => false,
+                 "deny_external" => true,
+                 "locked" => false,
+                 "members" => []
+               }
+             } =
+               conn
+               |> patch(policy_path(org, project), %{
+                 "inbound_whitelist" => %{
+                   "restricted" => false,
+                   "members" => [],
+                   "deny_external" => true
+                 }
+               })
+               |> json_response(200)
+               |> data()
+
+      assert_received {:update_group, ^group_id,
+                       %{
+                         "inbound_whitelist" => %{
+                           "restricted" => false,
+                           "members" => [],
+                           "deny_external" => true
+                         }
+                       }}
+
+      assert conn
+             |> patch(policy_path(org, project), %{
+               "inbound_whitelist" => %{"restricted" => true, "members" => []}
+             })
+             |> json_response(200)
+
+      assert_received {:update_group, ^group_id,
+                       %{
+                         "inbound_whitelist" => %{
+                           "restricted" => true,
+                           "members" => [],
+                           "deny_external" => true
+                         }
+                       }}
+
+      # Reading departments for a connect and saving department rules.
+      Process.put(:departments, [
+        %{
+          "id" => "od_eng",
+          "name" => "Engineering",
+          "path" => "Engineering",
+          "parent_id" => "0",
+          "extra" => "stripped"
+        }
+      ])
+
+      assert %{
+               "departments" => [
+                 %{
+                   "id" => "od_eng",
+                   "name" => "Engineering",
+                   "path" => "Engineering",
+                   "parent_id" => "0"
+                 }
+               ],
+               "complete" => true
+             } =
+               conn
+               |> get(policy_path(org, project) <> "/connects/cnx1/departments")
+               |> json_response(200)
+               |> data()
+
+      assert_received {:departments, ^group_id, "cnx1"}
+
+      dept_rule = %{
+        "connect_id" => "cnx1",
+        "department_id" => "od_eng",
+        "include_children" => true
+      }
+
+      Process.put(
+        :overview,
+        {:ok,
+         Client.overview(project.salix_group_id, %{
+           "inbound_whitelist" => %{
+             "restricted" => true,
+             "members" => [],
+             "deny_external" => true,
+             "departments" => [dept_rule]
+           },
+           "department_principals" => ["provider_user|cnx1|ou_dev1"],
+           "connects" => [
+             %{"connect_id" => "cnx1", "provider" => "feishu"},
+             %{"connect_id" => "cnx_slack", "provider" => "slack"}
+           ]
+         })}
+      )
+
+      assert %{
+               "inbound_whitelist" => %{"departments" => [^dept_rule]},
+               "department_principals_count" => 1
+             } =
+               conn
+               |> patch(policy_path(org, project), %{
+                 "inbound_whitelist" => %{
+                   "restricted" => true,
+                   "members" => [],
+                   "departments" => [dept_rule]
+                 }
+               })
+               |> json_response(200)
+               |> data()
+
+      assert_received {:update_group, ^group_id,
+                       %{
+                         "inbound_whitelist" => %{
+                           "restricted" => true,
+                           "members" => [],
+                           "deny_external" => true,
+                           "departments" => [^dept_rule]
+                         }
+                       }}
+
+      # Slack connects and invalid department rules are refused with 422.
+      for bad_depts <- [
+            [%{"connect_id" => "cnx_slack", "department_id" => "od_eng"}],
+            [%{"connect_id" => "cnx1", "department_id" => ""}],
+            "not-a-list"
+          ] do
+        assert conn
+               |> patch(policy_path(org, project), %{
+                 "inbound_whitelist" => %{
+                   "restricted" => true,
+                   "members" => [],
+                   "departments" => bad_depts
+                 }
+               })
                |> json_response(422)
       end
 

@@ -33,6 +33,18 @@ export function getDmgArtifactName({ packVersion }: { packVersion: string }) {
   return `${getReleaseArtifactBaseName(packVersion)}.dmg`;
 }
 
+/**
+ * The `hdiutil create -format` of the release DMG. Production keeps LZMA
+ * (ULMO): a third smaller than UDZO's zlib (245 MB → 166 MB for 1.0.8) for
+ * every first install. Staging builds on each merge, where LZMA's single
+ * thread took 97 s on the release runner; lzfse (ULFO) builds the same image
+ * about eight times faster for a DMG about 29% larger. Both read on every
+ * macOS the app runs on (10.15+).
+ */
+export function getDmgFormat(releaseChannel: string | undefined): "ULMO" | "ULFO" {
+  return releaseChannel === "staging" ? "ULFO" : "ULMO";
+}
+
 export function getWindowsInstallerArtifactName({
   packVersion,
 }: {

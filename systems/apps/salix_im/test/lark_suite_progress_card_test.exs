@@ -159,7 +159,8 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     settle_refute_receive({:delete, _}, 30_000)
   end
 
-  test "a Router that stays silent in the chat takes its card back", c do
+  # Feishu and Lark show "recalled a message" for a deleted card.
+  test "a Router that stays silent in the chat collapses its card, never takes it back", c do
     LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
     settle_receive({:post, _, _, _, _})
 
@@ -167,7 +168,103 @@ defmodule SalixIM.LarkSuiteProgressCardTest do
     SystemsClock.run_for(2_000)
     Activity.put(%{"state" => "stopped"})
 
-    settle_receive({:delete, "om_card"})
+    card = last_patch()
+    assert body(card) =~ ~r/^<font color='grey'>已完成 · 用时 \d+秒 · 共 1 步<\/font>$/
+    settle_refute_receive({:delete, _}, 30_000)
+  end
+
+  test "an idle Router that has not taken the message yet keeps the card working", c do
+    Activity.put(%{"state" => "stopped"})
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+
+    # Past the 10 seconds the card used to wait: it still works, then the
+    # Router takes the message and answers.
+    advance_and_settle(30_000)
+    refute_received {:delete, _}
+    assert body(last_patch()) =~ "正在处理"
+
+    Activity.put(working([@source], tool("web.search", "call-1", "q")))
+    SystemsClock.run_for(2_000)
+    SystemsRuntime.Server.cast(c.pid, :answered)
+    Activity.put(%{"state" => "stopped"})
+
+    assert body(last_patch()) =~ "已完成"
+    settle_refute_receive({:delete, _}, 30_000)
+    settle_refute_receive({:post, _, _, _, _}, 1)
+  end
+
+  test "posting a Lark Task card counts as answering and keeps the card collapsed", c do
+    LarkSuiteProgressCardActor.activate(c.pid, c.source, @session_id)
+    settle_receive({:post, _, _, _, _})
+
+    Activity.put(working([@source], tool("im_api.internal.task.create", "call-1", "AI 新闻")))
+    SystemsClock.run_for(2_000)
+
+    :ok =
+      SalixIM.LarkSuiteProgressCard.record_outbound(
+        %{agent_id: @agent_id, group_id: "group-1"},
+        %{"provider" => "lark", "connect_id" => @connect_id},
+        "lark.post_task_card",
+        %{"chat_id" => "oc_chat", "conversation_id" => "cnv1_task", "message_id" => "om_source"},
+        %{"conversation_id" => "cnv1_task", "delivery_status" => "queued"}
+      )
+
+    Activity.put(%{"state" => "stopped"})
+
+    card = last_patch()
+    assert body(card) =~ ~r/^<font color='grey'>已完成 · 用时 \d+秒 · 共 1 步<\/font>$/
+    settle_refute_receive({:delete, _}, 30_000)
+  end
+
+  test "posting a Feishu Task card counts as answering and keeps the card collapsed" do
+    feishu_connect = "connect-feishu"
+    feishu_source = "im_provider:feishu:#{feishu_connect}:om_feishu_src"
+
+    target = %{
+      "group_id" => "group-1",
+      "connect_id" => feishu_connect,
+      "provider" => "feishu",
+      "chat_id" => "oc_feishu"
+    }
+
+    pid =
+      start_supervised!(
+        {LarkSuiteProgressCardActor, agent_id: @agent_id, target: target, client: Client},
+        id: :feishu_task_card_progress
+      )
+
+    source = %{
+      "source_id" => feishu_source,
+      "message_id" => "om_feishu_src",
+      "thread" => false,
+      "locale" => "zh"
+    }
+
+    LarkSuiteProgressCardActor.activate(pid, source, @session_id)
+    settle_receive({:post, %{"provider" => "feishu"}, _, _, _})
+
+    Activity.put(working([feishu_source], tool("im_api.internal.task.create", "call-2", "周报")))
+    SystemsClock.run_for(2_000)
+
+    :ok =
+      SalixIM.LarkSuiteProgressCard.record_outbound(
+        %{agent_id: @agent_id, group_id: "group-1"},
+        %{"provider" => "feishu", "connect_id" => feishu_connect},
+        "feishu.post_task_card",
+        %{
+          "chat_id" => "oc_feishu",
+          "conversation_id" => "cnv1_fs",
+          "message_id" => "om_feishu_src"
+        },
+        %{"conversation_id" => "cnv1_fs", "delivery_status" => "queued"}
+      )
+
+    Activity.put(%{"state" => "stopped"})
+
+    card = last_patch()
+    assert body(card) =~ ~r/^<font color='grey'>已完成 · 用时 \d+秒 · 共 1 步<\/font>$/
+    settle_refute_receive({:delete, _}, 30_000)
   end
 
   test "a run too short to read still settles its card", c do

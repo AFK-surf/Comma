@@ -10,6 +10,13 @@ import { openTaskTarget } from "./tasks/openTaskTarget";
 
 let revealSequence = 0;
 
+/** True when a recording is stored only in Electron Main's local non-synced folder (not personal Drive). */
+export function isLocalOnlyRecording(
+  recording: Pick<AudioCaptureRecording, "driveFile">
+): boolean {
+  return recording.driveFile.space.startsWith("local:");
+}
+
 /** The card and both recording completion paths act on Main's saved target. */
 export function useRecordingFileActions() {
   const messages = useCommaMessages();
@@ -27,7 +34,23 @@ export function useRecordingFileActions() {
       busy.current = true;
       setPending("reveal");
       setError(undefined);
+      const localOnly = isLocalOnlyRecording(recording);
       try {
+        if (localOnly) {
+          const result = await getNativeBridge().audioCapture.openRecordingsFolder();
+          if (!result.opened) {
+            throw new Error("Local recordings folder could not be opened.");
+          }
+          if (result.repairedCount > 0) {
+            toast.success(
+              messages.settings_meeting_recovery_repaired_toast({
+                count: String(result.repairedCount),
+              }),
+              { id: "meeting-recovery-repaired" }
+            );
+          }
+          return;
+        }
         if (!router) throw new Error("Drive navigation is unavailable.");
         await router.navigate({
           to: "/drive",
@@ -38,7 +61,9 @@ export function useRecordingFileActions() {
           },
         });
       } catch {
-        const message = messages.recording_reveal_failed();
+        const message = localOnly
+          ? messages.settings_meeting_recovery_folder_failed()
+          : messages.recording_reveal_failed();
         setError(message);
         toast.error(message, { id: "recording-reveal-failed" });
       } finally {
@@ -96,24 +121,32 @@ export function useRecordingFileActions() {
       setError(undefined);
       // Only a Task the server saved can be opened.
       const task = meeting?.summary !== undefined ? meeting.task : undefined;
+      const localOnly = isLocalOnlyRecording(recording);
       const archiveFailed =
         meeting?.archive !== undefined && meeting.archive !== "done";
       const show =
         meeting?.summary === "error" || archiveFailed ? toast.error : toast.success;
       const title =
         meeting?.archive === "error"
-          ? messages.meeting_archive_failed()
+          ? localOnly
+            ? messages.meeting_archive_failed_local()
+            : messages.meeting_archive_failed()
           : meeting?.archive === "missing"
             ? messages.meeting_archive_missing()
             : meeting?.archive === "pending"
               ? messages.meeting_archive_pending()
               : meeting?.archive === "done"
-                ? messages.meeting_archive_done()
+                ? localOnly
+                  ? messages.meeting_archive_done_local()
+                  : messages.meeting_archive_done()
                 : meeting?.summary === "pending" && meeting.smartSummary !== false
                   ? messages.recording_summary_preparing()
                   : meeting?.summary === "error"
                     ? messages.recording_summary_failed()
                     : messages.chat_voice_capture_saved({ name: recording.file.name });
+      const revealLabel = localOnly
+        ? messages.settings_meeting_recovery_open_folder()
+        : messages.ui_meeting_recorder_show_in_drive();
       const message =
         meeting?.summary === "error" && meeting.summaryError
           ? `${title} ${meeting.summaryError}`
@@ -155,14 +188,14 @@ export function useRecordingFileActions() {
                 : []),
               {
                 hierarchy: task ? "tertiary-gray" : "secondary-gray",
-                label: messages.ui_meeting_recorder_show_in_drive(),
+                label: revealLabel,
                 onPress: () => void reveal(recording),
               },
             ]
           : [
               {
                 hierarchy: "secondary-gray",
-                label: messages.ui_meeting_recorder_show_in_drive(),
+                label: revealLabel,
                 onPress: () => void reveal(recording),
               },
               {

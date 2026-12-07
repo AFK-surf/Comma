@@ -74,7 +74,7 @@ const ownsDialogEnter = (target: EventTarget | null) => {
   return input !== null && !dialogEnterTextInputTypes.has(input.type);
 };
 
-/** Enter runs the action wearing the ↵ keycap unless the focused control owns it. */
+/** Enter runs the action wearing the ↵ keycap unless the focused control owns it; ⌘↵ / Ctrl+↵ runs a `mod+enter` action. */
 const useDialogEnterShortcut = (
   actions: DialogPanelProps["actions"],
   close: () => void
@@ -83,7 +83,20 @@ const useDialogEnterShortcut = (
     (event: ReactKeyboardEvent<HTMLElement>) => {
       if (event.key !== "Enter" || event.defaultPrevented) return;
       if (isImeKeyEvent(event.nativeEvent)) return;
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.altKey || event.shiftKey) return;
+
+      const isModEnter = event.metaKey || event.ctrlKey;
+      if (isModEnter) {
+        const action = actions?.find(
+          (candidate) => resolveShortcut(candidate) === "mod+enter"
+        );
+        if (!action || action.disabled) return;
+        event.preventDefault();
+        if (action.onPress) action.onPress();
+        else close();
+        return;
+      }
+
       if (ownsDialogEnter(event.target)) return;
 
       const action = actions?.find(

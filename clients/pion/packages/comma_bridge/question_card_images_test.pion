@@ -1,0 +1,104 @@
+// A question card's Other images and a refused answer, end to end over the demo core (comma_core's `FakeHost` and the
+// scripted API), as the Electron client sends them: an image pasted into the card is sent into the workspace's files
+// first (`POST /files`), then the answer lists it in its words (conversationChannel.ts:1236
+// `composeMessageWithAttachments`) beside its `question_answer` block (`other: ""` for images alone); a refused answer
+// opens the card again with its picks and Other words kept, and sending it again goes under the same request id.
+
+import "comma_app_state"
+import "comma_core"
+
+struct Hold {
+  mut on : Bool
+}
+
+// Signed in at Home with the Router chat's question; while `hold.on` the core's commands go without the scripted API
+// answering them (the test answers).
+fn held_question(hold : Hold) -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      if hold.on {
+        app.host.cmd(c)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + home_question_message() + "]}\n\n"), "Home's chat is live")
+  app.settle()
+  Run::{ app, b, cmds, opened }
+}
+
+// Where the first request `method` `prefix` went among those sent (-1 none).
+fn sent_at(r : Run, method : String, prefix : String) -> Int {
+  for i, s in r.app.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      return i
+    }
+  }
+  -1
+}
+
+test "Question card images: an image pasted into the card uploads first, then the answer lists it in its words and sends other \"\"" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  // (pasted into the card's Other field: held under the card, not Home's composer)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(comma_app_state::card_thread("m-hq"), [("paste-1", "shot.png", "PNG".to_bytes())], true))))
+  r.b.act(comma_app_state::AppAction::CardPick("m-hq", comma_app_state::card_other))
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/files") == 1, "the image sent into the workspace's files")
+  debug_assert(m.pasted_for("home").items.length() == 0, "never Home's composer's")
+  let held = m.card_images("m-hq").items
+  debug_assert(held.length() == 1 && held[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/demo-plan.txt"), "one image held under the card, uploaded")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  let bodies = posted(r, "r-demo")
+  debug_assert(bodies.length() == 1, "one answer: " + bodies.length().to_string())
+  let b = bodies[0]
+  debug_assert(sent_at(r, "POST", "/v1/comma/groups/g_demo/files") < sent_at(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages"), "the upload before the answer")
+  debug_assert(b.contains("\"text\":\"I've attached some files:\\n\\nAttached files in your workspace:\\n- shot.png (workspace file: /uploads/demo-plan.txt)\""), "the image listed in the answer's words (old behavior: no image): " + b)
+  debug_assert(b.contains("\"type\":\"question_answer\"") && b.contains("\"choice_ids\":[]") && b.contains("\"other\":\"\"") && b.contains("\"client_request_id\":\"question-answer:m-hq\""), "images alone: `other: \"\"`: " + b)
+  debug_assert(!b.contains("media_ids"), "no field the server does not read")
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked(""), "answered")
+  debug_assert(m.card_images("m-hq").items.length() == 0, "the card's images let go once it is answered")
+}
+
+test "Question card: a refused answer opens the card again with its Other words, and Send sends it again under the same request id" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  r.b.act(comma_app_state::AppAction::CardType("m-hq", comma_app_state::card_other, "Only the To decide page"))
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages", 500, "{\"error\":\"internal_error\"}"), "the answer refused")
+  hold.on = false
+  r.app.settle()
+  let s = m.card_state(card)
+  debug_assert(s.answer == comma_app_state::CardAnswer::Open && s.failed, "open again, failed (old behavior: the receipt stayed as if answered)")
+  debug_assert(s.other_on && s.other == "Only the To decide page", "its Other words kept: " + s.other)
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  let bodies = posted(r, "r-demo")
+  debug_assert(bodies.length() == 2, "sent again: " + bodies.length().to_string())
+  debug_assert(bodies[1].contains("\"other\":\"Only the To decide page\"") && bodies[1].contains("\"client_request_id\":\"question-answer:m-hq\""), "the same answer, the same request id: " + bodies[1])
+  let after = m.card_state(card)
+  debug_assert(!after.failed && after.answer != comma_app_state::CardAnswer::Open, "answered")
+  match r.app.host.core.chat_cards("r-demo").questions[0].state {
+    comma_core::CardState::Answered(a) => debug_assert(a.other == Some("Only the To decide page"), "the server's answer")
+    _ => debug_assert(false, "answered in the core")
+  }
+}

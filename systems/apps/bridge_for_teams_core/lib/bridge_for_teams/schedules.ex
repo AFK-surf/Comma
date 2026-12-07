@@ -127,7 +127,7 @@ defmodule BridgeForTeams.Schedules do
 
   # Definition fields a project may set on its schedules. The schedule `id` and
   # the owning `agent_id` are stamped here, never caller-controlled.
-  @writable_fields ~w(prompt cron interval_minutes timezone session_id)
+  @writable_fields ~w(prompt cron interval_minutes run_at timezone session_id)
 
   @doc """
   Create a recurring schedule owned by one of the project's agents.
@@ -197,10 +197,10 @@ defmodule BridgeForTeams.Schedules do
   unknown id) returns `{:error, :not_found}`.
 
   Only #{inspect(@writable_fields)} may change; the schedule `id` and owning
-  `agent_id` cannot. Cron and interval stay mutually exclusive: switching the
-  recurrence kind explicitly nils out the other field in the merged Salix
-  definition, and a merge that would leave neither (or both) valid returns
-  `{:error, :invalid_schedule}`.
+  `agent_id` cannot. A schedule has exactly one of `interval_minutes`, `cron`
+  (with its `timezone`) or a one-shot `run_at`: `changes` that name one
+  replace the others, as Salix merges them, and a merge that would leave
+  none, or a `run_at` that has passed, returns `{:error, :invalid_schedule}`.
   """
   @spec update_project_schedule(Project.t(), String.t(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
@@ -210,9 +210,8 @@ defmodule BridgeForTeams.Schedules do
 
     result =
       with {:ok, current} <- find_owned_schedule(project, schedule_id),
-           changes = normalize_recurrence_switch(changes, current),
            :ok <- validate_changes(changes),
-           :ok <- validate_definition(Map.merge(current, changes)),
+           :ok <- validate_definition(merge_recurrence(current, changes)),
            {:ok, updated} <- Client.impl().update_schedule(schedule_id, changes) do
         {:ok, Map.merge(updated, Map.take(current, ["bft_agent_id", "agent_name"]))}
       end
@@ -294,6 +293,60 @@ defmodule BridgeForTeams.Schedules do
     end
   end
 
+  @doc """
+  Pause or resume the agent schedule `schedule_id` of the project. A paused
+  schedule does not fire; resuming it fires it again from its next occurrence.
+  Only an agent schedule of the project may change (`{:error, :not_found}`
+  otherwise). A schedule its archived agent paused stays paused
+  (`{:error, :agent_archived}`): unarchiving the agent resumes it.
+  """
+  @spec set_project_schedule_paused(Project.t(), String.t(), boolean(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def set_project_schedule_paused(%Project{} = project, schedule_id, paused?, opts \\ [])
+      when is_binary(schedule_id) and is_boolean(paused?) do
+    action = if paused?, do: "project_schedule.paused", else: "project_schedule.resumed"
+    status = if paused?, do: "paused", else: "active"
+
+    result =
+      with {:ok, current} <- find_owned_schedule(project, schedule_id),
+           :ok <- pausable(current),
+           {:ok, updated} <- Client.impl().update_schedule(schedule_id, %{"status" => status}) do
+        {:ok,
+         Map.merge(updated, Map.take(current, ["bft_agent_id", "agent_name", "target_type"]))}
+      end
+
+    case result do
+      {:ok, schedule} ->
+        maybe_record_schedule_audit(project, action, schedule_id, schedule, opts)
+        {:ok, schedule}
+
+      {:error, _reason} = err ->
+        maybe_record_schedule_write_attempt(err, project, action, schedule_id, nil, opts)
+        err
+    end
+  end
+
+  defp pausable(%{"paused_by" => "archive"}), do: {:error, :agent_archived}
+  defp pausable(_schedule), do: :ok
+
+  @doc """
+  Where a listed schedule came from:
+
+    * `"task"`: a Task's schedule, set in task detail;
+    * `"meeting"`: meeting preparation (`Meetings > Settings`);
+    * `"chat"`: an agent made it in a conversation (`schedule.create`, which
+      always records the conversation's session);
+    * `"dashboard"`: made through this context without a conversation.
+  """
+  @spec source(map()) :: String.t()
+  def source(%{"target_type" => "task"}), do: "task"
+  def source(%{"meeting_preparation" => %{}}), do: "meeting"
+
+  def source(%{"session_id" => session}) when is_binary(session) and session != "",
+    do: "chat"
+
+  def source(_schedule), do: "dashboard"
+
   # The decorated schedule when one of the project's agents owns `schedule_id`,
   # `{:error, :not_found}` otherwise (or the listing error).
   defp find_owned_schedule(%Project{} = project, schedule_id) do
@@ -339,34 +392,31 @@ defmodule BridgeForTeams.Schedules do
   defp recurrence_valid?(definition) do
     interval = definition["interval_minutes"]
     cron = definition["cron"]
+    run_at = definition["run_at"]
 
-    cond do
-      is_integer(interval) and interval > 0 -> is_nil(cron)
-      nonblank?(cron) -> is_nil(interval)
-      true -> false
+    case {is_integer(interval) and interval > 0, nonblank?(cron), is_integer(run_at)} do
+      {true, false, false} -> true
+      {false, true, false} -> true
+      {false, false, true} -> run_at > SystemsClock.system_time(:millisecond)
+      _none_or_several -> false
     end
   end
 
   defp validate_changes(changes) when changes == %{}, do: {:error, :invalid_schedule}
   defp validate_changes(_changes), do: :ok
 
-  # Cron and interval are mutually exclusive in a definition, but the salix
-  # update is a blind CAS merge — switching kinds must explicitly nil out the
-  # other field or the stale one would linger (and an integer interval always
-  # wins the due math).
-  defp normalize_recurrence_switch(changes, current) do
-    cond do
-      nonblank?(changes["cron"]) and not Map.has_key?(changes, "interval_minutes") and
-          not is_nil(current["interval_minutes"]) ->
-        Map.put(changes, "interval_minutes", nil)
+  # What Salix stores after the update (`SalixCluster.Schedules` merge): a
+  # change that names one recurrence kind drops the others.
+  defp merge_recurrence(current, changes) do
+    dropped =
+      cond do
+        Map.has_key?(changes, "interval_minutes") -> ~w(cron timezone run_at)
+        Map.has_key?(changes, "cron") -> ~w(interval_minutes run_at)
+        Map.has_key?(changes, "run_at") -> ~w(interval_minutes cron timezone)
+        true -> []
+      end
 
-      is_integer(changes["interval_minutes"]) and not Map.has_key?(changes, "cron") and
-          not is_nil(current["cron"]) ->
-        Map.put(changes, "cron", nil)
-
-      true ->
-        changes
-    end
+    current |> Map.drop(dropped) |> Map.merge(changes)
   end
 
   defp nonblank?(value) when is_binary(value), do: String.trim(value) != ""

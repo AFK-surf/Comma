@@ -68,9 +68,14 @@ defmodule Comma.Workers.WorkspaceConvergence do
 
   defp current_workspace(operation) do
     case {Repo.get(Workspace, operation.owner_id), desired_generation(operation)} do
-      {%Workspace{kind: "team", status: status}, _generation}
-      when status in ["suspended", "deleted"] ->
-        # Team workspace was suspended/deleted before convergence ran: supersede
+      {%Workspace{status: "deleted"}, _generation} ->
+        # Workspace was deleted before convergence started: supersede without
+        # touching Salix so queued/retryable jobs do not provision a deleted
+        # tenant, Group, or Router agent.
+        supersede_operation(operation)
+
+      {%Workspace{kind: "team", status: "suspended"}, _generation} ->
+        # Team workspace was suspended before convergence ran: supersede
         # without touching Salix so stale jobs can never resurrect resources.
         supersede_operation(operation)
 
@@ -157,6 +162,19 @@ defmodule Comma.Workers.WorkspaceConvergence do
               Repo.rollback(reason)
           end
 
+        {%Workspace{kind: "standard", status: "deleted"} = current, _generation} ->
+          # Personal account deletion raced with in-flight Salix provisioning:
+          # never flip back to active, supersede the op, and enqueue bounded
+          # SalixTenantErasure so any provisioned tenant/group/router is erased.
+          case Operations.claim(operation.operation_id, operation.generation + 1) do
+            {:ok, {_kind, superseded}} ->
+              _ = Comma.Workers.SalixTenantErasure.enqueue_for_workspace(current)
+              {:deleted_race, superseded}
+
+            {:error, reason} ->
+              Repo.rollback(reason)
+          end
+
         {%Workspace{} = current, generation} when generation == operation.generation ->
           became_ready? = current.status == "provisioning"
 
@@ -196,6 +214,9 @@ defmodule Comma.Workers.WorkspaceConvergence do
     end)
     |> case do
       {:ok, {:suspended_race, superseded}} ->
+        {:complete, superseded}
+
+      {:ok, {:deleted_race, superseded}} ->
         {:complete, superseded}
 
       {:ok, {:ok, succeeded, became_ready?}} ->

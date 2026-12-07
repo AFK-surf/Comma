@@ -4,6 +4,7 @@ import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { Button } from "../../Button";
 import { Dialog } from "../Dialog";
 import { DialogPanel } from "../DialogPanel";
+import { DialogShortcutIcon } from "../DialogShortcutIcon";
 
 describe("Dialog", () => {
   it("opens from a trigger and renders the panel in a modal overlay", async () => {
@@ -343,5 +344,56 @@ describe("Dialog", () => {
 
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Now visible.")).toBeInTheDocument();
+  });
+
+  it("renders mod+enter keycaps for macOS and non-macOS platforms and supports disabled tone", () => {
+    const { rerender } = render(
+      <DialogShortcutIcon platform="macos" shortcut="mod+enter" tone="onPrimary" />
+    );
+
+    const macKeycaps = document.querySelectorAll('[data-slot="dialog-shortcut"] kbd');
+    expect(macKeycaps).toHaveLength(2);
+    expect(macKeycaps[0]).toHaveTextContent("⌘");
+    expect(macKeycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
+
+    rerender(
+      <DialogShortcutIcon platform="windows" shortcut="mod+enter" tone="disabled" />
+    );
+
+    const winKeycaps = document.querySelectorAll('[data-slot="dialog-shortcut"] kbd');
+    expect(winKeycaps).toHaveLength(2);
+    expect(winKeycaps[0]).toHaveTextContent("Ctrl");
+    expect(winKeycaps[0]).toHaveClass("text-disabled");
+    expect(winKeycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
+  });
+
+  it("runs a mod+enter dialog action on Meta+Enter or Ctrl+Enter, not plain Enter", () => {
+    const onCreate = vi.fn();
+
+    render(
+      <Dialog
+        defaultOpen
+        title="New task"
+        actions={[
+          { label: "Cancel", hierarchy: "secondary-gray" },
+          {
+            label: "Create",
+            hierarchy: "primary",
+            onPress: onCreate,
+            shortcut: "mod+enter",
+          },
+        ]}
+      />
+    );
+
+    const dialog = screen.getByRole("dialog");
+    fireEvent.keyDown(dialog, { key: "Enter" });
+    expect(onCreate).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
+    expect(onCreate).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(dialog, { key: "Enter", ctrlKey: true });
+    expect(onCreate).toHaveBeenCalledTimes(2);
   });
 });

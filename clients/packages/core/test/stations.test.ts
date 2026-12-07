@@ -472,6 +472,75 @@ describe("Stations", () => {
     expect(t.api.requests.some((r) => r.path === relayPath(WS))).toBe(true);
   });
 
+  it("carries own computer metadata, skips stillfail/disconnected dials, and names own computers for station tasks", async () => {
+    const t = setup({ ownComputers: true });
+    const onlineMac = "aa".repeat(32);
+    const offlineMac = "bb".repeat(32);
+    const monoidBox = "cc".repeat(32);
+    t.api
+      .on("GET", listPath(WS), { stations: [] })
+      .on("GET", `/v1/comma/workspaces/${WS}/devices`, {
+        devices: [
+          {
+            station_id: onlineMac,
+            device_id: "dev_online",
+            name: "Work MacBook",
+            status: "connected",
+          },
+          {
+            station_id: offlineMac,
+            device_id: "dev_offline",
+            name: "Home iMac",
+            status: "disconnected",
+          },
+          {
+            station_id: monoidBox,
+            device_id: "dev_monoid",
+            name: "Monoid Box",
+            status: "connected",
+            device_kind: "stillfail",
+          },
+        ],
+      })
+      .on("GET", stationTasksPath, {
+        tasks: [stationTask(onlineMac, "7", "in_progress")],
+      })
+      .onStream(taskEventsPath);
+    t.stations.station(onlineMac, WS);
+    t.stations.station(offlineMac, WS);
+    const value = t.watch<StationsValue>({ topic: "stations", workspace: WS });
+    const tasks = t.watch<{
+      tasks: { id: string; machine: { name: string; online: boolean } | null }[];
+    }>({
+      topic: "stationTasks",
+      workspace: WS,
+    });
+    await t.time.pass(100);
+    expect(value()!.ownComputers).toEqual([
+      {
+        id: onlineMac,
+        name: "Work MacBook",
+        deviceId: "dev_online",
+        link: { state: "online", via: "direct" },
+      },
+      {
+        id: offlineMac,
+        name: "Home iMac",
+        deviceId: "dev_offline",
+        link: { state: "offline" },
+      },
+    ]);
+    // Disconnected and stillfail devices are never dialled.
+    expect(t.stations.mesh.dials.map((d) => d.id)).toEqual([onlineMac]);
+    // StationTasks resolves the own computer's name and online status via Stations.named().
+    expect(tasks()!.tasks).toEqual([
+      expect.objectContaining({
+        id: `station:${onlineMac}:7`,
+        machine: { name: "Work MacBook", online: true },
+      }),
+    ]);
+  });
+
   it("keeps a station in two workspaces apart: a link and a credential for each", async () => {
     const t = setup({ ownComputers: true });
     const computer = "ab".repeat(32);

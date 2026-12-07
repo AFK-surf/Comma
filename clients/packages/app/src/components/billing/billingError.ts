@@ -39,6 +39,39 @@ export function billingFailureReason(
   }
 }
 
+export type BillingExhaustionScope =
+  | "team_member_cap"
+  | "team_pool_exhausted"
+  | "org_spend_cap_exceeded";
+
+/** Extracts an allowlisted Team Workspace exhaustion scope from a core RPC error, or undefined. */
+export function billingExhaustionScope(
+  failure: unknown
+): BillingExhaustionScope | undefined {
+  const err = (failure ?? {}) as { detail?: unknown };
+  const scope =
+    typeof err.detail === "object" && err.detail !== null
+      ? (err.detail as { exhaustion_scope?: unknown }).exhaustion_scope
+      : undefined;
+  switch (scope) {
+    case "team_member_cap":
+    case "team_pool_exhausted":
+    case "org_spend_cap_exceeded":
+      return scope;
+    default:
+      return undefined;
+  }
+}
+
+/** Team-scoped credit exhaustion copy when a refusal names a Team member cap or org pool, else undefined. */
+export function teamExhaustionCopy(failure: unknown, m: Messages): string | undefined {
+  const scope = billingExhaustionScope(failure);
+  if (scope === "team_member_cap") return m.billing_team_member_cap_detail();
+  if (scope === "team_pool_exhausted" || scope === "org_spend_cap_exceeded")
+    return m.billing_team_pool_exhausted_detail();
+  return undefined;
+}
+
 /** Localized refusal copy when creating a cloud/station or sandbox task fails due to billing. */
 export function taskCreateBillingFailure(
   failure: unknown,
@@ -47,6 +80,10 @@ export function taskCreateBillingFailure(
 ): string | undefined {
   const reason = billingFailureReason(failure);
   if (!reason) return undefined;
+  if (reason === "insufficient_credits") {
+    const team = teamExhaustionCopy(failure, m);
+    if (team) return team;
+  }
   if (kind === "sandbox") {
     switch (reason) {
       case "insufficient_credits":
@@ -82,6 +119,10 @@ export function taskRequestAcceptBillingFailure(
 ): string | undefined {
   const reason = billingFailureReason(failure);
   if (!reason) return undefined;
+  if (reason === "insufficient_credits") {
+    const team = teamExhaustionCopy(failure, m);
+    if (team) return team;
+  }
   switch (reason) {
     case "insufficient_credits":
       return m.task_requests_accept_insufficient_credits();

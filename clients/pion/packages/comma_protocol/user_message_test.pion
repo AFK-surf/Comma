@@ -1,0 +1,79 @@
+import "json"
+
+fn parse_msg_json(raw : String) -> SalixMessage {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => json::Json::Null
+  }
+  match decode_message(v, "m") {
+    Ok(m) => m
+    Err(_) => {
+      debug_assert(false, "decode_message failed for: " + raw)
+      SalixMessage::{
+        message_id: "",
+        seq: None,
+        kind: "",
+        actor_type: "",
+        agent_id: None,
+        user_id: None,
+        role_label: None,
+        created_at: None,
+        client_request_id: None,
+        reply_to_message_id: None,
+        thread_root_message_id: None,
+        content: [],
+        raw: json::Json::Null,
+      }
+    }
+  }
+}
+
+test "decode_user_message: strips workspace & local attachments, quotes, attached texts, reminders, and commands" {
+  let raw = "Quoted from this conversation:\n> First line\n>\n> https://example.com/thread\n\nAttached text from Slack:\n> Team note\n\n[Lin](comma:share/usr_1) please check the clips\n\nAttached files in your workspace:\n- screenshot.png (workspace file: /uploads/abc-screenshot.png)\n- part1.mp4 (workspace file: /uploads/abc-part1.mp4)"
+  let d = decode_user_message(raw)
+  debug_assert(d.quotes.length() == 1 && d.quotes[0] == "First line\n\nhttps://example.com/thread", "quotes decoded")
+  debug_assert(d.texts.length() == 1 && d.texts[0].source == "Slack" && d.texts[0].text == "Team note", "attached text decoded")
+  debug_assert(d.body == "[Lin](comma:share/usr_1) please check the clips", "body preserved")
+  debug_assert(d.files.length() == 2, "two workspace files")
+  debug_assert(d.files[0].name == "screenshot.png" && d.files[0].path == "/uploads/abc-screenshot.png" && !d.files[0].local, "first file")
+  debug_assert(d.files[1].name == "part1.mp4" && d.files[1].path == "/uploads/abc-part1.mp4", "second file")
+
+  let only = "I've attached some files:\n\nAttached files in your workspace:\n- report.pdf (workspace file: /uploads/r1-report.pdf)"
+  let d_only = decode_user_message(only)
+  debug_assert(d_only.body == "" && d_only.files.length() == 1, "attachment-only hides boilerplate")
+
+  let local = "Look at this\n\nAttached local files on the sender's computer:\n- notes.txt (local path: C:\\Users\\lin\\notes.txt)"
+  let d_local = decode_user_message(local)
+  debug_assert(d_local.body == "Look at this" && d_local.files.length() == 1 && d_local.files[0].local, "windows local path decoded")
+
+  let cmd = "<salix-command>summarize</salix-command>"
+  let d_cmd = decode_user_message(cmd)
+  debug_assert(d_cmd.command == Some("summarize"), "command decoded")
+}
+
+test "format_user_mentions and split_user_task_mentions" {
+  let s = "[Lin](comma:share/usr_1) ask [Claude](comma:model/claude-opus-5-5?effort=high) and [#eng](comma:slack/channel/C123) about [Fix bug](comma:task/cnv_42)"
+  let formatted = format_user_mentions(s)
+  debug_assert(formatted == "@Lin ask @Claude and #eng about [Fix bug](comma:task/cnv_42)", "mentions formatted: \{formatted}")
+  let segs = split_user_task_mentions(formatted)
+  debug_assert(segs.length() == 2, "two segments")
+  debug_assert(segs[0] == UserTextSegment::Plain("@Lin ask @Claude and #eng about "), "plain prefix")
+  debug_assert(segs[1] == UserTextSegment::TaskRef("Fix bug", "cnv_42"), "task mention")
+}
+
+test "strip_comma_protocol_markers and hidden system/context messages" {
+  let stripped = strip_comma_protocol_markers("Visible reply\n\n```comma:internal\nsecret\n```\n[[comma-protocol]]\ntrailing")
+  debug_assert(stripped == "Visible reply", "markers stripped: \{stripped}")
+  let unclosed = strip_comma_protocol_markers("Start\n```comma:private\ntruncated")
+  debug_assert(unclosed == "Start", "unclosed comma fence fail-closed")
+  debug_assert(is_comma_context_message("  [[comma-context]] handoff"), "context detected")
+
+  let sys_msg = parse_msg_json("{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"system\",\"agent_input\":{\"source\":\"new_task\"},\"content\":[{\"type\":\"text\",\"text\":\"The person started a Task... This is context only, not a request.\"}]}")
+  debug_assert(sys_msg.is_hidden_in_chat(), "system message with agent_input is hidden")
+
+  let visible_sys = parse_msg_json("{\"message_id\":\"m2\",\"kind\":\"text\",\"actor_type\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"Started a collaboration with lin@example.com.\"}]}")
+  debug_assert(!visible_sys.is_hidden_in_chat(), "visible system notice stays visible")
+
+  let ctx_msg = parse_msg_json("{\"message_id\":\"m3\",\"kind\":\"text\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] internal handoff\"}]}")
+  debug_assert(ctx_msg.is_hidden_in_chat(), "comma-context message is hidden")
+}

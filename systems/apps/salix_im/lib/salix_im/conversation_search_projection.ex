@@ -10,7 +10,7 @@ defmodule SalixIM.ConversationSearchProjection do
   `tla/salix/ConversationTaskSearchQueue.tla`.
   """
 
-  alias SalixIM.{ConversationMessage, Conversations}
+  alias SalixIM.Conversations
   alias SalixStore.{ConversationSearch, SearchDocumentEnvelope}
 
   @group_page_limit 100
@@ -72,31 +72,25 @@ defmodule SalixIM.ConversationSearchProjection do
     end
   end
 
+  # The job names the Task's newest Message; the projection state names the
+  # last one it holds. The Messages between are appended in one write. Any
+  # other shape (no projection, a gap wider than the window, a changed title
+  # or head) is a rebuild.
   defp apply_exact_message(claim, conversation) do
     snapshot = snapshot(conversation)
 
-    case Conversations.get_group_conversation_message(
-           claim.agent_group_id,
-           claim.conversation_id,
-           claim.source_id
-         ) do
-      {:ok, message} ->
-        projected = project_message(message)
-
-        if claim.source_seq == snapshot.message_tail_seq do
-          case ConversationSearch.apply_message(claim, snapshot, projected) do
-            {:error, :requires_rebuild} -> rebuild_task(claim, conversation, snapshot)
-            result -> result
-          end
-        else
-          rebuild_task(claim, conversation, snapshot)
-        end
-
-      {:error, :not_found} ->
-        rebuild_task(claim, conversation, snapshot)
-
-      {:error, _reason} = error ->
-        error
+    with true <- claim.source_seq == snapshot.message_tail_seq,
+         {:ok, projected_tail} when is_integer(projected_tail) <-
+           ConversationSearch.projected_tail(claim),
+         from_seq = projected_tail + 1,
+         {:ok, messages} <-
+           Conversations.task_search_appended_messages(conversation, from_seq, claim.source_id),
+         result when result != {:error, :requires_rebuild} <-
+           ConversationSearch.apply_messages(claim, snapshot, from_seq, messages) do
+      result
+    else
+      {:error, reason} = error when reason != :requires_rebuild -> error
+      _rebuild -> rebuild_task(claim, conversation, snapshot)
     end
   end
 
@@ -173,20 +167,6 @@ defmodule SalixIM.ConversationSearchProjection do
     case get_in(conversation, ["source_refs", "comma_mail", key]) do
       value when is_binary(value) and byte_size(value) in 1..256 -> value
       _ -> nil
-    end
-  end
-
-  defp project_message(message) do
-    content = ConversationMessage.visible_text(message)
-
-    with {:ok, slot} <-
-           SearchDocumentEnvelope.message_slot(%{
-             id: message["message_id"],
-             seq: message["seq"],
-             created_at: message["created_at"],
-             content: content
-           }) do
-      slot.message
     end
   end
 

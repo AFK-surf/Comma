@@ -45,7 +45,7 @@ fn Core::native_intent(self : Core) -> Bool {
   match self.info.client_kind {
     comma_protocol::ClientKind::Ios => true
     comma_protocol::ClientKind::Android => true
-    comma_protocol::ClientKind::Electron => false
+    comma_protocol::ClientKind::Electron | comma_protocol::ClientKind::Web => false
   }
 }
 

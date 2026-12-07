@@ -37,8 +37,8 @@ defmodule SalixIM.ConversationParticipantActor do
   @legacy_delivery_fact_fields ~w(
     delivery_id delivery_kind notification_kind request_identity request_fingerprint
     message_id message_seq source_participant_id source_actor_type source_user_id
-    source_agent_id source_role_label message_content message_metadata message_created_at
-    delivery_session_name delivery_billing_context
+    source_user_name source_agent_id source_role_label message_content message_metadata
+    message_created_at delivery_session_name delivery_billing_context
   )
 
   defstruct group_id: nil,

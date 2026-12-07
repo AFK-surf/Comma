@@ -1,9 +1,14 @@
-// The New task panel (NewStationTaskDialog.tsx) as a dialog over the frame: a Task in Comma's cloud on the Workspace's
-// Task model, its first message ("What should it do?"), Create task. The shortcut (Mod+N), the command palette and the
-// Tasks page's New task button open it; the Task made opens beside the board. A refusal shows under the field and the
+// The New task panel (NewStationTaskDialog.tsx) as a dialog over the frame: what it makes (its title's chip while the
+// account has people: a Task, a request to another person's workspace, a Task together), where a Task runs (the Machine
+// chip's menu), its first message ("What should it do?") with the files that go with it (pasted, dropped on the window
+// or picked with the paperclip, each a tile that can be taken off), the cloud model it runs on (the model chip's menu),
+// and Create task (⌘↵, Ctrl+↵ elsewhere; ↵ alone is a new line). The shortcut (Mod+N), the command palette and the
+// Tasks page's New task button open it. A Task made leaves the page asked from where it is and a toast opens it; a
+// coding sandbox's closes the window at once (comma_app_state new_task.pion). A refusal shows under the field and the
 // panel stays, its words kept, so Create asks again under the same key (the same Task, never a second one).
 
 import "comma_app_state"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
@@ -14,15 +19,18 @@ import "view"
 ///|
 /// The New task panel in the frame's layer, open while the model's `new_task` is: Dialog's compose variant
 /// (`dialogComposeShell`: `w-dialog-compose rounded-2xl border-0.5 border-primary bg-popup-primary px-xl py-lg gap-lg
-/// shadow-md` over the scrim): its breadcrumb row (`h-[3xl+xs] gap-xs`: the Machine chip, a 16 chevron
-/// `text-quaternary`, then the title, a chip while the account works with people; Close at its end), the first message
-/// (a borderless text-sm area three lines tall, "What should it do?"), a refusal under it, then the footer (`gap-md`:
-/// the model chip and Create task, primary xs, at its end).
+/// shadow-md` over the scrim): its breadcrumb row (`h-[3xl+xs] gap-xs`: the place chip (a request's recipient, a Task
+/// together's person), a 16 chevron `text-quaternary`, then the title, a chip while the account works with people;
+/// Close at its end), the first message (a borderless text-sm area three lines tall, "What should it do?"), its files,
+/// a refusal under it, then the footer (`gap-md`: the paperclip, the model chip and Create task, primary xs with its
+/// ⌘↵ keys, at its end). Files held over it show the drop's overlay (AiInputDropOverlay).
 pub fn new_task_dialog(f : Frame) -> Unit {
   let m = f.model
   // (made with the frame, before any page: the frame's layer is the one the chat's floating parts (the composer's
   // menu on Home too) are made in)
   set_chat_layer(f.layer)
+  // (the desktop's window: a Task made leaves the page where it is, its toast opens it)
+  m.new_task_stays = true
   let open = signals::signal(false)
   let field = ui::Field::new()
   let _ = f.layer.node().reacts(fn() { m.new_task.get() != None }, fn(on : Bool) -> Unit {
@@ -39,6 +47,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     }
   }, at_start=false)
   let typed = signals::signal("")
+  let _ = f.layer.node().reacts(fn() { match m.new_task.get() { Some(d) => d.text; None => "" } }, fn(t : String) -> Unit {
+    if t != signals::untracked(fn() { typed.get() }) {
+      typed.set(t)
+    }
+  })
   let close = fn() { m.act(comma_app_state::AppAction::CloseNewTask) }
   let starting = fn() {
     match m.new_task.get() {
@@ -57,22 +70,49 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     }
   }
   let together = fn() { match m.new_task.get() { Some(d) => d.collaborator_id != ""; None => false } }
+  let asking = fn() { match m.new_task.get() { Some(d) => d.asking; None => false } }
+  // (a Task's own window: its files and its model; a request and a Task together go with their words alone)
+  let tasking = fn() { !together() && !asking() }
   // (a repository chosen goes only once it is named)
   let named = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != ""; _ => true } }
+  // (its files: one still uploading or failed holds the Task back, NewStationTaskDialog `createDisabled`)
+  let files_held = fn() { m.new_task_files().1 }
+  let has_files = fn() { m.pasted_for(comma_app_state::new_task_thread).items.length() > 0 }
+  let blank = fn() { typed.get().trim(" ").to_string() == "" }
+  let disabled = fn() {
+    if starting() {
+      true
+    } else if asking() {
+      blank() || (match m.new_task.get() { Some(d) => d.recipient == ""; None => true })
+    } else if together() {
+      blank()
+    } else {
+      (blank() && !has_files()) || files_held() || !named()
+    }
+  }
   let create = fn() {
-    if starting() || !signals::untracked(named) {
+    if signals::untracked(disabled) {
       return
     }
     match signals::untracked(fn() { target_now(m) }) {
-      comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => remember_repo(o, n)
+      comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => if signals::untracked(tasking) { remember_repo(o, n) }
       _ => ()
     }
     m.act(comma_app_state::AppAction::NewTaskType(field.text()))
     m.act(comma_app_state::AppAction::NewTaskSubmit)
   }
+  let take_files = fn(files : Array[(String, Bytes)]) {
+    if signals::untracked(tasking) && !signals::untracked(starting) {
+      attach_files(m, files, true, thread=comma_app_state::new_task_thread)
+    }
+  }
   let _ = f.layer.node().box(fn(h : view::View) -> Unit {
     let _ = h.over(view::Live::Is(true))
     h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      // (its chips' menus float in a layer of its own inside the modal, made after the panel so over it, as Settings'
+      // menus do: the modal holds the presses and what is read out, so a menu in the frame's layer could not be reached)
+      let menus = comma_ui::Layer::new()
+      let mf = Frame::{ layer: menus, model: m }
       comma_ui::escape_closes(s, fn() { open.get() }, close)
       let e = comma_ui::opening(s, fn() { open.get() }, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
       let _ = s.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).modal(view::Live::Is(true))
@@ -82,32 +122,47 @@ pub fn new_task_dialog(f : Frame) -> Unit {
       })
       let _ = s.box(fn(p : view::View) -> Unit {
         let _ = p.width(view::Live::Is(Some(comma_tokens::dialog_width_compose))).max_width(view::Live::Is(Some(comma_tokens::dialog_width_compose)), within=true).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-        .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=if together() { msg("people_task_together") } else { msg("station_task_new") })) }))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=if together() { msg("people_task_together") } else if asking() { msg("station_task_new_request") } else { msg("station_task_new") })) }))
         comma_ui::face(p, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
         // (a floating surface shows its ground before its words: presence.pion ground_share, words_share)
         let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(p) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
+        // (⌘↵, Ctrl+↵ elsewhere, from the message or any control inside the window: `submitOnModEnter`)
+        let _ = p.on_key(fn(k : view::Key) -> Bool {
+          if k.code == ui::key_enter && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) {
+            create()
+            true
+          } else {
+            false
+          }
+        })
+        // (files held over the window: its drop's overlay; dropped, they go with the Task's first message)
+        let held = signals::signal(false)
+        let _ = comma_ui::file_drop(p, held, fn(pick : ui::Pick) { take_drop(p, m, comma_app_state::new_task_thread, pick) }, takes=fn() { tasking() && !starting() })
         // (the breadcrumb row, `pr-4xl` beside Close)
         let _ = p.box(fn(head : view::View) -> Unit {
           let _ = head.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
           let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
-          head.show(fn() { !together() }, fn(slot : view::View) -> Unit {
+          // (where it runs leads the title; a request's whom it goes to; a Task together's whom it is with)
+          head.switch_by(fn() { if together() { 2 } else if asking() { 1 } else { 0 } }, fn(slot : view::View, kind : Int) -> Unit {
             let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            machine_chip(slot, f, starting)
+            if kind == 0 {
+              machine_chip(slot, mf, starting)
+            } else if kind == 1 {
+              recipient_chip(slot, mf, starting)
+            } else {
+              person_chip(slot, mf, starting)
+            }
             let _ = comma_ui::icon_node(slot, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           })
           // (the title: what the window makes; a chip as PropertyChip's while the account has people to ask)
-          head.switch_by(fn() { (together(), people_of(m).length() > 0) }, fn(t : view::View, k : (Bool, Bool)) -> Unit {
-            let words = if k.0 { msg("people_task_together") } else { msg("station_task_new") }
-            if k.1 && !k.0 {
-              let _ = property_chip(t, fn() { words }, msg("station_task_kind"), fn() { () }, raised=false)
+          head.switch_by(fn() { people_of(m).length() > 0 }, fn(t : view::View, chip : Bool) -> Unit {
+            if chip {
+              kind_chip(t, mf, starting)
             } else {
-              let _ = words_node(t, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              let _ = words_node(t, fn() { if together() { msg("people_task_together") } else { msg("station_task_new") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
             }
           })
           let _ = spring_node(head)
-          head.show(fn() { together() }, fn(c : view::View) -> Unit {
-            let _ = words_node(c, fn() { match m.new_task.get() { Some(d) => d.collaborator_name; None => "" } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-          })
         })
         // (Close: the compact xs icon button, its 20 glyph, `top-[lg-xxs] right-md`)
         let _ = p.box(fn(cb : view::View) -> Unit {
@@ -116,13 +171,19 @@ pub fn new_task_dialog(f : Frame) -> Unit {
           let b = comma_ui::icon_button_node(cb, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Xs)
           let _ = b
         })
-        // (the first message: no frame of its own, text-sm, `min-h-[calc(text-sm--line-height*3)]` less the row's gap)
+        // (the first message: no frame of its own, text-sm, `min-h-[calc(text-sm--line-height*3)]` less the row's gap;
+        // ↵ a new line, ⌘↵ makes it; a picture pasted goes with it)
         let _ = p.box(fn(body : view::View) -> Unit {
           let _ = body.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
-          let _ = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=2, max_lines=12, enter_sends=false, edited=fn(s : String) {
+          let _ = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=2, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
             typed.set(s)
             m.act(comma_app_state::AppAction::NewTaskType(s))
           }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+        })
+        // (its files (AiInputAttachmentRow): a Task's own; a request and a Task together take none)
+        let _ = p.box(fn(row : view::View) -> Unit {
+          let _ = row.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
+          staged_row(row, field, m, comma_app_state::new_task_thread, fn() { Some(menus) }, fn(_i : Int) { () })
         })
         let _ = p.box(fn(slot : view::View) -> Unit {
           let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
@@ -132,37 +193,235 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             }
           })
         })
-        // (the footer: the model chip (raised), Create task at the end)
+        // (the footer: a Task's paperclip and model chip (raised) and Create task at the end; a request's Send, a Task
+        // together's Start, each with its ⌘↵ keys)
         let _ = p.box(fn(foot : view::View) -> Unit {
           let _ = foot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
           let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          let _ = property_chip(foot, fn() { task_model_words(m) }, msg("station_task_model"), fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models)) }, raised=true, lead=fn(l : view::View) {
-            let _ = l.box(fn(d : view::View) -> Unit {
-              let _ = d.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().text_primary }))
-              let _ = comma_ui::product_mark_node(d, side=comma_tokens::space_md + comma_tokens::space_xxs, ink=fn() { comma_ui::colors().bg_primary })
-            })
+          foot.switch_by(fn() { if together() { 2 } else if asking() { 1 } else { 0 } }, fn(row : view::View, kind : Int) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0))
+            if kind == 0 {
+              attach_button(row, m, starting)
+              model_chip(row, mf)
+            }
+            let _ = spring_node(row)
+            let words = if kind == 2 { "station_task_together_start" } else if kind == 1 { "task_requests_send" } else { "station_task_create" }
+            let _ = comma_ui::button_node(row, fn() { msg(words) }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled~, adornment=fn(v : view::View) { mod_enter_keys(v, m.platform == comma_app_state::Platform::MacOS, disabled) })
           })
-          let _ = spring_node(foot)
-          let _ = comma_ui::button_node(foot, fn() { msg("station_task_create") }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { starting() || typed.get().trim(" ").to_string() == "" || !named() })
         })
         // (a repository chosen: its picker, under the footer (nothing moves under it as it comes))
         let _ = p.box(fn(slot : view::View) -> Unit {
           let _ = slot.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
-          slot.show(fn() { !together() && match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
+          slot.show(fn() { tasking() && match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(r : view::View) -> Unit {
             repo_row(r, f, starting)
           })
         })
+        // (the drop's overlay over the whole window while files are held over it)
+        let _ = p.box(fn(ov : view::View) -> Unit {
+          let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+          let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("ui_ai_drop_types_hint") })
+        })
       })
+      comma_ui::layer_node(s, menus)
     })
   })
 }
 
-// (the Task model's name, as the model chip says it: the one Settings › Model & API chose, else Comma's built-in)
+// (DialogShortcutIcon `mod+enter`: `inline-flex gap-xxs`, two keycaps `h-xl min-w-xl rounded-xs text-micro font-medium
+// leading-none`, ⌘ (`px-xxs`) or Ctrl (`px-xs`) then the corner-down-left glyph (`size-3.5 translate-y-px`), white over
+// the primary fill (`onPrimary`), `bg-quaternary text-disabled` with a 0.5px `border-disabled` while it is disabled)
+fn mod_enter_keys(parent : view::View, mac : Bool, disabled : () -> Bool) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).points(view::Live::Is(false))
+    let ink = fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.dialog_shortcut_on_primary_text } }
+    let cap = fn(k : view::View, pad : Double) {
+      let _ = k.height(view::Live::Is(Some(comma_tokens::space_xl))).min_width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((pad, 0.0, pad, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs))
+      .ground(view::Live::By(fn() { let c = comma_ui::colors(); if disabled() { c.bg_quaternary } else { c.dialog_shortcut_on_primary_bg } }))
+      .edge(view::Live::By(fn() { if disabled() { (comma_tokens::border_width_0_5, comma_ui::colors().border_disabled) } else { (0.0, 0L) } }))
+    }
+    let _ = g.box(fn(k : view::View) -> Unit {
+      cap(k, if mac { comma_tokens::space_xxs } else { comma_tokens::space_xs })
+      let _ = k.words(view::Live::Is(if mac { "⌘" } else { "Ctrl" }), look=comma_ui::words_in(comma_ui::with_line(comma_tokens::type_micro, comma_tokens::type_micro.size), weight=comma_tokens::weight_medium)).ink(view::Live::By(ink))
+    })
+    let _ = g.box(fn(k : view::View) -> Unit {
+      cap(k, comma_tokens::space_xxs)
+      let glyph = comma_ui::icon_node(k, comma_icons::filled_arrow_corner_down_left, comma_ui::tw(3.5), ink)
+      let _ = glyph.offset(view::Live::Is((0.0, 1.0)))
+    })
+  })
+}
+
+// (the paperclip: the Inbox toolbar's icon button as tall as the chips (`size-[3xl+xs]`, its glyph `size-4`); its files
+// go with the Task's first message)
+fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : () -> Bool) -> Unit {
+  let _ = plain_button(parent, fn() { msg("chat_add_attachment") }, fn() {
+    if !starting() {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickNewTask)))
+    }
+  }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !starting() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let side = comma_tokens::space_3xl + comma_tokens::space_xs
+    let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+    let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg })
+  }, disabled=starting)
+}
+
+// (the Task model's name, as the model chip says it: the cloud model chosen (the Workspace's default first); else the
+// one Settings › Model & API chose, else Comma's built-in)
 fn task_model_words(m : comma_app_state::AppModel) -> String {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetCloud =>
+      match m.new_task_model_now() {
+        Some(x) => return if x.id == "" { msg("station_task_builtin_model") } else { x.name }
+        None => ()
+      }
+    _ => ()
+  }
   match m.settings_feed.get().models {
     Some(mv) => if mv.task.0 == "" { msg("station_task_builtin_model") } else { mv.task.0 }
     None => msg("station_task_builtin_model")
   }
+}
+
+// (the model chip (raised), its leading mark: in the cloud its menu of `cloudTaskModels`, the Workspace's default
+// first, the one chosen ticked; elsewhere it opens Settings › Model & API)
+fn model_chip(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let menus = fn() { target_now(m) == comma_app_state::NewTaskTarget::TargetCloud && m.new_task_models.get().length() > 0 }
+  let chip = property_chip(parent, fn() { task_model_words(m) }, msg("station_task_model"), fn() {
+    if signals::untracked(menus) {
+      comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+    } else {
+      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+    }
+  }, raised=true, lead=fn(l : view::View) {
+    let _ = l.box(fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      let _ = comma_ui::product_mark_node(d, side=comma_tokens::space_md + comma_tokens::space_xxs, ink=fn() { comma_ui::colors().bg_primary })
+    })
+  })
+  chip_menu(f.layer, chip, open, fn() {
+    let now = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
+    let rows : Array[comma_ui::MenuRow] = []
+    for x in m.new_task_models.get() {
+      let id = x.id
+      rows.push(comma_ui::menu_item(if id == "" { msg("station_task_builtin_model") } else { x.name }, fn() { m.act(comma_app_state::AppAction::NewTaskModel(id)) }, checked=id == now))
+    }
+    rows
+  }, label=msg("station_task_model"), width=comma_ui::tw(60.0), ground_first=true)
+}
+
+// (the title's chip: what the window makes, Task, Request or (where People is on) Together; a Task together from a
+// request is with the request's person)
+fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let words = fn() {
+    match m.new_task.get() {
+      Some(d) => if d.collaborator_id != "" { msg("people_task_together") } else if d.asking { msg("station_task_new_request") } else { msg("station_task_new") }
+      None => msg("station_task_new")
+    }
+  }
+  let chip = property_chip(parent, words, msg("station_task_kind"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  chip_menu(f.layer, chip, open, fn() {
+    let (asking, together, person) = match m.new_task.get() { Some(d) => (d.asking, d.collaborator_id != "", d.recipient_name); None => (false, false, "") }
+    let rows = [
+      comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, checked=!asking && !together),
+      comma_ui::menu_item(msg("station_task_new_request"), fn() {
+        m.act(comma_app_state::AppAction::NewTaskKind("request"))
+        // (the first who can take a request is chosen)
+        for p in people_of(m) {
+          if p.receives != "" && !p.blocked {
+            m.act(comma_app_state::AppAction::NewTaskRecipient(p.receives, person_words(p)))
+            return
+          }
+        }
+      }, checked=asking),
+    ]
+    if m.people_enabled() {
+      rows.push(comma_ui::menu_item(msg("people_task_together"), fn() {
+        m.act(comma_app_state::AppAction::NewTaskKind("together"))
+        let all = people_of(m)
+        let mut pick : Option[comma_app_state::PersonRow] = None
+        for p in all {
+          if pick is None && p.id != "" && (person == "" || person_words(p) == person) {
+            pick = Some(p)
+          }
+        }
+        if pick is None {
+          for p in all {
+            if pick is None && p.id != "" {
+              pick = Some(p)
+            }
+          }
+        }
+        match pick {
+          Some(p) => m.act(comma_app_state::AppAction::NewTaskPerson(p.id, person_words(p)))
+          None => ()
+        }
+      }, checked=together))
+    }
+    rows
+  }, label=msg("station_task_kind"), width=comma_ui::tw(56.0), ground_first=true)
+}
+
+// (a person as their row says them: name, else address)
+fn person_words(p : comma_app_state::PersonRow) -> String {
+  if p.name != "" { p.name } else if p.email != "" { p.email } else { msg("task_requests_unknown_person") }
+}
+
+// (a request's recipient: the people the person may ask (their grant), the one chosen ticked)
+fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let words = fn() { match m.new_task.get() { Some(d) => if d.recipient_name != "" { d.recipient_name } else { msg("task_requests_recipient") }; None => msg("task_requests_recipient") } }
+  let chip = property_chip(parent, words, msg("task_requests_recipient"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  chip_menu(f.layer, chip, open, fn() {
+    let now = match m.new_task.get() { Some(d) => d.recipient; None => "" }
+    let rows : Array[comma_ui::MenuRow] = []
+    for p in people_of(m) {
+      if p.receives != "" {
+        let grant = p.receives
+        let name = person_words(p)
+        rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=p.blocked))
+      }
+    }
+    rows
+  }, label=msg("task_requests_recipient"), width=comma_ui::tw(60.0), ground_first=true)
+}
+
+// (a Task together's person: the person's People, the one chosen ticked)
+fn person_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let words = fn() { match m.new_task.get() { Some(d) => if d.collaborator_name != "" { d.collaborator_name } else { msg("people_add_people") }; None => msg("people_add_people") } }
+  let chip = property_chip(parent, words, msg("people_add_people"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  chip_menu(f.layer, chip, open, fn() {
+    let now = match m.new_task.get() { Some(d) => d.collaborator_id; None => "" }
+    let rows : Array[comma_ui::MenuRow] = []
+    for p in people_of(m) {
+      if p.id != "" {
+        let id = p.id
+        let name = person_words(p)
+        rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskPerson(id, name)) }, checked=id == now))
+      }
+    }
+    rows
+  }, label=msg("people_add_people"), width=comma_ui::tw(60.0), ground_first=true)
+}
+
+// (a chip's menu (`menu_node`, its ground before its words), made the first time it opens: the window's layer is made
+// after the chips)
+fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[Bool], items : () -> Array[comma_ui::MenuRow], label~ : String, width~ : Double, ground_first~ : Bool) -> Unit {
+  let made = signals::ref_new(false)
+  let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made.v {
+      made.v = true
+      comma_ui::menu_node(layer, chip, open, items, label~, width~, ground_first~)
+    }
+  })
 }
 
 // (PropertyChip's trigger: a secondary-gray xs Button `h-[3xl+xs] gap-xs rounded-full px-md py-0 text-xs`; raised
@@ -178,9 +437,10 @@ fn property_chip(parent : view::View, words : () -> String, label : String, pres
   })
 }
 
-// (the Machine chip: where the Task runs, its glyph and name; under it while open, inside the window, the places
-// there are as menu rows (`rounded-xl border-0.5 border-primary bg-popup-secondary py-sm shadow-lg`, a row `h-8 px-sm
-// rounded-md text-sm`), the one chosen ticked)
+// (the Machine chip: where the Task runs, its glyph and name; its menu in the frame's layer, under it and over the
+// window (`MenuPopover placement="bottom start"`, `rounded-xl border-0.5 border-primary bg-popup-secondary py-sm
+// shadow-lg`), the places there are as rows, the one chosen ticked; its ground shows before its words, Escape closes
+// the menu alone)
 fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -190,39 +450,21 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
     choices[choice_of(choices, target_now(m), devices)].0
   }
   let icon = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"; comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"; _ => "MacbookIcon" } }
-  let _ = parent.box(fn(slot : view::View) -> Unit {
-    let _ = property_chip(slot, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
-      l.switch_by(icon, fn(g : view::View, name : String) -> Unit { let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }) })
-    })
-    slot.show(fn() { open.get() }, fn(menu : view::View) -> Unit {
-      let _ = menu.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_3xl + comma_tokens::space_xs + comma_tokens::space_xs), None, None)).width(view::Live::Is(Some(comma_ui::tw(60.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Menu, label=msg("station_task_machine")))))
-      comma_ui::face(menu, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
-      menu.switch_by(fn() { let devices = m.new_task_devices.get(); let choices = target_choices(m, devices); (choices, choice_of(choices, target_now(m), devices)) }, fn(list : view::View, k : (Array[(String, String, comma_app_state::NewTaskTarget)], Int)) -> Unit {
-        let (choices, at) = k
-        for i, c in choices {
-          let target = c.2
-          let _ = list.box(fn(g : view::View) -> Unit {
-            let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
-            let _ = plain_button(g, fn() { c.0 }, fn() {
-              m.act(comma_app_state::AppAction::NewTaskSetTarget(target))
-              comma_ui::cause(fn() { open.set(false) })
-            }, fn(r : view::View) {
-              let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).radius(view::Live::Is(comma_tokens::radius_md))
-              .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(r)) }))
-              let _ = r.box(fn(w : view::View) -> Unit {
-                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                let _ = words_node(w, fn() { c.0 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-              })
-              if i == at {
-                let _ = comma_ui::icon_node(r, ic("CheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
-              }
-            })
-          })
-        }
-      })
-    })
+  let chip = property_chip(parent, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
+    l.switch_by(icon, fn(g : view::View, name : String) -> Unit { let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }) })
   })
+  chip_menu(f.layer, chip, open, fn() {
+    let devices = m.new_task_devices.get()
+    let choices = target_choices(m, devices)
+    let at = choice_of(choices, target_now(m), devices)
+    let rows : Array[comma_ui::MenuRow] = []
+    for i, c in choices {
+      let target = c.2
+      let glyph = match target { comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"; comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"; _ => "MacbookIcon" }
+      rows.push(comma_ui::menu_item(c.0, fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(target)) }, checked=i == at, icon=ic(glyph)))
+    }
+    rows
+  }, label=msg("station_task_machine"), width=comma_ui::tw(60.0), ground_first=true)
 }
 
 // (the draft's place now)

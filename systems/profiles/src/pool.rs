@@ -81,14 +81,13 @@ pub fn serves(profile: &Profile, model: Option<&str>) -> bool {
         .is_none_or(|listed| listed.iter().any(|m| same_model(m, model)))
 }
 
-/// Whether a window counts for this model: a window of one model counts for it only (Gemini names exact models; others a
-/// family, as `gpt-5` for `gpt-5-codex`).
-fn counts_for(window: &Window, source: &str, model: Option<&str>) -> bool {
+/// Whether a window counts for this model: a window of one model family counts for its models, as `gpt-5` for
+/// `gpt-5-codex`.
+fn counts_for(window: &Window, model: Option<&str>) -> bool {
     match (&window.model, model) {
         (None, _) => true,
         (Some(w), _) if w.is_empty() => true,
         (Some(_), None) => false,
-        (Some(w), Some(m)) if source == "gemini" => w.eq_ignore_ascii_case(m),
         (Some(w), Some(m)) => m.to_lowercase().contains(&w.to_lowercase()),
     }
 }
@@ -120,9 +119,9 @@ fn spends_credits(profile: &Profile, model: Option<&str>, now: i64) -> bool {
 /// The windows used up for this model that have not refilled.
 fn used_up<'a>(profile: &'a Profile, model: Option<&'a str>, now: i64) -> impl Iterator<Item = &'a Window> + 'a {
     let windows = profile.quota.as_ref().map(|q| q.windows.as_slice()).unwrap_or(&[]);
-    windows.iter().filter(move |w| {
-        w.used_percent >= 100.0 && w.resets_at.is_none_or(|at| at > now) && counts_for(w, &profile.source, model)
-    })
+    windows
+        .iter()
+        .filter(move |w| w.used_percent >= 100.0 && w.resets_at.is_none_or(|at| at > now) && counts_for(w, model))
 }
 
 /// When a Profile's used-up windows for this model have all refilled (ms since the epoch): none when no window holds it
@@ -156,7 +155,7 @@ pub fn urgency(profile: &Profile, model: Option<&str>, now: i64) -> Urgency {
         .map(|q| {
             q.windows
                 .iter()
-                .filter(|w| counts_for(w, &profile.source, model))
+                .filter(|w| counts_for(w, model))
                 .map(|w| match w.resets_at {
                     Some(at) if at <= now => Window {
                         used_percent: 0.0,
@@ -305,21 +304,17 @@ mod tests {
     }
 
     #[test]
-    fn a_used_up_window_passes_a_profile_over_until_it_refills_and_a_models_own_counts_for_it_alone() {
+    fn a_used_up_window_passes_a_profile_over_until_it_refills_and_a_familys_own_counts_for_its_models() {
         let mut a = profile("a");
         a.quota = quota(vec![(100.0, 300, NOW + HOUR)]);
         let b = profile("b");
         assert_eq!(rank(&[a.clone(), b.clone()], &request(None)).unwrap(), ["b"]);
         a.quota = quota(vec![(100.0, 300, NOW - 1)]);
         assert_eq!(rank(&[a.clone(), b.clone()], &request(None)).unwrap().len(), 2);
-        a.source = "gemini".into();
         a.quota = quota(vec![(100.0, 300, NOW + HOUR)]);
-        a.quota.as_mut().unwrap().windows[0].model = Some("gemini-2.5-flash".into());
-        assert_eq!(
-            rank(&[a.clone()], &request(Some("gemini-2.5-flash-lite"))).unwrap(),
-            ["a"]
-        );
-        assert!(rank(&[a], &request(Some("gemini-2.5-flash"))).unwrap().is_empty());
+        a.quota.as_mut().unwrap().windows[0].model = Some("gpt-5".into());
+        assert_eq!(rank(&[a.clone()], &request(Some("o3"))).unwrap(), ["a"]);
+        assert!(rank(&[a], &request(Some("gpt-5-codex"))).unwrap().is_empty());
     }
 
     #[test]
@@ -341,7 +336,10 @@ mod tests {
         // One a provider asked to wait goes after it: the plan's credits serve now.
         let mut c = profile("c");
         c.cooldown_until = Some(NOW + HOUR);
-        assert_eq!(rank(&[c.clone(), a.clone(), b.clone()], &request(None)).unwrap(), ["b", "a", "c"]);
+        assert_eq!(
+            rank(&[c.clone(), a.clone(), b.clone()], &request(None)).unwrap(),
+            ["b", "a", "c"]
+        );
         // None left: held back again until the window refills.
         a.quota.as_mut().unwrap().credits.as_mut().unwrap().has_credits = false;
         assert_eq!(rank(&[a, b], &request(None)).unwrap(), ["b"]);
@@ -431,11 +429,10 @@ mod tests {
     #[test]
     fn a_window_of_another_model_does_not_weigh() {
         let mut a = profile("a");
-        a.source = "gemini".into();
         a.quota = quota(vec![(95.0, 300, NOW + HOUR), (10.0, 7 * 24 * 60, NOW + 5 * 24 * HOUR)]);
-        a.quota.as_mut().unwrap().windows[0].model = Some("gemini-3-flash".into());
-        assert!(!urgency(&a, Some("gemini-3-pro"), NOW).crowded);
-        assert!(urgency(&a, Some("gemini-3-flash"), NOW).crowded);
+        a.quota.as_mut().unwrap().windows[0].model = Some("gpt-5".into());
+        assert!(!urgency(&a, Some("o3"), NOW).crowded);
+        assert!(urgency(&a, Some("gpt-5-codex"), NOW).crowded);
     }
 
     #[test]

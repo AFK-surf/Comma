@@ -13,7 +13,6 @@ fn ct_tasks(v : comma_app_state::TasksView) -> (comma_app_state::AppModel, Array
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(300.0)
   (m, fx, t)
 }
@@ -186,8 +185,10 @@ test "tasks: M does not step to the next Task while the New task dialog is open"
 
 // React: useComposerMentionSources / ConversationView `/` (Agent commands, then Skills, narrowed as typed)
 test "composer: `/` lists Agent commands with what each does, then Skills; words narrow both" {
-  let (m, fx, t) = task_with([said_msg("m1", "hello")])
-  let _ = fx
+  // (Home's Router chat: the only one that takes the commands, ConversationView.tsx `controlCommandsEnabled`)
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let t = page(m)
+  t.run_shown(400.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("/")
   t.run_shown(200.0)
@@ -202,19 +203,19 @@ test "composer: `/` lists Agent commands with what each does, then Skills; words
   t.click(view::Role::Button, label="/compact")
   t.run_shown(200.0)
   let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
-  debug_assert(typed == "/compact ", "the command taken: \{typed}")
+  debug_assert(typed == "<salix-command>compact</salix-command>", "the command taken: \{typed}")
   t.dispose()
 }
 
 // React: mentions.test.ts / ConversationView `@` (Add, the models by vendor, Tasks; a vendor steps into its models)
-test "composer: `@` offers Add, the models by vendor and recent Tasks; a vendor steps in, its model is taken" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [said_msg("m1", "hello")])])
+test "composer: `@` offers Add, the models by vendor and recent Tasks in the Router chat; a vendor steps in, its model is taken" {
+  // (the models are the Router chat's alone: a model named there starts a Task with it, ConversationView.tsx:1083)
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "", profiles: [comma_app_state::ProfileRow::{ id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
   })))
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(300.0)
   t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
   t.type_text("@")
@@ -230,7 +231,7 @@ test "composer: `@` offers Add, the models by vendor and recent Tasks; a vendor 
   t.click(view::Role::Button, label="Claude Opus 4")
   t.run_shown(200.0)
   let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
-  debug_assert(typed == "@Claude Opus 4 ", "the model taken: \{typed}")
+  debug_assert(typed == "[Claude Opus 4](comma:model/claude-opus-4) ", "the model named as the server reads it (modelMentionPlainText): \{typed}")
   t.dispose()
 }
 
@@ -320,7 +321,7 @@ test "composer: `@` words narrow the recent Tasks to those whose title holds the
   t.click(view::Role::Button, label="整理 Q4 季度报告")
   t.run_shown(200.0)
   let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
-  debug_assert(typed == "@整理 Q4 季度报告 ", "taken: \{typed}")
+  debug_assert(typed == "[整理 Q4 季度报告](comma:task/t-q4) ", "taken: \{typed}")
   t.dispose()
 }
 

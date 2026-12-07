@@ -124,9 +124,98 @@ defmodule Salix.Control.GroupProjectKindTest do
           %{"inbound_whitelist" => %{"restricted" => true, "members" => keys}},
           %{"inbound_whitelist" => %{"restricted" => true, "members" => ["ou_bare"]}},
           %{"inbound_whitelist" => %{"restricted" => "yes", "members" => []}},
+          %{
+            "inbound_whitelist" => %{
+              "restricted" => false,
+              "members" => [],
+              "deny_external" => "yes"
+            }
+          },
+          %{"inbound_whitelist" => %{"restricted" => false, "members" => [], "extra" => true}},
           %{"lead_principals" => ["comma_user|u1"]}
         ] do
       assert {:error, {:bad_request, _message}} = Groups.update(group_id, invalid, tenant_id)
+    end
+
+    assert {:ok,
+            %{
+              "inbound_whitelist" => %{
+                "restricted" => false,
+                "members" => [],
+                "deny_external" => true
+              }
+            }} =
+             Groups.update(
+               group_id,
+               %{
+                 "inbound_whitelist" => %{
+                   "restricted" => false,
+                   "members" => [],
+                   "deny_external" => true
+                 }
+               },
+               tenant_id
+             )
+
+    # Approving a whitelist join preserves deny_external and departments.
+    dept_rule = %{
+      "connect_id" => "imc_f",
+      "department_id" => "od_eng",
+      "include_children" => true
+    }
+
+    assert {:ok,
+            %{
+              "inbound_whitelist" => %{
+                "restricted" => false,
+                "members" => [],
+                "deny_external" => true,
+                "departments" => [^dept_rule]
+              }
+            }} =
+             Groups.update(
+               group_id,
+               %{
+                 "inbound_whitelist" => %{
+                   "restricted" => false,
+                   "members" => [],
+                   "deny_external" => true,
+                   "departments" => [dept_rule]
+                 }
+               },
+               tenant_id
+             )
+
+    joined = "provider_user|imc_f|ou_joined"
+    assert :ok = Groups.add_inbound_whitelist_member(group_id, joined)
+
+    assert {:ok,
+            %{
+              "inbound_whitelist" => %{
+                "restricted" => false,
+                "members" => [^joined],
+                "deny_external" => true,
+                "departments" => [^dept_rule]
+              }
+            }} = Groups.get(group_id, tenant_id)
+
+    # department_principals accepts up to 2,000 provider user keys and rejects invalid ones.
+    dept_key = "provider_user|imc_f|ou_dept_1"
+
+    assert {:ok, %{"department_principals" => [^dept_key]}} =
+             Groups.update(group_id, %{"department_principals" => [dept_key]}, tenant_id)
+
+    for invalid <- [
+          %{"department_principals" => ["ou_bare"]},
+          %{
+            "inbound_whitelist" => %{
+              "restricted" => true,
+              "members" => [],
+              "departments" => [%{"connect_id" => "imc_f", "department_id" => ""}]
+            }
+          }
+        ] do
+      assert {:error, {:bad_request, _}} = Groups.update(group_id, invalid, tenant_id)
     end
   end
 

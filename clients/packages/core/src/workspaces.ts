@@ -486,6 +486,26 @@ export class Workspaces {
     return account.doc<Workspace[]>(WORKSPACES_DOC)?.value ?? null;
   }
 
+  /**
+   * Resolves a workspace synchronously from SQLite cache when available; only awaits `refresh()` when the account's
+   * workspace list has not been read yet, or when a specific non-empty `prefer` id is missing from the cached list.
+   */
+  resolveOrRefresh(
+    account: Account,
+    prefer = "",
+    priority: number = Priority.shown,
+    opts?: { strict?: boolean }
+  ): Effect.Effect<Workspace | null> {
+    const known = this.list(account);
+    if (known && (!prefer || known.some((w) => w.id === prefer))) {
+      return Effect.succeed(this.resolveForAccount(account, prefer, opts) ?? null);
+    }
+    return this.refresh(priority).pipe(
+      Effect.ignore,
+      Effect.map(() => this.resolveForAccount(account, prefer, opts) ?? null)
+    );
+  }
+
   listFailure(): CoreError | null {
     return this.#listFailure;
   }

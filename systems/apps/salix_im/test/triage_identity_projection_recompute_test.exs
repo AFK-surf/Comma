@@ -252,6 +252,116 @@ defmodule SalixIM.TriageIdentityProjectionRecomputeTest do
     end
   end
 
+  test "replays a rolling-upgrade v7 thread snapshot frozen for a per-thread ambient CH receipt without scope_kind" do
+    {legacy_projection, expected_context} = expression_fixture()
+    {:ok, legacy_bundle} = Jason.decode(legacy_projection["raw_source_bundle_bytes"])
+    {:ok, alias_map} = Jason.decode(legacy_projection["alias_map_bytes"])
+    source_origin_sha256 = String.duplicate("e", 64)
+
+    ch_event =
+      legacy_bundle["sealed_events"]
+      |> hd()
+      |> Map.put("source_mode", "clickhouse_etl")
+      |> Map.put("addressing_kind", "ambient")
+      |> Map.put("trigger_kind", "none")
+      |> Map.put("fast_path", false)
+      |> Map.delete("addressed_connect")
+      |> Map.put("endpoint_provenance", %{
+        "schema" => "comma.slack-clickhouse-etl-provenance.v1",
+        "table" => "slack_messages",
+        "message_ts_us" => 200_001_000,
+        "observed_version" => 400_002_000,
+        "ingest_at" => "2026-09-01T00:00:01.000Z",
+        "cursor_revision" => 7
+      })
+
+    catalogue = %{"items" => [], "total_count" => 0, "truncated" => false}
+
+    private_message = %{
+      "ts" => "200.001",
+      "text" => "<@U_PENG> can you answer? <@U_BFT> who are you?",
+      "subtype" => "",
+      "user" => "U_PENG",
+      "bot_id" => "",
+      "app_id" => "",
+      "bot_profile_name" => "",
+      "actor_kind" => "human",
+      "actor_id" => "U_PENG",
+      "message_ts_us" => 200_001_000,
+      "observed_version" => 400_002_000,
+      "reactions" => [%{"name" => "eyes", "count" => 2}],
+      "file_attachments" => catalogue
+    }
+
+    raw_message =
+      legacy_bundle["raw_context"]["slack_context"]["messages"]
+      |> hd()
+      |> Map.merge(%{
+        "message_ts_us" => 200_001_000,
+        "observed_version" => 400_002_000,
+        "reactions" => [%{"name" => "eyes", "count" => 2}],
+        "file_attachments" => catalogue
+      })
+
+    source_observation =
+      put_in(
+        legacy_bundle,
+        ["source_observation", "modules", Access.at(4), "module"],
+        "Elixir.Salix.Bindings.ClickHouseTriageThreadReader"
+      )["source_observation"]
+
+    raw_identity_context =
+      Map.put(legacy_bundle["raw_identity_context"], "source_mode", "clickhouse_etl")
+
+    raw_context =
+      legacy_bundle["raw_context"]
+      |> Map.delete("answered_recheck")
+      |> put_in(["slack_context", "messages"], [raw_message])
+      |> Map.put("identity_context", raw_identity_context)
+
+    raw_bundle =
+      legacy_bundle
+      |> Map.put("schema", "comma.triage-private-source-bundle.v7")
+      |> Map.delete("slack_page")
+      |> Map.put("sealed_events", [ch_event])
+      |> Map.put("source_snapshot", %{
+        "schema" => "comma.triage-clickhouse-thread-snapshot.v2",
+        "complete" => true,
+        "messages" => [private_message]
+      })
+      |> Map.put("source_observation", source_observation)
+      |> Map.put("raw_context", raw_context)
+      |> Map.put("raw_identity_context", raw_identity_context)
+
+    refute Map.has_key?(raw_bundle["source_authority"], "scope_kind")
+
+    # Old node froze this v7 bundle with clickhouse.thread_current (no source_window).
+    v7_profile = identity_profile_v2(raw_bundle, source_origin_sha256)
+    assert v7_profile["operation"] == "clickhouse.thread_current"
+
+    expected_v7_context =
+      expected_context
+      |> Map.delete("answered_recheck")
+      |> put_in(["identity_context", "source_mode"], "clickhouse_etl")
+      |> put_in(["slack_context", "messages", Access.at(0), "file_attachments"], catalogue)
+
+    private_projection =
+      raw_bundle
+      |> private_projection(raw_context, alias_map, expected_v7_context)
+      |> Map.put("raw_deny_literals", expected_raw_deny_literals(raw_bundle, v7_profile))
+
+    {claim, transport_result, anchor} =
+      clickhouse_binding_fixture(raw_bundle, source_origin_sha256, v7_profile)
+
+    assert {:ok, %{projected_context: ^expected_v7_context}} =
+             IdentityContract.recompute_bound_projection(
+               private_projection,
+               claim,
+               transport_result,
+               anchor
+             )
+  end
+
   test "bound recomputation rejects a coherent alternate page while unbound recomputation accepts it" do
     {private_projection, _expected_context} = fixture()
     {:ok, raw_bundle} = Jason.decode(private_projection["raw_source_bundle_bytes"])

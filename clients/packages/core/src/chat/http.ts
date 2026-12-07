@@ -189,27 +189,36 @@ export function createChatApi(
         })
       : Effect.void;
   };
-  const mapErr = <A>(effect: Effect.Effect<A, CoreError>): Effect.Effect<A, Error> =>
-    effect.pipe(Effect.mapError(asApiError));
-  // Conversation requests first know the account's memberships, so their path is the right one.
-  const lift = <A>(effect: Effect.Effect<A, CoreError>): Effect.Effect<A, Error> =>
-    membershipsKnown(ctx).pipe(Effect.andThen(effect), Effect.mapError(asApiError));
+  // Requests whose path depends on member collaboration routing wait on `membershipsKnown` (skipping when the group is
+  // already known to be one of the account's own workspace groups); fixed non-conversation endpoints never block on it.
+  const liftDirect = <A>(
+    effect: Effect.Effect<A, CoreError>
+  ): Effect.Effect<A, Error> => effect.pipe(Effect.mapError(asApiError));
+  const lift = <A>(
+    effect: Effect.Effect<A, CoreError>,
+    groupId?: string
+  ): Effect.Effect<A, Error> =>
+    membershipsKnown(ctx, groupId).pipe(
+      Effect.andThen(effect),
+      Effect.mapError(asApiError)
+    );
   const json = <S extends z.ZodType>(
     method: "GET" | "POST" | "PATCH" | "PUT",
     path: string | (() => string),
     schema: S,
-    body?: unknown
+    body?: unknown,
+    groupId?: string
   ) => {
-    const request = Effect.suspend(() => {
+    const run = Effect.suspend(() => {
       const named = at(path);
       return ctx.api
         .request(account, method, named, schema, body)
         .pipe(Effect.tapError((error) => memberGone(named, error)));
     });
-    return typeof path === "function" ? lift(request) : mapErr(request);
+    return typeof path === "string" ? liftDirect(run) : lift(run, groupId);
   };
   const bytes = (method: "GET" | "POST", path: string, body?: unknown) =>
-    lift(
+    liftDirect(
       ctx.api
         .raw(account, method, path, {
           headers: body === undefined ? [] : [["content-type", "application/json"]],
@@ -226,33 +235,34 @@ export function createChatApi(
     );
   const stream = (
     path: string | (() => string),
-    onEvent: (value: unknown, name: string) => void
-  ) =>
-    lift(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const named = at(path);
-          const body = yield* ctx.api
-            .stream(account, named)
-            .pipe(Effect.tapError((error) => memberGone(named, error)));
-          yield* readEvents(body, (value, name) =>
-            Effect.try({
-              try: () => onEvent(value, name ?? "message"),
-              catch: (error) =>
-                new CoreError(
-                  "bad_response",
-                  error instanceof Error ? error.message : String(error)
-                ),
-            })
-          );
-        })
-      ).pipe(
-        // Electron's Main ends a stream whose credential it replaced (the same session, renewed): opened again at once
-        // under the current one, as a window's stream is, not after a network backoff. Once: a session that is gone
-        // fails the reopen.
-        Effect.retry({ times: 1, while: credentialRenewed })
-      )
+    onEvent: (value: unknown, name: string) => void,
+    groupId?: string
+  ) => {
+    const run = Effect.scoped(
+      Effect.gen(function* () {
+        const named = at(path);
+        const body = yield* ctx.api
+          .stream(account, named)
+          .pipe(Effect.tapError((error) => memberGone(named, error)));
+        yield* readEvents(body, (value, name) =>
+          Effect.try({
+            try: () => onEvent(value, name ?? "message"),
+            catch: (error) =>
+              new CoreError(
+                "bad_response",
+                error instanceof Error ? error.message : String(error)
+              ),
+          })
+        );
+      })
+    ).pipe(
+      // Electron's Main ends a stream whose credential it replaced (the same session, renewed): opened again at once
+      // under the current one, as a window's stream is, not after a network backoff. Once: a session that is gone
+      // fails the reopen.
+      Effect.retry({ times: 1, while: credentialRenewed })
     );
+    return typeof path === "string" ? liftDirect(run) : lift(run, groupId);
+  };
   // A file sent in parts: `POST …/uploads` begins it, a `PUT` per part, then `…/complete`. No request carries more
   // than a part, so a file larger than a proxy lets one request carry still arrives.
   const uploadInParts = (
@@ -402,7 +412,9 @@ export function createChatApi(
       return json(
         "GET",
         () => `${conversationPath(task)}/messages?${params}`,
-        commaMessagePageSchema
+        commaMessagePageSchema,
+        undefined,
+        task.groupId
       ).pipe(
         Effect.map((page) => ({
           messages: page.data,
@@ -437,7 +449,8 @@ export function createChatApi(
                     }
               )
             )
-        )
+        ),
+        task.groupId
       ),
     listWorkspaceSkills: (workspaceId) =>
       json(
@@ -590,7 +603,8 @@ export function createChatApi(
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
       return stream(
         () => `${conversationPath(task)}/events?${query}`,
-        (value, name) => opts.onEvent(parseConversationEvent(value), name)
+        (value, name) => opts.onEvent(parseConversationEvent(value), name),
+        task.groupId
       );
     },
     streamConversationListEvents: (task, opts) => {
@@ -616,7 +630,8 @@ export function createChatApi(
             return;
           }
           opts.onEvent(commaConversationListEventSchema.parse(value));
-        }
+        },
+        task.groupId
       );
     },
   };

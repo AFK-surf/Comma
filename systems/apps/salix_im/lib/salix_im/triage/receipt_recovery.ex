@@ -15,7 +15,7 @@ defmodule SalixIM.Triage.ReceiptRecovery do
 
   alias SalixIM.Triage.Runtime
   alias SalixIM.{ProviderConnects, ProviderReceipts}
-  alias SalixStore.{Lease, ULID}
+  alias SalixStore.{Lease, TriageRecordStore, ULID}
 
   @page_limit 25
   @batch_limit 5
@@ -117,11 +117,26 @@ defmodule SalixIM.Triage.ReceiptRecovery do
   defp run_phase(%{phase: :list} = state) do
     case ProviderReceipts.list_slack_triage_page(:all, state.cursor, state.page_limit) do
       {:ok, page} ->
-        state
-        |> Map.put(:page, page)
-        |> Map.put(:phase, :resolve)
-        |> reset_backoff()
-        |> schedule(state.interval_ms)
+        page = filter_settled_page(state.runtime, page)
+
+        if page.receipts == [] do
+          delay = if page.scan_complete, do: state.full_ring_idle_ms, else: state.interval_ms
+
+          state
+          |> Map.put(:cursor, page.next_cursor)
+          |> Map.put(:page, nil)
+          |> Map.put(:resolution, nil)
+          |> Map.put(:authorities, %{})
+          |> Map.put(:phase, :list)
+          |> reset_backoff()
+          |> schedule(delay)
+        else
+          state
+          |> Map.put(:page, page)
+          |> Map.put(:phase, :resolve)
+          |> reset_backoff()
+          |> schedule(state.interval_ms)
+        end
 
       {:error, _reason} ->
         schedule_failure(state)
@@ -187,6 +202,31 @@ defmodule SalixIM.Triage.ReceiptRecovery do
       |> reset_backoff()
       |> schedule(state.interval_ms)
     end
+  end
+
+  defp filter_settled_page(_runtime, %{receipts: []} = page), do: page
+
+  defp filter_settled_page(runtime, %{receipts: receipts} = page) do
+    refs = Enum.map(receipts, & &1["receipt_ref"])
+
+    with {:ok, namespace} <- Runtime.admission_namespace(runtime),
+         {:ok, settled} <- TriageRecordStore.settled_receipt_refs(namespace, refs),
+         true <- MapSet.size(settled) > 0 do
+      remaining = Enum.reject(receipts, &MapSet.member?(settled, &1["receipt_ref"]))
+
+      authority_refs =
+        remaining
+        |> Enum.map(&{&1["connect_id"], get_in(&1, ["triage_event", "bucket", "channel_id"])})
+        |> Enum.uniq()
+
+      %{page | receipts: remaining, authority_refs: authority_refs}
+    else
+      _fallback -> page
+    end
+  rescue
+    _exception -> page
+  catch
+    _kind, _reason -> page
   end
 
   defp accept_current(runtime, authority, receipt) do

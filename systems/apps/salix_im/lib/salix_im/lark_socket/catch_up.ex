@@ -133,19 +133,29 @@ defmodule SalixIM.LarkSocket.CatchUp do
   @doc "A message of a chat's history as Lark's `im.message.receive_v1` event of it."
   def envelope(connect, item) when is_map(item) do
     sender = map(item["sender"])
+    header_tenant = text(connect["tenant_key"])
+    sender_tenant = text(sender["tenant_key"])
 
-    %{
-      "schema" => "2.0",
-      "header" => %{
+    header =
+      %{
         "event_type" => "im.message.receive_v1",
         "event_id" => "catch-up:" <> to_string(item["message_id"]),
         "app_id" => connect["app_id"]
-      },
+      }
+      |> put_non_empty("tenant_key", header_tenant)
+
+    event_sender =
+      %{
+        "sender_type" => if(sender["sender_type"] == "app", do: "app", else: "user"),
+        "sender_id" => %{"open_id" => to_string(sender["id"] || "")}
+      }
+      |> put_non_empty("tenant_key", sender_tenant)
+
+    %{
+      "schema" => "2.0",
+      "header" => header,
       "event" => %{
-        "sender" => %{
-          "sender_type" => if(sender["sender_type"] == "app", do: "app", else: "user"),
-          "sender_id" => %{"open_id" => to_string(sender["id"] || "")}
-        },
+        "sender" => event_sender,
         "message" =>
           item
           |> Map.take(~w(message_id root_id parent_id thread_id chat_id create_time update_time))
@@ -240,6 +250,12 @@ defmodule SalixIM.LarkSocket.CatchUp do
 
   defp list_chats(connect),
     do: ProviderObservations.list_lark_chats(connect["connect_id"], "", 1_000)
+
+  defp put_non_empty(map, _key, ""), do: map
+  defp put_non_empty(map, key, value), do: Map.put(map, key, value)
+
+  defp text(value) when is_binary(value), do: String.trim(value)
+  defp text(_value), do: ""
 
   defp map(value) when is_map(value), do: value
   defp map(_value), do: %{}

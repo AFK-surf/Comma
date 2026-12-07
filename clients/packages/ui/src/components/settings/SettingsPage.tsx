@@ -26,6 +26,8 @@ export interface SettingsPageProps {
   emptySearchDescription?: string;
   emptySearchTitle?: string;
   onActiveCategoryChange?: (categoryId: string) => void;
+  /** Called on hover or focus of a category so its data can warm before selection. */
+  onCategoryPrepare?: (categoryId: string) => void;
   /** Called when the page moves its categories between the rail and a tab row. */
   onLayoutChange?: (layout: SettingsSidebarLayout) => void;
   onSearchQueryChange?: (query: string) => void;
@@ -121,6 +123,7 @@ export const SettingsPage = ({
   emptySearchDescription,
   emptySearchTitle = "No settings found",
   onActiveCategoryChange,
+  onCategoryPrepare,
   onLayoutChange,
   onSearchQueryChange,
   registry,
@@ -210,6 +213,9 @@ export const SettingsPage = ({
     }
     onActiveCategoryChange?.(categoryId);
   });
+  const prepareCategory = useLatestCallback((categoryId: string) => {
+    onCategoryPrepare?.(categoryId);
+  });
 
   const sidebarCategories = JSON.stringify(
     registry.groups.map((group) => ({
@@ -234,11 +240,12 @@ export const SettingsPage = ({
           icon: <SettingsCategoryIconView className="size-4.5" icon={category.icon} />,
           id: category.id,
           label: category.label,
+          onPrepare: () => prepareCategory(category.id),
           onPress: () => activateCategory(category.id),
           selected: category.id === selectedCategoryId,
         })),
       })),
-    [activateCategory, selectedCategoryId, sidebarCategories]
+    [activateCategory, prepareCategory, selectedCategoryId, sidebarCategories]
   );
 
   const searchGroups: SettingsSidebarSearchGroup[] = registry.groups.flatMap((group) =>

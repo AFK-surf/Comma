@@ -51,7 +51,7 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
   sheet_node(parent, fn() { m.new_task.get() != None }, up, fn() { m.window.get().1 }, dim=sheet_scrim, shown~, fn(s : view::View) {
     let _ = s.over(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
     // (a press over the dimmed page above the sheet shuts it, as the system's sheet does)
-    let _ = comma_app::plain_button(s, fn() { comma_app::en_zh("Close", "关闭") }, close, fn(b : view::View) {
+    let _ = comma_app::plain_button(s, fn() { comma_app::msg("common_close") }, close, fn(b : view::View) {
       let _ = b.fill()
     })
     let _ = s.box(fn(sh : view::View) -> Unit {
@@ -67,7 +67,7 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
       let _ = sh.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).shrink(view::Live::Is(0.0))
         .padding(view::Live::Is((grouped_margin, new_task_header_top, grouped_margin, comma_tokens::space_lg)))
-        let _ = sheet_circle(h, comma_icons::outlined_cross_medium, comma_app::en_zh("Close", "关闭"), close)
+        let _ = sheet_circle(h, comma_icons::outlined_cross_medium, comma_app::msg("common_close"), close)
         let _ = h.box(fn(mid : view::View) -> Unit {
           let _ = mid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
           let _ = lg::liquid_bar_pill_group_node(mid, fn(cap : view::View) -> Unit {
@@ -89,7 +89,7 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
           .ground(view::Live::By(fn() { if can_start() || starting() { brand() } else { ink_placeholder() } }))
           .shadow(view::Live::By(fn() { if comma_ui::is_dark() { (6.0, 2.0, 0x00000038L) } else { (10.0, 3.0, 0x0000000FL) } }))
           comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-          let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up, new_task_glyph, fn() { 0xFFFFFFFFL })
+          let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up, new_task_glyph, fn() { comma_ui::colors().text_white })
         })
       })
       // (the editor: the first message filling the sheet; its placeholder 5 further in and 12 down)

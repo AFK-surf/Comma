@@ -6,6 +6,8 @@ defmodule SalixWeb.StationTaskIndexTest do
   it runs. Any other run is answered `not_this_group`; a connection over its
   page rate is answered `rate_limited`.
   """
+  require SystemsRuntime.Proc
+
   use SystemsClock.Case, async: false
 
   use SalixAgent.TestSupport.Settle,
@@ -320,5 +322,120 @@ defmodule SalixWeb.StationTaskIndexTest do
 
     assert_received {:station_tasks_invalidated, ^group}
     assert StationTaskIndex.list(group) == []
+  end
+
+  test "an owned desktop computer syncs its Task index without enrollment and stays visible only to its owner",
+       %{tenant_id: tenant, group_id: group, other_group_id: other} do
+    {public, private, station} = station_key()
+
+    connect_owned = fn target_group ->
+      {:ok, credential} =
+        ConnectorTokens.create_group_connector_token(target_group, tenant, %{
+          "meta" => %{"owner_user_id" => "usr_owner_lin"}
+        })
+
+      {:ok, pid} = Client.start(credential["token"], SystemsRuntime.Proc.self())
+
+      on_exit(fn ->
+        if SystemsRuntime.Proc.alive?(pid), do: SystemsRuntime.Proc.exit(pid, :kill)
+      end)
+
+      settle_receive({:connected, connected})
+      conn = %{pid: pid, connected: connected, device_id: credential["device_id"]}
+      register(conn, {public, private})
+      conn
+    end
+
+    conn_a = connect_owned.(group)
+    conn_b = connect_owned.(other)
+    parent = SystemsRuntime.Proc.self()
+
+    other_member =
+      SystemsRuntime.Proc.spawn(fn ->
+        :ok = StationTaskIndex.subscribe(group, SystemsRuntime.Proc.self(), "usr_other_member")
+        SystemsRuntime.Proc.send(parent, :other_subscribed)
+
+        SystemsRuntime.Proc.receive do
+          msg -> SystemsRuntime.Proc.send(parent, {:other_got, msg})
+        end
+      end)
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(other_member),
+        do: SystemsRuntime.Proc.exit(other_member, :kill)
+    end)
+
+    settle_receive(:other_subscribed)
+    :ok = StationTaskIndex.subscribe(group, SystemsRuntime.Proc.self(), "usr_owner_lin")
+    refute SalixStore.StationTaskIndex.has_unenrolled_device_rows?(group)
+
+    # Initial probe tells the desktop station Salix holds nothing yet.
+    assert %{"type" => "response", "result" => %{"epoch" => nil, "through" => 0}} =
+             request(conn_a, "own-probe", "task.index", %{
+               "epoch" => "e1",
+               "since" => 1,
+               "through" => 1,
+               "rows" => []
+             })
+
+    # Reset page stores Group A's tasks, scoped to Group A and stamped with conn_a's device_id.
+    assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 1}} =
+             request(conn_a, "own-a-1", "task.index", reset_page([row("EMBER/10", 1)]))
+
+    assert_received {:station_tasks_invalidated, ^group}
+    refute_received {:other_got, _}
+    assert SalixStore.StationTaskIndex.has_unenrolled_device_rows?(group)
+
+    # Incremental page works using the socket's held cursor.
+    assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 2}} =
+             request(conn_a, "own-a-2", "task.index", %{
+               "epoch" => "e1",
+               "since" => 1,
+               "through" => 2,
+               "rows" => [row("EMBER/11", 2)]
+             })
+
+    # The same desktop station resetting Group B does not wipe Group A's rows.
+    assert %{"type" => "response", "result" => %{"epoch" => "e1", "through" => 3}} =
+             request(conn_b, "own-b-1", "task.index", reset_page([row("EMBER/20", 3)]))
+
+    # Another member (no owned_device_ids) sees nothing; the owner sees only that Group's rows.
+    assert StationTaskIndex.list(group) == []
+
+    assert [%{station_id: ^station, thread: "EMBER/20"}] =
+             StationTaskIndex.list(other, [conn_b.device_id])
+
+    a_rows = StationTaskIndex.list(group, [conn_a.device_id])
+    assert Enum.map(a_rows, & &1.thread) |> Enum.sort() == ["EMBER/10", "EMBER/11"]
+    assert Enum.all?(a_rows, &(&1.station_id == station and &1.device_id == conn_a.device_id))
+  end
+
+  test "a removed enrolled station cannot fall back to the owned desktop device path", %{
+    tenant_id: tenant,
+    group_id: group
+  } do
+    {public, private, station} = station_key()
+    {:ok, _station, nil} = Stations.admit(tenant, group, station)
+    :ok = Stations.remove(tenant, group, station)
+
+    {:ok, credential} =
+      ConnectorTokens.create_group_connector_token(group, tenant, %{
+        "meta" => %{"owner_user_id" => "usr_owner_lin"}
+      })
+
+    {:ok, pid} = Client.start(credential["token"], SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(pid), do: SystemsRuntime.Proc.exit(pid, :kill)
+    end)
+
+    settle_receive({:connected, connected})
+    conn = %{pid: pid, connected: connected, device_id: credential["device_id"]}
+    register(conn, {public, private})
+
+    assert %{"type" => "error", "error" => "not_this_group"} =
+             request(conn, "removed-station", "task.index", reset_page([row("EMBER/99", 1)]))
+
+    assert StationTaskIndex.list(group, [conn.device_id]) == []
   end
 end

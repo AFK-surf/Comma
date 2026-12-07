@@ -12,8 +12,6 @@ test "Drive journey: live space rename, folder/breadcrumb nav, Grid/List, all 5 
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   // Live DriveLoaded renames space and updates breadcrumb & preview metadata reactively
   let renamed_spaces = [
@@ -117,8 +115,6 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   // Plugins search filters and programmatic reset syncs cleanly
   m.act(comma_app_state::AppAction::PluginsQuery("zzzz-no-match"))
@@ -139,7 +135,7 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
   t.run_shown(250.0)
   m.act(comma_app_state::AppAction::AppsQuery("zzzz-missing-app"))
   t.run_shown(200.0)
-  debug_assert(shows(t, msg("mini_apps_empty")), "apps empty state rendered when search matches nothing")
+  debug_assert(shows(t, msg("mini_apps_no_match", args=[("query", "zzzz-missing-app")])), "a search that names no app says so (AppsRoute's mini_apps_no_match)")
   m.act(comma_app_state::AppAction::AppsQuery(""))
   m.act(comma_app_state::AppAction::SetAppsView(comma_app_state::AppsView::AppsList))
   t.run_shown(200.0)
@@ -148,10 +144,13 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
   let prompt_answered : Array[Bool] = []
   let reloaded : Array[String] = []
   let opened_win : Array[String] = []
+  let rolled_back : Array[(String, Int64)] = []
   let prompt_on = signals::signal(true)
   set_apps_host(Some(AppsHost::{
     status: fn(_id : String) { None },
     details: fn(_id : String) { [("Version", "3"), ("Who can open", "Everyone")] },
+    versions: fn(_id : String) { [(3L, "ready", true), (2L, "ready", false)] },
+    rollback: fn(id : String, v : Int64) { rolled_back.push((id, v)) },
     prompt: fn() { if prompt_on.get() { Some(("Allow clipboard access?", "This app wants to read your clipboard.", "Allow")) } else { None } },
     answer: fn(a : Bool) { prompt_answered.push(a); prompt_on.set(false) },
     reload: fn(id : String) { reloaded.push(id) },
@@ -175,7 +174,10 @@ test "Plugins & Apps journey: search programmatic sync, Manage/Add/Uninstall, Tr
     debug_assert(reloaded == [app_a] && opened_win == [app_a], "reload and open-in-window call host hooks")
     t.click(view::Role::Button, label=msg("mini_app_settings"))
     t.run_shown(350.0)
-    debug_assert(shows(t, "Everyone"), "app A details expanded")
+    debug_assert(shows(t, "Everyone") && shows(t, msg("mini_app_live_badge")), "app A details and live version expanded")
+    t.click(view::Role::Button, label=msg("mini_app_rollback"))
+    t.run_shown(200.0)
+    debug_assert(rolled_back == [(app_a, 2L)], "Make live button triggers rollback to version 2")
     m.act(comma_app_state::AppAction::RunApp(Some(app_b)))
     t.run_shown(350.0)
     debug_assert(!shows(t, "Everyone"), "app B details must start collapsed (no cross-app state leak)")
@@ -211,8 +213,6 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
     team: false,
   })))
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   // Personal workspace shows Add button; Team workspace hides it
   debug_assert(t.query(view::Role::Button, label=msg("people_add")) is Some(_), "personal workspace shows people Add button")

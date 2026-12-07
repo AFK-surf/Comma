@@ -43,7 +43,7 @@ import { codexClaims, type MachineLogin, MachineLogins } from "./machine.ts";
 import { claudeOAuthToken } from "./oauth.ts";
 import { accessKinds, checkProfile, keyed, loginCommand, needsKey, type ProfileCheck, type ProfileQuota, runtimesFor, runtimesOf, URLS, type Urls } from "./profiles.ts";
 import { checkQuota, machineUsage } from "./quota.ts";
-import { AccountSources, localModelId, RUNTIMES, type Source, sourceOf } from "./sources.ts";
+import { AccountSources, INSTANCE_HOST, localModelId, RUNTIMES, type Source, sourceOf } from "./sources.ts";
 
 export { checkConfig } from "./check.ts";
 export type { LoginJob, MachineLogin, ProfileCheck, ProfileQuota };
@@ -1243,10 +1243,18 @@ export class Accounts {
   }
 
   /// The overview's `profiles`.
-  profilesView(): Json[] {
+  profilesView(host: string | null = null): Json[] {
     const raw = this.deps.config.raw();
     const config = hubConfig(raw, this.deps.data);
-    return config.profiles.map((p) => {
+    let list = config.profiles;
+    if (host !== null && host.startsWith(INSTANCE_HOST)) {
+      const allowed = new Set<string>();
+      for (const rt of RUNTIMES) {
+        for (const p of this.sources.eligible(config.profiles, rt, host)) allowed.add(p.id);
+      }
+      list = config.profiles.filter((p) => allowed.has(p.id));
+    }
+    return list.map((p) => {
       const kind = accessKind(p);
       const via = profileVia(p);
       const custom: Record<string, string> = isObject(p.env) ? (p.env as Record<string, string>) : {};

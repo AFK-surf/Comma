@@ -64,6 +64,7 @@ pub struct Bridge {
   mut captcha : String
   mut tasks_seen : Array[comma_protocol::TaskConversation]
   mut tasks_moved : Bool
+  mut tasks_ver : Int
   mut scheme_seen : Option[comma_core::Theme]
   mut locale_seen : Option[comma_core::LocalePref]
   mut login_seen : comma_app_state::LoginStage
@@ -77,6 +78,7 @@ pub struct Bridge {
   // The model's `rev` when `sync` last ended: what it had seen of the model by then.
   mut rev_seen : Int
   mut chat_seen : Array[comma_app_state::Message]
+  mut title_seen : (String, String)
   mut account_seen : String
   // The desktop shell's part of the model's effects (login items, the tray, updates, notifications).
   mut shell : (comma_app_state::Effect) -> Unit
@@ -99,6 +101,11 @@ pub struct Bridge {
   uis_asked : Map[String, Bool]
   mut marks_seen : Array[comma_app_state::CardMark]
   mut watching : (String, String)
+  // Home's Router chat's cards: what each answers to, the marks last given, its requests followed while Home shows it
+  // (group, conversation).
+  home_refs : Map[String, CardRef]
+  mut home_marks_seen : Array[comma_app_state::CardMark]
+  mut home_watching : (String, String)
   // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
   mut drive_opened : Bool
   mut drive_ver : Int
@@ -128,6 +135,9 @@ pub struct Bridge {
   // (more_wire.pion).
   more : MoreLink
   wire : MoreWire
+  // The New task window: open when last looked at, and the cloud models last given it (live.pion).
+  mut new_task_open : Bool
+  mut task_models_seen : Array[comma_protocol::CloudTaskModel]
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
@@ -145,6 +155,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     plugins=[],
     apps=[],
     spaces=[],
+    people=[],
   )
   let b = Bridge::{
     model: m,
@@ -154,6 +165,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     captcha: "",
     tasks_seen: [],
     tasks_moved: false,
+    tasks_ver: 0,
     scheme_seen: None,
     locale_seen: None,
     login_seen: signals::untracked(fn() { m.login.get() }),
@@ -166,6 +178,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     rev_seen: -1,
     again: false,
     chat_seen: [],
+    title_seen: ("", ""),
     account_seen: "",
     shell: fn(_e : comma_app_state::Effect) { () },
     captcha_in_view: false,
@@ -178,6 +191,9 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     unread_seen: [],
     more_seen: 0,
     card_refs: Map::new(),
+    home_refs: Map::new(),
+    home_marks_seen: [],
+    home_watching: ("", ""),
     uis_asked: Map::new(),
     marks_seen: [],
     watching: ("", ""),
@@ -198,6 +214,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     follow: FollowLink::new(),
     more: MoreLink::new(),
     wire: MoreWire::new(),
+    new_task_open: false,
+    task_models_seen: [],
   }
   m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(b.environment()))))
@@ -247,6 +265,9 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::OpenSearch => ()
     comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
     comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words))
+    comma_app_state::Effect::StartCloudTask(key, words, model) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model)))
+    comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
+    comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
     comma_app_state::Effect::SignOut => {
       // (this device's push registration goes with the session that made it, while that session can still end it:
       // CommaStore+Session.swift signOut)
@@ -259,7 +280,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     }
     comma_app_state::Effect::AnswerCard(id, pick) => self.answer_card(id, pick)
     comma_app_state::Effect::FillRequest(id, values) =>
-    match self.card_refs.get(id) {
+    match self.card_ref(id) {
       Some(CardRef::InputRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
       _ => ()
     }
@@ -283,13 +304,46 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
   self.sync()
 }
 
-// A card's answer ("" skipped) as the core's command for what the card is.
+// What card `id` answers to: in the open Task's chat, or in Home's Router chat.
+fn Bridge::card_ref(self : Bridge, id : String) -> Option[CardRef] {
+  match self.card_refs.get(id) {
+    Some(r) => Some(r)
+    None => self.home_refs.get(id)
+  }
+}
+
+// A card's answer ("" skipped) as the core's command for what the card is. A question's whole answer is its state in
+// the model (QuestionCard.tsx `answer`): its picks, its Other words while chosen, or skipped.
 fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
   let send = self.ports.dispatch
-  match self.card_refs.get(id) {
-    Some(CardRef::QuestionRef(conv, question)) => {
-      let picks : Array[String] = if pick == "" { [] } else { [pick] }
-      send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), None, pick == ""))
+  match self.card_ref(id) {
+    Some(CardRef::QuestionRef(conv, question)) =>
+    match self.model.card_now(id) {
+      Some(s) => {
+        // (an answer that fails again is told again: the marks are worked out afresh after it)
+        self.marks_seen = []
+        self.home_marks_seen = []
+        if s.answer == comma_app_state::CardAnswer::Skipped {
+          send(comma_core::CoreCmd::AnswerCard(conv, question, [].to_imm(), None, true))
+        } else {
+          let picks : Array[String] = if s.picks.length() > 0 { s.picks } else if pick == "" { [] } else { [pick] }
+          // (the images added to its Other answer, uploaded, listed in its words)
+          let files = comma_app_state::card_image_files(s, signals::untracked(fn() { self.model.card_images(id) }))
+          let other = match comma_app_state::question_other(s) {
+            Some(o) => Some(o)
+            None => if files.length() > 0 { Some("") } else { None }
+          }
+          if files.length() > 0 {
+            send(comma_core::CoreCmd::AnswerCardWith(conv, question, picks.to_imm(), other, false, files.to_imm()))
+          } else {
+            send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), other, false))
+          }
+        }
+      }
+      None => {
+        let picks : Array[String] = if pick == "" { [] } else { [pick] }
+        send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), None, pick == ""))
+      }
     }
     Some(CardRef::DecisionRef(group, conv, req)) =>
     if pick == "" {
@@ -396,8 +450,10 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.captcha = ""
   self.tasks_seen = []
   self.tasks_moved = false
+  self.tasks_ver = self.tasks_ver + 1
   self.open_conv = ""
   self.chat_seen = []
+  self.title_seen = ("", "")
   self.home_opened = false
   self.home_seen = []
   self.home_unread_seen = 0L
@@ -410,6 +466,9 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.uis_asked.clear()
   self.marks_seen = []
   self.watching = ("", "")
+  self.home_refs.clear()
+  self.home_marks_seen = []
+  self.home_watching = ("", "")
   self.drive_opened = false
   self.drive_ver = -1
   self.drive_text.clear()
@@ -434,6 +493,16 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
 fn Bridge::from_core(self : Bridge) -> Unit {
   let s = self.ports.signals
   let m = self.model
+  let now = self.ports.core.now_ms()
+  if now > 0L {
+    let cur = signals::untracked(fn() { m.clock.get() })
+    let diff = if now >= cur { now - cur } else { cur - now }
+    // Unfreeze immediately on startup from fixture_now_ms, then advance at minute granularity so relative labels stay
+    // fresh without rebuilding clock-dependent subtrees every second.
+    if cur == comma_app_state::fixture_now_ms || diff >= 60000L {
+      self.model_do(comma_app_state::AppAction::Clock(now))
+    }
+  }
   let session = s.session.get()
   let on = session.phase_name() == "signed_in"
   if on != self.signed_in {
@@ -447,6 +516,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.filter_seen = None
     } else {
       self.forget_session()
+      (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::DiscardMeeting))
       self.model_do(comma_app_state::AppAction::SignedOut)
     }
   }
@@ -516,6 +586,10 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     if ws != self.workspace_seen {
       let switched = self.workspace_seen != ""
       self.workspace_seen = ws
+      // (Home's chat in the workspace before: its requests no longer followed, its cards forgotten)
+      self.unwatch_home()
+      self.home_refs.clear()
+      self.home_marks_seen = []
       self.home_opened = false
       self.home_seen = []
       self.home_unread_seen = 0L
@@ -541,12 +615,13 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.follow.forget()
       if switched {
         // (the composer's attachments went to the workspace before's files)
-        self.more.attachments = comma_app_state::Attachments::new()
+        self.more.attachments = comma_app_state::ThreadAttachments::new()
         self.wire.forget()
         if self.open_conv != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(self.open_conv))
           self.open_conv = ""
           self.chat_seen = []
+          self.title_seen = ("", "")
         }
         if self.watching != ("", "") {
           (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(self.watching.0, self.watching.1))
@@ -560,9 +635,12 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         self.unread_seen = []
         self.tasks_seen = []
         self.tasks_moved = false
+        self.tasks_ver = self.tasks_ver + 1
         self.close_and_forget_mini()
         self.model_do(comma_app_state::AppAction::WorkspaceSwitched)
       }
+      // (the composers' unsent words this account kept on the device, Home's this workspace's)
+      self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
       self.again = true
     }
   }
@@ -570,10 +648,18 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   if self.open_conv != "" {
     let _ = s.chats_version.get()
     let _ = s.cards_version.get()
-    let th = self.chat_with_cards(self.open_conv)
+    let th = self.chat_with_cards(self.open_conv, self.card_refs)
     if th != self.chat_seen {
       self.chat_seen = th
       self.model_do(comma_app_state::AppAction::ChatLoaded(self.open_conv, th))
+    }
+    let title = self.ports.core.chat_title(self.open_conv)
+    if title != "" {
+      let pair = (self.open_conv, title)
+      if pair != self.title_seen {
+        self.title_seen = pair
+        self.model_do(comma_app_state::AppAction::ThreadTitleLoaded(self.open_conv, title))
+      }
     }
     self.marks_from_core(self.open_conv)
   }
@@ -584,6 +670,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.tasks_seen = all
     self.model_do(comma_app_state::AppAction::TasksLoaded(task_items(all)))
     self.tasks_moved = true
+    self.tasks_ver = self.tasks_ver + 1
   }
   if on {
     self.push_from_core()
@@ -599,6 +686,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.more_from_core()
     self.wire_from_core()
   }
+  // Credential-free public routes (IM guest claim preview, Public Task Share) sync both signed-out and signed-in.
+  self.public_from_core()
   // The scheme and the language.
   let st = s.settings.get()
   if self.scheme_seen != Some(st.theme) {
@@ -634,6 +723,8 @@ fn auth_error_key(code : String) -> String {
     "auth_network_unavailable"
   } else if code == "rate_limited" {
     "auth_rate_limited"
+  } else if code == "provider_unavailable" {
+    "auth_temporarily_unavailable"
   } else {
     "auth_sign_in_failed"
   }
@@ -645,7 +736,7 @@ fn same_tasks(a : Array[comma_protocol::TaskConversation], b : Array[comma_proto
   }
   for i, t in a {
     let u = b[i]
-    if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at {
+    if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at || t.labels != u.labels {
       return false
     }
   }
@@ -682,6 +773,22 @@ fn ms_of(t : Option[Double]) -> Int64 {
 }
 
 fn task_item(t : comma_protocol::TaskConversation, state : comma_app_state::TaskState) -> comma_app_state::TaskItem {
+  let raw_report = match t.latest_agent_text {
+    Some(txt) if txt.trim() != "" => Some(txt)
+    _ =>
+      match (t.last_message_role, t.last_message_text) {
+        (Some("user"), _) => None
+        (_, Some(txt)) => Some(txt)
+        _ => None
+      }
+  }
+  let report = match raw_report {
+    Some(txt) => {
+      let clean = comma_protocol::strip_comma_protocol_markers(txt).trim().to_string()
+      if comma_protocol::is_comma_context_message(clean) { "" } else { clean }
+    }
+    None => ""
+  }
   comma_app_state::TaskItem::{
     id: t.id,
     title: t.title,
@@ -689,7 +796,7 @@ fn task_item(t : comma_protocol::TaskConversation, state : comma_app_state::Task
     assignee: t.requested_by.unwrap_or(""),
     priority: 0,
     updated_ms: ms_of(if t.updated_at.is_some() { t.updated_at } else { t.created_at }),
-    report: "",
+    report,
   }
 }
 
@@ -720,36 +827,188 @@ fn theme_of(s : comma_app_state::Scheme) -> comma_core::Theme {
   }
 }
 
+// The language the pages speak for the person's choice: "Follow system" (the default) speaks the system's, as the host
+// read it at start (`comma_app::set_system_locale`).
 fn locale_of(l : comma_core::LocalePref) -> comma_i18n::Locale {
   match l {
     comma_core::LocalePref::Zh => comma_i18n::Locale::ZhCn
-    _ => comma_i18n::Locale::En
+    comma_core::LocalePref::En => comma_i18n::Locale::En
+    comma_core::LocalePref::SystemLocale => comma_app::system_locale()
   }
 }
 
-// A chat as comma_app's thread shows it: the person's words in bubbles, an agent's Markdown, a send not yet taken, the
-// reply streaming in.
+// Whether an agent SalixMessage carries only non-display runtime blocks (ToolResult / ToolUse / Thinking) with no
+// visible text or attachments.
+fn has_attachment_block(msg : comma_protocol::SalixMessage) -> Bool {
+  for p in msg.content {
+    match p {
+      comma_protocol::ContentPart::Attachment(_, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[comma_app_state::Part] {
+  let parts : Array[comma_app_state::Part] = []
+  for q in decoded.quotes {
+    parts.push(comma_app_state::Part::Quote(q))
+  }
+  for t in decoded.texts {
+    parts.push(comma_app_state::Part::AttachedText(t.source, t.text))
+  }
+  let body = match decoded.command {
+    Some(cmd) => "/" + cmd
+    None => comma_protocol::format_user_mentions(decoded.body)
+  }
+  if body.trim().to_string() != "" {
+    let segs = comma_protocol::split_user_task_mentions(body)
+    let mut first_task = -1
+    for i, s in segs {
+      match s {
+        comma_protocol::UserTextSegment::TaskRef(_, _) if first_task < 0 => first_task = i
+        _ => ()
+      }
+    }
+    if first_task < 0 {
+      parts.push(comma_app_state::Part::Said(body))
+    } else {
+      // Emit Part::TaskMention for the inline task reference (keeping any leading/trailing text cleanly).
+      let before = StringBuilder::new()
+      let after = StringBuilder::new()
+      let mut task_id = ""
+      for i, s in segs {
+        if i < first_task {
+          match s {
+            comma_protocol::UserTextSegment::Plain(p) => before.write_string(p)
+            comma_protocol::UserTextSegment::TaskRef(title, _) => before.write_string(title)
+          }
+        } else if i == first_task {
+          match s {
+            comma_protocol::UserTextSegment::TaskRef(_, tid) => task_id = tid
+            _ => ()
+          }
+        } else {
+          match s {
+            comma_protocol::UserTextSegment::Plain(p) => after.write_string(p)
+            comma_protocol::UserTextSegment::TaskRef(title, _) => after.write_string(title)
+          }
+        }
+      }
+      parts.push(comma_app_state::Part::TaskMention(before.to_string(), task_id, after.to_string()))
+    }
+  }
+  parts
+}
+
+fn assistant_parts_of(msg : comma_protocol::SalixMessage) -> Array[comma_app_state::Part] {
+  let parts : Array[comma_app_state::Part] = []
+  let has_platform = match msg.raw.get("platform_message") {
+    Some(json::Json::Null) | None => false
+    Some(_) => true
+  }
+  let visible_raw = msg.visible_text()
+  let stripped = if has_platform { visible_raw } else { comma_protocol::strip_comma_protocol_markers(visible_raw) }
+  if stripped.trim().to_string() != "" {
+    parts.push(comma_app_state::Part::Markdown(stripped))
+  }
+  for p in msg.content {
+    match p {
+      comma_protocol::ContentPart::Other("conversation_ref", block) =>
+        match block.get_str("conversation_id") {
+          Some(cid) if cid != "" => parts.push(comma_app_state::Part::TaskCard(cid))
+          _ => ()
+        }
+      comma_protocol::ContentPart::Other("mini_app", block) => {
+        let name = block.get_str("name").unwrap_or("")
+        let summary = block.get_str("summary").unwrap_or(block.get_str("text").unwrap_or(""))
+        let md = if name != "" && summary != "" && summary != name {
+          "**" + name + "**\n\n" + summary
+        } else if summary != "" {
+          summary
+        } else {
+          name
+        }
+        if md != "" {
+          parts.push(comma_app_state::Part::Markdown(md))
+        }
+      }
+      comma_protocol::ContentPart::Other("question_answer", block) => {
+        let ans = block.get_str("summary").unwrap_or(block.get_str("text").unwrap_or(""))
+        if ans != "" {
+          parts.push(comma_app_state::Part::Markdown(ans))
+        }
+      }
+      _ => ()
+    }
+  }
+  parts
+}
+
+// A chat as comma_app's thread shows it: the person's words in bubbles (with quotes, attached texts, mentions, and
+// workspace attachment blocks decoded cleanly), an agent's Markdown and structured refs/cards, a send not yet taken,
+// and the reply streaming in. Matches React conversationChannel.ts by filtering hidden system/context messages,
+// stripping `[[comma-protocol]]` / ```` ```comma:...``` ```` markers, and skipping empty tool-only rows.
+///|
+/// The Messages a preview read (Core::task_preview_messages) as the thread shows them.
+pub fn preview_thread_of(messages : Array[comma_protocol::SalixMessage]) -> Array[comma_app_state::Message] {
+  let rows : Array[comma_core::ChatRow] = []
+  for m in messages {
+    rows.push(comma_core::ChatRow::Message(m))
+  }
+  thread_rows_of(rows)
+}
+
 pub fn thread_of(v : Option[comma_core::ChatView]) -> Array[comma_app_state::Message] {
-  let out : Array[comma_app_state::Message] = []
   match v {
-    None => ()
-    Some(c) => {
-      for r in c.rows {
-        match r {
-          comma_core::ChatRow::Message(msg) => {
-            let at = ms_of(msg.created_at)
-            if msg.is_user() {
-              out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts: [comma_app_state::Part::Said(msg.text())] })
-            } else {
-              out.push(comma_app_state::Message::{ id: msg.message_id, from: msg.role_label.unwrap_or("Comma"), at_ms: at, parts: [comma_app_state::Part::Markdown(msg.text())] })
-            }
+    None => []
+    Some(c) => thread_rows_of(c.rows)
+  }
+}
+
+// (a conversation's rows as the thread shows them: thread_of's)
+fn thread_rows_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for r in rows {
+    match r {
+      comma_core::ChatRow::Message(msg) => {
+        if msg.is_hidden_in_chat() {
+          continue
+        }
+        let at = ms_of(msg.created_at)
+        if msg.is_effective_user() {
+          let raw_text = msg.visible_text()
+          let has_platform = match msg.raw.get("platform_message") {
+            Some(json::Json::Null) | None => false
+            Some(_) => true
           }
-          comma_core::ChatRow::Outgoing(p) =>
-          out.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: 0L, parts: [comma_app_state::Part::Said(p.text)] })
-          comma_core::ChatRow::Draft(d) =>
-          if d.text != "" {
-            out.push(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(d.text)] })
+          let stripped = if has_platform { raw_text } else { comma_protocol::strip_comma_protocol_markers(raw_text) }
+          let (parts, decoded_files) = if has_platform {
+            (if stripped.trim().to_string() != "" { [comma_app_state::Part::Said(stripped)] } else { [] }, false)
+          } else {
+            let decoded = comma_protocol::decode_user_message(stripped)
+            (user_parts_of_decoded(decoded), decoded.files.length() > 0)
           }
+          if parts.length() > 0 || decoded_files || has_attachment_block(msg) {
+            out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
+          }
+        } else {
+          let parts = assistant_parts_of(msg)
+          if parts.length() > 0 || has_attachment_block(msg) {
+            out.push(comma_app_state::Message::{ id: msg.message_id, from: msg.role_label.unwrap_or("Comma"), at_ms: at, parts })
+          }
+        }
+      }
+      comma_core::ChatRow::Outgoing(p) => {
+        let decoded = comma_protocol::decode_user_message(comma_protocol::strip_comma_protocol_markers(p.text))
+        let parts = user_parts_of_decoded(decoded)
+        let final_parts = if parts.length() > 0 || decoded.files.length() > 0 { parts } else { [comma_app_state::Part::Said(p.text)] }
+        out.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: 0L, parts: final_parts })
+      }
+      comma_core::ChatRow::Draft(d) => {
+        let clean = comma_protocol::strip_comma_protocol_markers(d.text)
+        if clean != "" {
+          out.push(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(clean)] })
         }
       }
     }
@@ -833,6 +1092,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     }
     self.open_conv = want
     self.chat_seen = []
+    self.title_seen = ("", "")
     if want != "" {
       let row = match route {
         comma_app_state::Route::InboxOpen(_) => self.inbox_ids.get(want)
@@ -875,10 +1135,16 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       send(comma_core::CoreCmd::SetHue(studio.hue))
     }
   }
-  if m.theme.get() == comma_app_state::ThemeChoice::Custom {
-    comma_ui::set_theme(Some(studio.theme()))
-  } else {
-    comma_ui::set_theme(None)
+  // (the theme chosen draws the app: its sample, and, once a person chose one on this device (`theme` kept), light or
+  // dark where it says (a preset, or Theme Studio's Light or Dark); else, and for Theme Studio's System, the core's
+  // theme says (apply_settings))
+  let (dark, sample) = comma_app::appearance_of(m.theme.get(), studio)
+  if comma_ui::theme_sample() != sample {
+    comma_ui::set_theme(sample)
+  }
+  match dark {
+    Some(_) => if m.pref("theme", "") != "" && comma_ui::dark_override() != dark { comma_ui::set_dark(dark) }
+    None => ()
   }
 }
 

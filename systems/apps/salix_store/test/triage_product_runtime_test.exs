@@ -87,6 +87,40 @@ defmodule SalixStore.TriageProductRuntimeTest do
     assert %{rows: [[2]]} = Repo.query!("SELECT count(*) FROM schedules")
   end
 
+  test "claim_obligations with fresh_only skips retried pending work and claims new obligations" do
+    seed_obligation!("run-old-1", [])
+    seed_obligation!("run-old-2", [])
+
+    assert {:ok, old_claims} = TriageProductRuntime.claim_obligations("pod-a", limit: 5)
+    assert length(old_claims) == 2
+
+    retry_effect =
+      audit_effect(:failed)
+      |> Map.put(:error, "source_unavailable")
+      |> Map.put(:retry, true)
+
+    for claim <- old_claims do
+      assert {:ok, %{state: :pending}} = TriageProductRuntime.settle_claim(claim, retry_effect)
+    end
+
+    seed_obligation!("run-new-1", [])
+    seed_obligation!("run-new-2", [])
+
+    assert {:ok, fresh_claims} =
+             TriageProductRuntime.claim_obligations("pod-b", limit: 5, fresh_only: true)
+
+    assert Enum.sort(Enum.map(fresh_claims, & &1.run_id)) == ["run-new-1", "run-new-2"]
+    assert Enum.all?(fresh_claims, &(&1.attempt == 1))
+
+    # Another pod's fresh_only wake must not re-claim the retried old rows.
+    assert {:ok, []} = TriageProductRuntime.claim_obligations("pod-c", limit: 5, fresh_only: true)
+
+    # Periodic claim still picks up the retried rows.
+    assert {:ok, retry_claims} = TriageProductRuntime.claim_obligations("pod-a", limit: 5)
+    assert Enum.sort(Enum.map(retry_claims, & &1.run_id)) == ["run-old-1", "run-old-2"]
+    assert Enum.all?(retry_claims, &(&1.attempt == 2))
+  end
+
   test "a confirmed reminder closes only after its scheduled reply is delivered" do
     candidate =
       context(

@@ -596,6 +596,16 @@ defmodule CommaWeb.PluginConnections do
             is_binary(opts["registration"]) ->
           rescan(user, session, workspace, plugin_id, opts["registration"])
 
+        opts["verify_only"] == true ->
+          verify_reauthorization(
+            user,
+            session,
+            workspace,
+            plugin_id,
+            definition,
+            opts["authorization_state"]
+          )
+
         plugin_id in ["lark", "feishu"] and
             opts["connection_id"] == member_connection_id(plugin_id) ->
           with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
@@ -606,16 +616,6 @@ defmodule CommaWeb.PluginConnections do
               again: true
             )
           end
-
-        opts["verify_only"] == true ->
-          verify_reauthorization(
-            user,
-            session,
-            workspace,
-            plugin_id,
-            definition,
-            opts["authorization_state"]
-          )
 
         true ->
           begin_reauthorization(
@@ -874,7 +874,25 @@ defmodule CommaWeb.PluginConnections do
     authorization_status(workspace, scoped, state)
   end
 
-  defp reauthorization_connection(definition, connection_id) do
+  defp reauthorization_connection(%{"plugin_id" => plugin_id} = definition, connection_id)
+       when plugin_id in ["lark", "feishu"] do
+    if connection_id == member_connection_id(plugin_id) do
+      {:ok,
+       %{
+         "id" => connection_id,
+         "kind" => "managed_oauth",
+         "provider" => plugin_id,
+         "alias" => CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)
+       }}
+    else
+      find_reauthorization_connection(definition, connection_id)
+    end
+  end
+
+  defp reauthorization_connection(definition, connection_id),
+    do: find_reauthorization_connection(definition, connection_id)
+
+  defp find_reauthorization_connection(definition, connection_id) do
     case Enum.find(get_in(definition, ["setup", "connections"]) || [], fn connection ->
            connection["id"] == connection_id and
              connection["kind"] in ["composio" | @legacy_connection_kinds]
@@ -923,18 +941,33 @@ defmodule CommaWeb.PluginConnections do
 
   def install(user, session, workspace_id, plugin_id, opts) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id) do
-      if plugin_id in ["lark", "feishu"] and is_binary(opts["registration"]) do
-        case unseal_member_sign_in(opts["registration"]) do
-          {:ok, ^plugin_id, connect_id, code} ->
-            ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code)
+      cond do
+        plugin_id in ["lark", "feishu"] and is_binary(opts["registration"]) ->
+          case unseal_member_sign_in(opts["registration"]) do
+            {:ok, ^plugin_id, connect_id, code} ->
+              ask_member_sign_in(user, session, workspace, plugin_id, connect_id, code)
 
-          _scan ->
-            finish_by_scan(user, session, workspace, plugin_id, opts["registration"])
-        end
-      else
-        PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
-          install_locked(user, session, workspace_id, plugin_id, opts, attempt)
-        end)
+            _scan ->
+              finish_by_scan(user, session, workspace, plugin_id, opts["registration"])
+          end
+
+        plugin_id in ["lark", "feishu"] and opts["verify_only"] == true and
+            is_binary(opts["authorization_state"]) ->
+          with {:ok, definition} <- plugin_definition(workspace, plugin_id) do
+            verify_reauthorization(
+              user,
+              session,
+              workspace,
+              plugin_id,
+              definition,
+              opts["authorization_state"]
+            )
+          end
+
+        true ->
+          PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
+            install_locked(user, session, workspace_id, plugin_id, opts, attempt)
+          end)
       end
     end
   end
@@ -949,8 +982,8 @@ defmodule CommaWeb.PluginConnections do
           end
 
         plugin_id in ["lark", "feishu"] and installed["installed"] != true ->
-          with {:ok, _} <- PluginInstallAttempts.invalidate_locked(attempt) do
-            begin_scan(user, session, workspace_id, plugin_id, installed)
+          with {:ok, invalidated} <- PluginInstallAttempts.invalidate_locked(attempt) do
+            begin_scan(user, session, workspace_id, plugin_id, installed, invalidated)
           end
 
         device_client_plugin?(user, session, workspace_id, plugin_id) ->
@@ -1052,13 +1085,13 @@ defmodule CommaWeb.PluginConnections do
   # again.
   # A Team Workspace whose organization has its own app of the provider
   # needs no bot: the plugin installs and the member signs in with that app.
-  defp begin_scan(user, session, workspace_id, plugin_id, plugin) do
+  defp begin_scan(user, session, workspace_id, plugin_id, plugin, attempt) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          {:ok, connected?} <- owner_bot?(workspace, plugin_id),
          {:ok, org_app?} <- org_app?(workspace, plugin_id) do
       if connected? or org_app? do
         with {:ok, installed} <- Plugins.install(user, session, workspace_id, plugin_id) do
-          member_sign_in(user, workspace, plugin_id, installed)
+          member_sign_in(user, workspace, plugin_id, installed, attempt: attempt)
         end
       else
         scan_link(plugin, plugin_id, user, [])
@@ -1208,6 +1241,9 @@ defmodule CommaWeb.PluginConnections do
 
         {:error, reason} ->
           cond do
+            app == :organization and member_oauth_fallback?(reason) ->
+              begin_member_oauth_sign_in(user, workspace, plugin_id, plugin, opts[:attempt])
+
             app == :organization ->
               failed_member_sign_in(plugin, plugin_id, reason)
 
@@ -1231,6 +1267,121 @@ defmodule CommaWeb.PluginConnections do
       _not_asked ->
         {:ok, install_result(plugin, nil)}
     end
+  end
+
+  # When the organization's Feishu or Lark directory cannot identify the member
+  # by email (e.g. a phone-only directory with blank emails, missing Comma email,
+  # or unavailable Contacts lookup), require the member to sign in directly to
+  # Feishu or Lark through the organization's own OAuth app (Authorization Code
+  # + PKCE) instead of refusing the connection.
+  defp member_oauth_fallback?({:device_refused, code})
+       when code in ["member_not_in_directory", "member_email_missing", "directory_unavailable"],
+       do: true
+
+  defp member_oauth_fallback?(_reason), do: false
+
+  defp begin_member_oauth_sign_in(user, workspace, plugin_id, plugin, attempt) do
+    connection_id = member_connection_id(plugin_id)
+
+    result =
+      if attempt do
+        begin_member_oauth_locked(user, workspace, plugin_id, connection_id, attempt)
+      else
+        begin_member_oauth_unlocked(user, workspace, plugin_id, connection_id)
+      end
+
+    case result do
+      {:ok, recorded, authorization} ->
+        {:ok,
+         install_result(
+           plugin,
+           %{
+             "state" => recorded.authorization_state,
+             "authorizationUrl" => authorization["authorization_url"]
+           }
+         )}
+
+      {:error, :stale_plugin_operation} ->
+        {:error, {:conflict, "authorization changed"}}
+
+      {:error, :authorization_callback_in_progress} ->
+        {:error, {:conflict, "authorization callback in progress"}}
+
+      {:error, reason} ->
+        failed_member_sign_in(plugin, plugin_id, reason)
+    end
+  end
+
+  defp begin_member_oauth_locked(user, workspace, plugin_id, connection_id, attempt) do
+    with {:ok, reserved} <-
+           PluginInstallAttempts.reserve_reauthorization_locked(
+             attempt,
+             user["id"],
+             connection_id
+           ),
+         {:ok, authorization} <-
+           start_member_oauth_authorization(user, workspace, plugin_id, reserved),
+         {:ok, recorded} <-
+           PluginInstallAttempts.record_reauthorization_locked(
+             reserved,
+             reserved.generation,
+             authorization["state"]
+           ) do
+      {:ok, recorded, authorization}
+    end
+  end
+
+  defp begin_member_oauth_unlocked(user, workspace, plugin_id, connection_id) do
+    with {:ok, reserved} <-
+           PluginInstallAttempts.with_lock(workspace["id"], plugin_id, fn attempt ->
+             PluginInstallAttempts.reserve_reauthorization_locked(
+               attempt,
+               user["id"],
+               connection_id
+             )
+           end),
+         {:ok, authorization} <-
+           start_member_oauth_authorization(user, workspace, plugin_id, reserved),
+         {:ok, recorded} <-
+           PluginInstallAttempts.with_lock(workspace["id"], plugin_id, fn attempt ->
+             if attempt.initiator_user_id == user["id"] and
+                  attempt.operation_data["connection_id"] == connection_id do
+               PluginInstallAttempts.record_reauthorization_locked(
+                 attempt,
+                 reserved.generation,
+                 authorization["state"]
+               )
+             else
+               {:error, :stale_plugin_operation}
+             end
+           end) do
+      {:ok, recorded, authorization}
+    end
+  end
+
+  defp start_member_oauth_authorization(user, workspace, plugin_id, reserved) do
+    owner = "comma_user|" <> user["id"]
+
+    SalixWeb.OAuthFlow.start_authorization(
+      workspace["salix_tenant_id"],
+      workspace["default_group_id"],
+      plugin_id,
+      %{
+        "alias" => CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id),
+        "scopes" => SalixIM.Provider.Lark.Registration.member_scopes(plugin_id)
+      },
+      app_source: %{"kind" => "tenant_oauth_app"},
+      comma_member: %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+      owner: owner,
+      authorized_by: owner,
+      comma_operation: %{
+        "workspace_id" => workspace["id"],
+        "plugin_id" => plugin_id,
+        "generation" => reserved.generation,
+        "user_id" => user["id"]
+      },
+      expires_at: DateTime.to_unix(reserved.expires_at, :millisecond)
+    )
   end
 
   defp failed_member_sign_in(plugin, plugin_id, reason) do
@@ -1789,7 +1940,17 @@ defmodule CommaWeb.PluginConnections do
 
   defp plugin_auth_state?(%{"plugin_id" => "x-twitter"}, _auth), do: false
 
-  defp plugin_auth_state?(definition, auth) do
+  defp plugin_auth_state?(%{"plugin_id" => plugin_id} = definition, auth)
+       when plugin_id in ["lark", "feishu"] do
+    (auth["provider"] == plugin_id and
+       auth["alias"] == CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)) or
+      plugin_connection_auth_state?(definition, auth)
+  end
+
+  defp plugin_auth_state?(definition, auth),
+    do: plugin_connection_auth_state?(definition, auth)
+
+  defp plugin_connection_auth_state?(definition, auth) do
     connections = get_in(definition, ["setup", "connections"]) |> List.wrap()
 
     Enum.any?(connections, fn

@@ -65,6 +65,10 @@ pub fn multipart_file(boundary : String, name : String, data : ImmArray[Byte]) -
 }
 
 fn Core::upload_group_file(self : Core, key : String, name : String, data : ImmArray[Byte]) -> Unit {
+  self.upload_group_file_in(key, "", name, data)
+}
+
+fn Core::upload_group_file_in(self : Core, key : String, workspace_id : String, name : String, data : ImmArray[Byte]) -> Unit {
   let d = self.live.drive
   match d.uploads.get(key) {
     Some(GroupUpload::Uploading) => return
@@ -77,7 +81,8 @@ fn Core::upload_group_file(self : Core, key : String, name : String, data : ImmA
   if data.length() > GROUP_UPLOAD_MAX {
     return fail("too_large")
   }
-  let w = match self.current_ws() {
+  let target_ws = if workspace_id != "" { self.workspace(workspace_id) } else { self.current_ws() }
+  let w = match target_ws {
     Some(w) => w
     None => return fail("no_workspace")
   }

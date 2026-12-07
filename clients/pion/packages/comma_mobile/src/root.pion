@@ -4,7 +4,6 @@
 
 import "comma_app"
 import "comma_app_state"
-import "comma_icons"
 import "comma_ui"
 import "lg"
 import "signals"
@@ -129,38 +128,10 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
         Tab::Home => home_page(pg, m, nav, platforms)
         Tab::Inbox => inbox_page(pg, m, nav)
         Tab::Settings => settings_page(pg, m, nav)
-        Tab::People =>
-          list_page(pg, fn() { comma_app::msg("nav_people") }, fn() {
-            let out : Array[(comma_icons::Icon, String, String)] = []
-            for p in comma_app_state::fixture_people() {
-              out.push((comma_icons::outlined_people_circle, p.name, p.email))
-            }
-            out
-          })
+        Tab::People => people_page(pg, m)
         Tab::Apps => apps_page(pg, m)
-        Tab::Drive =>
-          list_page(pg, fn() { tab_title(Tab::Drive) }, fn() {
-            let out : Array[(comma_icons::Icon, String, String)] = []
-            for f in m.files.get() {
-              if f.path.length() == 0 {
-                out.push((if f.folder { comma_icons::outlined_folder_1 } else { comma_icons::outlined_file_text }, f.name, ""))
-              }
-            }
-            out
-          })
-        Tab::Plugins =>
-          list_page(pg, fn() { tab_title(Tab::Plugins) }, fn() {
-            let out : Array[(comma_icons::Icon, String, String)] = []
-            for p in m.plugins.get() {
-              let state = match p.status {
-                comma_app_state::PluginStatus::Connected => comma_app::en_zh("Connected", "已连接")
-                comma_app_state::PluginStatus::NeedsSetup => comma_app::en_zh("Needs setup", "待设置")
-                comma_app_state::PluginStatus::Available => ""
-              }
-              out.push((comma_app::ic(p.icon), p.name, state))
-            }
-            out
-          })
+        Tab::Drive => drive_page(pg, m)
+        Tab::Plugins => plugins_page(pg, m)
       }
     })
   })

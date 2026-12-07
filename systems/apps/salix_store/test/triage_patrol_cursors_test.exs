@@ -163,6 +163,64 @@ defmodule SalixStore.TriagePatrolCursorsTest do
     assert {:ok, %{status: :failed}} = TriagePatrolCursors.fail(claim, :test_complete)
   end
 
+  test "wake_channels marks active idle cursors due now without overriding failure backoff, leases, or inactive channels" do
+    active = provision!("tenant-w", "group-w", "connect-w", "C_ACTIVE", true)
+    failed = provision!("tenant-w", "group-w", "connect-w", "C_FAILED", true)
+    leased = provision!("tenant-w", "group-w", "connect-w", "C_LEASED", true)
+    inactive = provision!("tenant-w", "group-w", "connect-w", "C_INACTIVE", true)
+
+    {:ok, initial} =
+      cursor("2026-09-01T00:00:00.000Z", 1, 2)
+      |> TriagePatrolScanState.initial()
+
+    for ch <- [active, failed, leased, inactive] do
+      assert {:ok, _} = TriagePatrolCursors.ensure(ch, authority(ch), initial)
+    end
+
+    assert {:ok, [c1, c2, c3, c4]} =
+             TriagePatrolCursors.claim_due("pod-w", limit: 10, lease_ms: 30_000)
+
+    by_channel = Map.new([c1, c2, c3, c4], &{&1.channel_id, &1})
+
+    result = %{
+      scan_state: initial,
+      last_message_ts: "1787019001.000001",
+      has_more?: false,
+      created: 0,
+      duplicate: 0,
+      ineligible: 0
+    }
+
+    assert {:ok, %{status: :settled}} =
+             TriagePatrolCursors.settle(by_channel["C_ACTIVE"], result, interval_ms: 60_000)
+
+    assert {:ok, %{status: :failed}} =
+             TriagePatrolCursors.fail(by_channel["C_FAILED"], :clickhouse_unavailable, 60_000)
+
+    assert {:ok, %{status: :inactive}} = TriagePatrolCursors.deactivate(by_channel["C_INACTIVE"])
+
+    # Before wake_channels, nothing is due (C_ACTIVE is 60s out, C_FAILED is in 60s backoff, C_LEASED is leased, C_INACTIVE is inactive).
+    assert {:ok, []} = TriagePatrolCursors.claim_due("pod-w2", limit: 10, lease_ms: 5_000)
+
+    assert {:ok, 1} =
+             TriagePatrolCursors.wake_channels([
+               {"tenant-w", "C_ACTIVE"},
+               {"tenant-w", "C_FAILED"},
+               {"tenant-w", "C_LEASED"},
+               {"tenant-w", "C_INACTIVE"}
+             ])
+
+    assert {:ok, [woken]} = TriagePatrolCursors.claim_due("pod-w2", limit: 10, lease_ms: 5_000)
+    assert woken.channel_id == "C_ACTIVE"
+
+    # Leased cursor kept its original claim token and revision untouched.
+    assert {:ok, leased_row} =
+             TriagePatrolCursors.get("tenant-w", "group-w", "connect-w", "C_LEASED")
+
+    assert leased_row["claim_token"] == by_channel["C_LEASED"].claim_token
+    assert leased_row["revision"] == by_channel["C_LEASED"].revision
+  end
+
   defp provision!(tenant_id, group_id, connect_id, channel_id, enabled?) do
     attrs = %{
       "tenant_id" => tenant_id,

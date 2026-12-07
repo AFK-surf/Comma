@@ -365,6 +365,132 @@ defmodule CommaWeb.TaskFeedApiTest do
            ).status == 404
   end
 
+  test "application shutdown completes live event streams and restart accepts a fresh stream" do
+    user =
+      admin_req(:post, "/v1/comma/admin/users",
+        json: %{"email" => "event-stream-shutdown@example.com"}
+      )
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+
+    workspace = create_ready_workspace!(user["id"])
+    :ok = CommaWeb.TestConvergence.workspace!(workspace["id"])
+
+    session =
+      admin_req(:post, "/v1/comma/admin/users/#{user["id"]}/sessions", json: %{})
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+
+    group = "/v1/comma/groups/#{workspace["default_group_id"]}/conversations/events"
+    location = "/v1/comma/location-requests/events"
+    token = session["token"]
+
+    paths = [
+      {location, "event: snapshot"},
+      {group, "event: conversation_list_resync_required"},
+      {group <> "?changes=1", "event: conversation_changes_resync_required"}
+    ]
+
+    on_exit(fn ->
+      unless SystemsRuntime.Proc.whereis(CommaWeb.HTTPServer) do
+        :ok = Application.start(:comma_web)
+      end
+    end)
+
+    streams =
+      for {path, event} <- paths, _ <- 1..3 do
+        open_event_stream(:http1, path, token, event)
+      end
+
+    h2_stream = open_event_stream(:http2, location, token, "event: snapshot")
+
+    groups = event_stream_acceptor_groups()
+
+    assert Enum.any?(groups, fn {first, loops} ->
+             :location_loop in loops and
+               Enum.any?(groups, fn {second, loops} ->
+                 second != first and :task_list_sse_loop in loops and
+                   Enum.any?(groups, fn {third, loops} ->
+                     third not in [first, second] and :group_change_loop in loops
+                   end)
+               end)
+           end),
+           "expected three distinct acceptor groups holding the three live SSE routes"
+
+    started = SystemsClock.monotonic_time(:millisecond)
+    assert :ok = Application.stop(:comma_web)
+    assert SystemsClock.monotonic_time(:millisecond) - started < 5_000
+
+    Enum.each([h2_stream | streams], fn {conn, ref} ->
+      {_conn, responses} = receive_stream_frames(conn, ref, [], &({:done, ref} in &1))
+      assert {:done, ref} in responses
+    end)
+
+    assert :ok = Application.start(:comma_web)
+    {fresh, _ref} = open_event_stream(:http1, location, token, "event: snapshot")
+    assert {:ok, _} = Mint.HTTP.close(fresh)
+  end
+
+  defp open_event_stream(protocol, path, token, event) do
+    {:ok, conn} =
+      Mint.HTTP.connect(:http, "127.0.0.1", CommaWeb.Application.http_port(),
+        protocols: [protocol],
+        mode: :passive
+      )
+
+    {:ok, conn, ref} =
+      Mint.HTTP.request(conn, "GET", path, [{"authorization", "Bearer " <> token}], nil)
+
+    {conn, responses} =
+      receive_stream_frames(conn, ref, [], fn frames ->
+        frames
+        |> Enum.flat_map(fn
+          {:data, ^ref, data} -> [data]
+          _ -> []
+        end)
+        |> IO.iodata_to_binary()
+        |> String.contains?(event)
+      end)
+
+    assert {:status, ref, 200} in responses
+    {conn, ref}
+  end
+
+  defp receive_stream_frames(conn, ref, accumulated, ready?) do
+    case Mint.HTTP.recv(conn, 0, 3_000) do
+      {:ok, conn, frames} ->
+        all = accumulated ++ frames
+
+        cond do
+          ready?.(all) -> {conn, all}
+          {:done, ref} in all -> flunk("event stream ended before the expected event")
+          true -> receive_stream_frames(conn, ref, all, ready?)
+        end
+
+      {:error, conn, reason, frames} ->
+        all = accumulated ++ frames
+        if ready?.(all), do: {conn, all}, else: flunk("event stream closed: #{inspect(reason)}")
+    end
+  end
+
+  defp event_stream_acceptor_groups do
+    pool = ThousandIsland.Server.acceptor_pool_supervisor_pid(CommaWeb.HTTPServer)
+
+    for {id, acceptor, _, _} <- Supervisor.which_children(pool), is_pid(acceptor) do
+      connections = ThousandIsland.AcceptorSupervisor.connection_sup_pid(acceptor)
+
+      loops =
+        for {_, pid, _, _} <- DynamicSupervisor.which_children(connections),
+            is_pid(pid),
+            {:current_stacktrace, stack} <- [Process.info(pid, :current_stacktrace)],
+            {module, fn_name, _, _} <- stack,
+            module in [CommaWeb.Router, CommaWeb.AgentRequestEndpoints],
+            do: fn_name
+
+      {id, loops}
+    end
+  end
+
   defp admin_req(method, path, opts), do: req(@admin_token, method, path, opts)
   defp user_req(token, method, path, opts \\ []), do: req(token, method, path, opts)
 

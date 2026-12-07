@@ -1,6 +1,12 @@
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
-import { ChevronDownSmallIcon, MoreHorizontalIcon } from "@comma/ui/components/icons";
+import {
+  ChevronDownSmallIcon,
+  MoreHorizontalIcon,
+  PlusSmallIcon,
+  SignInKeyIcon,
+} from "@comma/ui/components/icons";
+import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIcon";
 import { Dialog } from "@comma/ui/components/dialog";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import {
@@ -46,7 +52,7 @@ const t = messages.settings.models.accounts;
 const maxCredentialBytes = 2 * 1024 * 1024;
 
 type DialogState =
-  | { kind: "connect"; account: BftAccount | null }
+  | { kind: "connect"; account: BftAccount | null; provider?: BftSubscriptionProvider }
   | { kind: "import"; account: BftAccount | null }
   | { kind: "key" | "name" | "connection"; account: BftAccount | null }
   | { kind: "usage" | "reset"; account: BftAccount };
@@ -262,7 +268,8 @@ export function AccountsSection({
       action={
         <MenuTrigger>
           <Button
-            hierarchy="secondary-gray"
+            hierarchy="primary"
+            iconLeading={<PlusSmallIcon />}
             iconTrailing={<ChevronDownSmallIcon />}
             size="xs"
           >
@@ -307,7 +314,12 @@ export function AccountsSection({
       ) : page === null ? (
         <Skeleton height={32} />
       ) : page.accounts.length === 0 ? (
-        <p className="bft-quiet bft-quiet-inline">{t.empty}</p>
+        <AccountStarts
+          onConnect={(provider) =>
+            setDialog({ kind: "connect", account: null, provider })
+          }
+          onKey={() => setDialog({ kind: "key", account: null })}
+        />
       ) : (
         <ul
           aria-busy={rowWrite.busy}
@@ -368,6 +380,7 @@ export function AccountsSection({
       {dialog?.kind === "connect" ? (
         <ConnectDialog
           account={dialog.account}
+          {...(dialog.provider ? { provider: dialog.provider } : {})}
           onClose={() => setDialog(null)}
           onConnected={() => {
             setDialog(null);
@@ -588,20 +601,77 @@ const providerItems = subscriptionProviders.map((id) => ({
  * a sign-in page and the admin pastes the callback URL back. The Claude tab
  * opens during the click, before the request, so the browser does not block it.
  */
+/** With no account yet, the ways to add one, each a click away. */
+function AccountStarts({
+  onConnect,
+  onKey,
+}: {
+  onConnect: (provider: BftSubscriptionProvider) => void;
+  onKey: () => void;
+}) {
+  const starts = [
+    {
+      id: "claude",
+      icon: <ModelVendorIcon vendor="anthropic" />,
+      ...t.starts.claude,
+      action: t.starts.connect,
+      onPress: () => onConnect("claude"),
+    },
+    {
+      id: "codex",
+      icon: <ModelVendorIcon vendor="openai" />,
+      ...t.starts.codex,
+      action: t.starts.connect,
+      onPress: () => onConnect("codex"),
+    },
+    {
+      id: "key",
+      icon: <SignInKeyIcon />,
+      ...t.starts.key,
+      action: t.starts.add,
+      onPress: onKey,
+    },
+  ];
+  return (
+    <ul aria-label={t.starts.label} className="bft-account-starts">
+      {starts.map((start) => (
+        <li key={start.id}>
+          <button
+            aria-label={`${start.action} ${start.name}`}
+            className="bft-account-start"
+            onClick={start.onPress}
+            type="button"
+          >
+            <span className="bft-account-start-name">
+              <span className="bft-account-start-icon">{start.icon}</span>
+              {start.name}
+            </span>
+            <span className="bft-account-start-models">{start.models}</span>
+            <span className="bft-account-start-action">{start.action}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function ConnectDialog({
   org,
   account,
+  provider: initialProvider,
   onClose,
   onConnected,
 }: {
   org: string;
   account: BftAccount | null;
+  /** The subscription to start with when adding one. */
+  provider?: BftSubscriptionProvider;
   onClose: () => void;
   onConnected: () => void;
 }) {
   const api = useApi();
   const [provider, setProvider] = useState<BftSubscriptionProvider>(
-    account?.provider === "claude" ? "claude" : "codex"
+    initialProvider ?? (account?.provider === "claude" ? "claude" : "codex")
   );
   const [attempt, setAttempt] = useState<BftOAuthAttempt | null>(null);
   const [code, setCode] = useState("");

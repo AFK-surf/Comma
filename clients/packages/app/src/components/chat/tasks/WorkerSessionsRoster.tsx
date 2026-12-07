@@ -40,6 +40,7 @@ export function workerSessionVendor(
   const bare = normalized.includes("/")
     ? normalized.slice(normalized.lastIndexOf("/") + 1)
     : normalized;
+  if (normalized.startsWith("comma/") || bare.startsWith("comma")) return "comma";
   if (bare.startsWith("claude")) return "anthropic";
   if (bare.startsWith("grok")) return "xai";
   if (bare.startsWith("deepseek")) return "deepseek";

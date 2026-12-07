@@ -91,6 +91,7 @@ defmodule SalixIM.LarkRegistrationTest do
 
     assert "im:message.group_msg" in addons["scopes"]["tenant"]
     assert "im.message.receive_v1" in addons["events"]["items"]["tenant"]
+    assert "im.message.reaction.created_v1" in addons["events"]["items"]["tenant"]
     assert "vc:meeting.bot.join:write" in addons["scopes"]["tenant"]
     assert "vc:meeting.message:write" in addons["scopes"]["tenant"]
     assert "vc.bot.meeting_invited_v1" in addons["events"]["items"]["tenant"]

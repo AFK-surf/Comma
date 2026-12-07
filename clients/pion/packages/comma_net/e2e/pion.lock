@@ -46,8 +46,8 @@ subdir = "packages/markdown"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:138cc1299bd8394fd025cc6999dcb6aef8cb11b9"
-rev = "138cc1299bd8394fd025cc6999dcb6aef8cb11b9"
+ref = "rev:8a822481a83f2553734f4e469e84865e162cff33"
+rev = "8a822481a83f2553734f4e469e84865e162cff33"
 subdir = "packages/signals"
 
 [[package]]

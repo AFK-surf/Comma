@@ -92,8 +92,16 @@ pub enum Effect {
   StartTask(String, String)
   // A new Collaborative Task: its key, workspace ("" = current), invited people user ids, and first message.
   StartCollaboration(String, String, Array[String], String)
+  // A new Task in Comma's cloud on the model the New task window chose (new_task.pion): its key, its first message
+  // and the model (a catalog model's id; "" Comma's built-in one, named).
+  StartCloudTask(String, String, String)
+  // The New task window's Request: its key, the grant it goes through and its words.
+  SendTaskRequest(String, String, String)
+  // The New task window's place and model chosen, kept for the workspace (`new_task_place_code`, `new_task_model_code`).
+  KeepNewTaskChoice(String, String)
   SignOut
-  // A card's answer: the card and the choice or option picked ("" skipped).
+  // A card's answer: the card and the choice or option picked ("" skipped, or a question answered by its Other words
+  // alone: its whole answer is its state, `AppModel::card_state`).
   AnswerCard(String, String)
   // A request card's values sent: the card and its fields' values.
   FillRequest(String, Array[(String, String)])
@@ -185,6 +193,8 @@ pub enum AppAction {
   SignOut
   AccountLoaded(Account)
   ChatLoaded(String, Array[Message])
+  // A conversation's title as loaded by the core (fallback when a deep-linked task is not in the paged task list).
+  ThreadTitleLoaded(String, String)
   Clock(Int64)
   InboxStep(Int)
   SetInboxFilter(Option[TaskState])
@@ -197,6 +207,11 @@ pub enum AppAction {
   ClosePalette
   PaletteType(String)
   PaletteMove(Int, Int)
+  // The palette's row lit by the keys (its index, and its Task: "" none, the preview kept), by the pointer (at once,
+  // the preview kept), the Task the pointer settled on shown in the preview.
+  PaletteLight(Int, String)
+  PalettePoint(Int)
+  PalettePreview(String)
   PaletteChoose(PaletteEntry)
   SetSidebarTab(SidebarTab)
   ResizeSidebar(Double)
@@ -240,6 +255,10 @@ pub enum AppAction {
   DriveLoaded(Array[DriveSpace], Array[DriveFile])
   // The plugins as the host lists them.
   PluginsLoaded(Array[Plugin])
+  // The plugins with where their read is and what each is at, as the host knows them, taken at once (a plugin is never
+  // seen moved by one half of it); the catalog asked for again.
+  PluginsFed(Array[Plugin], PluginsFeed)
+  ReloadPlugins
   // The Mini Apps as the host lists them.
   AppsLoaded(Array[MiniApp])
   // The New task panel (NewStationTaskDialog: a Task in Comma's cloud, its first message): opened, closed, typed in,
@@ -252,6 +271,19 @@ pub enum AppAction {
   NewTaskSubmit
   NewTaskStarted(String, String)
   NewTaskFailed(String, String)
+  // What the New task window makes ("task", "request" or "together": its title's chip); a request's recipient (its
+  // grant and name); a Task together's person (id and name); the cloud model chosen ("" Comma's built-in one); the
+  // models it offers; the place and model last chosen in the workspace (`KeepNewTaskChoice`'s codes); a Task that
+  // failed after the window closed made again under its key, or its words opened again in the window (its toast's
+  // Retry and Edit) (new_task.pion).
+  NewTaskKind(String)
+  NewTaskRecipient(String, String)
+  NewTaskPerson(String, String)
+  NewTaskModel(String)
+  NewTaskModelsLoaded(Array[NewTaskModel])
+  NewTaskRestore(String, String)
+  NewTaskRetry(String)
+  NewTaskEdit(String)
   // What a surface does beyond showing (desk.pion).
   Surface(SurfaceAct)
   // Settings' categories and People (settings_state.pion).
@@ -315,6 +347,13 @@ pub struct NewTaskDraft {
   collaborator_name : String
   // Where the Task runs (followups.pion).
   target : NewTaskTarget
+  // A request to another person's workspace (the title's Request): the grant it goes through and their name ("" none
+  // chosen yet).
+  asking : Bool
+  recipient : String
+  recipient_name : String
+  // The cloud model chosen (a catalog model's id, "" Comma's built-in one; None: the first the window offers).
+  model : Option[String]
 }
 
 ///|
@@ -342,6 +381,7 @@ pub struct AppModel {
   chat : signals::Signal[Array[Message]]
   account : signals::Signal[Account]
   threads : signals::Signal[Array[(String, Array[Message])]]
+  thread_titles : signals::Signal[Array[(String, String)]]
   clock : signals::Signal[Int64]
   inbox_filter : signals::Signal[Option[TaskState]]
   inbox_unread_only : signals::Signal[Bool]
@@ -351,9 +391,13 @@ pub struct AppModel {
   sidebar_tab : signals::Signal[SidebarTab]
   cards : signals::Signal[Array[(String, CardState)]]
   spaces : Array[DriveSpace]
+  // The people People lists until a host read the account's own (`settings_feed.people`): the fixture's, none on a
+  // model a host drives.
+  known_people : Array[Person]
   files : signals::Signal[Array[DriveFile]]
   drive : signals::Signal[DriveAt]
   plugins : signals::Signal[Array[Plugin]]
+  plugins_feed : signals::Signal[PluginsFeed]
   plugin_query : signals::Signal[String]
   plugin_open : signals::Signal[Option[String]]
   apps : signals::Signal[Array[MiniApp]]
@@ -410,6 +454,12 @@ pub struct AppModel {
   task_paging : signals::Signal[TaskPaging]
   chat_loading : signals::Signal[Bool]
   new_task_devices : signals::Signal[Array[NewTaskDevice]]
+  // The models a cloud Task can run on, the Workspace's default first; the Tasks being made after their window
+  // closed (a sandbox's); whether a Task made stays where it was asked from (the desktop's window: its toast opens it)
+  // or opens (the phone's sheet) (new_task.pion).
+  new_task_models : signals::Signal[Array[NewTaskModel]]
+  new_task_pending : signals::Signal[Array[NewTaskPending]]
+  mut new_task_stays : Bool
   // The station chosen per device (device, station), the least recently chosen first.
   station_choices : Array[(String, String)]
   mut oauth_held : Option[String]
@@ -419,8 +469,8 @@ pub struct AppModel {
 
 ///|
 /// A model at `route` in a window `w` × `h` on `platform`, holding `tasks`, `chat`, the conversations `threads`, the
-/// notifications `unread`, Drive's `files`, the `plugins` and the Mini `apps` (the fixture's by default: a host passes
-/// its own, [] while it has none).
+/// notifications `unread`, Drive's `files`, the `plugins`, the Mini `apps` and the `people` (the fixture's by default: a
+/// host passes its own, [] while it has none).
 pub fn AppModel::new(
   route~ : Route = Route::Home,
   w~ : Double = 1440.0,
@@ -438,6 +488,7 @@ pub fn AppModel::new(
   version~ : String = "0.1.0",
   update~ : UpdateView = UpdateView::UpdateIdle,
   spaces~ : Array[DriveSpace] = fixture_spaces(),
+  people~ : Array[Person] = fixture_people(),
 ) -> AppModel {
   let m = AppModel::{
     route: signals::signal(route),
@@ -471,9 +522,12 @@ pub fn AppModel::new(
     sidebar_tab: signals::signal(SidebarTab::Context),
     cards: signals::signal([]),
     spaces: spaces.copy(),
+    known_people: people.copy(),
     files: signals::signal(files),
     drive: signals::signal(DriveAt::{ space: "s-smoke", path: [], view: DriveView::DriveList, preview: None }),
     plugins: signals::signal(plugins),
+    // (none given: a host's, which lists them)
+    plugins_feed: signals::signal(PluginsFeed::{ load: if plugins.length() == 0 { PluginsLoad::PluginsLoading } else { PluginsLoad::PluginsReady }, acting: [] }),
     plugin_query: signals::signal(""),
     plugin_open: signals::signal(None),
     apps: signals::signal(apps),
@@ -516,8 +570,12 @@ pub fn AppModel::new(
     task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
     chat_loading: signals::signal(false),
     new_task_devices: signals::signal([]),
+    new_task_models: signals::signal([]),
+    new_task_pending: signals::signal([]),
+    new_task_stays: false,
     station_choices: [],
     oauth_held: None,
+    thread_titles: signals::signal([]),
     more: MoreState::new(),
   }
   m.refold()
@@ -525,13 +583,23 @@ pub fn AppModel::new(
 }
 
 ///|
+/// The Chat Sidebar's clamped width for the current window, left rail visibility, and route content minimum width.
+/// Recomputed dynamically on window resize, sidebar open, or route change so narrow viewports never crush route content.
+pub fn AppModel::clamped_sidebar_width(self : AppModel) -> Double {
+  let (w, _) = self.window.get()
+  let r = self.route.get()
+  let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
+  sidebar_width_for(self.sidebar_width.get(), w, rail, r.content_min_width())
+}
+
+///|
 /// The route's width now: the window less the rail's column (when the rail keeps it) and the content panel's insets
-/// (`space-md` on its right; the Chat Sidebar's width while open).
+/// (`space-md` on its right; the Chat Sidebar's clamped width while open).
 pub fn AppModel::route_width(self : AppModel) -> Double {
   let (w, _) = self.window.get()
   let r = self.route.get()
   let rail = self.left_rail_open.get() && rail_fits_frame(w, r.content_min_width(), chat_sidebar_open=self.right_sidebar_open.get())
-  let side = if self.right_sidebar_open.get() { self.sidebar_width.get() } else { 0.0 }
+  let side = if self.right_sidebar_open.get() { self.clamped_sidebar_width() } else { 0.0 }
   route_width_for(w, rail, comma_tokens::space_xs) - side
 }
 
@@ -547,8 +615,8 @@ fn AppModel::refold(self : AppModel) -> Unit {
   let prev = signals::untracked(fn() { self.folds.get() })
   let w = signals::untracked(fn() { self.route_width() })
   // (Home is the desk (HomeFirstPrinciples.tsx): Router Chat has no Greeting rail, so only the deck, Home's Tasks rail,
-  // folds, once the route cannot hold it beside the chat column)
-  let next = resolve_rail_folds(prev, w, greet_collapsed=true, tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }))
+  // folds, once the desk is 820 or narrower)
+  let next = resolve_desk_folds(prev, w, tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }))
   if next != prev {
     self.folds.set(next)
   }
@@ -578,6 +646,107 @@ fn AppModel::go(self : AppModel, r : Route) -> Unit {
   self.note_route()
 }
 
+// (the palette closed with `words` typed in it: its preview and what was found let go, the host's search with them)
+fn AppModel::palette_let_go(self : AppModel, words : String) -> Array[Effect] {
+  self.more.palette_preview.set("")
+  let found = signals::untracked(fn() { self.more.palette_found.get() }) != None
+  if found {
+    self.more.palette_found.set(None)
+  }
+  if found || words != "" { [Effect::More(MoreCmd::SearchPalette(""))] } else { [] }
+}
+
+///|
+/// The application menu's commands enabled now, in the palette's order (useEnabledApplicationMenuCommands): none
+/// where the host has no application menu (`app_menu`: the desktop app's). Each as its owner enables it: Check for
+/// Updates while no check is under way (AutomaticUpdates); the recorder's by its state (MeetingRecorderHost); Upload
+/// Files and Folder on Drive (DriveRoute); a new browser tab always, closing the Chat Sidebar's shown tab while it is
+/// open with one (ChatSidebar); Briefing, Keyboard Shortcuts and Recording Settings always. Add Local Folder (a
+/// device's own Drive node) and Download Selected Files (Drive's checked files, its list's own) are never enabled here.
+pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
+  let out : Array[MenuCommand] = []
+  if !self.more.abilities.get().contains(app_menu) {
+    return out
+  }
+  let recording = self.more.abilities.get().contains("meeting")
+  let meeting = self.more.meeting.get()
+  let paused = self.more.meeting_paused.get()
+  let on_drive = self.route.get() == Route::Place(Nav::Drive)
+  let side_open = self.right_sidebar_open.get()
+  let tab_shown = match self.sidebar_tab.get() {
+    SidebarTab::Browser => self.ui.browser_tabs.get().length() > 0
+    SidebarTab::Files => self.more.preview_tabs.get().active != None
+    _ => false
+  }
+  for c in menu_commands() {
+    let on = match c {
+      MenuCommand::CheckUpdates => self.update.get() != UpdateView::Checking
+      MenuCommand::RecordStart =>
+        recording && (match meeting { MeetingRecorder::NotRecording | MeetingRecorder::Detected(_) => true; _ => false })
+      MenuCommand::RecordPause => recording && !paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
+      MenuCommand::RecordResume => recording && paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
+      MenuCommand::RecordStop => recording && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
+      MenuCommand::DriveUpload | MenuCommand::DriveUploadFolder => on_drive
+      MenuCommand::DriveAddFolder | MenuCommand::DriveDownload => false
+      MenuCommand::BrowserNewTab => true
+      MenuCommand::BrowserCloseTab => side_open && tab_shown
+      MenuCommand::GoRoutines | MenuCommand::GoShortcuts | MenuCommand::GoRecordingSettings => true
+    }
+    if on {
+      out.push(c)
+    }
+  }
+  out
+}
+
+// (a menu command run as choosing it in the menu does: its owner's action)
+fn AppModel::run_menu_command(self : AppModel, c : MenuCommand) -> Array[Effect] {
+  let now = signals::untracked(fn() { self.clock.get() })
+  match c {
+    MenuCommand::CheckUpdates => self.dispatch(AppAction::CheckUpdates)
+    MenuCommand::RecordStart => self.apply_more(MoreAct::Meeting(MeetingEvent::Record(now)))
+    MenuCommand::RecordPause => self.apply_more(MoreAct::MeetingPause(true))
+    MenuCommand::RecordResume => self.apply_more(MoreAct::MeetingPause(false))
+    MenuCommand::RecordStop => self.apply_more(MoreAct::Meeting(MeetingEvent::StopRecording(now)))
+    MenuCommand::DriveUpload => self.dispatch(AppAction::Surface(SurfaceAct::AskPick(PickFor::PickUpload)))
+    MenuCommand::DriveUploadFolder => self.dispatch(AppAction::Surface(SurfaceAct::AskPick(PickFor::PickUploadFolder)))
+    MenuCommand::DriveAddFolder | MenuCommand::DriveDownload => []
+    MenuCommand::BrowserNewTab => {
+      let fx = self.dispatch(AppAction::SetSidebarTab(SidebarTab::Browser))
+      for x in self.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab(""))) {
+        fx.push(x)
+      }
+      fx
+    }
+    MenuCommand::BrowserCloseTab =>
+      match signals::untracked(fn() { self.sidebar_tab.get() }) {
+        SidebarTab::Browser => {
+          let tabs = signals::untracked(fn() { self.ui.browser_tabs.get() })
+          let at = signals::untracked(fn() { self.ui.browser_at.get() })
+          let mut id = -1
+          for t in tabs {
+            if t.id == at {
+              id = t.id
+            }
+          }
+          if id < 0 && tabs.length() > 0 {
+            id = tabs[tabs.length() - 1].id
+          }
+          if id >= 0 { self.dispatch(AppAction::Surface(SurfaceAct::CloseBrowserTab(id))) } else { [] }
+        }
+        SidebarTab::Files =>
+          match signals::untracked(fn() { self.more.preview_tabs.get() }).active {
+            Some(k) => self.apply_more(MoreAct::PreviewClose(k))
+            None => []
+          }
+        _ => []
+      }
+    MenuCommand::GoRoutines => self.dispatch(AppAction::Navigate(Route::Home))
+    MenuCommand::GoShortcuts => self.dispatch(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+    MenuCommand::GoRecordingSettings => self.dispatch(AppAction::OpenSettings(SettingsTab::Meeting))
+  }
+}
+
 fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
   let tasks_view = signals::untracked(fn() { self.tasks_view.get() })
   match s {
@@ -585,6 +754,10 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
     Shortcut::GoCommaAssistant => self.dispatch(AppAction::Navigate(Route::Home))
     Shortcut::GoSearch => {
       // (the palette is the app's own; the host is told too, for a search it keeps of its own)
+      // (the shortcut again while the palette shows closes it, the focus given back: CommandPaletteContext `toggle`)
+      if signals::untracked(fn() { self.palette.get() }) != None {
+        return self.dispatch(AppAction::ClosePalette)
+      }
       let _ = self.dispatch(AppAction::OpenPalette)
       [Effect::OpenSearch]
     }
@@ -604,6 +777,9 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
         self.dispatch(AppAction::ClosePalette)
       } else if signals::untracked(fn() { self.new_task.get() }) != None {
         self.dispatch(AppAction::CloseNewTask)
+      } else if signals::untracked(fn() { self.settings_dialog.get() }) != SettingsDialog::NoDialog {
+        // (a dialog over Settings goes first, Settings and what was typed under it kept)
+        self.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::NoDialog)))
       } else if signals::untracked(fn() { self.settings.get() }) != None {
         self.dispatch(AppAction::CloseSettings)
       } else if self.reply_open_here() {
@@ -685,7 +861,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
         return none
       }
-      self.settings.set(Some(t))
+      let mut resolved = if signals::untracked(fn() { self.settings_feed.get().team }) {
+        team_unavailable_redirect(t).unwrap_or(t)
+      } else {
+        t
+      }
+      if resolved == SettingsTab::About && signals::untracked(fn() { self.can(web_sign_in) }) {
+        resolved = SettingsTab::General
+      }
+      if resolved == SettingsTab::CondensedWorkspace && !signals::untracked(fn() { self.condensed_workspace_visible() }) {
+        resolved = SettingsTab::General
+      }
+      self.settings.set(Some(resolved))
       none
     }
     AppAction::CloseSettings => {
@@ -777,14 +964,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SetThemeChoice(t) => {
       self.theme.set(t)
-      none
+      self.keep_appearance()
     }
     AppAction::SetStudio(s) => {
       let l = if s.lightness < comma_tokens::theme_lightness_min { comma_tokens::theme_lightness_min } else if s.lightness > comma_tokens::theme_lightness_max { comma_tokens::theme_lightness_max } else { s.lightness }
-      let h = s.hue - (s.hue / 360.0).floor() * 360.0
-      self.studio.set(Studio::{ ..s, hue: h, lightness: l })
+      // (the hue on 0…360: 360 itself is kept, as the studio's End key gives it)
+      let h = if s.hue >= 0.0 && s.hue <= 360.0 { s.hue } else { s.hue - (s.hue / 360.0).floor() * 360.0 }
+      let c = if s.chroma < 0.0 { 0.0 } else if s.chroma > comma_tokens::theme_chroma_gain_max { comma_tokens::theme_chroma_gain_max } else { s.chroma }
+      self.studio.set(Studio::{ ..s, hue: h, chroma: c, lightness: l })
       self.theme.set(ThemeChoice::Custom)
-      none
+      self.keep_appearance()
     }
     AppAction::TypeEmail(e) => {
       self.email.set(e)
@@ -892,12 +1081,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.settings_feed.set(settings_feed_empty)
       self.palette.set(None)
       self.new_task.set(None)
+      self.new_task_pending.set([])
+      self.new_task_models.set([])
       self.back_stack.clear()
       self.forward_stack.clear()
       self.route.set(Route::Login)
       self.tasks.set([])
       self.chat.set([])
       self.threads.set([])
+      self.thread_titles.set([])
       self.account.set(Account::{ name: "", email: "", workspace: "" })
       self.inbox_feed.set(None)
       self.inbox_unread.set([])
@@ -908,6 +1100,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.files.set([])
       self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
       self.plugins.set([])
+      self.plugins_feed.set(PluginsFeed::{ load: PluginsLoad::PluginsLoading, acting: [] })
       self.plugin_open.set(None)
       self.plugin_query.set("")
       self.apps.set([])
@@ -919,6 +1112,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.transfers_open.set(false)
       self.ui.review_done.set([])
       self.ui.review_snoozed.set([])
+      self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
       self.ui.workspaces.set([])
@@ -945,6 +1139,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.tasks.set([])
       self.chat.set([])
       self.threads.set([])
+      self.thread_titles.set([])
       self.inbox_feed.set(None)
       self.inbox_unread.set([])
       self.router_unread.set(0L)
@@ -954,6 +1149,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.files.set([])
       self.drive.set(DriveAt::{ ..signals::untracked(fn() { self.drive.get() }), space: "", path: [], preview: None })
       self.plugins.set([])
+      self.plugins_feed.set(PluginsFeed::{ load: PluginsLoad::PluginsLoading, acting: [] })
       self.plugin_open.set(None)
       self.plugin_query.set("")
       self.apps.set([])
@@ -966,6 +1162,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.transfers_open.set(false)
       self.ui.review_done.set([])
       self.ui.review_snoozed.set([])
+      self.forget_deck()
       self.ui.recent.set([])
       self.ui.draft.set((0, ""))
       self.ui.browser_tabs.set([])
@@ -1047,6 +1244,20 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
+    AppAction::ThreadTitleLoaded(id, title) => {
+      if id != "" && title != "" {
+        let now = signals::untracked(fn() { self.thread_titles.get() })
+        let next : Array[(String, String)] = []
+        for t in now {
+          if t.0 != id {
+            next.push(t)
+          }
+        }
+        next.push((id, title))
+        self.thread_titles.set(next)
+      }
+      none
+    }
     AppAction::Clock(ms) => {
       self.clock.set(ms)
       none
@@ -1095,16 +1306,50 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         return none
       }
       self.palette.set(Some(Palette::{ query: "", active: 0 }))
+      self.more.palette_preview.set("")
       none
     }
     AppAction::ClosePalette => {
+      let words = match signals::untracked(fn() { self.palette.get() }) { Some(p) => palette_query(p.query); None => "" }
       self.palette.set(None)
-      none
+      self.palette_let_go(words)
     }
     AppAction::PaletteType(q) => {
       match signals::untracked(fn() { self.palette.get() }) {
-        Some(_) => self.palette.set(Some(Palette::{ query: q, active: 0 }))
+        Some(p) => {
+          self.palette.set(Some(Palette::{ query: q, active: 0 }))
+          self.more.palette_preview.set("")
+          // (each query is one search of the host's, which lets go of the one before: useTaskSearch)
+          if palette_query(p.query) != palette_query(q) {
+            return [Effect::More(MoreCmd::SearchPalette(palette_query(q)))]
+          }
+        }
         None => ()
+      }
+      none
+    }
+    AppAction::PaletteLight(at, task) => {
+      match signals::untracked(fn() { self.palette.get() }) {
+        Some(p) => {
+          self.palette.set(Some(Palette::{ ..p, active: at }))
+          if task != "" {
+            self.more.palette_preview.set(task)
+          }
+        }
+        None => ()
+      }
+      none
+    }
+    AppAction::PalettePoint(at) => {
+      match signals::untracked(fn() { self.palette.get() }) {
+        Some(p) => if p.active != at { self.palette.set(Some(Palette::{ ..p, active: at })) }
+        None => ()
+      }
+      none
+    }
+    AppAction::PalettePreview(task) => {
+      if signals::untracked(fn() { self.palette.get() }) != None && task != "" {
+        self.more.palette_preview.set(task)
       }
       none
     }
@@ -1116,9 +1361,59 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::PaletteChoose(e) => {
+      let words = match signals::untracked(fn() { self.palette.get() }) { Some(p) => palette_query(p.query); None => "" }
+      let found = signals::untracked(fn() { self.more.palette_found.get() })
       self.palette.set(None)
-      match e {
-        PaletteEntry::PaletteTask(id) => self.dispatch(AppAction::Navigate(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(id))))
+      let let_go = self.palette_let_go(words)
+      let tasks_view = signals::untracked(fn() { self.tasks_view.get() })
+      let fx : Array[Effect] = []
+      for x in let_go {
+        fx.push(x)
+      }
+      let ran = match e {
+        PaletteEntry::PaletteTask(id) => self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(id))))
+        // (a Task found: opened at the Message that matched, its find bar on the words (`?message=…&q=…`))
+        PaletteEntry::PaletteHit(id) => {
+          let more = self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(id))))
+          match found_hit(found, id) {
+            Some(h) =>
+              if h.message != "" && words != "" {
+                let _ = self.apply_more(MoreAct::SearchOpen(id))
+                self.more.search_reveal.set(h.message)
+                for x in self.apply_more(MoreAct::SearchType(words)) {
+                  more.push(x)
+                }
+              }
+            None => ()
+          }
+          more
+        }
+        // (a file found: its Task opened, the file in that Task's Chat Sidebar preview)
+        PaletteEntry::PaletteTaskFile(task, message, index) => {
+          let more = self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(task))))
+          let key = task_file_key(message, index)
+          match found_file(found, task, message, index) {
+            Some(f) => {
+              let names : Array[(String, String)] = []
+              for n in signals::untracked(fn() { self.more.preview_names.get() }) {
+                if n.0 != key {
+                  names.push(n)
+                }
+              }
+              names.push((key, f.name))
+              self.more.preview_names.set(names)
+            }
+            None => ()
+          }
+          for x in self.dispatch(AppAction::SetSidebarTab(SidebarTab::Files)) {
+            more.push(x)
+          }
+          for x in self.apply_more(MoreAct::PreviewOpen(key)) {
+            more.push(x)
+          }
+          more
+        }
+        PaletteEntry::PaletteMenu(c) => self.run_menu_command(c)
         PaletteEntry::PaletteAction(s) => shortcut_effect(self, s)
         PaletteEntry::PaletteFile(id) => {
           match find_file(signals::untracked(fn() { self.files.get() }), id) {
@@ -1131,6 +1426,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           none
         }
       }
+      for x in ran {
+        fx.push(x)
+      }
+      fx
     }
     AppAction::SetSidebarTab(t) => {
       self.sidebar_tab.set(t)
@@ -1149,13 +1448,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::CardPick(id, choice) => {
-      self.edit_card(id, fn(s : CardState) { if s.answer == CardAnswer::Open { CardState::{ ..s, pick: choice } } else { s } })
+      let c = find_card(signals::untracked(fn() { self.all_messages() }), id)
+      self.edit_card(id, fn(s : CardState) { card_pick(c, s, choice) })
       none
     }
     AppAction::CardType(id, field, value) => {
       self.edit_card(id, fn(s : CardState) {
         if s.answer != CardAnswer::Open {
           return s
+        }
+        // (a question card's Other words)
+        if field == card_other {
+          return card_other_typed(s, value)
         }
         let vs : Array[(String, String)] = []
         for v in s.values {
@@ -1183,6 +1487,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             none
           }
         Card::Stages(_, _, _, _) => none
+        // (a question's whole answer stays in its state, which the host reads: its picks and Other words)
+        Card::Question(_, _, _, _) =>
+          if question_blocked(c, s, images=signals::untracked(fn() { self.card_images(id) })) != "" {
+            none
+          } else {
+            let picks = question_picks(c, s)
+            let first = if picks.length() > 0 { picks[0] } else { "" }
+            self.edit_card(id, fn(x : CardState) { CardState::{ ..x, answer: CardAnswer::Picked(first), failed: false } })
+            [Effect::AnswerCard(id, first)]
+          }
         _ =>
           if s.pick == "" {
             none
@@ -1230,14 +1544,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.plugin_open.set(id)
       none
     }
-    AppAction::SetPlugin(id, on) => {
-      let next : Array[Plugin] = []
-      for p in signals::untracked(fn() { self.plugins.get() }) {
-        next.push(if p.id == id { Plugin::{ ..p, status: if on { PluginStatus::Connected } else { PluginStatus::Available } } } else { p })
-      }
-      self.plugins.set(next)
-      [Effect::SetPlugin(id, on)]
-    }
+    // (the plugin stays where it is until the server answers: the host says what it is at, then lists it as it is)
+    AppAction::SetPlugin(id, on) => if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) { none } else { [Effect::SetPlugin(id, on)] }
     AppAction::AppsQuery(q) => {
       self.apps_query.set(q)
       none
@@ -1363,6 +1671,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       for k in marks {
         if k.state.answer != CardAnswer::Open && self.card_answer(k.id) != k.state.answer {
           self.edit_card(k.id, fn(_s : CardState) { k.state })
+        } else if k.state.failed && self.card_answer(k.id) != CardAnswer::Open {
+          // (an answer refused: the card open again with what was sent, QuestionCard.tsx `failed`)
+          self.edit_card(k.id, fn(_s : CardState) { k.state })
         }
       }
       none
@@ -1387,9 +1698,21 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::PluginsLoaded(ps) => {
-      self.plugins.set(ps)
+      signals::batch(fn() {
+        self.plugins.set(ps)
+        self.plugins_feed.set(PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] })
+      })
       none
     }
+    AppAction::PluginsFed(ps, feed) => {
+      signals::batch(fn() {
+        self.plugins.set(ps)
+        self.plugins_feed.set(feed)
+      })
+      none
+    }
+    // (the catalog's read is the channels' too)
+    AppAction::ReloadPlugins => [Effect::RefreshChannels]
     AppAction::AppsLoaded(xs) => {
       self.apps.set(xs)
       none
@@ -1409,6 +1732,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         collaborator_id: "",
         collaborator_name: "",
         target: NewTaskTarget::TargetCloud,
+        asking: false,
+        recipient: "",
+        recipient_name: "",
+        model: None,
       }))
       none
     }
@@ -1426,12 +1753,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         collaborator_id: person_id,
         collaborator_name: person_name,
         target: NewTaskTarget::TargetCloud,
+        asking: false,
+        recipient: "",
+        recipient_name: "",
+        model: None,
       }))
       none
     }
     AppAction::CloseNewTask => {
       self.new_task.set(None)
-      none
+      // (its files go with the window)
+      self.let_go_new_task_files()
     }
     AppAction::NewTaskType(text) => {
       match signals::untracked(fn() { self.new_task.get() }) {
@@ -1443,45 +1775,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
-    AppAction::NewTaskSubmit =>
-      match signals::untracked(fn() { self.new_task.get() }) {
-        Some(d) => {
-          let words = d.text.trim(" ").to_string()
-          if words == "" || d.stage == NewTaskStage::NewTaskStarting {
-            return none
-          }
-          self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
-          if d.collaborator_id != "" {
-            [Effect::StartCollaboration(d.key, d.collaborator_workspace, [d.collaborator_id], words)]
-          } else {
-            match d.target {
-              NewTaskTarget::TargetCloud => [Effect::StartTask(d.key, words)]
-              t => [Effect::StartTaskAt(d.key, words, t)]
-            }
-          }
-        }
-        None => none
-      }
-    AppAction::NewTaskStarted(key, conv) => {
-      match signals::untracked(fn() { self.new_task.get() }) {
-        Some(d) =>
-          if d.key == key {
-            // (the Task made opens beside the board, as the panel's `onCreated` opens it)
-            self.new_task.set(None)
-            let view = signals::untracked(fn() { self.tasks_view.get() })
-            self.go(Route::Tasks(view, None, Some(conv)))
-          }
-        None => ()
-      }
-      none
-    }
-    AppAction::NewTaskFailed(key, why) => {
-      match signals::untracked(fn() { self.new_task.get() }) {
-        Some(d) => if d.key == key { self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskRefused(why) })) }
-        None => ()
-      }
-      none
-    }
+    AppAction::NewTaskSubmit => self.submit_new_task()
+    AppAction::NewTaskStarted(key, conv) => self.new_task_made(key, conv)
+    AppAction::NewTaskFailed(key, why) => self.new_task_refused(key, why)
+    AppAction::NewTaskKind(_) | AppAction::NewTaskRecipient(_, _) | AppAction::NewTaskPerson(_, _) | AppAction::NewTaskModel(_) |
+    AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
+    self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_) | AppAction::ChooseSuggestion(_) |
     AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
@@ -1532,6 +1831,24 @@ fn AppModel::open_link(self : AppModel, l : AppLink) -> Array[Effect] {
     _ => ()
   }
   self.settings.set(None)
+  match l {
+    AppLink::LinkTask(ws, group, task) => {
+      let cur_ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+      if ws != "" && cur_ws != "" && cur_ws != ws {
+        self.more.pending_task_link = Some((ws, group, task, true))
+        return [Effect::Surface(SurfaceFx::SelectWorkspace(ws))]
+      }
+      self.go(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(task)))
+      if ws != "" && cur_ws == "" {
+        // Defer OpenTaskIn until WorkspacesLoaded confirms or switches to the link's workspace (avoid double fetch).
+        self.more.pending_task_link = Some((ws, group, task, false))
+        return []
+      }
+      self.more.pending_task_link = None
+      return if group != "" { [Effect::More(MoreCmd::OpenTaskIn(group, task))] } else { [] }
+    }
+    _ => self.more.pending_task_link = None
+  }
   self.go(l.route(view=signals::untracked(fn() { self.tasks_view.get() })))
   match l {
     AppLink::LinkMiniApp(token) => [Effect::OpenAppLink(token)]
@@ -1580,6 +1897,17 @@ pub fn AppModel::thread_messages(self : AppModel, id : String) -> Array[Message]
     }
   }
   if id == "home" { self.chat.get() } else { [] }
+}
+
+///|
+/// A conversation's title as loaded (`ThreadTitleLoaded`), "" when none is known.
+pub fn AppModel::thread_title(self : AppModel, id : String) -> String {
+  for t in self.thread_titles.get() {
+    if t.0 == id {
+      return t.1
+    }
+  }
+  ""
 }
 
 ///|
@@ -1634,7 +1962,7 @@ fn AppModel::edit_card(self : AppModel, id : String, f : (CardState) -> CardStat
     // (a card first touched: its fresh state from the chat that holds it)
     match find_card(signals::untracked(fn() { self.all_messages() }), id) {
       Some(c) => next.push((id, f(card_state_new(c))))
-      None => next.push((id, f(CardState::{ pick: "", values: [], answer: CardAnswer::Open })))
+      None => next.push((id, f(card_state_blank())))
     }
   }
   self.cards.set(next)
@@ -1738,11 +2066,12 @@ pub fn home_view_route(pref : String, view : TasksView) -> Route {
 }
 
 ///|
-/// The words scale this device's Appearance › Font size (`fontSize`) sets: small 0.90, default 1.00, large 1.12.
+/// The words scale this device's Appearance › Font size (`fontSize`) sets: small 0.90, default 1.00, large 1.10
+/// (1:1 with React `commaAppearance.css` 90% / 100% / 110%).
 pub fn font_scale_for(size : String) -> Double {
   match size {
     "small" => 0.9
-    "large" => 1.12
+    "large" => 1.1
     _ => 1.0
   }
 }

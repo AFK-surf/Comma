@@ -42,7 +42,7 @@ pub struct BillingView {
 }
 
 ///|
-/// A Task label of the Group's catalog.
+/// A Task label of the Group's catalog (`task_count`: `Some(n)` when known from the Task list, `None` while unknown).
 #derive(Eq, Debug)
 pub struct LabelRow {
   id : String
@@ -50,6 +50,33 @@ pub struct LabelRow {
   color : String
   description : String
   created_ms : Int64
+  task_count : Option[Int]
+}
+
+///|
+/// A statement in Settings › Condensed Workspace.
+#derive(Eq, Debug)
+pub struct CondensedStatementRow {
+  pub id : String
+  pub text : String
+}
+
+///|
+/// Settings › Condensed Workspace state.
+#derive(Eq, Debug)
+pub struct CondensedView {
+  pub enabled : Bool
+  pub statements : Array[CondensedStatementRow]
+  pub bytes : Int64
+  pub recommended_max_bytes : Int64
+}
+
+///|
+/// Settings › Devices › Add device enrollment result.
+#derive(Eq, Debug)
+pub struct DeviceEnrollmentView {
+  pub command : String
+  pub expires_at : Int64
 }
 
 ///|
@@ -87,38 +114,118 @@ pub struct BriefingView {
 }
 
 ///|
-/// The voice line and the voice API keys.
+/// The voice line, preferences, readiness and the voice API keys.
 #derive(Eq, Debug)
 pub struct VoiceView {
   lines : Array[String]
   // (number, verified, PIN set)
   numbers : Array[(String, Bool, Bool)]
-  // (key id, name, prefix)
-  keys : Array[(String, String, String)]
+  // (key id, name, prefix, active)
+  keys : Array[(String, String, String, Bool)]
+  ready : Bool
+  call_ready : Bool
+  readiness_reason : String
+  // "" (default) | "preset" | "custom"
+  voice_kind : String
+  voice_name : String
+  custom_voice_name : String
+  custom_voice_desc : String
+  router_calls : Bool
+  voices : Array[String]
+  verify_sent_e164 : String
+  created_key_secret : String
+  created_key_readiness_url : String
+  preview_ready : Bool
+}
+
+pub let voice_view_empty : VoiceView = VoiceView::{
+  lines: [],
+  numbers: [],
+  keys: [],
+  ready: false,
+  call_ready: false,
+  readiness_reason: "",
+  voice_kind: "",
+  voice_name: "",
+  custom_voice_name: "",
+  custom_voice_desc: "",
+  router_calls: true,
+  voices: [],
+  verify_sent_e164: "",
+  created_key_secret: "",
+  created_key_readiness_url: "",
+  preview_ready: false,
 }
 
 ///|
-/// A provider profile: its id, name, source and the models it serves.
+/// Host ability advertising real audio playback for voice preview clips.
+pub let voice_preview_audio : String = "voice_preview_audio"
+
+///|
+/// A plan's quota window: its period ("5h", "week" or the provider's own), the one model it is of ("" none), what is
+/// left (-1 unknown) and when it resets ("" unknown).
+#derive(Eq, Debug)
+pub struct QuotaRow {
+  period : String
+  model : String
+  percent : Int
+  reset_at : String
+}
+
+///|
+/// A provider profile: its id, name, source and the source's name, the models it lists (none while it is off),
+/// whether it is a signed-in plan, off, how it stands (`active`, `checking`, a refusal), its key's last characters,
+/// its plan and windows.
 #derive(Eq, Debug)
 pub struct ProfileRow {
   id : String
   name : String
   source : String
+  provider : String
   models : Array[String]
+  subscription : Bool
+  disabled : Bool
+  status : String
+  key_hint : String
+  plan : String
+  windows : Array[QuotaRow]
 }
 
 ///|
-/// Model & API: the Router's and the Tasks' model ("" Comma's built-in; else `model` through `profile`), where Tasks
-/// run, how the Router writes, and the provider profiles.
+/// A model the Agents may run: its id, name, family ("" its name), maker, efforts and the usable profiles serving it.
+#derive(Eq, Debug)
+pub struct PickModel {
+  id : String
+  name : String
+  family : String
+  vendor : String
+  efforts : Array[String]
+  serving : Array[String]
+}
+
+///|
+/// Model & API: the Router's and the Tasks' model (model "" Comma's built-in, profile "" the system's choice, effort ""
+/// its default, whether pay-per-use keys may run it), where Tasks run, how the Router writes, the provider profiles, the
+/// models to choose from, and whether the profiles and the catalog were read (`listed`).
 #derive(Eq, Debug)
 pub struct ModelsView {
-  router : (String, String)
-  task : (String, String)
+  router : (String, String, String, Bool)
+  task : (String, String, String, Bool)
   place : String
   sandboxes : Bool
   reply_style : String
   profiles : Array[ProfileRow]
+  models : Array[PickModel]
+  listed : Bool
 }
+
+///|
+/// A profile with nothing of its own yet (for building one field by field).
+pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", windows: [] }
+
+///|
+/// Model & API with nothing read: Comma's built-in for both Agents, Tasks in Salix, no profiles, not listed yet.
+pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "default", profiles: [], models: [], listed: false }
 
 ///|
 /// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
@@ -131,6 +238,19 @@ pub struct PersonRow {
   sends : Option[(String, Bool)]
   receives : String
   blocked : Bool
+}
+
+///|
+/// An incoming task request sent by another person to this workspace (`TaskRequestIncoming`).
+#derive(Eq, Debug)
+pub struct IncomingRequestRow {
+  pub id : String
+  pub sender : String
+  pub email : String
+  pub title : String
+  pub content : String
+  pub status : String
+  pub created_ms : Int64
 }
 
 ///|
@@ -165,6 +285,12 @@ pub struct SettingsFeed {
   voice_failed : Bool
   people : Option[Array[PersonRow]]
   people_failed : String
+  condensed : Option[CondensedView]
+  condensed_failed : Bool
+  enrollment : Option[DeviceEnrollmentView]
+  enrollment_failed : Bool
+  incoming_requests : Option[Array[IncomingRequestRow]]
+  incoming_requests_failed : Bool
   team : Bool
   // The changes in flight by key, and the one that failed last (key, code).
   busy : Array[String]
@@ -201,6 +327,12 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   voice_failed: false,
   people: None,
   people_failed: "",
+  condensed: None,
+  condensed_failed: false,
+  enrollment: None,
+  enrollment_failed: false,
+  incoming_requests: None,
+  incoming_requests_failed: false,
   team: false,
   busy: [],
   failed: None,
@@ -233,16 +365,33 @@ pub enum SettingsCmd {
   Unarchive(String)
   // A Task archived (the phone's Task menu).
   ArchiveTask(String)
+  // A Task's review accepted (Home's deck: Mark as done, `tasks.accept`); the core's `accept:<id>` says how it went.
+  AcceptTask(String)
   MoreArchived
   StopSharing(String)
   MoreShared
   SetBriefing(String, String)
   RemoveVoiceNumber(String)
+  VoiceVerifyStart(String, String)
+  VoiceVerifyCheck(String, String, String)
+  ClearVoiceVerify
+  VoiceSetPin(String, String)
+  VoiceSetPreferences(Option[(String, String)], Option[Bool])
+  VoiceCreateCustom(String, String)
+  VoicePreview(String, String, String)
+  VoiceCreateKey(String)
+  VoiceSetKeyActive(String, Bool)
+  ClearVoiceCreatedKey
   DeleteVoiceKey(String)
-  SetModel(String, String, String)
+  // (router | task, model, profile, effort, allow_paid)
+  SetModel(String, String, String, String, Bool)
   SetTaskPlace(String)
   SetReplyStyle(String)
   AddProfile(String, String, String)
+  // A profile's one change (id, disabled | name | api_key, its value), removal, and its quota read again.
+  ChangeProfile(String, String, String)
+  DeleteProfile(String)
+  CheckProfile(String)
   SaveInstructions(String)
   SetRequestMode(String, Bool)
   RevokeGrant(String)
@@ -250,7 +399,15 @@ pub enum SettingsCmd {
   Unblock(String)
   // (grant, key, words)
   SendRequest(String, String, String)
+  AcceptTaskRequest(String)
+  DeclineTaskRequest(String, String)
   SetPref(String, String)
+  SetCondensedEnabled(Bool)
+  AddCondensed(String)
+  ReplaceCondensed(String, String)
+  RemoveCondensed(String)
+  EnrollDevice
+  ClearEnrollment
 }
 
 ///|
@@ -263,8 +420,16 @@ pub enum SettingsDialog {
   DeleteAccount
   SystemPrompt
   AddProvider
+  // A profile's page: its quota, turning it on or off, its name, its key, removing it.
+  ManageProfile(String)
   NewLabel
   EditLabel(String)
+  AddDevice
+  CondensedStatement(String)
+  VoiceCustom
+  VoiceAddNumber(String)
+  VoiceSetPin(String)
+  VoiceNewKey
   // People: a request to a person (their grant, their name).
   RequestTo(String, String)
 }
@@ -306,6 +471,20 @@ pub fn AppModel::pref_on(self : AppModel, key : String, default : Bool) -> Bool 
 /// this device turned it on in Debug (`peopleEnabled`).
 pub fn AppModel::people_enabled(self : AppModel) -> Bool {
   self.settings_feed.get().team || self.pref_on("peopleEnabled", false)
+}
+
+///|
+/// Debug feature flags consumed across Settings, Home, and Chat Sidebar (`AppSettingsRoute.tsx` / `RouteScreens.tsx`).
+pub fn AppModel::condensed_workspace_visible(self : AppModel) -> Bool {
+  self.pref_on("condensedWorkspaceSettingsVisible", false)
+}
+
+pub fn AppModel::home_desk_enabled(self : AppModel) -> Bool {
+  self.pref_on("homeDeskEnabled", true)
+}
+
+pub fn AppModel::session_history_enabled(self : AppModel) -> Bool {
+  self.pref_on("sessionHistoryEnabled", false)
 }
 
 fn with_pref(prefs : Array[(String, String)], key : String, value : String) -> Array[(String, String)] {
@@ -360,10 +539,21 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       if signals::untracked(fn() { self.settings_feed.get() }) != f {
         self.settings_feed.set(f)
       }
+      if f.team {
+        match signals::untracked(fn() { self.settings.get() }) {
+          Some(cur) =>
+            match team_unavailable_redirect(cur) {
+              Some(next) => self.settings.set(Some(next))
+              None => ()
+            }
+          None => ()
+        }
+      }
       none
     }
     SettingsAction::PrefsLoaded(ps) => {
       self.prefs.set(ps)
+      self.appearance_from_prefs(ps)
       // (signed in before the preferences came, and not moved since: on to the default Home view)
       if self.landing && signals::untracked(fn() { self.login.get() }) == LoginStage::SignedIn {
         let want = home_view_route(self.pref("defaultHomeView", "home"), signals::untracked(fn() { self.tasks_view.get() }))
@@ -409,19 +599,39 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
             Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(ModelsView::{ ..m, place: p }) })
             None => ()
           }
-        SettingsCmd::SetModel(which, model, profile) =>
+        SettingsCmd::SetModel(which, model, profile, effort, paid) =>
           match f.models {
-            Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(if which == "router" { ModelsView::{ ..m, router: (model, profile) } } else { ModelsView::{ ..m, task: (model, profile) } }) })
+            Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(if which == "router" { ModelsView::{ ..m, router: (model, profile, effort, paid) } } else { ModelsView::{ ..m, task: (model, profile, effort, paid) } }) })
             None => ()
           }
         SettingsCmd::DeleteVoiceKey(k) =>
           match f.voice {
-            Some(v) => self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, keys: without_id(v.keys, fn(x : (String, String, String)) { x.0 != k }) }) })
+            Some(v) => self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, keys: without_id(v.keys, fn(x : (String, String, String, Bool)) { x.0 != k }) }) })
+            None => ()
+          }
+        SettingsCmd::ClearVoiceCreatedKey =>
+          match f.voice {
+            Some(v) =>
+              if v.created_key_secret != "" || v.created_key_readiness_url != "" {
+                self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, created_key_secret: "", created_key_readiness_url: "" }) })
+              }
+            None => ()
+          }
+        SettingsCmd::ClearVoiceVerify =>
+          match f.voice {
+            Some(v) =>
+              if v.verify_sent_e164 != "" {
+                self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, verify_sent_e164: "" }) })
+              }
             None => ()
           }
         // (a dialog that sent what it asked closes)
         SettingsCmd::SaveName(_) | SettingsCmd::SaveInstructions(_) | SettingsCmd::AddProfile(_, _, _) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
+        SettingsCmd::ClearEnrollment =>
+          if f.enrollment.is_some() || f.enrollment_failed {
+            self.settings_feed.set(SettingsFeed::{ ..f, enrollment: None, enrollment_failed: false })
+          }
         _ => ()
       }
       [Effect::Settings(c)]
@@ -436,7 +646,7 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
     SettingsTab::General => ["tone", "style", "language", "locale", "system prompt", "语气", "语言", "系统提示词"]
     SettingsTab::Privacy => ["privacy", "location", "analytics", "telemetry", "sessions", "devices", "隐私", "位置", "统计", "设备"]
     SettingsTab::Profile => ["account", "name", "email", "avatar", "sign out", "delete", "账户", "邮箱", "头像", "注销"]
-    SettingsTab::Appearance => ["theme", "dark", "light", "font", "motion", "主题", "字体", "深色"]
+    SettingsTab::Appearance => ["theme", "dark", "light", "font", "motion", "transparency", "translucent", "blur", "vibrancy", "主题", "字体", "深色", "透明", "毛玻璃"]
     SettingsTab::Notifications => ["notification", "sound", "badge", "通知", "声音"]
     SettingsTab::KeyboardShortcuts => ["hotkey", "shortcut", "keyboard", "快捷键", "键盘"]
     SettingsTab::UsageBilling => ["billing", "credits", "subscription", "invoice", "plan", "账单", "额度", "订阅", "发票"]
@@ -445,9 +655,11 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
     SettingsTab::Channels => ["slack", "feishu", "telegram", "wechat", "signal", "channel", "频道", "微信", "飞书"]
     SettingsTab::Browser => ["browser", "cookie", "web", "浏览器"]
     SettingsTab::Labels => ["label", "tag", "标签"]
+    SettingsTab::CondensedWorkspace => ["condensed", "workspace", "facts", "agents", "共享事实"]
     SettingsTab::Models => ["model", "provider", "api", "key", "模型", "密钥"]
     SettingsTab::Voice => ["voice", "call", "phone", "microphone", "语音", "电话", "麦克风"]
     SettingsTab::Permissions => ["permission", "privacy", "macOS", "权限", "隐私"]
+    SettingsTab::About => ["about", "version", "update", "check for updates", "关于", "版本", "更新"]
     SettingsTab::ArchivedTasks => ["archive", "archived", "unarchive", "归档"]
     SettingsTab::SharedTasks => ["share", "shared", "link", "public", "分享", "链接"]
     SettingsTab::TaskRequests => ["request", "invite", "people", "请求", "邀请"]
@@ -487,9 +699,9 @@ pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool
 
 ///|
 /// The categories the sidebar shows for `query`, by group (a group with none is left out); `label` names each.
-pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   let out : Array[(String, Array[SettingsTab])] = []
-  for g in settings_groups(team~) {
+  for g in settings_groups(team~, platform~, web~, condensed~) {
     let kept : Array[SettingsTab] = []
     for t in g.1 {
       if settings_matches(t, label(t), query) {
@@ -513,10 +725,276 @@ pub fn SettingsTab::area(self : SettingsTab) -> String {
     SettingsTab::UsageBilling => "usage"
     SettingsTab::Models => "models"
     SettingsTab::Labels => "labels"
+    SettingsTab::CondensedWorkspace => "condensed"
     SettingsTab::Briefing => "briefing"
     SettingsTab::Voice => "voice"
     SettingsTab::ArchivedTasks => "archived"
     SettingsTab::SharedTasks => "shared"
+    SettingsTab::TaskRequests => "task_requests"
     _ => ""
   }
+}
+
+// --- Appearance preferences ------------------------------------------------------------------------------------------
+// The theme picker's choice and Theme Studio's sample are this device's preferences under the React keys
+// (native-bridge capability-leaves.ts `commaClientAppearancePreferencesSchema`: `theme`, `customHue`, `customChroma`,
+// `customLightness`, `customScheme`), kept by the host as every preference is and read back with them.
+
+///|
+/// The theme picker's choice as its preference names it.
+pub fn ThemeChoice::pref_id(self : ThemeChoice) -> String {
+  match self {
+    ThemeChoice::Default => "default"
+    ThemeChoice::Light => "light"
+    ThemeChoice::SignalLight => "signal-light"
+    ThemeChoice::Dark => "dark"
+    ThemeChoice::SignalDark => "signal-dark"
+    ThemeChoice::Custom => "custom"
+  }
+}
+
+///|
+/// The choice a kept `theme` names (commaAppearance.tsx `canonicalizeThemePreference`: the retired names their
+/// successors', anything else Comma's default).
+pub fn theme_choice_of(id : String) -> ThemeChoice {
+  match id {
+    "light" => ThemeChoice::Light
+    "signal-light" => ThemeChoice::SignalLight
+    "dark" | "magic-blue" | "classic-dark" | "twilight" | "ink" => ThemeChoice::Dark
+    "signal-dark" => ThemeChoice::SignalDark
+    "custom" => ThemeChoice::Custom
+    _ => ThemeChoice::Default
+  }
+}
+
+///|
+/// Theme Studio's scheme as `customScheme` names it.
+pub fn Scheme::pref_id(self : Scheme) -> String {
+  match self {
+    Scheme::System => "system"
+    Scheme::Light => "light"
+    Scheme::Dark => "dark"
+  }
+}
+
+fn scheme_of_pref(id : String) -> Scheme {
+  match id {
+    "light" => Scheme::Light
+    "dark" => Scheme::Dark
+    _ => Scheme::System
+  }
+}
+
+///|
+/// The preferences a theme choice `t` with Theme Studio's sample `s` is kept as.
+pub fn appearance_prefs(t : ThemeChoice, s : Studio) -> Array[(String, String)] {
+  [
+    ("theme", t.pref_id()),
+    ("customHue", "\{s.hue}"),
+    ("customChroma", "\{s.chroma}"),
+    ("customLightness", "\{s.lightness}"),
+    ("customScheme", s.scheme.pref_id()),
+  ]
+}
+
+fn pref_number(prefs : Array[(String, String)], key : String, default : Double) -> Double {
+  for p in prefs {
+    if p.0 == key {
+      return dmath::parse_double(p.1).unwrap_or(default)
+    }
+  }
+  default
+}
+
+fn pref_text(prefs : Array[(String, String)], key : String) -> Option[String] {
+  for p in prefs {
+    if p.0 == key {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+// (the kept appearance back into the theme choice and the sample, where it was kept)
+fn AppModel::appearance_from_prefs(self : AppModel, ps : Array[(String, String)]) -> Unit {
+  match pref_text(ps, "theme") {
+    Some(id) => {
+      let d = studio_default
+      let s = Studio::{
+        hue: pref_number(ps, "customHue", d.hue),
+        chroma: pref_number(ps, "customChroma", d.chroma),
+        lightness: pref_number(ps, "customLightness", d.lightness),
+        scheme: scheme_of_pref(pref_text(ps, "customScheme").unwrap_or("system")),
+      }
+      if signals::untracked(fn() { self.studio.get() }) != s {
+        self.studio.set(s)
+      }
+      let t = theme_choice_of(id)
+      if signals::untracked(fn() { self.theme.get() }) != t {
+        self.theme.set(t)
+      }
+    }
+    None => ()
+  }
+}
+
+// (a theme choice or a sample made: shown at once and kept as the preferences say it, the host told each)
+fn AppModel::keep_appearance(self : AppModel) -> Array[Effect] {
+  let kept = appearance_prefs(signals::untracked(fn() { self.theme.get() }), signals::untracked(fn() { self.studio.get() }))
+  let mut ps = signals::untracked(fn() { self.prefs.get() })
+  let out : Array[Effect] = []
+  for kv in kept {
+    if pref_text(ps, kv.0) != Some(kv.1) {
+      ps = with_pref(ps, kv.0, kv.1)
+      out.push(Effect::Settings(SettingsCmd::SetPref(kv.0, kv.1)))
+    }
+  }
+  if out.length() > 0 {
+    self.prefs.set(ps)
+  }
+  out
+}
+
+// --- Settings' item search -------------------------------------------------------------------------------------------
+// The sidebar's search finds the settings themselves, not only their categories (settingsRegistry.ts
+// `createSettingsRegistry().search`, SettingsPage.tsx `searchGroups`): each row of a category, under its section, is
+// found by every word typed in its category's name and keywords, its section's heading, its title, its description and
+// its own keywords; the best first (its title the search, then beginning with it, then holding it, then its
+// description holding it), grouped by category and section in the sidebar's order.
+
+///|
+/// One row Settings' search finds: its category, its section's heading ("" none), its title, its description and the
+/// words it is found by beside them.
+#derive(Eq, Debug)
+pub struct SettingsItem {
+  pub tab : SettingsTab
+  pub section : String
+  pub title : String
+  pub description : String
+  pub keywords : Array[String]
+}
+
+// (settingsRegistry.ts `normalizeSearchText`: lower case, runs of space one, trimmed)
+fn search_text(s : String) -> String {
+  let low = lower(s)
+  let b = StringBuilder::new()
+  let mut space = false
+  let mut i = 0
+  while i < low.length() {
+    let ch = low.code_unit_at(i)
+    if ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D {
+      space = true
+    } else {
+      if space && b.to_string() != "" {
+        b.write_string(" ")
+      }
+      space = false
+      b.write_string(low.view(i, i + 1).to_string())
+    }
+    i += 1
+  }
+  b.to_string()
+}
+
+fn split_words(q : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  let mut i = 0
+  while i <= q.length() {
+    if i == q.length() || q.code_unit_at(i) == 0x20 {
+      if i > from {
+        out.push(q.view(from, i).to_string())
+      }
+      from = i + 1
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// What `query` finds of `items` (each category named by `label`), grouped by category and section in the order the
+/// items come (the sidebar's), each group's best first; none for an empty search.
+pub fn settings_search(items : Array[SettingsItem], query : String, label : (SettingsTab) -> String) -> Array[(SettingsTab, String, Array[SettingsItem])] {
+  let q = search_text(query)
+  if q == "" {
+    return []
+  }
+  let words = split_words(q)
+  let found : Array[(Int, Int, SettingsItem)] = []
+  for i, it in items {
+    let all = [label(it.tab), it.section, it.title, it.description]
+    for k in settings_keywords(it.tab) {
+      all.push(k)
+    }
+    for k in it.keywords {
+      all.push(k)
+    }
+    let hay = search_text(all.join(" "))
+    let mut every = true
+    for w in words {
+      if !hay.contains(w) {
+        every = false
+      }
+    }
+    if every {
+      let title = search_text(it.title)
+      let score = if title == q { 0 } else if title.starts_with(q) { 1 } else if title.contains(q) { 2 } else if search_text(it.description).contains(q) { 3 } else { 4 }
+      found.push((score, i, it))
+    }
+  }
+  // (the best first, those as good in the order they come)
+  let ranked : Array[(Int, Int, SettingsItem)] = []
+  for score in [0, 1, 2, 3, 4] {
+    for f in found {
+      if f.0 == score {
+        ranked.push(f)
+      }
+    }
+  }
+  let out : Array[(SettingsTab, String, Array[SettingsItem])] = []
+  for it in items {
+    let mut seen = false
+    for g in out {
+      if g.0 == it.tab && g.1 == it.section {
+        seen = true
+      }
+    }
+    if seen {
+      continue
+    }
+    let group : Array[SettingsItem] = []
+    for f in ranked {
+      if f.2.tab == it.tab && f.2.section == it.section {
+        group.push(f.2)
+      }
+    }
+    if group.length() > 0 {
+      out.push((it.tab, it.section, group))
+    }
+  }
+  out
+}
+
+///|
+/// The words under a found row (SettingsPage.tsx `searchResultContext`): its description or the first of its keywords
+/// holding a word typed, else its description.
+pub fn settings_search_context(it : SettingsItem, query : String) -> String {
+  let words = split_words(search_text(query))
+  let candidates : Array[String] = []
+  if it.description != "" {
+    candidates.push(it.description)
+  }
+  for k in it.keywords {
+    candidates.push(k)
+  }
+  for c in candidates {
+    let n = search_text(c)
+    for w in words {
+      if n.contains(w) {
+        return c
+      }
+    }
+  }
+  it.description
 }

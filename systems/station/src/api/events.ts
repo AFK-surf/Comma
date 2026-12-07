@@ -47,16 +47,20 @@ export type EventsDeps = {
   live?(key: string, from: number, last: number | null, send: (message: unknown) => void): () => void;
   /// Whether a session is still there (a summary is told only of one that is).
   sessionExists(key: string): boolean;
+  /// Which Connector host (`salix:<ws>`) owns a session or thread, when scoped; null for unscoped/unknown.
+  sessionHostOf?(key: string): string | null;
+  threadHostOf?(id: number): string | null;
   /// The overview as `viewer` sees it, in `lang` (GET /overview); none until the agents' side is up.
-  overview?(viewer: Viewer, lang: Lang): Promise<unknown>;
+  overview?(viewer: Viewer, lang: Lang, host?: string | null): Promise<unknown>;
   /// A session's process state (the overview counts running and warm ones).
   processState?(key: string): string;
   /// Someone follows again, after nobody did (allowances are read again then).
   followed?(): void;
 };
 
-/// A viewer's streams in one language: what their sidebar and overview are told by.
-const viewerKey = (viewer: Viewer, lang: Lang) => `${viewer.email}\0${viewer.workspace}\0${lang}`;
+/// A viewer's streams in one language (and host scope, for desktop multi-workspace): what their sidebar and overview are told by.
+const viewerKey = (viewer: Viewer, lang: Lang, scopeHost: string | null = null) =>
+  `${viewer.email}\0${viewer.workspace}\0${lang}\0${scopeHost ?? ""}`;
 
 /// Whom an event is for: the streams all it says holds of; nothing said, every one.
 type To = {
@@ -64,6 +68,9 @@ type To = {
   viewer?: string;
   /// Whose viewer has that email.
   email?: string;
+  /// Host scope (`salix:<ws>`). `null` means unscoped (no Workspace host), so host-scoped desktop streams do not
+  /// receive it; `undefined` is only used when `viewer` already carries the stream's host scope.
+  host?: string | null;
 };
 
 type Client = {
@@ -71,6 +78,7 @@ type Client = {
   viewer: Viewer;
   lang: Lang;
   host: boolean;
+  scopeHost: string | null;
   /// Its own (a session's steps, a log, a host sample, `missed`): not of the log, and without an id (event-log.ts).
   send(event: string, data: unknown): void;
   raw(text: string): void;
@@ -148,7 +156,7 @@ export class Events {
   /// Opens a stream for `viewer`: their sidebar's changes are told against what their streams were told of it last.
   /// `since`: the last id the client heard (`<run>.<n>`), from the stream it lost; what was told after it is told first,
   /// and their sidebar and overview as they are now (RESUMED says so), or `missed`.
-  async open(viewer: Viewer, lang: Lang, host: boolean, live: [string, number, number | null][], logs: [string, number][], since: string | null = null): Promise<Answer> {
+  async open(viewer: Viewer, lang: Lang, host: boolean, live: [string, number, number | null][], logs: [string, number][], since: string | null = null, scopeHost: string | null = null): Promise<Answer> {
     const queue: string[] = [];
     let wakeReader: (() => void) | null = null;
     let closed = false;
@@ -162,6 +170,7 @@ export class Events {
       viewer,
       lang,
       host,
+      scopeHost,
       send: (event, data) => push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
       raw: push,
       stops: [],
@@ -169,7 +178,7 @@ export class Events {
     };
     push("retry: 3000\n\n");
     // Coming back where all that was told since is kept (their sidebar told on this run too).
-    const k = viewerKey(viewer, lang);
+    const k = viewerKey(viewer, lang, scopeHost);
     const resumes = since !== null && this.rowsTold.has(k) && this.log.has(since);
     if (since !== null && !resumes) {
       // Why, for the log: a station whose streams are never resumed has every client read it again each time.
@@ -181,7 +190,8 @@ export class Events {
       // answers, so the client's own reading of it comes after); where it changed while none of their streams was
       // there, their other streams are told. Their overview is told as it next is.
       try {
-        this.tellRows(viewer, lang, JSON.parse(await this.deps.readers.read("chats", { viewer, archived: false }, lang)) as any[]);
+        const allRows = JSON.parse(await this.deps.readers.read("chats", { viewer, archived: false }, lang)) as any[];
+        this.tellRows(viewer, lang, this.rowsForScope(allRows, scopeHost), scopeHost);
       } catch (error) {
         log.warn("events", "sidebar rows not read", { error: (error as Error).message });
       }
@@ -329,7 +339,19 @@ export class Events {
 
   /// Whether a stream is one `to` says.
   private reaches(c: Client, to: To): boolean {
-    return (to.viewer === undefined || to.viewer === viewerKey(c.viewer, c.lang)) && (to.email === undefined || to.email.toLowerCase() === c.viewer.email.toLowerCase());
+    if (to.viewer !== undefined && to.viewer !== viewerKey(c.viewer, c.lang, c.scopeHost)) return false;
+    if (to.email !== undefined && to.email.toLowerCase() !== c.viewer.email.toLowerCase()) return false;
+    if (c.scopeHost !== null && to.viewer === undefined && to.host !== c.scopeHost) return false;
+    return true;
+  }
+
+  /// Filters sidebar rows to `scopeHost` when the stream is scoped to one desktop Workspace.
+  private rowsForScope(rows: any[], scopeHost: string | null): any[] {
+    if (scopeHost === null || !this.deps.threadHostOf) return rows;
+    return rows.filter((row) => {
+      const tid = typeof row?.thread === "number" ? row.thread : Number(row?.thread);
+      return Number.isFinite(tid) && this.deps.threadHostOf!(tid) === scopeHost;
+    });
   }
 
   private storeChanged(change: StoreChange) {
@@ -342,7 +364,7 @@ export class Events {
         this.dirty.sessions.delete(change.key);
         this.states.delete(change.key);
         this.overviewChanged();
-        this.emit("session-removed", { key: change.key }, {}, `session\0${change.key}`);
+        this.emit("session-removed", { key: change.key }, { host: change.host ?? null }, `session\0${change.key}`);
         this.rowsChanged(null);
         break;
       case "thread": {
@@ -351,22 +373,26 @@ export class Events {
         if (this.listening() && who && change.entries.length > 0) {
           const first = change.entries[0].n;
           const last = change.entries.at(-1)!.n;
+          const ownerHost = this.deps.threadHostOf?.(change.id) ?? null;
+          const to: To = { host: ownerHost };
           // Entries as the pages show them (with their authors' names), read off the main thread.
           void this.deps.readers
             .read("entries", { viewer: who.viewer, thread: change.id, params: [["from", String(first)], ["to", String(last)]] }, who.lang)
-            .then((text) => this.emit("thread", { id: change.id, entries: JSON.parse(text).entries }), (e) => log.warn("events", "thread event not sent", { error: (e as Error).message }));
+            .then((text) => this.emit("thread", { id: change.id, entries: JSON.parse(text).entries }, to), (e) => log.warn("events", "thread event not sent", { error: (e as Error).message }));
         }
         this.rowsChanged(null);
         break;
       }
       case "threadRemoved":
-        this.emit("thread-removed", { id: change.id });
+        this.emit("thread-removed", { id: change.id }, { host: change.host ?? null });
         this.rowsChanged(null);
         break;
-      case "read":
-        this.emit("read", { viewer: change.viewer, thread: change.thread, n: change.n }, { email: change.viewer });
+      case "read": {
+        const ownerHost = this.deps.threadHostOf?.(change.thread) ?? null;
+        this.emit("read", { viewer: change.viewer, thread: change.thread, n: change.n }, { email: change.viewer, host: ownerHost });
         this.rowsChanged(change.viewer);
         break;
+      }
       case "identities":
         // Who the viewer is on Slack: their overview says it, and their rows count it.
         this.overviewChanged();
@@ -378,14 +404,20 @@ export class Events {
         break;
       case "job":
         // A job as GET /jobs/:id answers it, so a client holding it puts it in place without reading anything again.
-        void this.deps.readers.read("job", { id: change.id }, "zh").then((text) => this.emit("job", JSON.parse(text), {}, `job\0${change.id}`), () => {});
+        void this.deps.readers.read("job", { id: change.id }, "zh").then((text) => {
+          const value = JSON.parse(text) as { session?: unknown };
+          const ownerHost = typeof value?.session === "string" ? (this.deps.sessionHostOf?.(value.session) ?? null) : null;
+          this.emit("job", value, { host: ownerHost }, `job\0${change.id}`);
+        }, () => {});
         break;
-      case "jobRemoved":
-        this.emit("job-removed", { id: change.id, session: change.session }, {}, `job\0${change.id}`);
+      case "jobRemoved": {
+        const ownerHost = this.deps.sessionHostOf?.(change.session) ?? null;
+        this.emit("job-removed", { id: change.id, session: change.session }, { host: ownerHost }, `job\0${change.id}`);
         break;
+      }
       case "usage":
         // Model calls were recorded: a page showing usage reads it again (it is too big to send to everyone).
-        this.emit("usage", {}, {}, "usage");
+        this.emit("usage", {}, { host: null }, "usage");
         break;
       case "processes":
       case "decisionChecks":
@@ -422,7 +454,8 @@ export class Events {
     for (const key of dirty.sessions) {
       if (!this.deps.sessionExists(key)) continue;
       try {
-        this.emit("session", JSON.parse(await this.deps.readers.read("summary", { key }, "zh")), {}, `session\0${key}`);
+        const ownerHost = this.deps.sessionHostOf?.(key) ?? null;
+        this.emit("session", JSON.parse(await this.deps.readers.read("summary", { key }, "zh")), { host: ownerHost }, `session\0${key}`);
       } catch (error) {
         log.warn("events", "session event not sent", { session: key, error: (error as Error).message });
       }
@@ -430,13 +463,13 @@ export class Events {
     // The overview to each viewer, in each language their streams were asked in.
     if (overview && this.deps.overview) {
       const seen = new Set<string>();
-      const viewers = this.clients.filter((c) => !seen.has(viewerKey(c.viewer, c.lang)) && seen.add(viewerKey(c.viewer, c.lang)));
+      const viewers = this.clients.filter((c) => !seen.has(viewerKey(c.viewer, c.lang, c.scopeHost)) && seen.add(viewerKey(c.viewer, c.lang, c.scopeHost)));
       await Promise.all(
-        viewers.map(async ({ viewer, lang }) => {
+        viewers.map(async ({ viewer, lang, scopeHost }) => {
           try {
-            const value = await this.deps.overview!(viewer, lang);
+            const value = await this.deps.overview!(viewer, lang, scopeHost);
             // Told only as it changed for them: a stream that comes back has every viewer's made again.
-            const k = viewerKey(viewer, lang);
+            const k = viewerKey(viewer, lang, scopeHost);
             const text = JSON.stringify(value);
             if (this.overviewTold.get(k) === text) return;
             this.overviewTold.set(k, text);
@@ -449,12 +482,12 @@ export class Events {
     }
     if (!dirty.rowsAll && dirty.rows.size === 0) return;
     const seen = new Set<string>();
-    const viewers = this.clients.filter((c) => (dirty.rowsAll || dirty.rows.has(c.viewer.email)) && !seen.has(viewerKey(c.viewer, c.lang)) && seen.add(viewerKey(c.viewer, c.lang)));
+    const viewers = this.clients.filter((c) => (dirty.rowsAll || dirty.rows.has(c.viewer.email)) && !seen.has(viewerKey(c.viewer, c.lang, c.scopeHost)) && seen.add(viewerKey(c.viewer, c.lang, c.scopeHost)));
     await Promise.all(
-      viewers.map(async ({ viewer, lang }) => {
+      viewers.map(async ({ viewer, lang, scopeHost }) => {
         let rows: any[];
         try {
-          rows = JSON.parse(await this.deps.readers.read("chats", { viewer, archived: false }, lang));
+          rows = this.rowsForScope(JSON.parse(await this.deps.readers.read("chats", { viewer, archived: false }, lang)), scopeHost);
         } catch (error) {
           log.warn("events", "sidebar rows not read", { error: (error as Error).message });
           return;
@@ -462,22 +495,22 @@ export class Events {
         // Their streams opened while it could not be read (nothing it changes by is told against), and what their
         // clients read of the station then failed as it did: now that it reads, those streams are ended. Each comes
         // back to one that is not resumed, and reads the station again.
-        const k = viewerKey(viewer, lang);
+        const k = viewerKey(viewer, lang, scopeHost);
         if (!this.rowsTold.has(k)) {
-          const streams = this.clients.filter((c) => viewerKey(c.viewer, c.lang) === k);
+          const streams = this.clients.filter((c) => viewerKey(c.viewer, c.lang, c.scopeHost) === k);
           log.info("events", "the sidebar reads again: its streams are ended, to read the station again", { streams: streams.length });
           for (const c of streams) c.end();
           return;
         }
-        this.tellRows(viewer, lang, rows);
+        this.tellRows(viewer, lang, rows, scopeHost);
       }),
     );
   }
 
   /// A viewer's sidebar as it is now (`rows`, in `lang`): the rows that changed since their streams were told it last
   /// are told to them (`chat`, `chat-removed`), and it is what is told against from now.
-  private tellRows(viewer: Viewer, lang: Lang, rows: any[]) {
-    const k = viewerKey(viewer, lang);
+  private tellRows(viewer: Viewer, lang: Lang, rows: any[], scopeHost: string | null = null) {
+    const k = viewerKey(viewer, lang, scopeHost);
     const now = new Map(rows.map((r) => [String(r.id ?? ""), JSON.stringify(r)]));
     const before = this.rowsTold.get(k);
     this.rowsTold.set(k, now);

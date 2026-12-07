@@ -1,0 +1,78 @@
+// Bridge render_app root ground behavior under translucent native window backdrop: root paints 0L while
+// translucent (preventing double-stacking bg_window tint) and opaque bg_window when off/unsupported/mismatched.
+
+import "comma_app_state"
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+fn root_full_window_rects(t : ui::Tester, w : Double, h : Double) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for r in t.drawn_rects() {
+    let (x, y, rw, rh, col) = r
+    if x.abs() < 1.0 && y.abs() < 1.0 && (rw - w).abs() < 2.0 && (rh - h).abs() < 2.0 && col != 0L {
+      out.push(col)
+    }
+  }
+  out
+}
+
+test "render_app leaves root ground clear (0L) while translucent so bg_window tints never stack" {
+  comma_ui::set_dark(None)
+  comma_ui::set_window_translucency(comma_ui::window_translucency_default)
+  comma_ui::set_window_transparency(comma_ui::window_transparency_default)
+  comma_ui::set_window_acrylic_contrast(false)
+
+  let app = DemoApp::new(
+    comma_core::HostInfo::{
+      channel: comma_protocol::CommaChannel::Staging,
+      client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+      client_kind: comma_protocol::ClientKind::Electron,
+      seed: 7L,
+      google: false,
+      timezone: None,
+    },
+    apply_settings,
+  )
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  // Sign in so app_frame renders the shell ground over root.
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, b)
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_window_backdrop_supported(true)
+  // Trigger reactive backdrop pass by toggling off then on.
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTranslucency", "false"))))
+  t.run_shown(200.0)
+  let off_rects = root_full_window_rects(t, 1280.0, 820.0)
+  debug_assert(off_rects.length() > 0 && (off_rects[0] & 0xFFL) == 0xFFL, "opaque root/shell rect when translucency is off")
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTranslucency", "true"))))
+  t.run_shown(200.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "render_app activates UnderWindow on supported host")
+  let on_rects = root_full_window_rects(t, 1280.0, 820.0)
+  // Crucial invariant: NO full-window opaque rect (from root) behind the translucent shell rect!
+  let mut has_opaque_root = false
+  let mut has_translucent_shell = false
+  for c in on_rects {
+    let a = c & 0xFFL
+    if a == 0xFFL {
+      has_opaque_root = true
+    } else if a >= 0x7EL && a <= 0x81L {
+      has_translucent_shell = true
+    }
+  }
+  debug_assert(!has_opaque_root, "render_app root must paint 0L (no opaque full-window rect) while translucent (count=\{on_rects.length()})")
+  debug_assert(has_translucent_shell, "shell draws single 50% alpha bg_window rect (count=\{on_rects.length()})")
+
+  t.dispose()
+  comma_ui::set_dark(None)
+  comma_ui::set_window_translucency(comma_ui::window_translucency_default)
+  comma_ui::set_window_transparency(comma_ui::window_transparency_default)
+}

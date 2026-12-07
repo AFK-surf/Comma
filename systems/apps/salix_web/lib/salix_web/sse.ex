@@ -18,20 +18,24 @@ defmodule SalixWeb.SSE do
   def serve(conn, %{"agent_id" => agent_id} = agent, session_id) do
     Phoenix.PubSub.subscribe(SalixWeb.PubSub, SalixWeb.PubSubNotifier.topic(agent_id))
 
-    conn =
-      conn
-      |> put_resp_header("content-type", "text/event-stream")
-      |> put_resp_header("cache-control", "no-cache")
-      |> send_chunked(200)
+    conn = put_resp_header(conn, "cache-control", "no-cache")
 
-    case emit(conn, "snapshot", snapshot(agent, session_id)) do
-      {:ok, conn} -> loop(conn, agent, session_id)
-      {:error, _} -> conn
-    end
+    SalixWeb.EventStream.open(conn, SalixWeb.EventStreams, fn conn ->
+      case emit(conn, "snapshot", snapshot(agent, session_id)) do
+        {:ok, conn} -> loop(conn, agent, session_id)
+        {:error, _} -> conn
+      end
+    end)
   end
 
   defp loop(conn, %{"agent_id" => agent_id} = agent, session_id) do
     SystemsClock.vreceive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:salix_agent_event, ^agent_id, {:settled, _summaries}} ->
         summary = session_summary(agent, session_id)
         data = %{type: "update", session: summary}

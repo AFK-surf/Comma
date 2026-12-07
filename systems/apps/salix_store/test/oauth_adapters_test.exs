@@ -182,6 +182,23 @@ defmodule SalixStore.OAuthAdaptersTest do
       assert String.split(params["scope"], " ") == Lark.default_scopes() ++ tables
     end
 
+    test "retired im:message.history:readonly is normalized to im:message:readonly without duplicates" do
+      {:ok, url} =
+        Lark.authorization_url(@app, %{
+          "redirect_uri" => "https://x/cb",
+          "state" => "state",
+          "code_challenge" => "c",
+          "scopes" => [
+            "im:message.history:readonly",
+            "im:message:readonly",
+            "bitable:app:readonly"
+          ]
+        })
+
+      {_uri, params} = query(url)
+      assert params["scope"] == "im:message:readonly bitable:app:readonly offline_access"
+    end
+
     test "exchange names the person by open_id; refresh rotates the refresh token" do
       start_mock!()
 
@@ -275,6 +292,23 @@ defmodule SalixStore.OAuthAdaptersTest do
 
       {_uri, params} = query(url)
       assert params["scope"] == "im:message.send_as_user bitable:app:readonly offline_access"
+    end
+
+    test "retired im:message.history:readonly is normalized to im:message:readonly without duplicates" do
+      {:ok, url} =
+        Feishu.authorization_url(@app, %{
+          "redirect_uri" => "https://x/cb",
+          "state" => "state",
+          "code_challenge" => "c",
+          "scopes" => [
+            "im:message.history:readonly",
+            "im:message:readonly",
+            "bitable:app:readonly"
+          ]
+        })
+
+      {_uri, params} = query(url)
+      assert params["scope"] == "im:message:readonly bitable:app:readonly offline_access"
     end
 
     test "a sign-in for table reads asks for them on top of the default sign-in" do

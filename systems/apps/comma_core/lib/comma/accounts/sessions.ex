@@ -360,6 +360,36 @@ defmodule Comma.Accounts.Sessions do
 
   def revoke_all(_user_id, _opts), do: {:ok, 0}
 
+  @doc """
+  Revokes all active sessions for `user_id` inside the caller's transaction and
+  returns `{count, station_revocations}` so the caller can publish revocations
+  after commit even when session and membership rows are deleted in the same
+  transaction.
+  """
+  def revoke_all_collecting(user_id, opts \\ [])
+
+  def revoke_all_collecting(user_id, opts) when is_binary(user_id) do
+    target_repo = Keyword.get(opts, :repo, Repo)
+    reason = Keyword.get(opts, :reason, "user_revoked_all")
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+
+    query =
+      from(session in AuthSession,
+        where: session.user_id == ^user_id and is_nil(session.revoked_at),
+        select: {session.id, session.user_id}
+      )
+
+    {count, revoked} =
+      target_repo.update_all(query,
+        set: [revoked_at: now, revoke_reason: reason, updated_at: now]
+      )
+
+    revocations = Comma.Stations.Revocations.sessions_revoked(target_repo, revoked)
+    {count, revocations}
+  end
+
+  def revoke_all_collecting(_user_id, _opts), do: {0, []}
+
   def consume_budget(session, operation_id, opts \\ [])
 
   def consume_budget(%{"restricted" => true, "id" => session_id}, operation_id, opts)

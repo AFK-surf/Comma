@@ -1585,6 +1585,7 @@ defmodule SalixIM.ConversationDelivery do
          task_parent_context_lines(rec) ++
          quick_chat_context_lines(rec) ++
          source_actor_context_lines_for_target(rec) ++
+         client_source_context_lines(rec) ++
          client_device_context_lines(rec) ++
          client_location_context_lines(rec) ++ provider_context_lines_for_target(rec))
       |> Enum.reject(&is_nil/1)
@@ -1873,9 +1874,45 @@ defmodule SalixIM.ConversationDelivery do
       source_context_line("from_role_label", rec["source_role_label"]),
       source_context_line("from_actor_type", rec["source_actor_type"]),
       source_context_line("from_user_id", rec["source_user_id"]),
+      source_user_name_context_line(rec),
       source_context_line("from_agent_id", rec["source_agent_id"])
     ]
   end
+
+  defp source_user_name_context_line(rec) do
+    raw =
+      Enum.find_value(
+        [
+          rec["source_user_name"],
+          get_in(rec, ["message_metadata", "author_name"]),
+          get_in(rec, ["message_metadata", "sender_name"])
+        ],
+        fn
+          value when is_binary(value) ->
+            cleaned =
+              value
+              |> String.replace(~r/[\r\n\t]+/u, " ")
+              |> String.trim()
+              |> String.slice(0, 120)
+
+            if cleaned != "", do: cleaned, else: nil
+
+          _ ->
+            nil
+        end
+      )
+
+    if is_binary(raw), do: "- from_user_name: " <> Jason.encode!(raw), else: nil
+  end
+
+  defp client_source_context_lines(%{"source_actor_type" => "user"} = rec) do
+    [
+      source_context_line("client_kind", get_in(rec, ["message_metadata", "client_kind"])),
+      source_context_line("client_platform", get_in(rec, ["message_metadata", "client_platform"]))
+    ]
+  end
+
+  defp client_source_context_lines(_rec), do: []
 
   defp client_device_context_lines(%{"source_actor_type" => "user"} = rec) do
     case get_in(rec, ["message_metadata", "client_device"]) do

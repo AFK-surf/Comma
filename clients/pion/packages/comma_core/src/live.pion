@@ -23,8 +23,10 @@ enum LiveReq {
   McpServers(String)
   WeChat(String)
   Signal(String)
-  // (workspace, plugin, install)
-  PluginChange(String, String, Bool)
+  // (workspace, plugin, install, the change's number)
+  PluginChange(String, String, Bool, Int)
+  // (the sign-in's number)
+  PluginCheck(Int)
   // (workspace, wechat | signal)
   ChannelChange(String, String)
   // (session id, token)
@@ -45,8 +47,30 @@ enum LiveReq {
   RecDismiss(String)
   // (workspace, cursor)
   TasksMore(String, String)
+  // (workspace, plugin)
+  PluginStations(String, String)
+  // (workspace, plugin, station)
+  PluginStationDisconnect(String, String, String)
+  // (workspace, plugin)
+  PluginToolGroups(String, String)
+  // (workspace, plugin, group)
+  PluginToolGroupSet(String, String, String)
+  // (workspace, plugin)
+  PluginPersonalSources(String, String)
+  // (workspace, plugin, connection)
+  PluginReauthorize(String, String, String)
+  // (group, conversation)
+  TaskPreview(String, String)
+  // (group, drops_generation)
+  TaskOrderRead(String, Int)
+  // (group, bucket, drops_generation)
+  TaskOrderWrite(String, String, Int)
   // (workspace)
   TaskDevices(String)
+  // (workspace, catalog | profiles | agents)
+  TaskModels(String, String)
+  // (the Task request's key)
+  TaskRequest(String)
 }
 
 enum LiveTimer {
@@ -58,6 +82,10 @@ enum LiveTimer {
   PluginsRetry(String)
   // (Routines' epoch)
   RecPoll(Int)
+  // (workspace, plugin, poll generation)
+  StationsPoll(String, String, Int)
+  // (the sign-in's number)
+  PluginCheck(Int)
 }
 
 pub enum HomeStatus {
@@ -174,13 +202,54 @@ struct PluginsState {
   mut mcp : Array[comma_protocol::McpServer]
   mut wechat : Option[comma_protocol::WeChatIntegration]
   mut signal : Option[comma_protocol::SignalIntegration]
-  // plugin id -> installing (true) or uninstalling
-  busy : Map[String, Bool]
+  // Catalog changes a person made: a read one of them overtook answers what was there before it.
+  mut writes : Int
+  mut read_at : Int
+  mut retry_timer : Option[Int]
+  // plugin id -> installing (true) or uninstalling, and the change's number
+  busy : Map[String, (Bool, Int)]
   errors : Map[String, String]
-  // An install that waits for the person in the browser: plugin, page.
-  mut authorization : Option[(String, String)]
+  // The sign-in in the browser waited on (one at a time), and whether the pages that show it were left.
+  mut sign_in : Option[PluginSignIn]
+  mut away : Bool
+  // What to tell the person, each once (`Core::take_plugin_notices`).
+  mut notices : Array[PluginNotice]
   mut channel_busy : Bool
   mut channel_error : Option[String]
+  // Plugin detail resources (stations, tool groups, personal sources), keyed by plugin id.
+  mut detail_open : String
+  stations : Map[String, Array[comma_protocol::TaskDevice]]
+  stations_loaded : Map[String, Bool]
+  stations_error : Map[String, String]
+  stations_busy : Map[String, String]
+  // Bounded stations polling (plugins.ts `followStations`): max 300 polls (~10 min at 2s), single timer per plugin.
+  stations_poll_rem : Map[String, Int]
+  stations_poll_timer : Map[String, Int]
+  stations_poll_gen : Map[String, Int]
+  tool_groups : Map[String, Array[comma_protocol::PluginToolGroup]]
+  tool_groups_error : Map[String, String]
+  tool_groups_busy : Map[String, String]
+  sources : Map[String, Array[comma_protocol::PluginPersonalSource]]
+  sources_error : Map[String, String]
+  sources_busy : Map[String, String]
+}
+
+// An install or a reconnect that waits for the person in the browser (`Authorization`, plugins.ts).
+struct PluginSignIn {
+  number : Int
+  plugin : String
+  // an install, else a reconnect of `connection`
+  install : Bool
+  connection : String
+  // The server's attempt, its page ("": none to open), and when it is given up.
+  state : String
+  page : String
+  expires_at : Int64
+  // The pages of this one install that may still follow (a plugin with several accounts asks for each).
+  steps_left : Int
+  mut checks_left : Int
+  mut checking : Bool
+  mut timer : Option[Int]
 }
 
 pub enum PushStatus {
@@ -221,6 +290,15 @@ struct LiveState {
   starts : Map[String, StartState]
   // A new Task's key -> the `client_request_id` it is asked under.
   start_ids : Map[String, String]
+  // Home "To decide" lightweight per-task message previews (conversation id -> status).
+  task_previews : Map[String, TaskPreviewStatus]
+  // The Messages each preview read, for the command palette's (conversation id, oldest first; the latest 16 kept).
+  task_preview_pages : Array[(String, Array[comma_protocol::SalixMessage])]
+  mut ver_task_previews : Int
+  // Per-group canonical Task board order (`core/src/task-order.ts`): group -> (bucket -> ordered ids).
+  task_orders : Map[String, Array[(String, Array[String])]]
+  task_order_drops : Map[String, Int]
+  mut ver_task_orders : Int
   mut ver_starts : Int
   mut ver_home : Int
   mut ver_inbox : Int
@@ -273,11 +351,30 @@ fn new_plugins() -> PluginsState {
     mcp: [],
     wechat: None,
     signal: None,
+    writes: 0,
+    read_at: 0,
+    retry_timer: None,
     busy: Map::new(),
     errors: Map::new(),
-    authorization: None,
+    sign_in: None,
+    away: false,
+    notices: [],
     channel_busy: false,
     channel_error: None,
+    detail_open: "",
+    stations: Map::new(),
+    stations_loaded: Map::new(),
+    stations_error: Map::new(),
+    stations_busy: Map::new(),
+    stations_poll_rem: Map::new(),
+    stations_poll_timer: Map::new(),
+    stations_poll_gen: Map::new(),
+    tool_groups: Map::new(),
+    tool_groups_error: Map::new(),
+    tool_groups_busy: Map::new(),
+    sources: Map::new(),
+    sources_error: Map::new(),
+    sources_busy: Map::new(),
   }
 }
 
@@ -303,6 +400,12 @@ fn new_live_state() -> LiveState {
     push: new_push(),
     starts: Map::new(),
     start_ids: Map::new(),
+    task_previews: Map::new(),
+    task_preview_pages: [],
+    ver_task_previews: 0,
+    task_orders: Map::new(),
+    task_order_drops: Map::new(),
+    ver_task_orders: 0,
     ver_starts: 0,
     ver_home: 0,
     ver_inbox: 0,
@@ -321,6 +424,8 @@ fn LiveState::bump_all(self : LiveState) -> Unit {
   self.ver_plugins = self.ver_plugins + 1
   self.ver_push = self.ver_push + 1
   self.ver_starts = self.ver_starts + 1
+  self.ver_task_previews = self.ver_task_previews + 1
+  self.ver_task_orders = self.ver_task_orders + 1
 }
 
 // Another account (or none): nothing of the one before is kept in memory.
@@ -341,11 +446,15 @@ fn Core::forget_live(self : Core) -> Unit {
   l.uis.clear()
   l.ui_order.clear()
   l.drive = new_drive()
-  l.plugins = new_plugins()
+  self.forget_plugins("")
   // The server delivers only to open sessions: a registration ends with its session (notifications.ts:5).
   l.push = new_push()
   l.starts.clear()
   l.start_ids.clear()
+  l.task_previews.clear()
+  l.task_preview_pages.clear()
+  l.task_orders.clear()
+  l.task_order_drops.clear()
   l.bump_all()
   self.forget_mini_apps()
   self.forget_extra()
@@ -381,6 +490,22 @@ fn Core::close_live_streams(self : Core) -> Unit {
   l.plugins.loading = false
   l.plugins.busy.clear()
   l.plugins.channel_busy = false
+  l.plugins.stations_busy.clear()
+  self.cancel_all_stations_polls()
+  l.plugins.tool_groups_busy.clear()
+  l.plugins.sources_busy.clear()
+  self.hold_sign_in()
+  // Clear in-flight Loading previews when the session lease closes so cards never get stuck on Loading.
+  let stuck_previews : Array[String] = []
+  for k in l.task_previews.keys() {
+    match l.task_previews.get(k) {
+      Some(TaskPreviewStatus::Loading) => stuck_previews.push(k)
+      _ => ()
+    }
+  }
+  for k in stuck_previews {
+    l.task_previews.remove(k)
+  }
   // (a new Task asked for under the closed lease: its answer is not applied, so it is not known to be made)
   for k in l.starts.keys() {
     match l.starts.get(k) {
@@ -442,6 +567,8 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::LoadMoreInbox => self.load_more_inbox()
     CoreCmd::AnswerCard(conv, question, picks, other, skipped) =>
     self.answer_card(conv, comma_protocol::QuestionAnswer::{ question_message_id: question, choice_ids: picks.to_array(), other, skipped })
+    CoreCmd::AnswerCardWith(conv, question, picks, other, skipped, files) =>
+    self.answer_card(conv, comma_protocol::QuestionAnswer::{ question_message_id: question, choice_ids: picks.to_array(), other, skipped }, files=files.to_array())
     CoreCmd::WatchRequests(group, conv) => self.watch_requests(group, conv)
     CoreCmd::UnwatchRequests(group, conv) => self.unwatch_requests(group, conv)
     CoreCmd::SubmitRequest(group, conv, req, values) =>
@@ -460,11 +587,21 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReadDriveFile(id) => self.read_drive_file(id)
     CoreCmd::OpenPlugins => self.open_plugins()
     CoreCmd::SetPluginEnabled(id, on) => self.set_plugin(id, on)
+    CoreCmd::PluginsShown(on) => self.plugins_shown(on)
+    CoreCmd::LoadPluginDetail(id) => self.load_plugin_detail(id)
+    CoreCmd::ClosePluginDetail => self.close_plugin_detail()
+    CoreCmd::DisconnectPluginStation(id, station) => self.disconnect_plugin_station(id, station)
+    CoreCmd::SetPluginToolGroup(id, group, enabled) => self.set_plugin_tool_group(id, group, enabled)
+    CoreCmd::ReauthorizePluginSource(id, conn, binding) => self.reauthorize_plugin_source(id, conn, binding)
+    CoreCmd::LoadTaskPreview(group, conv) => self.load_task_preview(group, conv)
+    CoreCmd::LoadTaskOrder(group) => self.load_task_order(group)
+    CoreCmd::SetTaskOrder(group, bucket, visible) => self.set_task_order(group, bucket, visible.to_array())
     CoreCmd::DisconnectWeChat => self.disconnect_channel("wechat", "")
     CoreCmd::DisconnectSignal(binding) => self.disconnect_channel("signal", binding)
     CoreCmd::RegisterPushToken(service, device) => self.register_push(service, device)
     CoreCmd::UnregisterPushToken => self.unregister_push()
     CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
+    CoreCmd::UploadGroupFileIn(key, ws, name, data) => self.upload_group_file_in(key, ws, name, data)
     CoreCmd::MiniApp(c) => self.on_mini_cmd(c)
     CoreCmd::ShowSuggestions(group, conv, message, locale) => self.show_suggestions(group, conv, message, locale)
     CoreCmd::HideSuggestions(group, conv) => self.hide_suggestions(group, conv)
@@ -479,6 +616,9 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::LoadMoreTasks => self.load_more_tasks()
     CoreCmd::StartTaskAt(key, ws, text, place) => self.start_task_at(key, ws, text, place)
     CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
+    CoreCmd::ReadTaskModels => self.read_task_models()
+    CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
+    CoreCmd::KeepNewTaskChoice(ws, place, model) => self.keep_new_task_choice(ws, place, model)
     CoreCmd::SetReplyTo(conv, message) => self.set_reply_to(conv, message)
     _ => ()
   }
@@ -494,6 +634,8 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
       self.request_catalog()
     }
     LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
+    LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
+    LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
   }
 }
 
@@ -513,7 +655,8 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::McpServers(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_mcp_servers(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
     LiveReq::WeChat(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_wechat(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
     LiveReq::Signal(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_signal(ws, v) }, fn(_e : comma_protocol::ApiError) { () })
-    LiveReq::PluginChange(ws, plugin, install) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_changed(ws, plugin, install, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_changed(ws, plugin, install, Err(e.code)) })
+    LiveReq::PluginChange(ws, plugin, install, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_changed(ws, plugin, install, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_changed(ws, plugin, install, number, Err(e)) })
+    LiveReq::PluginCheck(number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sign_in_checked(number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_sign_in_checked(number, Err(e)) })
     LiveReq::ChannelChange(ws, kind) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_channel_changed(ws, kind, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_channel_changed(ws, kind, Err(e.code)) })
     LiveReq::PushRegister(session, token) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_push_registered(session, token, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_push_registered(session, token, Err(e.code)) })
     LiveReq::PushUnregister => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_push_unregistered(None) }, fn(e : comma_protocol::ApiError) { self.on_push_unregistered(Some(e.code)) })
@@ -524,7 +667,18 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
     LiveReq::RecDismiss(ws) => self.on_rec_dismiss(gen, ws, r, timed_out)
     LiveReq::TasksMore(ws, cursor) => self.on_tasks_more(gen, ws, cursor, r, timed_out)
+    LiveReq::PluginStations(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_stations(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_stations(ws, plugin, Err(e.code)) })
+    LiveReq::PluginStationDisconnect(ws, plugin, st) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_station_disconnected(ws, plugin, st, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_station_disconnected(ws, plugin, st, Err(e.code)) })
+    LiveReq::PluginToolGroups(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_groups(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_groups(ws, plugin, Err(e.code)) })
+    LiveReq::PluginToolGroupSet(ws, plugin, grp) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_tool_group_set(ws, plugin, grp, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_tool_group_set(ws, plugin, grp, Err(e.code)) })
+    LiveReq::PluginPersonalSources(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_personal_sources(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_personal_sources(ws, plugin, Err(e.code)) })
+    LiveReq::PluginReauthorize(ws, plugin, conn) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_reauthorized(ws, plugin, conn, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_reauthorized(ws, plugin, conn, Err(e.code)) })
+    LiveReq::TaskPreview(group, conv) => self.on_task_preview(gen, group, conv, r, timed_out)
+    LiveReq::TaskOrderRead(group, drops) => self.on_task_order_read(gen, group, drops, r, timed_out)
+    LiveReq::TaskOrderWrite(group, bucket, drops) => self.on_task_order_write(gen, group, bucket, drops, r, timed_out)
     LiveReq::TaskDevices(ws) => self.on_task_devices(gen, ws, r, timed_out)
+    LiveReq::TaskModels(ws, which) => self.on_task_models(gen, ws, which, r, timed_out)
+    LiveReq::TaskRequest(key) => self.on_task_request(gen, key, r, timed_out)
   }
 }
 

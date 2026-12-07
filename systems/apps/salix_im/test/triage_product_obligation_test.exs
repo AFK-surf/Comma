@@ -190,6 +190,238 @@ defmodule SalixIM.TriageProductObligationTest do
              ProductObligation.prepare("triage-shadow", "triage/fence.json", sibling_auth)
   end
 
+  test "per-thread ambient channel context excludes uncited sibling background from source_authority freshness" do
+    sibling_ref = "slack://T1/C1/1000.000001/1000.000001"
+    target_ref = "slack://T1/C1/1090.000000/1090.000000"
+
+    per_thread =
+      authorization()
+      |> put_in([Access.key(:raw_bundle), "schema"], "comma.triage-private-source-bundle.v8")
+      |> put_in([Access.key(:raw_bundle), "source_authority"], %{
+        "connect_id" => "connect-1",
+        "connect_generation" => "generation-1",
+        "workspace_id" => "T1",
+        "channel_id" => "C1",
+        "thread_ts" => "1090.000000"
+      })
+      |> put_in([Access.key(:raw_bundle), "sealed_events"], [
+        %{
+          "message_ts" => "1090.000000",
+          "source_mode" => "clickhouse_etl",
+          "addressing_kind" => "ambient",
+          "bucket" => %{
+            "workspace_id" => "T1",
+            "channel_id" => "C1",
+            "thread_ts" => "1090.000000"
+          }
+        }
+      ])
+      |> put_in([Access.key(:raw_bundle), "raw_context", "slack_context"], %{
+        "messages" => [
+          %{
+            "actor_id" => "U_OTHER",
+            "actor_kind" => "human",
+            "message_ts" => "1000.000001",
+            "message_ts_us" => 1_000_000_001,
+            "observed_version" => 10,
+            "root_thread_ts" => "1000.000001",
+            "text" => "Earlier unrelated chatter.",
+            "source_ref" => sibling_ref
+          },
+          %{
+            "actor_id" => "U_PENG",
+            "actor_kind" => "human",
+            "message_ts" => "1090.000000",
+            "message_ts_us" => 1_090_000_000,
+            "observed_version" => 20,
+            "root_thread_ts" => "1090.000000",
+            "text" => "Please verify the release notes.",
+            "source_ref" => target_ref
+          }
+        ],
+        "source_refs" => [sibling_ref, target_ref]
+      })
+      |> put_in([Access.key(:raw_bundle), "target_cutoff"], %{
+        "event_message_timestamps" => ["1090.000000"]
+      })
+      |> put_in([Access.key(:alias_map), "sources"], %{
+        target_ref => "source://run/s001",
+        sibling_ref => "source://run/s002",
+        "memory://P1/fact-1" => "source://run/s003"
+      })
+      |> put_in(
+        [Access.key(:fence), "terminal", "decision", "context_candidates"],
+        []
+      )
+
+    assert {:ok, obligation} =
+             ProductObligation.prepare("triage-shadow", "triage/fence.json", per_thread)
+
+    assert ProductObligation.valid?(obligation)
+    assert obligation["target"]["thread_ts"] == "1090.000000"
+    refute Map.has_key?(obligation, "source_window")
+
+    # Uncited sibling-thread background must not enter source_authority, so an
+    # edit to the sibling thread cannot invalidate the target thread's delegation.
+    assert obligation["source_authority"] == [
+             %{
+               "message_ts" => "1090.000000",
+               "message_ts_us" => 1_090_000_000,
+               "observed_version" => 20
+             }
+           ]
+
+    # When communication explicitly cites a sibling message, its exact version
+    # enters source_authority without emitting a channel source_window, so
+    # freshness checks the target thread via read_thread and the cited sibling
+    # message by key via latest_states/2.
+    cited_sibling =
+      per_thread
+      |> put_in(
+        [Access.key(:fence), "terminal", "decision", "communication", "source_refs"],
+        ["source://run/s001", "source://run/s002"]
+      )
+      |> put_in([Access.key(:fence), "terminal", "decision", "delegations"], [])
+
+    assert {:ok, cited_obligation} =
+             ProductObligation.prepare("triage-shadow", "triage/fence.json", cited_sibling)
+
+    assert ProductObligation.valid?(cited_obligation)
+    refute Map.has_key?(cited_obligation, "source_window")
+
+    assert Enum.map(cited_obligation["source_authority"], & &1["message_ts"]) == [
+             "1000.000001",
+             "1090.000000"
+           ]
+  end
+
+  test "v7 thread-only frozen bundles keep reply delegation anchoring and full same-thread source_authority" do
+    root_ref = "slack://T1/C1/100.000001/100.000001"
+    reply_ref = "slack://T1/C1/100.000001/101.000001"
+
+    v7_reply_auth =
+      authorization()
+      |> put_in([Access.key(:raw_bundle), "schema"], "comma.triage-private-source-bundle.v7")
+      |> put_in([Access.key(:raw_bundle), "sealed_events"], [
+        %{
+          "message_ts" => "101.000001",
+          "bucket" => %{"thread_ts" => "100.000001"},
+          "source_mode" => "clickhouse_etl",
+          "addressing_kind" => "ambient"
+        }
+      ])
+      |> put_in([Access.key(:raw_bundle), "raw_context", "slack_context"], %{
+        "messages" => [
+          %{
+            "actor_id" => "U_PENG",
+            "actor_kind" => "human",
+            "message_ts" => "100.000001",
+            "message_ts_us" => 100_000_001,
+            "observed_version" => 1,
+            "text" => "Root question",
+            "source_ref" => root_ref
+          },
+          %{
+            "actor_id" => "U_PENG",
+            "actor_kind" => "human",
+            "message_ts" => "101.000001",
+            "message_ts_us" => 101_000_001,
+            "observed_version" => 1,
+            "text" => "Same-thread reply",
+            "source_ref" => reply_ref
+          }
+        ],
+        "source_refs" => [root_ref, reply_ref]
+      })
+      |> put_in([Access.key(:alias_map), "sources"], %{
+        root_ref => "source://run/s001",
+        reply_ref => "source://run/s002",
+        "memory://P1/fact-1" => "source://run/s003"
+      })
+      |> put_in(
+        [Access.key(:fence), "terminal", "decision", "delegations", Access.at(0), "source_refs"],
+        ["source://run/s002"]
+      )
+      |> put_in([Access.key(:fence), "terminal", "decision", "context_candidates"], [])
+
+    assert {:ok, %{primary: primary}} =
+             ProductObligation.prepare_all("triage-shadow", "triage/fence.json", v7_reply_auth)
+
+    assert ProductObligation.valid?(primary)
+    refute Map.has_key?(primary, "source_window")
+
+    assert Enum.map(primary["source_authority"], & &1["message_ts"]) == [
+             "100.000001",
+             "101.000001"
+           ]
+
+    # End-to-end v7 prepare_all/3 -> Freshness.check/2: editing the uncited
+    # same-thread reply still invalidates the obligation as :source_state_changed.
+    v7_root_auth =
+      v7_reply_auth
+      |> put_in(
+        [Access.key(:fence), "terminal", "decision", "delegations", Access.at(0), "source_refs"],
+        ["source://run/s001"]
+      )
+
+    assert {:ok, %{primary: root_primary}} =
+             ProductObligation.prepare_all("triage-shadow", "triage/fence.json", v7_root_auth)
+
+    refute Map.has_key?(root_primary, "source_window")
+    assert length(root_primary["source_authority"]) == 2
+
+    defmodule V7FreshnessStub do
+      def get_group(_), do: {:ok, %{"tenant_id" => "tenant-1"}}
+      def lookup_claim(_), do: {:ok, :triage, "route-v7"}
+
+      def get_slack_triage_authority(_, _, _, _) do
+        {:ok,
+         %{
+           "triage_enabled" => true,
+           "connect_id" => "connect-1",
+           "connect_generation" => "generation-1",
+           "workspace_id" => "T1",
+           "approved_channel_id" => "C1"
+         }}
+      end
+
+      def read_thread(_, _, _) do
+        {:ok,
+         %{
+           complete?: true,
+           messages: [
+             %{
+               "message_ts" => "100.000001",
+               "message_ts_us" => 100_000_001,
+               "thread_ts" => "",
+               "version" => 1,
+               "actor_kind" => "user",
+               "actor_id" => "U_PENG"
+             },
+             %{
+               "message_ts" => "101.000001",
+               "message_ts_us" => 101_000_001,
+               "thread_ts" => "100.000001",
+               "version" => 2,
+               "actor_kind" => "user",
+               "actor_id" => "U_PENG"
+             }
+           ]
+         }}
+      end
+    end
+
+    assert {:ok, %{status: :stale, reason: :source_state_changed}} =
+             SalixIM.Triage.SlackEffectAdapter.Freshness.check(
+               %{payload: root_primary},
+               group_directory: V7FreshnessStub,
+               provider_connects: V7FreshnessStub,
+               route_owner: V7FreshnessStub,
+               clickhouse_reader: V7FreshnessStub,
+               purpose: :worker_intake
+             )
+  end
+
   test "a personal candidate without a human source cannot acquire a person owner" do
     authorization =
       authorization()

@@ -1,0 +1,102 @@
+// Drive › System Files on the page: every folder the server lists shown with what it holds (a folder with nothing
+// says so), a load that failed said with a retry and never shown as empty folders, and `+` never asking for a write:
+// a path is made only through the core's read-first create (comma_core team_e2e_test), a path the server would not
+// write refused on the page. A skill or an import is read-only.
+
+import "comma_app_state"
+import "view"
+
+fn sys_feed(m : comma_app_state::AppModel, x : comma_app_state::SystemFilesFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(x))))
+}
+
+fn sys_row(path : String) -> comma_app_state::SystemFileRow {
+  comma_app_state::SystemFileRow::{ path, size: 1L, hash: "h:" + path }
+}
+
+fn sys_writes(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::WriteSystemFile(_, _, _)) => n = n + 1
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::CreateSystemFile(_)) => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+fn sys_page() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  t.tap_text(msg("drive_system_files_space"))
+  t.run_shown(200.0)
+  (m, fx, t)
+}
+
+fn sys_create(t : ui::Tester, path : String) -> Unit {
+  t.click(view::Role::TextField, label="New file path")
+  t.type_text(path)
+  t.click(view::Role::Button, label="Create file")
+  t.run_shown(200.0)
+}
+
+test "system files: a failed load says so with a retry, never empty folders; a loaded one shows each folder" {
+  let (m, fx, t) = sys_page()
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "loaded on entry")
+  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, load_failed: "internal_error" })
+  t.run_shown(200.0)
+  debug_assert(shows(t, "System Files could not be loaded: internal_error"), "the failure said")
+  debug_assert(!shows(t, msg("drive_empty_folder_title")) && !shows(t, "memory/"), "no folder shown as empty")
+  let before = fx.length()
+  t.click(view::Role::Button, label="Try again")
+  t.run_shown(100.0)
+  let mut again = false
+  for i, e in fx {
+    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/")) {
+      again = true
+    }
+  }
+  debug_assert(again, "Try again loads them again")
+  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sys_row("/memory/index.md"), sys_row("/Comma/Notebook.md"), sys_row("/Skills/Standup.md"), sys_row("/Instructions.md")] })
+  t.run_shown(200.0)
+  for w in ["memory/", "imports/", "Comma/", "Skills/", "index.md", "Notebook.md", "Standup.md", "Instructions.md"] {
+    debug_assert(shows(t, w), "shown: " + w)
+  }
+  debug_assert(shows(t, msg("drive_empty_folder_title")), "imports/ holds nothing, said so")
+  // (a skill opened is read-only: no Save, no Delete)
+  t.tap_text("Standup.md")
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/Skills/Standup.md"))), "read")
+  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Skills/Standup.md", "# Standup", "")) })
+  t.run_shown(200.0)
+  debug_assert(shows(t, "Read-only") && shows(t, "# Standup") && !shows(t, msg("settings_profile_save")), "read-only")
+  t.dispose()
+}
+
+test "system files: + on memory/index.md asks the core's read-first create, never a write; a file found there is opened and said" {
+  let (m, fx, t) = sys_page()
+  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sys_row("/memory/index.md")] })
+  t.run_shown(200.0)
+  sys_create(t, "memory/index.md")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CreateSystemFile("/memory/index.md"))), "the read-first create")
+  let mut writes = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::WriteSystemFile(_, _, _)) => writes = writes + 1
+      _ => ()
+    }
+  }
+  debug_assert(writes == 0, "no write asked")
+  // (the core found it there: opened as it is, said)
+  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/memory/index.md", "x", "h1")), existed: true })
+  t.run_shown(200.0)
+  debug_assert(shows(t, "This file already exists, so it was opened instead of being replaced."), "said it was there")
+  // (a path the server would not write: refused here, nothing asked)
+  sys_create(t, "imports/new.md")
+  debug_assert(sys_writes(fx) == 1, "nothing asked for a read-only path")
+  debug_assert(shows(t, "Only a memory file can be made here, such as memory/index.md, memory/scoped/<name>.md or memory/episodes/YYYY-MM-DD.md."), "refused, said why")
+  t.dispose()
+}

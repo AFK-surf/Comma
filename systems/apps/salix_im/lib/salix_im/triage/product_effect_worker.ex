@@ -1,4 +1,6 @@
 defmodule SalixIM.Triage.ProductEffectWorker do
+  require SystemsRuntime.Proc
+
   @moduledoc """
   Bounded multi-Pod executor for native Triage product obligations.
 
@@ -43,6 +45,21 @@ defmodule SalixIM.Triage.ProductEffectWorker do
     SystemsRuntime.Server.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
   end
 
+  @doc "Best-effort nudge to claim newly committed obligations without waiting for `interval_ms`."
+  @spec notify(GenServer.server()) :: :ok
+  def notify(server \\ __MODULE__) do
+    case whereis_target(server) do
+      pid when SystemsRuntime.Proc.is_process(pid) -> SystemsRuntime.Proc.send(pid, :wake)
+      nil -> :ok
+    end
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
   @doc "Executes one bounded batch; exposed for release checks and focused tests."
   def process_once(opts \\ []) when is_list(opts) do
     with {:ok, config} <- normalize_config(opts),
@@ -63,8 +80,8 @@ defmodule SalixIM.Triage.ProductEffectWorker do
   def init(opts) do
     case normalize_config(opts) do
       {:ok, config} ->
-        schedule_tick(config.initial_delay_ms)
-        {:ok, config}
+        state = %{config: config, timer: nil}
+        {:ok, schedule_tick(state, config.initial_delay_ms)}
 
       {:error, reason} ->
         {:stop, reason}
@@ -72,8 +89,26 @@ defmodule SalixIM.Triage.ProductEffectWorker do
   end
 
   @impl true
-  def handle_info(:tick, config) do
-    case process_once(config.raw_opts) do
+  def handle_info({:timeout, ref, :tick}, %{timer: {ref, _timer_ref}} = state) do
+    {:noreply, run_periodic_pass(%{state | timer: nil})}
+  end
+
+  def handle_info(:tick, state) do
+    {:noreply, state |> cancel_timer() |> run_periodic_pass()}
+  end
+
+  def handle_info(msg, state) when msg in [:wake, :wake_drain] do
+    {:noreply, run_wake_pass(state)}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp run_periodic_pass(state) do
+    case process_once(state.config.raw_opts) do
+      {:ok, %{claimed: claimed, retried: 0, settlement_errors: 0}}
+      when claimed >= state.config.batch_size ->
+        schedule_wake_drain()
+
       {:ok, _summary} ->
         :ok
 
@@ -81,8 +116,37 @@ defmodule SalixIM.Triage.ProductEffectWorker do
         Logger.warning("triage product effect batch unavailable reason=#{inspect(reason)}")
     end
 
-    schedule_tick(config.interval_ms)
-    {:noreply, config}
+    schedule_tick(state, state.config.interval_ms)
+  end
+
+  defp run_wake_pass(state) do
+    flush_wakes()
+
+    case process_once(Keyword.put(state.config.raw_opts, :fresh_only, true)) do
+      {:ok, %{claimed: claimed}} when claimed >= state.config.batch_size ->
+        schedule_wake_drain()
+
+      {:ok, _summary} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("triage product effect batch unavailable reason=#{inspect(reason)}")
+    end
+
+    state
+  end
+
+  defp schedule_wake_drain do
+    _ = SystemsClock.send_after(SystemsRuntime.Proc.self(), :wake_drain, 0)
+    :ok
+  end
+
+  defp flush_wakes do
+    receive do
+      msg when msg in [:wake, :wake_drain] -> flush_wakes()
+    after
+      0 -> :ok
+    end
   end
 
   defp process_claim(claim, config, summary) do
@@ -180,6 +244,7 @@ defmodule SalixIM.Triage.ProductEffectWorker do
     batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
     lease_ms = Keyword.get(opts, :lease_ms, @default_lease_ms)
     max_attempts = Keyword.get(opts, :max_attempts, @default_max_attempts)
+    fresh_only? = Keyword.get(opts, :fresh_only, false)
     delegation_effect = Keyword.get(opts, :delegation_effect, DelegationEffect)
 
     claim_fun =
@@ -195,6 +260,7 @@ defmodule SalixIM.Triage.ProductEffectWorker do
          is_integer(batch_size) and batch_size in 1..50 and
          is_integer(lease_ms) and lease_ms in 1_000..300_000 and
          is_integer(max_attempts) and max_attempts in 1..20 and
+         is_boolean(fresh_only?) and
          is_atom(delegation_effect) and SystemsRuntime.Proc.ensure_loaded?(delegation_effect) and
          function_exported?(delegation_effect, :apply, 2) and
          is_function(claim_fun, 2) and is_function(settle_fun, 2) do
@@ -208,6 +274,7 @@ defmodule SalixIM.Triage.ProductEffectWorker do
          batch_size: batch_size,
          lease_ms: lease_ms,
          max_attempts: max_attempts,
+         fresh_only?: fresh_only?,
          delegation_effect: delegation_effect,
          delegation_opts: Keyword.get(opts, :delegation_opts, []),
          claim_fun: claim_fun,
@@ -218,6 +285,9 @@ defmodule SalixIM.Triage.ProductEffectWorker do
       {:error, :invalid_configuration}
     end
   end
+
+  defp claim_opts(%{fresh_only?: true} = config),
+    do: [limit: config.batch_size, lease_ms: config.lease_ms, fresh_only: true]
 
   defp claim_opts(config), do: [limit: config.batch_size, lease_ms: config.lease_ms]
 
@@ -247,6 +317,24 @@ defmodule SalixIM.Triage.ProductEffectWorker do
 
   defp increment(summary, key), do: Map.update!(summary, key, &(&1 + 1))
 
-  defp schedule_tick(delay_ms),
-    do: SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, delay_ms)
+  defp schedule_tick(state, delay_ms) do
+    state = cancel_timer(state)
+    ref = SystemsRuntime.Proc.make_ref()
+
+    timer_ref =
+      SystemsClock.send_after(SystemsRuntime.Proc.self(), {:timeout, ref, :tick}, delay_ms)
+
+    %{state | timer: {ref, timer_ref}}
+  end
+
+  defp cancel_timer(%{timer: {_ref, timer_ref}} = state) do
+    _ = SystemsClock.cancel_timer(timer_ref)
+    %{state | timer: nil}
+  end
+
+  defp cancel_timer(state), do: state
+
+  defp whereis_target(pid) when SystemsRuntime.Proc.is_process(pid), do: pid
+  defp whereis_target(name) when is_atom(name), do: SystemsRuntime.Proc.whereis(name)
+  defp whereis_target(_other), do: nil
 end

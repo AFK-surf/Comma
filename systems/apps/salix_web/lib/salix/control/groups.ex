@@ -22,6 +22,7 @@ defmodule Salix.Control.Groups do
     ifc
     inbound_whitelist
     lead_principals
+    department_principals
     strict_governance
     lead_user_ids
   )
@@ -42,11 +43,18 @@ defmodule Salix.Control.Groups do
   # A Department whitelist is larger than a memory writer list, so the bound is
   # its own.
   @inbound_whitelist_max 500
+  @inbound_whitelist_departments_max 50
 
   # The provider users who stand for the Swarm's explicit leads
   # (`BridgeForTeams.Memberships.explicit_project_admin_ids/1`) on each of the
   # Group's Feishu and Lark connects. Only the CFT sync writes it.
   @lead_principals_max 500
+
+  # The provider users expanded from the Swarm's selected Feishu/Lark
+  # departments (`inbound_whitelist.departments`). Written only by the CFT
+  # inbound principal sync, kept separate from manual `inbound_whitelist.members`
+  # so periodic syncs never overwrite manual or card-approved entries.
+  @department_principals_max 2_000
 
   # The CFT organization's strict Swarm governance switch
   # (`BridgeForTeams.SwarmGovernance`), written only by the CFT sync. While it
@@ -181,6 +189,7 @@ defmodule Salix.Control.Groups do
          :ok <- validate_supervisors(attrs),
          :ok <- validate_inbound_whitelist(attrs, group["project_kind"]),
          :ok <- validate_lead_principals(attrs),
+         :ok <- validate_department_principals(attrs),
          :ok <- validate_boolean(attrs, "strict_governance"),
          :ok <- validate_lead_user_ids(attrs),
          :ok <- validate_group_agent_refs(attrs, group["tenant_id"], group["group_id"]),
@@ -293,11 +302,19 @@ defmodule Salix.Control.Groups do
 
   defp put_whitelist_member(group, whitelist, members, key) do
     restricted = is_map(whitelist) and whitelist["restricted"] == true
+    deny_external = is_map(whitelist) and whitelist["deny_external"] == true
 
-    Map.put(group, "inbound_whitelist", %{
-      "restricted" => restricted,
-      "members" => members ++ [key]
-    })
+    departments =
+      if is_map(whitelist) and is_list(whitelist["departments"]),
+        do: whitelist["departments"],
+        else: []
+
+    updated =
+      %{"restricted" => restricted, "members" => members ++ [key]}
+      |> then(&if(deny_external, do: Map.put(&1, "deny_external", true), else: &1))
+      |> then(&if(departments == [], do: &1, else: Map.put(&1, "departments", departments)))
+
+    Map.put(group, "inbound_whitelist", updated)
   end
 
   @doc "Save the route table only if the editor's original configuration is still current."
@@ -367,6 +384,15 @@ defmodule Salix.Control.Groups do
       delete(id)
     end
   end
+
+  @doc "Ends every live voice call of `group_id` across the cluster."
+  @spec revoke_voice(String.t()) :: :ok
+  def revoke_voice(group_id) when is_binary(group_id) and group_id != "" do
+    _ = SalixVoice.revoke_group(group_id)
+    :ok
+  end
+
+  def revoke_voice(_group_id), do: :ok
 
   defp normalize_search_group_ids(attrs, tenant_id, group_id) when is_map(attrs) do
     case Map.fetch(attrs, "search_group_ids") do
@@ -608,9 +634,21 @@ defmodule Salix.Control.Groups do
         :ok
 
       {:ok, %{"restricted" => restricted, "members" => members} = settings}
-      when is_boolean(restricted) and is_list(members) and map_size(settings) == 2 and
+      when is_boolean(restricted) and is_list(members) and
              length(members) <= @inbound_whitelist_max ->
+        extra_keys =
+          Map.keys(settings) -- ["restricted", "members", "deny_external", "departments"]
+
+        deny_external = Map.get(settings, "deny_external", false)
+        departments = Map.get(settings, "departments", [])
+
         cond do
+          extra_keys != [] or not is_boolean(deny_external) or
+              not valid_whitelist_departments?(departments) ->
+            {:error,
+             {:bad_request,
+              "inbound_whitelist must be {restricted: boolean, members: at most #{@inbound_whitelist_max} provider user keys, deny_external?: boolean, departments?: at most #{@inbound_whitelist_departments_max} department rules}"}}
+
           not Enum.all?(members, &provider_user_key?/1) ->
             {:error, {:bad_request, "inbound_whitelist.members must be provider user keys"}}
 
@@ -624,7 +662,43 @@ defmodule Salix.Control.Groups do
       {:ok, _invalid} ->
         {:error,
          {:bad_request,
-          "inbound_whitelist must be {restricted: boolean, members: at most #{@inbound_whitelist_max} provider user keys}"}}
+          "inbound_whitelist must be {restricted: boolean, members: at most #{@inbound_whitelist_max} provider user keys, deny_external?: boolean, departments?: at most #{@inbound_whitelist_departments_max} department rules}"}}
+    end
+  end
+
+  defp valid_whitelist_departments?(departments)
+       when is_list(departments) and length(departments) <= @inbound_whitelist_departments_max do
+    Enum.all?(departments, fn
+      %{
+        "connect_id" => connect_id,
+        "department_id" => department_id,
+        "include_children" => include_children
+      } = entry
+      when is_binary(connect_id) and connect_id != "" and is_binary(department_id) and
+             department_id != "" and is_boolean(include_children) ->
+        map_size(entry) == 3
+
+      _other ->
+        false
+    end)
+  end
+
+  defp valid_whitelist_departments?(_other), do: false
+
+  defp validate_department_principals(attrs) do
+    case Map.fetch(attrs, "department_principals") do
+      :error ->
+        :ok
+
+      {:ok, keys} when is_list(keys) and length(keys) <= @department_principals_max ->
+        if Enum.all?(keys, &provider_user_key?/1),
+          do: :ok,
+          else: {:error, {:bad_request, "department_principals must be provider user keys"}}
+
+      {:ok, _invalid} ->
+        {:error,
+         {:bad_request,
+          "department_principals must be at most #{@department_principals_max} provider user keys"}}
     end
   end
 

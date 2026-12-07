@@ -69,13 +69,17 @@ defmodule Comma.RecommendationDraft do
            Enum.map(refs, fn {id, item} -> Map.merge(item, %{"id" => id, "source" => label}) end)}
       end)
 
-    %{
+    context = %{
       sources: sources,
       references: references,
       input: [],
       prepared_at: SystemsClock.utc_now(),
       member_candidates: candidates
     }
+
+    filtered = Comma.RecommendationMemberSelection.candidates(context)
+    kept_ids = Enum.map(filtered, & &1["id"])
+    %{context | member_candidates: filtered, references: Map.take(references, kept_ids)}
   end
 
   @doc """

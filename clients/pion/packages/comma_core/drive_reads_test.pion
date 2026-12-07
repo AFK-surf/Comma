@@ -1,0 +1,74 @@
+// Drive's reads in the core (drive.pion): a read that failed is sent again when asked again; a file the listing says
+// changed (its modified time or size moved) lets go of its read, one listed unchanged keeps it.
+
+fn dr_core_tree(md_at : Int) -> String {
+  "{\"entries\":[{\"path\":\"a.md\",\"name\":\"a.md\",\"kind\":\"file\",\"size\":2,\"modified_at\":\{md_at}},{\"path\":\"a.png\",\"name\":\"a.png\",\"kind\":\"file\",\"size\":8,\"modified_at\":100}],\"truncated\":false}"
+}
+
+fn dr_core_list(h : FakeHost, md_at : Int) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, dr_core_tree(md_at)), "the tree asked")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+}
+
+fn dr_core_gets(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == "/v1/comma/groups/g_1/drive/file?path=" + path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dr_core_text(h : FakeHost, id : String) -> String {
+  match h.core.drive_read(id) {
+    Some(DriveRead::Read(b, _)) => b.to_string()
+    Some(DriveRead::ReadFailed(c)) => "failed:" + c
+    Some(DriveRead::Reading) => "reading"
+    None => "none"
+  }
+}
+
+test "P1-221 core: a Drive read refused (503) is sent again when the file is asked for again" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dr_core_list(h, 100)
+  let png = "synch:comma-drive:a.png"
+  h.cmd(CoreCmd::ReadDriveFile(png))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.png", 503, "{\"error\":\"unavailable\"}"), "the first read")
+  debug_assert(dr_core_text(h, png).starts_with("failed:"), "refused: " + dr_core_text(h, png))
+  h.cmd(CoreCmd::ReadDriveFile(png))
+  debug_assert(dr_core_gets(h, "a.png") == 2, "sent again")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.png", 200, "PNGBYTES"), "the second read")
+  debug_assert(dr_core_text(h, png) == "PNGBYTES", "read: " + dr_core_text(h, png))
+}
+
+test "P1-222 core: a file listed with a new modified time lets go of its read; listed unchanged keeps it" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  dr_core_list(h, 100)
+  let md = "synch:comma-drive:a.md"
+  let png = "synch:comma-drive:a.png"
+  h.cmd(CoreCmd::ReadDriveFile(md))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.md", 200, "v1"), "read")
+  h.cmd(CoreCmd::ReadDriveFile(png))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.png", 200, "PNG"), "read")
+  // (written again by an Agent a minute later: same size, a new modified time)
+  h.cmd(CoreCmd::RefreshDrive)
+  dr_core_list(h, 160)
+  // (old: v1 kept and handed to the preview and every save)
+  debug_assert(dr_core_text(h, md) == "none", "let go: " + dr_core_text(h, md))
+  debug_assert(dr_core_text(h, png) == "PNG", "the unchanged file keeps its read")
+  h.cmd(CoreCmd::ReadDriveFile(md))
+  debug_assert(dr_core_gets(h, "a.md") == 2 && h.respond("GET", "/v1/comma/groups/g_1/drive/file?path=a.md", 200, "v2"), "read again")
+  debug_assert(dr_core_text(h, md) == "v2", "the new text: " + dr_core_text(h, md))
+  h.cmd(CoreCmd::RefreshDrive)
+  dr_core_list(h, 160)
+  debug_assert(dr_core_text(h, md) == "v2", "listed unchanged: kept")
+  // (a read in flight when the file changes is let go: its late answer is not taken for the new file)
+  h.cmd(CoreCmd::RefreshDrive)
+  h.cmd(CoreCmd::ReadDriveFile(png))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"a.md\",\"name\":\"a.md\",\"kind\":\"file\",\"size\":2,\"modified_at\":160},{\"path\":\"a.png\",\"name\":\"a.png\",\"kind\":\"file\",\"size\":9,\"modified_at\":200}],\"truncated\":false}"), "listed: a.png changed")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  debug_assert(dr_core_text(h, png) == "none", "the old read let go")
+}

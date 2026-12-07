@@ -406,6 +406,80 @@ defmodule CommaWeb.CollaborationForwardTest do
     assert SalixIM.ConversationActor.worker_named?(noted)
   end
 
+  test "cross-tenant forward from a personal Workspace copies blob bytes into a Team-owned blob" do
+    %{host: host, member: member, group_id: group_id, task_id: task_id} = team_task!("fwd-copy")
+    forwards = "/v1/comma/collaborations/#{group_id}/#{task_id}/forwards"
+
+    # Give `member` a personal standard Workspace in its own separate Salix tenant.
+    {:ok, personal} = Comma.Workspaces.create_for_user(member.user["id"])
+    :ok = CommaWeb.TestConvergence.workspace!(personal["id"])
+    {:ok, personal} = Comma.Workspaces.get(personal["id"])
+    personal = CommaWeb.TestWorkers.with_default_worker!(personal)
+    assert personal["salix_tenant_id"] != host.workspace["salix_tenant_id"]
+
+    source = task_result!(%{workspace: personal}, "personal tenant secret-free report")
+    {:ok, source_scope} = Comma.Salix.Client.impl().resolve_workspace_scope(personal)
+
+    {:ok, %{"ref" => %{"uuid" => source_uuid, "hash" => source_hash}}} =
+      SalixAgent.AgentWorkspace.entry(
+        source_scope["default_worker_agent_id"],
+        "/drive/report.txt"
+      )
+
+    sent =
+      call(member, :post, forwards, %{
+        "source_group_id" => source.group_id,
+        "source_conversation_id" => source.conversation_id,
+        "source_message_id" => source.message_id,
+        "client_request_id" => "fwd-copy-1"
+      })
+      |> json(202)
+
+    {:ok, message} =
+      SalixIM.Conversations.get_group_conversation_message(
+        group_id,
+        task_id,
+        sent["accepted_message_id"]
+      )
+
+    [%{"type" => "text", "text" => text}] = message["content"]
+
+    assert [_, target_path] =
+             Regex.run(~r{^- report\.txt \(workspace file: (/task/\S+)\)$}m, text)
+
+    {:ok, host_scope} =
+      Comma.Collaborations.task_scope(host.user, host_session(host), group_id, task_id)
+
+    {:ok, %{ref: %{"uuid" => target_uuid, "hash" => target_hash}}} =
+      Comma.Salix.Client.impl().open_task_file(host_scope, task_id, target_path)
+
+    # Fresh target-owned blob with identical content hash.
+    assert target_hash == source_hash
+    refute target_uuid == source_uuid
+
+    # Retry with same client_request_id remains idempotent despite different UUIDs.
+    again =
+      call(member, :post, forwards, %{
+        "source_group_id" => source.group_id,
+        "source_conversation_id" => source.conversation_id,
+        "source_message_id" => source.message_id,
+        "client_request_id" => "fwd-copy-1"
+      })
+      |> json(202)
+
+    assert again["accepted_message_id"] == sent["accepted_message_id"]
+
+    # Deleting the personal source blob must NOT break the forwarded Team Task file.
+    :ok = SalixStore.S3.delete(SalixStore.Keys.blob(source_uuid))
+
+    assert %{status: 200, resp_body: "personal tenant secret-free report"} =
+             call(
+               host,
+               :get,
+               "/v1/comma/collaborations/#{group_id}/#{task_id}/files?path=#{URI.encode_www_form(target_path)}"
+             )
+  end
+
   # Helpers
 
   # A Team Workspace's Task together, its host and one member who joined.

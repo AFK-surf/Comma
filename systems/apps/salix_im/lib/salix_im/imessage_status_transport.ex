@@ -16,8 +16,9 @@ defmodule SalixIM.IMessageStatusTransport do
     connect["provider"] == "imessage" and connect["runtime_mode"] == "photon" and
       connect["status"] == "connected" and is_nil(connect["deleted_at"]) and
       is_nil(connect["disabled_at"]) and IMessage.current_transport?(connect) and
-      target["chat_type"] == "private" and nonblank?(connect["bot_user_id"]) and
-      nonblank?(target["chat_id"]) and target["chat_id"] == connect["managed_chat_id"]
+      target["chat_type"] == "private" and target["message_transport"] != "sms" and
+      nonblank?(connect["bot_user_id"]) and nonblank?(target["chat_id"]) and
+      target["chat_id"] == connect["managed_chat_id"]
   end
 
   def send(connect, target, kind, _ticket, _text) when kind in [:typing, :cancel] do

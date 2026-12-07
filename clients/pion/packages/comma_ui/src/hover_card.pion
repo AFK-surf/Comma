@@ -6,7 +6,6 @@
 
 import "comma_tokens"
 import "headless"
-import "mbt_compat"
 import "signals"
 import "view"
 
@@ -45,9 +44,9 @@ pub fn hover_card_width(width : Double, bw : Double) -> Double {
 }
 
 // (the card open now, for the handoff: one opening while another is open swaps at once, neither moving)
-let open_card : mbt_compat::Ref[Option[(Int, () -> Unit)]] = mbt_compat::ref_new(None)
+let open_card : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(None)
 
-let card_ids : mbt_compat::Ref[Int] = mbt_compat::ref_new(0)
+let card_ids : signals::Ref[Int] = signals::ref_new(0)
 
 ///|
 /// Comma's hover card of `anchor` in `layer` (HoverCard.tsx: `w-[320px] rounded-xl border-[0.5px] border-primary

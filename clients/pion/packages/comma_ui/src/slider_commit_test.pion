@@ -1,0 +1,67 @@
+// Regression tests for settings_slider_field_node when wired with a reactive preview signal
+// (matching comma_app/src/settings.pion's WindowTransparencySetting wiring).
+
+import "signals"
+import "ui"
+import "view"
+
+fn signal_backed_slider_case(saved : signals::Signal[Int], commits : Array[Double]) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(80.0)))
+    let preview : signals::Signal[Option[Int]] = signals::signal(None)
+    let shown = fn() -> Double {
+      match preview.get() {
+        Some(p) => p.to_double()
+        None => saved.get().to_double()
+      }
+    }
+    let _ = settings_slider_field_node(
+      root,
+      fn() { "Transparency" },
+      fn() { "Reset" },
+      shown,
+      50.0,
+      fn(x : Double) { preview.set(Some(x.round().to_int())) },
+      fn(x : Double) {
+        commits.push(x)
+        preview.set(None)
+        saved.set(x.round().to_int())
+      },
+      key_step=1.0,
+      key_page_step=10.0,
+    )
+  }, w=400.0, h=80.0, theme=ui_theme, platform=0)
+}
+
+test "settings slider field: keyboard steps on a signal-backed slider commit after 400ms debounce" {
+  let saved : signals::Signal[Int] = signals::signal(50)
+  let commits : Array[Double] = []
+  let t = signal_backed_slider_case(saved, commits)
+  t.run_shown(50.0)
+  t.click(view::Role::Slider, label="Transparency")
+  t.run_shown(50.0)
+  let base = commits.length()
+  let start = saved.untracked()
+  t.key(4)
+  t.run_shown(100.0)
+  t.key(4)
+  t.run_shown(200.0)
+  debug_assert(commits.length() == base, "keyboard steps do not commit before 400ms idle")
+  t.run_shown(500.0)
+  debug_assert(commits.length() == base + 1, "expected 1 debounced keyboard commit, got \{commits.length() - base}; saved=\{saved.untracked()}")
+  debug_assert(saved.untracked() == start + 2, "expected saved to advance by +2 (key_step=1), got \{saved.untracked()} from \{start}")
+  t.dispose()
+}
+
+test "settings slider field: pointer drag on a signal-backed slider commits on release" {
+  let saved : signals::Signal[Int] = signals::signal(50)
+  let commits : Array[Double] = []
+  let t = signal_backed_slider_case(saved, commits)
+  t.run_shown(50.0)
+  let base = commits.length()
+  t.drag(60.0, 18.0, 300.0, 18.0, steps=8)
+  t.run_shown(600.0)
+  debug_assert(commits.length() == base + 1, "expected 1 commit on drag release, got \{commits.length() - base}; saved=\{saved.untracked()}")
+  debug_assert(saved.untracked() > 60, "expected dragged saved value > 60, got \{saved.untracked()}")
+  t.dispose()
+}

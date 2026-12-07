@@ -63,6 +63,9 @@ defmodule Comma.Admin.AuditEvent do
     set_org_always_on_limit
     set_org_max_sandboxes
     release_org_always_on_sandbox
+    set_workspace_always_on_limit
+    release_workspace_always_on_sandbox
+    delete_user
   )
 
   @primary_key {:id, :binary_id, autogenerate: true}

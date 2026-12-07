@@ -127,7 +127,14 @@ interface QuickChatHostGeneration {
  * A failed send is retried only with its original request id and words. `lost`:
  * the team workspace it was meant for is gone, and it goes to no other one.
  */
-type SendFailure = "retryable" | "too_long" | "budget" | "refused" | "lost";
+type SendFailure =
+  | "retryable"
+  | "too_long"
+  | "budget"
+  | "budget_member_cap"
+  | "budget_team_pool"
+  | "refused"
+  | "lost";
 
 /** A send's target while the team workspace the app worked in is gone (`WorkspacesValue.lost`). */
 const LOST = Symbol("lost");
@@ -1269,6 +1276,10 @@ export class QuickChatService {
         return messages.quick_chat_task_too_long({}, locale);
       case "budget":
         return messages.quick_chat_task_budget({}, locale);
+      case "budget_member_cap":
+        return messages.billing_team_member_cap_title({}, locale);
+      case "budget_team_pool":
+        return messages.billing_team_pool_exhausted_title({}, locale);
       case "refused":
         return messages.quick_chat_task_refused({}, locale);
       case "lost":
@@ -1338,7 +1349,17 @@ function errorMessage(error: unknown) {
 /** An ordinary message refusal never authorizes sending the words under a new id. */
 function failureOf(error: unknown): SendFailure {
   const status = isRecord(error) && typeof error.status === "number" ? error.status : 0;
-  if (status === 402) return "budget";
+  if (status === 402) {
+    const detail = isRecord(error) && isRecord(error.detail) ? error.detail : undefined;
+    const scope =
+      typeof detail?.exhaustion_scope === "string"
+        ? detail.exhaustion_scope
+        : undefined;
+    if (scope === "team_member_cap") return "budget_member_cap";
+    if (scope === "team_pool_exhausted" || scope === "org_spend_cap_exceeded")
+      return "budget_team_pool";
+    return "budget";
+  }
   if (status >= 400 && status < 500) return "refused";
   return "retryable";
 }

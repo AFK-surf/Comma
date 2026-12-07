@@ -1,0 +1,28 @@
+// A chat file saved where downloads go (P1-211): the host writes it as it arrives, whatever its size; the core holds
+// none of it, says where it went or why not, and drops an answer under a lease since closed.
+
+import "comma_protocol"
+
+test "chat file download: streamed by the host at any size, refusal said, a closed lease's answer dropped" {
+  let h = team_host()
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("k1", MX_ATT, "big.bin")))
+  debug_assert(h.core.media_download("k1") == Some(MediaDownload::Downloading), "under way")
+  debug_assert(mx_header(h, "GET", MX_ATT_PATH, "range") == "", "asked whole, no bound")
+  let big = Bytes::new(12582912)
+  debug_assert(h.respond_bytes("GET", MX_ATT_PATH, 200, big), "the attachment asked for")
+  debug_assert(h.core.media_download("k1") == Some(MediaDownload::Downloaded("/Downloads/big.bin", 12582912L)), "written")
+  debug_assert(match h.saved.get("/Downloads/big.bin") { Some(b) => b.length() == 12582912; None => false }, "every byte written")
+  debug_assert(h.core.media_cache_size().1 == 0, "nothing of it held in the core")
+  // (refused: the server's code)
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("k2", MX_ATT, "gone.bin")))
+  debug_assert(h.respond("GET", MX_ATT_PATH, 404, "{\"error\":\"not_found\"}"), "asked")
+  debug_assert(h.core.media_download("k2") == Some(MediaDownload::DownloadFailed("not_found")), "refusal said")
+  // (signed out while under way: stopped, and a late answer changes nothing)
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("k3", MX_ATT, "late.bin")))
+  let id = match h.find("GET", MX_ATT_PATH) { Some(r) => r.id; None => -1 }
+  debug_assert(id >= 0, "asked")
+  h.cmd(CoreCmd::SignOut)
+  h.answer_id(id, 200, [], "late".to_bytes())
+  debug_assert(h.core.media_download("k3") != Some(MediaDownload::Downloaded("/Downloads/late.bin", 4L)), "a closed lease's answer dropped")
+  debug_assert(h.saved.get("/Downloads/late.bin") is None, "nothing written for it")
+}

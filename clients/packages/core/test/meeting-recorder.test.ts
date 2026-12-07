@@ -51,6 +51,9 @@ type Receipt = {
 function taskServer(host: FakeHost) {
   const tasks = new Map<string, Receipt>();
   const commands: string[] = [];
+  host.api.on("GET", "/v1/comma/workspaces", {
+    data: [{ id: "workspace", group_id: "group", name: "Main" }],
+  });
   host.api.on("POST", "/v1/comma/me/bootstrap", {
     status: "ready",
     workspace: { id: "workspace", group_id: "group", name: "Main" },
@@ -1969,5 +1972,379 @@ describe("meeting recording multipart upload (P1)", () => {
     await t.settle(100);
     await discard;
     expect(t.state().pendingSyncs).toBeUndefined();
+  });
+
+  it("routes desktop meeting Tasks and multipart uploads to the active Team Workspace, never /v1/comma/me/bootstrap", async () => {
+    const host = new FakeHost();
+    host.uploadsLocalFiles = true;
+    const bytes = audioBytes(5_000);
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [personalWs, teamWs] });
+    // Personal workspace has $0 credits and would 402 if wrongly hit.
+    host.api.on("POST", "/v1/comma/groups/grp-personal/meeting-tasks", () =>
+      json(402, { error: "billing_unavailable", reason: "insufficient_credits" })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-personal/uploads", () =>
+      json(402, { error: "billing_unavailable", reason: "insufficient_credits" })
+    );
+
+    const teamTasks = new Map<string, Receipt>();
+    const finalized: unknown[] = [];
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (request) => {
+      const entry = request.body as Receipt["meeting"];
+      const task: Receipt = {
+        group_id: "grp-team",
+        task_id: `team-task-${teamTasks.size}`,
+        status: "active",
+        meeting: { ...entry, phase: "awaiting_recording", version: 0 },
+      };
+      teamTasks.set(entry.occurrence_id, task);
+      return json(200, task);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks/*", (request) => {
+      const id = decodeURIComponent(request.path.split("/").at(-1)!);
+      const task = teamTasks.get(id)!;
+      const command = request.body as {
+        action: string;
+        version: number;
+        smart_summary?: boolean;
+        file?: unknown;
+      };
+      if (command.action === "finalize") finalized.push(command.file);
+      const next: Receipt = {
+        ...task,
+        meeting: {
+          ...task.meeting,
+          phase:
+            command.action === "finalize"
+              ? command.smart_summary
+                ? "processing"
+                : "saved"
+              : command.action,
+          version: command.version,
+        },
+      };
+      teamTasks.set(id, next);
+      return json(200, next);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads", () =>
+      json(201, { upload_id: "up_team_1", part_size: 4_000 })
+    );
+    host.api.on("PUT", "/v1/comma/groups/grp-team/uploads/up_team_1/parts/*", () =>
+      json(200, { etag: '"etag-1"' })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads/up_team_1/complete", () =>
+      json(201, {
+        path: "/uploads/ABCDEFGHIJKLMNOPQRSTUV-recording.m4a",
+        name: "recording.m4a",
+        size: bytes.byteLength,
+      })
+    );
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.settle(100);
+
+    t.present([meeting]);
+    await t.settle(100);
+    await t.act("start");
+    // Switching to personal workspace mid-recording must keep the meeting bound to Team Workspace.
+    await t.client.call("workspace.select", { workspace: "ws-personal" });
+    await t.settle(100);
+    await t.act("stop");
+    await t.settle(500);
+
+    expect(t.state().saved).toMatchObject({
+      summary: "queued",
+      task: { workspaceId: "ws-team", groupId: "grp-team", taskId: "team-task-0" },
+    });
+    expect(finalized).toHaveLength(1);
+    expect(host.api.seen("POST", "/v1/comma/me/bootstrap")).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-personal/meeting-tasks")
+    ).toHaveLength(0);
+    expect(host.api.seen("POST", "/v1/comma/groups/grp-personal/uploads")).toHaveLength(
+      0
+    );
+    expect(host.api.seen("POST", "/v1/comma/groups/grp-team/uploads")).toHaveLength(1);
+    expect(t.main.seen("start").at(-1)).toMatchObject({
+      localStorageWorkspaceId: "ws-team",
+    });
+  });
+
+  it("rebinds an unrecorded detected meeting to the active workspace when Start is clicked after switching", async () => {
+    const host = new FakeHost();
+    const bytes = audioBytes(5_000);
+    host.uploadsLocalFiles = true;
+    host.localFiles.set(UPLOAD_REF, bytes);
+
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [personalWs, teamWs] });
+    const personalTasks = new Map<string, Receipt>();
+    const personalActions: string[] = [];
+    host.api.on("POST", "/v1/comma/groups/grp-personal/meeting-tasks", (request) => {
+      const entry = request.body as Receipt["meeting"];
+      const task: Receipt = {
+        group_id: "grp-personal",
+        task_id: `personal-task-${personalTasks.size}`,
+        status: "active",
+        meeting: { ...entry, phase: "awaiting_recording", version: 0 },
+      };
+      personalTasks.set(entry.occurrence_id, task);
+      return json(200, task);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-personal/meeting-tasks/*", (request) => {
+      const id = decodeURIComponent(request.path.split("/").at(-1)!);
+      const command = request.body as { action: string; version: number };
+      const task = personalTasks.get(id)!;
+      personalActions.push(command.action);
+      const next: Receipt = {
+        ...task,
+        status: command.action === "dismiss" ? "archived" : task.status,
+        meeting: {
+          ...task.meeting,
+          phase: command.action === "dismiss" ? "dismissed" : command.action,
+          version: command.version,
+        },
+      };
+      personalTasks.set(id, next);
+      return json(200, next);
+    });
+
+    const teamTasks = new Map<string, Receipt>();
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks", (request) => {
+      const entry = request.body as Receipt["meeting"];
+      const task: Receipt = {
+        group_id: "grp-team",
+        task_id: `team-task-${teamTasks.size}`,
+        status: "active",
+        meeting: { ...entry, phase: "awaiting_recording", version: 0 },
+      };
+      teamTasks.set(entry.occurrence_id, task);
+      return json(200, task);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/meeting-tasks/*", (request) => {
+      const id = decodeURIComponent(request.path.split("/").at(-1)!);
+      const command = request.body as {
+        action: string;
+        version: number;
+        smart_summary?: boolean;
+      };
+      const task = teamTasks.get(id)!;
+      const next: Receipt = {
+        ...task,
+        meeting: {
+          ...task.meeting,
+          phase:
+            command.action === "finalize"
+              ? command.smart_summary
+                ? "processing"
+                : "saved"
+              : command.action,
+          version: command.version,
+        },
+      };
+      teamTasks.set(id, next);
+      return json(200, next);
+    });
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads", () =>
+      json(201, { upload_id: "up_rebind_1", part_size: 4_000 })
+    );
+    host.api.on("PUT", "/v1/comma/groups/grp-team/uploads/up_rebind_1/parts/*", () =>
+      json(200, { etag: '"etag-1"' })
+    );
+    host.api.on("POST", "/v1/comma/groups/grp-team/uploads/up_rebind_1/complete", () =>
+      json(201, {
+        path: "/uploads/ABCDEFGHIJKLMNOPQRSTUV-recording.m4a",
+        name: "recording.m4a",
+        size: bytes.byteLength,
+      })
+    );
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+
+    // Meeting is detected while Personal Workspace is active.
+    t.present([meeting]);
+    await t.settle(100);
+    expect(personalTasks.size).toBe(1);
+
+    // User switches to Team Workspace before clicking Start recording.
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.settle(100);
+
+    await t.act("start");
+    await t.settle(200);
+    expect(personalActions).toEqual(["dismiss"]);
+    expect(teamTasks.size).toBe(1);
+    expect(t.main.seen("start").at(-1)).toMatchObject({
+      localStorageWorkspaceId: "ws-team",
+    });
+
+    await t.act("stop");
+    await t.settle(500);
+    expect(t.state().saved).toMatchObject({
+      summary: "queued",
+      task: { workspaceId: "ws-team", groupId: "grp-team", taskId: "team-task-0" },
+    });
+    expect(host.api.seen("POST", "/v1/comma/groups/grp-personal/uploads")).toHaveLength(
+      0
+    );
+    expect(host.api.seen("POST", "/v1/comma/groups/grp-team/uploads")).toHaveLength(1);
+  });
+
+  it("omits localStorageWorkspaceId for personal standard workspaces", async () => {
+    const host = new FakeHost();
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "ws-personal", group_id: "group", name: "Personal", kind: "standard" },
+      ],
+    });
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    t.present([meeting]);
+    await t.settle(100);
+    await t.act("start");
+    await t.settle(100);
+    expect(t.main.seen("start").at(-1)?.localStorageWorkspaceId).toBeUndefined();
+  });
+
+  it("fails closed without falling back to personal workspace when the active Team Workspace is lost", async () => {
+    const host = new FakeHost();
+    const personalWs = {
+      id: "ws-personal",
+      group_id: "grp-personal",
+      name: "Personal",
+      kind: "standard",
+    };
+    const teamWs = {
+      id: "ws-team",
+      group_id: "grp-team",
+      name: "Acme",
+      kind: "team",
+      org_id: "org-1",
+    };
+
+    const t = setup({ host, initial: [] });
+    let list = [personalWs, teamWs];
+    host.api.on("GET", "/v1/comma/workspaces", () => json(200, { data: list }));
+
+    t.client.subscribe(
+      { topic: "workspaces" },
+      () => undefined,
+      () => undefined
+    );
+    await t.settle(100);
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    await t.settle(100);
+
+    // Team Workspace disappears from the list -> lostWorkspace is recorded.
+    list = [personalWs];
+    await t.client.call("workspace.refresh", {});
+    await t.settle(100);
+
+    t.present([meeting]);
+    await t.settle(100);
+
+    expect(t.state().taskSync).toMatchObject({
+      status: "error",
+      error: messages.workspace_lost_title({}, { locale: "en" }),
+    });
+    expect(host.api.seen("POST", "/v1/comma/me/bootstrap")).toHaveLength(0);
+    expect(
+      host.api.seen("POST", "/v1/comma/groups/grp-personal/meeting-tasks")
+    ).toHaveLength(0);
+  });
+
+  it("shows team member cap and org pool exhaustion copy on 402 instead of personal Add credits copy", async () => {
+    const host = new FakeHost();
+    const t = setup({ host, initial: [] });
+    await t.settle();
+
+    host.api.on("POST", groups, () =>
+      json(402, {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_member_cap",
+      })
+    );
+    t.present([meeting]);
+    await t.settle();
+    expect(t.state().taskSync).toMatchObject({
+      status: "error",
+      error: messages.billing_team_member_cap_detail({}, { locale: "en" }),
+    });
+
+    const host2 = new FakeHost();
+    const t2 = setup({ host: host2, initial: [] });
+    await t2.settle();
+    host2.api.on("POST", groups, () =>
+      json(402, {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_pool_exhausted",
+      })
+    );
+    t2.present([meeting]);
+    await t2.settle();
+    expect(t2.state().taskSync).toMatchObject({
+      status: "error",
+      error: messages.billing_team_pool_exhausted_detail({}, { locale: "en" }),
+    });
+  });
+
+  it("falls back to /v1/comma/me/bootstrap only when the account has no workspaces yet", async () => {
+    const host = new FakeHost();
+    const t = setup({ host, initial: [] });
+    host.api.on("GET", "/v1/comma/workspaces", { data: [] });
+    await t.settle();
+    t.present([meeting]);
+    await t.settle();
+    expect(host.api.seen("POST", "/v1/comma/me/bootstrap")).toHaveLength(1);
+    expect(t.state().taskSync?.task?.taskId).toBe("task-0");
   });
 });

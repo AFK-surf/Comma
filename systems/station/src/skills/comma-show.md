@@ -26,7 +26,7 @@ Images plus a service often work together: quick visual review and a working ver
   Capture both at the same size, data and scroll position: the difference is computed pixel by pixel.
 - Images display at most 360×300, opening full size on click. Crop to the changed area; include a full view when
   context matters. Use device scale 2 for sharpness.
-- Use distinct filenames per post. PNG for UI/text; JPEG for photos or size constraints. Limit: 10 files, 50 MB each.
+- Use distinct filenames per post. PNG for UI/text; JPEG for photos or size constraints. Limit: 10 files (up to 1 GiB total in Comma chats; 50 MB each in Slack). For downloads over 1 GiB or meant to stay on the user's computer, keep them on disk and report the saved path as inline code when saved on the user's computer (otherwise share a direct HTTPS link or save to a persistent shared location) instead of splitting into archive parts.
 - Slack uploads below the text; omit Markdown image syntax and describe what the evidence shows.
 
 ## Video

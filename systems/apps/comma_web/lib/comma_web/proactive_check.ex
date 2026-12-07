@@ -46,6 +46,7 @@ defmodule CommaWeb.ProactiveCheck do
   # One check hands over at most this many matters, earliest due first.
   @handoffs_per_check 3
   @history_bytes 2_400
+  @history_window_ms 6 * 60 * 60 * 1000
   # Items a failed judgment returned wait at most this long behind new
   # arrivals once their backoff passed.
   @retry_after_ms 60 * 60 * 1000
@@ -296,7 +297,7 @@ defmodule CommaWeb.ProactiveCheck do
         })
 
       worker_anchors = active_worker_anchors(ctx.group_id)
-      research_snapshot = CommaWeb.ProactiveResearch.snapshot(workspace, ctx, profile)
+      research_snapshot = CommaWeb.ProactiveResearch.snapshot(workspace, ctx, profile, at)
       identity = member_identity(profile)
 
       read = select_evidence_ids(matters, @evidence_limit)
@@ -447,6 +448,7 @@ defmodule CommaWeb.ProactiveCheck do
          identity
        ) do
     allow_investigate? = matter["relationship"] != "in_your_junk_folder"
+    effective_notebook = notebook_for_items(notebook, [matter])
 
     env =
       CommaWeb.ProactiveResearch.from_runtime(
@@ -477,7 +479,7 @@ defmodule CommaWeb.ProactiveCheck do
            decide(answer, matter, now, known,
              allow_investigate: allow_investigate?,
              related_context: local,
-             notebook: notebook,
+             notebook: effective_notebook,
              member_identity: identity
            ) do
       case decision do
@@ -503,7 +505,7 @@ defmodule CommaWeb.ProactiveCheck do
                    allow_investigate: false,
                    related_context: local,
                    research: findings,
-                   notebook: notebook,
+                   notebook: effective_notebook,
                    member_identity: identity
                  ) do
             case final do
@@ -2066,15 +2068,28 @@ defmodule CommaWeb.ProactiveCheck do
       do:
         %{
           "candidates" => Enum.map(items, &model_view(&1, now, member_identity)),
-          "conversation" => history(home_messages),
+          "conversation" => history(home_messages, now, items),
           "memberIdentity" => member_identity,
           "member" => CommaWeb.MemberPortrait.view(statements),
           "matters" => Enum.map(matters, &Map.delete(&1, "key")),
-          "notebook" => notebook
+          "notebook" => notebook_for_items(notebook, items)
         }
         |> Map.reject(fn {key, value} ->
           key in ~w(memberIdentity member matters notebook) and value in [[], %{}, nil, ""]
         end)
+
+  defp notebook_for_items(notebook, items) when is_binary(notebook) and is_list(items) do
+    if meeting_prep_only?(items),
+      do: ProactiveNotebook.strip_open_threads(notebook),
+      else: notebook
+  end
+
+  defp notebook_for_items(notebook, _items), do: notebook
+
+  defp meeting_prep_only?(items) when is_list(items),
+    do: items != [] and Enum.all?(items, &(is_map(&1) and &1["meeting_prep"] == true))
+
+  defp meeting_prep_only?(_items), do: false
 
   @doc """
   The checked screening of one matter: `{:ok, :unclear}`,
@@ -2335,7 +2350,7 @@ defmodule CommaWeb.ProactiveCheck do
         collect_url_fields(Keyword.get(opts, :research, []))
 
     notebook_urls =
-      case Keyword.get(opts, :notebook) do
+      case notebook_for_items(Keyword.get(opts, :notebook), [matter]) do
         text when is_binary(text) -> Comma.ProactiveText.scan_https_urls(text)
         _ -> []
       end
@@ -2567,12 +2582,19 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp member_identity(_profile), do: nil
 
-  # The latest visible messages, newest kept first when the budget runs out.
-  defp history(messages) do
+  # The latest visible messages within the recency window, newest kept first
+  # when the budget runs out. Meeting-prep candidates exclude Comma's own
+  # earlier agent messages so prior reminders cannot self-echo as fresh facts.
+  defp history(messages, now, items) do
+    allowed_actors = if meeting_prep_only?(items), do: ~w(user), else: ~w(user agent)
+    now_ms = DateTime.to_unix(now, :millisecond)
+
     messages
-    |> Enum.filter(&(&1["kind"] == "message" and &1["actor_type"] in ~w(user agent)))
+    |> Enum.filter(&(&1["kind"] == "message" and &1["actor_type"] in allowed_actors))
     |> Enum.reverse()
     |> Enum.reduce({[], @history_bytes}, fn message, {rows, budget} ->
+      age_ms = message_age_ms(message, now_ms)
+
       text =
         message["content"]
         |> List.wrap()
@@ -2580,19 +2602,38 @@ defmodule CommaWeb.ProactiveCheck do
         |> Enum.map_join("\n", & &1["text"])
         |> String.slice(0, 400)
 
-      if byte_size(text) > budget or text == "",
-        do: {rows, budget},
-        else:
-          {[
-             %{
-               "from" => if(message["actor_type"] == "user", do: "member", else: "comma"),
-               "text" => text
-             }
-             | rows
-           ], budget - byte_size(text)}
+      stale? = is_integer(age_ms) and age_ms > @history_window_ms
+
+      if stale? or byte_size(text) > budget or text == "" do
+        {rows, budget}
+      else
+        row =
+          %{
+            "from" => if(message["actor_type"] == "user", do: "member", else: "comma"),
+            "text" => text
+          }
+          |> then(fn map ->
+            if is_integer(age_ms),
+              do: Map.put(map, "minutesAgo", max(div(age_ms, 60_000), 0)),
+              else: map
+          end)
+
+        {[row | rows], budget - byte_size(text)}
+      end
     end)
     |> elem(0)
   end
+
+  defp message_age_ms(%{"created_at" => at}, now_ms) when is_integer(at), do: now_ms - at
+
+  defp message_age_ms(%{"created_at" => at}, now_ms) when is_binary(at) do
+    case DateTime.from_iso8601(at) do
+      {:ok, dt, _offset} -> now_ms - DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp message_age_ms(_message, _now_ms), do: nil
 
   defp route(ctx, home, owner, conversation, item, message, evidence) do
     ref = reference(item)

@@ -407,9 +407,31 @@ defmodule CommaWeb.StationEndpointsTest do
     cp #{bundle} "$out"
     """)
 
-    for tool <- ~w(launchctl systemctl loginctl) do
-      File.write!(Path.join(bin, tool), "#!/bin/sh\necho #{tool} \"$@\" >> #{calls}\n")
-    end
+    File.write!(Path.join(bin, "launchctl"), """
+    #!/bin/sh
+    echo launchctl "$@" >> #{calls}
+    case "$1" in
+      bootout) rm -f "#{root}/move-loaded" ;;
+      bootstrap) touch "#{root}/move-loaded" ;;
+      print)
+        [ -f "#{root}/move-loaded" ] || exit 1
+        echo "  state = running"
+        ;;
+      *) exit 0 ;;
+    esac
+    """)
+
+    File.write!(Path.join(bin, "systemctl"), """
+    #!/bin/sh
+    echo systemctl "$@" >> #{calls}
+    case "$*" in
+      *"show -p ActiveState"*) echo "${FAKE_SYSTEMD_STATE:-active}" ;;
+      *"show -p SubState"*) echo "${FAKE_SYSTEMD_SUBSTATE:-running}" ;;
+      *) exit 0 ;;
+    esac
+    """)
+
+    File.write!(Path.join(bin, "loginctl"), "#!/bin/sh\necho loginctl \"$@\" >> #{calls}\n")
 
     for tool <- ~w(curl launchctl systemctl loginctl),
         do: File.chmod!(Path.join(bin, tool), 0o755)
@@ -460,6 +482,7 @@ defmodule CommaWeb.StationEndpointsTest do
     File.write!(Path.join(home, ".stillfail/stillfail.db"), "kept")
     {output, status} = run.(home)
     assert status == 0, output
+    assert output =~ "Log: #{Path.join(home, ".comma-station/station.log")}"
     assert File.read!(Path.join(home, ".comma-station/stillfail.db")) == "kept"
     assert File.exists?(Path.join(home, ".comma-station/app/bin/comma-station"))
     assert File.read_link!(Path.join(home, ".stillfail")) == Path.join(home, ".comma-station")
@@ -518,6 +541,189 @@ defmodule CommaWeb.StationEndpointsTest do
              "still.fail's"
 
     refute File.read!(calls) =~ "fail.still.station"
+  end
+
+  test "install script verifies the service is running, stops moved legacy services, and explains expired tokens",
+       ctx do
+    root =
+      Path.join(
+        System.tmp_dir!(),
+        "station-verify-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf!(root) end)
+    bin = Path.join(root, "bin")
+    File.mkdir_p!(bin)
+    File.mkdir_p!(Path.join(root, "bundle/comma-station/bin"))
+    commit = String.duplicate("ef", 20)
+    File.write!(Path.join(root, "bundle/comma-station/VERSION"), commit <> "\n")
+
+    stub = Path.join(root, "bundle/comma-station/bin/comma-station")
+
+    File.write!(stub, """
+    #!/bin/sh
+    if [ "${FAKE_ENROLL_FAIL:-}" = "410" ] && [ "$1" = "station" ] && [ "$2" = "enroll" ]; then
+      echo 'Comma answered 410: {"error":"token_expired_or_used"}' >&2
+      exit 1
+    fi
+    exit 0
+    """)
+
+    File.chmod!(stub, 0o755)
+    bundle = Path.join(root, "bundle.tar.gz")
+    {_, 0} = System.cmd("tar", ["-czf", bundle, "-C", Path.join(root, "bundle"), "comma-station"])
+    calls = Path.join(root, "calls")
+
+    File.write!(Path.join(bin, "curl"), """
+    #!/bin/sh
+    out=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -o) out="$2"; shift ;; esac
+      shift
+    done
+    cp #{bundle} "$out"
+    """)
+
+    File.write!(Path.join(bin, "launchctl"), """
+    #!/bin/sh
+    echo launchctl "$@" >> #{calls}
+    case "$1" in
+      bootout)
+        rm -f "#{root}/loaded"
+        exit 0
+        ;;
+      bootstrap)
+        touch "#{root}/loaded"
+        exit 0
+        ;;
+      print)
+        [ -f "#{root}/loaded" ] || exit 1
+        echo "  state = ${FAKE_LAUNCHD_STATE:-running}"
+        ;;
+      *) exit 0 ;;
+    esac
+    """)
+
+    File.write!(Path.join(bin, "systemctl"), """
+    #!/bin/sh
+    echo systemctl "$@" >> #{calls}
+    case "$*" in
+      *"show -p ActiveState"*) echo "${FAKE_SYSTEMD_STATE:-active}" ;;
+      *"show -p SubState"*) echo "${FAKE_SYSTEMD_SUBSTATE:-running}" ;;
+      *) exit 0 ;;
+    esac
+    """)
+
+    File.write!(Path.join(bin, "loginctl"), "#!/bin/sh\necho loginctl \"$@\" >> #{calls}\n")
+
+    for tool <- ~w(curl launchctl systemctl loginctl),
+        do: File.chmod!(Path.join(bin, tool), 0o755)
+
+    sha = :crypto.hash(:sha256, File.read!(bundle)) |> Base.encode16(case: :lower)
+
+    artifacts =
+      for platform <- ~w(darwin-arm64 linux-x64 linux-arm64), into: %{} do
+        {platform, %{"url" => "https://mirror.comma.test/#{platform}.tar.gz", "sha256" => sha}}
+      end
+
+    SystemsRuntime.put_env(
+      :comma_core,
+      :stations,
+      Keyword.put(SystemsRuntime.get_env(:comma_core, :stations), :release_manifest, %{
+        "version" => "0.1.6",
+        "commit" => commit,
+        "artifacts" => artifacts
+      })
+    )
+
+    %{status: 200, body: script} = Req.get!(ctx.base <> "/stations/install.sh", retry: false)
+    File.write!(Path.join(root, "install.sh"), script)
+
+    run = fn home, args, extra_env ->
+      System.cmd("sh", [Path.join(root, "install.sh") | args],
+        env:
+          [
+            {"HOME", home},
+            {"COMMA_STATION_DATA", nil},
+            {"STILLFAIL_DATA", nil},
+            {"COMMA_STATION_START_WAIT", "2"},
+            {"PATH", bin <> ":/usr/bin:/bin"}
+          ] ++ extra_env,
+        stderr_to_stdout: true
+      )
+    end
+
+    # 1. Loaded service that never enters running state fails instead of claiming success.
+    stuck = Path.join(root, "stuck")
+    File.mkdir_p!(stuck)
+
+    {output, status} =
+      run.(stuck, ["tok_1.secret"], [
+        {"FAKE_LAUNCHD_STATE", "not running"},
+        {"FAKE_SYSTEMD_STATE", "inactive"}
+      ])
+
+    assert status != 0
+    refute output =~ "The station is installed and running."
+    assert output =~ Path.join(stuck, ".comma-station/station.log")
+
+    if :os.type() == {:unix, :darwin} do
+      recorded = File.read!(calls)
+      assert recorded =~ "launchctl enable"
+      assert recorded =~ "launchctl kickstart"
+    end
+
+    # 2. --move-station stops a legacy service targeting the moved directory, while preserving an unrelated Monoid service.
+    moved = Path.join(root, "moved")
+    File.mkdir_p!(Path.join(moved, ".stillfail/mesh"))
+    File.mkdir_p!(Path.join(moved, "Library/LaunchAgents"))
+    File.mkdir_p!(Path.join(moved, ".config/systemd/user"))
+
+    File.write!(
+      Path.join(moved, ".stillfail/mesh/cloud.json"),
+      ~s({"provider":"comma","origin":"http://127.0.0.1:4200","station":"ab","workspace":"w"})
+    )
+
+    File.write!(
+      Path.join(moved, "Library/LaunchAgents/org.3720.ember.station.plist"),
+      "targets #{Path.join(moved, ".stillfail")}"
+    )
+
+    File.write!(
+      Path.join(moved, "Library/LaunchAgents/build.monoid.station.plist"),
+      "targets #{Path.join(moved, ".monoid")}"
+    )
+
+    File.write!(
+      Path.join(moved, ".config/systemd/user/monoid-station.service"),
+      "Environment=STILLFAIL_DATA=#{Path.join(moved, ".monoid")}\n"
+    )
+
+    File.rm(calls)
+    {refused_out, refused_status} = run.(moved, ["tok_2.secret"], [])
+    assert refused_status == 3
+    assert refused_out =~ "Error:"
+    assert refused_out =~ "Aborted:"
+    assert refused_out =~ "--move-station"
+
+    {ok_out, ok_status} = run.(moved, ["tok_2.secret", "--move-station"], [])
+    assert ok_status == 0, ok_out
+    assert ok_out =~ "Log: #{Path.join(moved, ".comma-station/station.log")}"
+    assert File.exists?(Path.join(moved, "Library/LaunchAgents/build.monoid.station.plist"))
+    assert File.exists?(Path.join(moved, ".config/systemd/user/monoid-station.service"))
+
+    if :os.type() == {:unix, :darwin} do
+      refute File.exists?(Path.join(moved, "Library/LaunchAgents/org.3720.ember.station.plist"))
+      refute File.read!(calls) =~ "build.monoid.station"
+    end
+
+    # 3. Single-use token 410 failure explains that a fresh install command must be generated.
+    expired = Path.join(root, "expired")
+    File.mkdir_p!(expired)
+    {exp_out, exp_status} = run.(expired, ["tok_used.secret"], [{"FAKE_ENROLL_FAIL", "410"}])
+    assert exp_status != 0
+    assert exp_out =~ "token_expired_or_used"
+    assert exp_out =~ "Generate a fresh install command"
   end
 
   # Temporary HOME/COMMA_STATION_DATA and a fake curl that serves a prepared bundle: never the host's station.
@@ -1037,14 +1243,14 @@ defmodule CommaWeb.StationEndpointsTest do
     assert {:ok, ^place} = SalixAgent.StationBinding.runs_on(place, group)
   end
 
-  test "a Team Workspace takes its organization's sandbox quotas, also from a tenant of its own; a personal one keeps nothing running",
+  test "a Team Workspace takes its organization's sandbox quotas; a personal one uses its own tenant; an inactive one is denied",
        ctx do
     quota = fn ws ->
       SalixStore.StationMembers.canonical_quota_tenant(ws.salix_tenant_id, ws.salix_group_id)
     end
 
     owner = ctx.user["id"]
-    assert quota.(ctx.workspace) == {:denied, :keepalive_enterprise_only}
+    assert quota.(ctx.workspace) == {:ok, ctx.workspace.salix_tenant_id}
 
     # Made before 2026-12-01: its own tenant, its organization's quotas.
     team = team!(ctx.workspace)

@@ -44,9 +44,9 @@ import {
   type GlobalShortcut,
   type QuickChatShortcut,
 } from "@comma/native-bridge";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getActiveCommaConfig } from "@comma/config";
-import { useCall, useTopic } from "@comma/core-client";
+import { useCall, useTopic, useWarmTopic } from "@comma/core-client";
 import { useCommaI18n, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { ChevronRightSmallIcon, VolumeFullIcon } from "@comma/ui/components/icons";
@@ -3011,6 +3011,106 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
       })
     : accountRegistry;
 
+  const warmTopic = useWarmTopic();
+  const prepareSettingsCategory = useCallback(
+    (categoryId: string) => {
+      if (categoryId === activeCategoryId) return;
+      if (guest && !guestSettingsCategoryIds.has(categoryId)) return;
+      if (unavailableWorkspaceSetting(categoryId, workspaceGrants) !== undefined)
+        return;
+      switch (categoryId) {
+        case "profile":
+          if (!guest) warmTopic({ topic: "profile" });
+          return;
+        case "usage-billing":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "billing", prefer: recommendationPreference });
+          }
+          return;
+        case "models":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "models", prefer: recommendationPreference });
+          }
+          return;
+        case "channels":
+          if (personalChannels) warmTopic({ topic: "telegram" });
+          return;
+        case "recommendations":
+          if (personalRecommendations && recommendationPreference !== undefined) {
+            warmTopic({
+              topic: "recommendations",
+              workspace: recommendationPreference,
+              timezone: deviceTimeZone(),
+              locale: recommendationLocale,
+            });
+          }
+          return;
+        case "archived-tasks":
+          if (activeWorkspaceId) {
+            warmTopic({ topic: "archivedTasks", workspace: activeWorkspaceId });
+          }
+          return;
+        case "shared-tasks":
+          if (activeWorkspaceId && workspaceGrants.has("publicShares")) {
+            warmTopic({ topic: "taskShares", workspace: activeWorkspaceId });
+          }
+          return;
+        case "task-requests":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "taskRequests", prefer: recommendationPreference });
+          }
+          return;
+        case "apps":
+          if (activeWorkspaceId) {
+            warmTopic({ topic: "miniApps", workspace: activeWorkspaceId });
+          }
+          return;
+        case "condensed-workspace":
+          if (recommendationPreference !== undefined) {
+            warmTopic({
+              topic: "condensedWorkspace",
+              prefer: recommendationPreference,
+            });
+          }
+          return;
+        case "inbound-api":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "routerKeys", prefer: recommendationPreference });
+          }
+          return;
+        case "voice":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "voice", prefer: recommendationPreference });
+          }
+          return;
+        case "tailscale":
+          if (recommendationPreference !== undefined) {
+            warmTopic({ topic: "tailnet", prefer: recommendationPreference });
+          }
+          return;
+        case "privacy":
+          if (!guest) warmTopic({ topic: "locationSharing" });
+          return;
+        default:
+          if (isTeamSettingsCategory(categoryId) && activeWorkspaceId) {
+            warmTopic({ topic: "teamAdmin", workspace: activeWorkspaceId });
+          }
+          return;
+      }
+    },
+    [
+      activeCategoryId,
+      activeWorkspaceId,
+      guest,
+      personalChannels,
+      personalRecommendations,
+      recommendationLocale,
+      recommendationPreference,
+      warmTopic,
+      workspaceGrants,
+    ]
+  );
+
   return (
     <>
       <SettingsDialog
@@ -3021,6 +3121,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
         emptySearchDescription={m.settings_search_empty_description()}
         emptySearchTitle={m.settings_search_empty()}
         onActiveCategoryChange={setActiveCategoryId}
+        onCategoryPrepare={prepareSettingsCategory}
         onClose={closeSettings}
         registry={registry}
         searchAriaLabel={m.settings_search()}

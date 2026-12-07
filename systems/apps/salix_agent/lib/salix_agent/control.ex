@@ -40,6 +40,7 @@ defmodule SalixAgent.Control do
 
   defdelegate delete(agent_id), to: SalixAgent.AgentControl
   defdelegate delete(agent_id, tenant_id), to: SalixAgent.AgentControl
+  defdelegate archive_any(agent_id, tenant_id), to: SalixAgent.AgentControl
   defdelegate unarchive(agent_id, tenant_id), to: SalixAgent.AgentControl
   defdelegate cancel(agent_id), to: SalixAgent.AgentControl
   defdelegate cancel(agent_id, tenant_id), to: SalixAgent.AgentControl

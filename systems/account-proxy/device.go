@@ -9,7 +9,7 @@ import (
 )
 
 // Providers whose sign-in returns to a provider callback URL that the user pastes.
-var callbackProviders = []string{"codex", "claude", "gemini"}
+var callbackProviders = []string{"codex", "claude"}
 
 // deviceAttempt is the private attempt the host stores between polls.
 // DeviceAuthID holds the provider's private device code.

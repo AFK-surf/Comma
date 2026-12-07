@@ -137,4 +137,149 @@ defmodule Comma.Analytics.ExportTest do
     Comma.Analytics.task_created("group", "conversation", SystemsClock.system_time(:millisecond))
     assert :ets.info(Worker, :size) == 3
   end
+
+  test "ProfileSweep skips deleted users while one-shot identify follows person_deletion_configured?" do
+    {:ok, active} = Comma.Accounts.create_user(%{"email" => "active-sweep@example.com"})
+    {:ok, deleted} = Comma.Accounts.create_user(%{"email" => "deleted-sweep@example.com"})
+
+    Repo.get!(Comma.Accounts.User, deleted["id"])
+    |> Ecto.Changeset.change(
+      status: "deleted",
+      email: "d-0123456789abcdef01234567@deleted.comma.invalid"
+    )
+    |> Repo.update!()
+
+    # Sweep page never re-creates or refreshes deleted users.
+    assert {:ok, nil} = Export.page()
+    assert_received {:posthog, "/batch/", %{"batch" => swept}}
+    swept_ids = Enum.map(swept, & &1["distinct_id"])
+    assert active["id"] in swept_ids
+    refute deleted["id"] in swept_ids
+
+    # Without personal_api_key, one-shot :profile still overwrites the PostHog
+    # person with the placeholder email.
+    refute Comma.Analytics.person_deletion_configured?()
+    assert :ok = Export.entries([%{user_id: deleted["id"], event: :profile}])
+    assert_received {:posthog, "/batch/", %{"batch" => [anon]}}
+    assert anon["distinct_id"] == deleted["id"]
+
+    assert anon["properties"]["$set"]["email"] ==
+             "d-0123456789abcdef01234567@deleted.comma.invalid"
+
+    # Once personal_api_key + project_id are configured, deleted users are
+    # never re-identified so Delete Person cannot be raced or resurrected.
+    config =
+      Comma.Analytics.config()
+      |> Keyword.merge(personal_api_key: "phx_test_personal", project_id: "42")
+
+    SystemsRuntime.put_env(:comma_core, :analytics, config)
+    assert Comma.Analytics.person_deletion_configured?()
+
+    assert :ok = Export.entries([%{user_id: deleted["id"], event: :profile}])
+    refute_received {:posthog, "/batch/", _}
+  end
+
+  test "delete_person lists and deletes matching PostHog persons across pages and handles errors" do
+    parent = SystemsRuntime.Proc.self()
+    mode = start_supervised!({Agent, fn -> :ok end}, id: :posthog_delete_mode)
+
+    plug = fn conn, _opts ->
+      conn = Plug.Conn.fetch_query_params(conn)
+      auth = Plug.Conn.get_req_header(conn, "authorization")
+
+      SystemsRuntime.Proc.send(
+        parent,
+        {:posthog_admin, conn.method, conn.request_path, conn.query_string, auth}
+      )
+
+      case {Agent.get(mode, & &1), conn.method, conn.request_path, conn.query_params} do
+        {:ok, "GET", "/api/projects/42/persons/", %{"distinct_id" => "usr_del_1"}} ->
+          port = conn.port
+
+          body =
+            Jason.encode!(%{
+              "results" => [%{"id" => 101}],
+              "next" => "http://127.0.0.1:#{port}/api/projects/42/persons/?cursor=p2"
+            })
+
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_resp(200, body)
+
+        {:ok, "GET", "/api/projects/42/persons/", %{"cursor" => "p2"}} ->
+          body = Jason.encode!(%{"results" => [%{"id" => 102}], "next" => nil})
+
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_resp(200, body)
+
+        {:ok, "DELETE", "/api/projects/42/persons/101/", %{"delete_events" => "true"}} ->
+          Plug.Conn.send_resp(conn, 202, "")
+
+        {:ok, "DELETE", "/api/projects/42/persons/102/", %{"delete_events" => "true"}} ->
+          # 404 is treated as idempotent success.
+          Plug.Conn.send_resp(conn, 404, "")
+
+        {:bad_next, "GET", "/api/projects/42/persons/", _} ->
+          body =
+            Jason.encode!(%{
+              "results" => [],
+              "next" => "https://evil.example.invalid/api/projects/42/persons/?cursor=leak"
+            })
+
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_resp(200, body)
+
+        {:unavailable, "GET", _, _} ->
+          Plug.Conn.send_resp(conn, 503, "busy")
+
+        {:list_not_found, "GET", _, _} ->
+          Plug.Conn.send_resp(conn, 404, "not found")
+
+        _ ->
+          Plug.Conn.send_resp(conn, 500, "unexpected")
+      end
+    end
+
+    server =
+      start_supervised!(
+        {Bandit, plug: plug, port: 0, startup_log: false},
+        id: :posthog_delete_person_mock
+      )
+
+    {:ok, {_addr, port}} = ThousandIsland.listener_info(server)
+
+    SystemsRuntime.put_env(:comma_core, :analytics,
+      api_key: "phc_test",
+      host: "https://ingest-unused.example.invalid",
+      api_host: "http://127.0.0.1:#{port}",
+      environment: "test",
+      personal_api_key: "phx_secret_key",
+      project_id: "42"
+    )
+
+    assert :ok = Comma.Analytics.delete_person("usr_del_1")
+
+    assert_received {:posthog_admin, "GET", "/api/projects/42/persons/", "distinct_id=usr_del_1",
+                     ["Bearer phx_secret_key"]}
+
+    assert_received {:posthog_admin, "DELETE", "/api/projects/42/persons/101/",
+                     "delete_events=true", ["Bearer phx_secret_key"]}
+
+    assert_received {:posthog_admin, "GET", "/api/projects/42/persons/", "cursor=p2",
+                     ["Bearer phx_secret_key"]}
+
+    assert_received {:posthog_admin, "DELETE", "/api/projects/42/persons/102/",
+                     "delete_events=true", ["Bearer phx_secret_key"]}
+
+    Agent.update(mode, fn _ -> :bad_next end)
+    assert {:error, :posthog_invalid_next_url} = Comma.Analytics.delete_person("usr_del_1")
+
+    Agent.update(mode, fn _ -> :list_not_found end)
+    assert {:error, {:posthog_rejected, 404}} = Comma.Analytics.delete_person("usr_del_1")
+
+    Agent.update(mode, fn _ -> :unavailable end)
+    assert {:error, :posthog_unavailable} = Comma.Analytics.delete_person("usr_del_1")
+  end
 end

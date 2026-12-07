@@ -29,7 +29,7 @@ test "mini apps: Apps lists the Workspace's apps; a run opens a session and read
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
   let apps = r.b.model.apps.get()
   debug_assert(apps.length() == 3 && apps[0].name == "Standup Board" && apps[0].runnable, "listed")
-  debug_assert(!apps[1].runnable, "a draft does not run")
+  debug_assert(apps[1].runnable, "this Workspace's draft runs its preview (AppsRoute's runnable)")
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/apps") == 1, "read once")
   let key = mini_run_standup(r)
   debug_assert(key != "", "a session for the run")
@@ -77,12 +77,12 @@ test "mini apps: a frame's calls reach the broker; the Standup Board keeps its n
   debug_assert(asked(r, "PUT", "/v1/comma/workspaces/ws_demo/apps/a-standup/grants") == 1, "granted on the server")
   let after = r.b.mini_app_take(key)
   debug_assert(after.length() == 1 && after[0].1.get_str("status") == Some("host"), "made again, the host's to show")
-  // An Each confirm declined is the frame's `denied`.
+  // An Each confirm cancelled answers as nothing was done (MiniAppFrame `declined`: a link not opened).
   r.b.mini_app_invoke(key, "8", "links.open", "{\"url\":\"https://example.com\"}")
   let _ = r.b.mini_app_take(key)
   r.b.mini_app_answer_prompt(false)
-  let denied = r.b.mini_app_take(key)
-  debug_assert(denied.length() == 1 && denied[0].1.get_str("code") == Some("denied"), "declined")
+  let declined = r.b.mini_app_take(key)
+  debug_assert(declined.length() == 1 && declined[0].1.get_str("status") == Some("done") && comma_protocol::encode(declined[0].1.get("value").unwrap_or(json::Json::Null)) == "{\"opened\":false}", "declined")
 }
 
 test "mini apps: the page's host — status, details, reload — and a link run through its token" {

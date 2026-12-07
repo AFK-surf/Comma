@@ -40,7 +40,9 @@ defmodule SalixAnalytics.LLMCallEvent do
       session_id: attrs[:session_id],
       turn_id: attrs[:turn_id],
       round_id: attrs[:round_id],
-      stale: attrs[:stale] || false
+      stale: attrs[:stale] || false,
+      requester: attrs[:requester],
+      model_account_id: attrs[:model_account_id]
     })
   end
 end

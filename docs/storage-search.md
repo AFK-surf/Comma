@@ -74,6 +74,7 @@ Table-name substitution preserves literal document content.
 
 Failed confirmation preserves hot documents. The `checked_at` field delays retries five seconds across Pods, including direct hints.
 Canonical indexing and body archival continue independently. Oversized records remain hot without reporting a storage failure.
+A record of more than 128 parts at the cold frontier stays hot, with every later record. `parked_cold_through` records that frontier, and discovery skips the Session until new records arrive.
 
 New materialized user and runtime messages keep `accepted_input`: `{queue_id, kind, dedupe_key, payload}` from the canonical queue item.
 This immutable value keeps the full accepted payload, including attachment, origin, billing, and reply-obligation metadata.

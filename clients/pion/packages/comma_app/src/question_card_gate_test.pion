@@ -1,0 +1,167 @@
+// The question card as QuestionCard.tsx draws and answers it, on the app's own page (Home's Router chat): the
+// recommended choice picked at first, the Other row (its words choose it, emptied they give the pick back), Dismiss or
+// Skip, several picks with checkboxes, ⌘↵, the note when nothing is chosen, and the receipt it closes into.
+
+fn question_page(card : comma_app_state::Card) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-ask", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("I found the review thread."), comma_app_state::Part::Card(card)] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn screenshots_question(dismiss : Bool) -> comma_app_state::Card {
+  comma_app_state::Card::Question("q-shots", "Want me to pull up the screenshots?", [
+    comma_app_state::Choice::{ id: "show", label: "Show me the screenshots", detail: "I'll gather the images from the thread.", recommended: true },
+    comma_app_state::Choice::{ id: "later", label: "Not now", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: dismiss })
+}
+
+fn answered(fx : Array[comma_app_state::Effect], id : String) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AnswerCard(i, pick) => if i == id { out.push(pick) }
+      _ => ()
+    }
+  }
+  out
+}
+
+test "Question card: the recommended choice is picked at first and Send answers with it; the card closes into its receipt" {
+  let card = screenshots_question(true)
+  let (m, fx, t) = question_page(card)
+  debug_assert(shows(t, "Want me to pull up the screenshots?") && shows(t, "Recommended") && shows(t, "I'll gather the images from the thread."), "its prompt, the Recommended badge and the choice's description")
+  debug_assert(shows(t, "Other") && shows(t, "Dismiss") && !shows(t, "Skip") && shows(t, "Send"), "the Other row, Dismiss (its skip dismisses it), Send")
+  debug_assert(m.card_state(card).pick == "show", "the recommended choice picked at first")
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == ["show"], "sent with the recommended choice")
+  debug_assert(shows(t, "Show me the screenshots") && !shows(t, "Send") && !shows(t, "Dismiss"), "the receipt with its answer, the card's buttons gone")
+  t.dispose()
+}
+
+test "Question card: the Other words choose the Other row and leave the choice; emptied, the choice comes back" {
+  let card = screenshots_question(false)
+  let (m, fx, t) = question_page(card)
+  debug_assert(shows(t, "Skip") && !shows(t, "Dismiss"), "Skip where its skip does not dismiss it")
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("Only To decide")
+  t.run_shown(150.0)
+  let s = m.card_state(card)
+  debug_assert(s.other_on && s.other == "Only To decide" && comma_app_state::question_picks(card, s).length() == 0, "the Other row chosen, the radio left the recommended choice")
+  let mut i = 0
+  while i < "Only To decide".length() {
+    t.key(ui::key_code_backspace)
+    i += 1
+  }
+  t.run_shown(150.0)
+  let back = m.card_state(card)
+  debug_assert(!back.other_on && comma_app_state::question_picks(card, back) == ["show"], "emptied: the recommended choice picked again")
+  // Picking Other with no words: Send says what is missing and sends nothing.
+  m.act(comma_app_state::AppAction::CardPick("q-shots", comma_app_state::card_other))
+  t.run_shown(100.0)
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(200.0)
+  debug_assert(answered(fx, "q-shots").length() == 0, "nothing sent")
+  debug_assert(shows(t, "Write your answer in Other or add an image, or choose above."), "the note says what is missing")
+  // Words, then ⌘↵ from the field.
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("Only To decide")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == [""], "sent once, by its Other words: " + answered(fx, "q-shots").length().to_string())
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked(""), "answered")
+  debug_assert(comma_app_state::question_other(m.card_state(card)) == Some("Only To decide"), "the Other words the host sends")
+  debug_assert(shows(t, "Only To decide"), "the receipt says the Other words")
+  t.dispose()
+}
+
+test "Question card: Dismiss and Skip close it into their receipts" {
+  let card = screenshots_question(true)
+  let (m, fx, t) = question_page(card)
+  t.click(view::Role::Button, label="Dismiss")
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == [""] && m.card_state(card).answer == comma_app_state::CardAnswer::Skipped, "dismissed")
+  debug_assert(shows(t, "Dismissed") && !shows(t, "Send"), "its receipt says Dismissed")
+  t.dispose()
+  let skip = screenshots_question(false)
+  let (_m2, fx2, t2) = question_page(skip)
+  t2.click(view::Role::Button, label="Skip")
+  t2.run_shown(300.0)
+  debug_assert(answered(fx2, "q-shots") == [""], "skipped")
+  debug_assert(shows(t2, "Skipped. The agent decides."), "its receipt says Skipped")
+  t2.dispose()
+}
+
+test "Question card: several picks with checkboxes, none at first; Send with none says to choose; the receipt names them all" {
+  let card = comma_app_state::Card::Question("q-checks", "Which checks should run?", [
+    comma_app_state::Choice::{ id: "lint", label: "Lint", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "unit", label: "Unit tests", detail: "", recommended: false },
+    comma_app_state::Choice::{ id: "e2e", label: "E2E", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: true, allow_other: false, dismiss: false })
+  let (m, fx, t) = question_page(card)
+  debug_assert(shows(t, "Choose any") && !shows(t, "Other"), "its hint, no Other row")
+  debug_assert(m.card_state(card).picks.length() == 0 && m.card_state(card).pick == "", "nothing picked at first")
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(200.0)
+  debug_assert(answered(fx, "q-checks").length() == 0 && shows(t, "Choose at least one, or write your answer in Other."), "the note, nothing sent")
+  t.tap_text("E2E")
+  t.tap_text("Lint")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).picks == ["lint", "e2e"], "both picked, in the choices' order")
+  debug_assert(!shows(t, "Choose at least one, or write your answer in Other."), "the note gone once something is picked")
+  t.tap_text("E2E")
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).picks == ["lint"], "a second press lets it go")
+  t.tap_text("Unit tests")
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-checks") == ["lint"] && m.card_state(card).picks == ["lint", "unit"], "sent with its picks")
+  debug_assert(shows(t, "Lint、Unit tests"), "the receipt names them all")
+  t.dispose()
+}
+
+test "Question card: the number keys pick the choice of that number" {
+  let card = screenshots_question(false)
+  let (m, fx, t) = question_page(card)
+  t.tap_text("Show me the screenshots")
+  t.key(1000 + 50)
+  t.run_shown(150.0)
+  debug_assert(m.card_state(card).pick == "later", "2 picks the second choice")
+  t.key(ui::key_enter, mods=ui::mod_ctrl)
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == ["later"], "Ctrl↵ sends it")
+  t.dispose()
+}
+
+test "Question card: the number keys typed in the Other words stay there, never picking a choice" {
+  let card = screenshots_question(false)
+  let (m, _fx, t) = question_page(card)
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("PR #")
+  t.key(1000 + 50)
+  t.run_shown(150.0)
+  let s = m.card_state(card)
+  debug_assert(s.other_on && s.pick == "show", "the Other row still chosen, the second choice not picked (old behavior: 2 picked it)")
+  t.dispose()
+}
+
+test "Question card: Other chosen with no words sends no `other` beside the picks" {
+  let card = comma_app_state::Card::Question("q-checks", "Which checks should run?", [
+    comma_app_state::Choice::{ id: "lint", label: "Lint", detail: "", recommended: false },
+    comma_app_state::Choice::{ id: "unit", label: "Unit tests", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: true, allow_other: true, dismiss: false })
+  let s0 = comma_app_state::card_state_new(card)
+  let s1 = comma_app_state::card_pick(Some(card), s0, "lint")
+  let s2 = comma_app_state::card_pick(Some(card), s1, comma_app_state::card_other)
+  debug_assert(s2.other_on && comma_app_state::question_picks(card, s2) == ["lint"], "Lint and the Other row picked")
+  debug_assert(comma_app_state::question_other(s2) == None, "no Other words: none sent (old behavior: Some(\"\"))")
+  debug_assert(comma_app_state::question_blocked(card, s2) == "", "the picks alone can go")
+  let s3 = comma_app_state::card_other_typed(s2, "  also e2e ")
+  debug_assert(comma_app_state::question_other(s3) == Some("also e2e"), "written: its words, trimmed")
+}

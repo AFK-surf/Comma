@@ -32,6 +32,8 @@ defmodule SalixIM.Provider.Lark.Registration do
   the same app.
   """
 
+  alias SalixStore.OAuth.LarkDevice
+
   @endpoint "/oauth/v1/app/registration"
   @accounts %{
     "lark" => "https://accounts.larksuite.com",
@@ -41,37 +43,6 @@ defmodule SalixIM.Provider.Lark.Registration do
     "lark" => "https://open.larksuite.com/page/cli",
     "feishu" => "https://open.feishu.cn/page/cli"
   }
-
-  # What the member's own sign-in with the app reads for their Routine
-  # (`CommaWeb.RecommendationLarkMemberSource`): messages that mention them
-  # and their direct messages, the chats those are in, and calendar events
-  # that wait for their answer. The names are the platform's user scopes, as
-  # the official larksuite/cli asks for them.
-  @routine_scopes [
-    "search:message",
-    "im:message.group_msg:get_as_user",
-    "im:message.p2p_msg:get_as_user",
-    "im:chat:read",
-    "calendar:calendar.event:read"
-  ]
-
-  # The OAuth adapter of each platform's user sign-in. Its scopes are what
-  # the connect's own reads and edits as the member need (documents, wiki,
-  # meetings, Minutes, tables): `default_scopes/0` and every
-  # `on_demand_scopes/0` need. `offline_access` is no scope of the app; the
-  # device sign-in adds it (`SalixStore.OAuth.LarkDevice.begin/3`).
-  @adapters %{
-    "feishu" => SalixStore.OAuth.Adapters.Feishu,
-    "lark" => SalixStore.OAuth.Adapters.Lark
-  }
-
-  @member_scopes Map.new(@adapters, fn {provider, adapter} ->
-                   on_demand = adapter.on_demand_scopes() |> Map.values() |> List.flatten()
-
-                   {provider,
-                    Enum.uniq(@routine_scopes ++ adapter.default_scopes() ++ on_demand) --
-                      ["offline_access"]}
-                 end)
 
   # What a connect needs of its app (`SalixIM.LarkInbound`,
   # `BridgeForTeams.LarkScopes`): receive and send messages, read its chats
@@ -121,19 +92,20 @@ defmodule SalixIM.Provider.Lark.Registration do
     "search:docs:read"
   ]
 
-  @addons Map.new(@member_scopes, fn {provider, user_scopes} ->
+  @addons Map.new(Map.keys(@accounts), fn provider ->
             {provider,
              %{
                "scopes" => %{
                  "tenant" => @tenant_scopes,
                  # The member's own sign-in with the app (`member_scopes/1`).
-                 "user" => user_scopes
+                 "user" => LarkDevice.member_scopes(provider)
                },
                "events" => %{
                  "items" => %{
                    "tenant" => [
                      "im.message.receive_v1",
                      "im.message.recalled_v1",
+                     "im.message.reaction.created_v1",
                      "im.chat.member.bot.added_v1",
                      "im.chat.member.bot.deleted_v1",
                      "im.chat.disbanded_v1",
@@ -169,8 +141,8 @@ defmodule SalixIM.Provider.Lark.Registration do
   same ones.
   """
   @spec member_scopes(domain()) :: [String.t()]
-  def member_scopes(provider) when is_map_key(@member_scopes, provider),
-    do: @member_scopes[provider]
+  def member_scopes(provider) when is_map_key(@accounts, provider),
+    do: LarkDevice.member_scopes(provider)
 
   @doc "The platforms a registration can begin on."
   def domains, do: Map.keys(@accounts)

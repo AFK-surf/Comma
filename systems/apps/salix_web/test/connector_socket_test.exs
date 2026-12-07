@@ -4352,6 +4352,199 @@ defmodule SalixWeb.ConnectorSocketTest do
              )
   end
 
+  defmodule SlowTaskPostConversations do
+    @moduledoc false
+    require SystemsRuntime.Proc
+
+    def participants(_group_id, _conversation_id) do
+      {:ok,
+       [
+         %{
+           "participant_id" => "ptp_worker",
+           "actor_type" => "agent",
+           "agent_id" => SystemsRuntime.fetch_env!(:salix_web, :task_post_timeout_agent_id),
+           "role_label" => "worker",
+           "state" => "active"
+         }
+       ]}
+    end
+
+    def append(_group_id, _conversation_id, _agent_id, attrs) do
+      if SystemsRuntime.get_env(:salix_web, :task_post_timeout_block_append, false) do
+        test_pid = SystemsRuntime.fetch_env!(:salix_web, :task_post_timeout_test_pid)
+
+        SystemsRuntime.Proc.send(
+          test_pid,
+          {:task_post_append_blocked, SystemsRuntime.Proc.self()}
+        )
+
+        SystemsRuntime.Proc.receive do
+          :release -> {:ok, Map.put(attrs, "seq", 2)}
+        end
+      else
+        {:ok, Map.put(attrs, "seq", 1)}
+      end
+    end
+
+    def blob_init(agent_id), do: %{agent_id: agent_id, bytes: ""}
+    def blob_step(state, chunk), do: {:ok, %{state | bytes: state.bytes <> chunk}}
+
+    def blob_finish(state) do
+      hash = SalixStore.Crypto.hex(state.bytes)
+
+      {:ok,
+       %{
+         kind: "blob",
+         uuid: binary_part(hash, 0, 32),
+         size: byte_size(state.bytes),
+         hash: hash
+       }}
+    end
+
+    def blob_abort(_state), do: :ok
+    def place(_agent_id, _path, _ref), do: :ok
+  end
+
+  defmodule SlowTaskPostConnector do
+    @moduledoc false
+    require SystemsRuntime.Proc
+
+    def request(_run_id, "task.posted_file", params, _opts) do
+      test_pid = SystemsRuntime.fetch_env!(:salix_web, :task_post_timeout_test_pid)
+
+      SystemsRuntime.Proc.send(
+        test_pid,
+        {:task_posted_file_wait, SystemsRuntime.Proc.self(), params}
+      )
+
+      SystemsRuntime.Proc.receive do
+        {:reply, answer} -> answer
+      end
+    end
+  end
+
+  test "task.post with files survives past the 60s default while text-only times out",
+       %{group_id: group_id, connector_token: token} do
+    previous_station_tasks = SystemsRuntime.get_env(:salix_web, :station_tasks)
+    previous_hb = SystemsRuntime.get_env(:salix_web, :connector_heartbeat_ms)
+    previous_hb_timeout = SystemsRuntime.get_env(:salix_web, :connector_heartbeat_timeout_ms)
+    previous_block_append = SystemsRuntime.get_env(:salix_web, :task_post_timeout_block_append)
+
+    {:ok, worker} =
+      SalixAgent.Control.create(
+        %{"group_id" => group_id, "name" => "File Worker", "role" => "worker"},
+        tenant_id()
+      )
+
+    SystemsRuntime.put_env(:salix_web, :connector_heartbeat_ms, 300_000)
+    SystemsRuntime.put_env(:salix_web, :connector_heartbeat_timeout_ms, 300_000)
+    SystemsRuntime.put_env(:salix_web, :task_post_timeout_test_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_web, :task_post_timeout_agent_id, worker["agent_id"])
+    SystemsRuntime.put_env(:salix_web, :task_post_timeout_block_append, false)
+
+    SystemsRuntime.put_env(:salix_web, :station_tasks,
+      conversations: SlowTaskPostConversations,
+      connector: SlowTaskPostConnector
+    )
+
+    on_exit(fn ->
+      restore_app_env(:salix_web, :station_tasks, previous_station_tasks)
+      restore_app_env(:salix_web, :connector_heartbeat_ms, previous_hb)
+      restore_app_env(:salix_web, :connector_heartbeat_timeout_ms, previous_hb_timeout)
+      restore_app_env(:salix_web, :task_post_timeout_block_append, previous_block_append)
+      SystemsRuntime.delete_env(:salix_web, :task_post_timeout_test_pid)
+      SystemsRuntime.delete_env(:salix_web, :task_post_timeout_agent_id)
+    end)
+
+    {pid, run_id} = connect(group_id, "task-file-timeout", token)
+    device_id = environment_for_run!(run_id)["device_id"]
+    task_id = "cnv_file_timeout_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    assert :ok =
+             SalixStore.StationTaskSessions.join(%{
+               tenant_id: tenant_id(),
+               group_id: group_id,
+               conversation_id: task_id,
+               device_id: device_id,
+               session: "ember:c-file-1",
+               agent_id: worker["agent_id"],
+               answered: 0
+             })
+
+    assert SalixWeb.ConnectorSocket.task_post_timeout_ms(%{
+             "files" => [%{"index" => 0, "name" => "video.mp4", "size" => 4}]
+           }) == 1_800_000
+
+    assert SalixWeb.ConnectorSocket.task_post_timeout_ms(%{"text" => "plain"}) == nil
+
+    # A task.post with files survives past the 60-second default request timeout.
+    SystemsRuntime.Proc.send(pid, {
+      :send_frame,
+      %{
+        "id" => "post-with-file",
+        "type" => "request",
+        "method" => "task.post",
+        "params" => %{
+          "task" => task_id,
+          "session" => "ember:c-file-1",
+          "key" => "k-file-1",
+          "text" => "video ready",
+          "files" => [%{"index" => 0, "name" => "video.mp4", "size" => 4}]
+        }
+      }
+    })
+
+    settle_receive({:task_posted_file_wait, worker_pid, %{"index" => 0, "offset" => 0}})
+
+    SystemsClock.advance(65_000)
+    settle_refute_receive({:connector_frame, %{"id" => "post-with-file"}})
+
+    SystemsRuntime.Proc.send(
+      worker_pid,
+      {:reply, {:ok, %{"offset" => 0, "data" => Base.encode64("ftyp")}}}
+    )
+
+    settle_receive(
+      {:connector_frame,
+       %{
+         "id" => "post-with-file",
+         "type" => "response",
+         "result" => %{"seq" => 1}
+       }}
+    )
+
+    # A text-only task.post without files still uses the 60-second default timeout.
+    SystemsRuntime.put_env(:salix_web, :task_post_timeout_block_append, true)
+
+    SystemsRuntime.Proc.send(pid, {
+      :send_frame,
+      %{
+        "id" => "post-text-only",
+        "type" => "request",
+        "method" => "task.post",
+        "params" => %{
+          "task" => task_id,
+          "session" => "ember:c-file-1",
+          "key" => "k-text-1",
+          "text" => "plain reply"
+        }
+      }
+    })
+
+    settle_receive({:task_post_append_blocked, _blocked_pid})
+
+    SystemsClock.advance(65_000)
+
+    settle_receive(
+      {:connector_frame,
+       %{
+         "id" => "post-text-only",
+         "type" => "error",
+         "error" => "server request timed out"
+       }}
+    )
+  end
+
   defp attach_liveness_telemetry(events) do
     handler_id = {__MODULE__, SystemsRuntime.Proc.self(), SystemsRuntime.Proc.make_ref()}
     test_pid = SystemsRuntime.Proc.self()

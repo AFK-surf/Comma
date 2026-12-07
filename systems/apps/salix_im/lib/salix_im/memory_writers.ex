@@ -30,6 +30,7 @@ defmodule SalixIM.MemoryWriters do
          "supervisors" => supervisors_of(group),
          "inbound_whitelist" => inbound_whitelist_of(group),
          "lead_principals" => keys(group["lead_principals"]),
+         "department_principals" => keys(group["department_principals"]),
          "strict_governance" => group["strict_governance"] == true,
          "lead_user_ids" => keys(group["lead_user_ids"]),
          "connects" => Enum.map(connects, &connect/1)
@@ -59,13 +60,55 @@ defmodule SalixIM.MemoryWriters do
 
   def describe_people(_tenant_id, _group_id, _connect_id, _ids), do: {:error, :invalid_query}
 
+  @doc "Departments visible in one Feishu or Lark connect's Contacts data range."
+  @spec departments(String.t(), String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def departments(tenant_id, group_id, connect_id) do
+    with {:ok, _group} <- group(group_id, tenant_id),
+         {:ok, connect} <- ConnectPeople.connect(tenant_id, group_id, connect_id) do
+      case connect["provider"] do
+        "feishu" -> SalixIM.Provider.Feishu.Directory.list_departments(connect)
+        "lark" -> SalixIM.Provider.Lark.Directory.list_departments(connect)
+        _other -> {:ok, %{"departments" => [], "complete" => true}}
+      end
+    end
+  end
+
+  @doc """
+  Deduplicated sorted `open_id`s of members matching `rules` on one Feishu or
+  Lark connect. Fails closed when any department expansion or member page fails.
+  """
+  @spec department_members(String.t(), String.t(), String.t(), [map()]) ::
+          {:ok, [String.t()]} | {:error, term()}
+  def department_members(tenant_id, group_id, connect_id, rules) when is_list(rules) do
+    with {:ok, _group} <- group(group_id, tenant_id),
+         {:ok, connect} <- ConnectPeople.connect(tenant_id, group_id, connect_id) do
+      case connect["provider"] do
+        "feishu" -> SalixIM.Provider.Feishu.Directory.department_member_open_ids(connect, rules)
+        "lark" -> SalixIM.Provider.Lark.Directory.department_member_open_ids(connect, rules)
+        _other -> {:ok, []}
+      end
+    end
+  end
+
+  def department_members(_tenant_id, _group_id, _connect_id, _rules),
+    do: {:error, :invalid_query}
+
   # As `SalixIM.LarkSuiteInboundGate` reads it: a `"cxo"` Group is restricted
   # even when its record lacks the field.
   defp inbound_whitelist_of(group) do
     %{
       "restricted" => SalixIM.LarkSuiteInboundGate.whitelist_restricted?(group),
-      "members" => keys(get_in(group, ["inbound_whitelist", "members"]))
+      "members" => keys(get_in(group, ["inbound_whitelist", "members"])),
+      "deny_external" => SalixIM.LarkSuiteInboundGate.deny_external?(group),
+      "departments" => departments_of(group)
     }
+  end
+
+  defp departments_of(group) do
+    case get_in(group, ["inbound_whitelist", "departments"]) do
+      list when is_list(list) -> Enum.filter(list, &is_map/1)
+      _other -> []
+    end
   end
 
   defp keys(list) when is_list(list), do: Enum.filter(list, &is_binary/1)

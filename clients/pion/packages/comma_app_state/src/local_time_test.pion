@@ -1,0 +1,24 @@
+// A message's time label on this machine's clock and in the language spoken (P1-208): the zone the host says, today's
+// "今天 09:46" / "Today 9:46 AM", another day's date; UTC and English where nothing is said.
+
+// 2026-12-07T01:46:00Z, and the moment the label is read at (03:00Z the same day)
+let at_ms : Int64 = 1796607960000L
+let read_at : Int64 = 1796612400000L
+
+test "message stamps: Asia/Shanghai in Chinese and English, yesterday, another year, and UTC untold" {
+  set_local_offset(fn(_ms : Int64) { 480 })
+  debug_assert(message_stamp(at_ms, read_at, true) == "今天 09:46", "today in Chinese: \{message_stamp(at_ms, read_at, true)}")
+  debug_assert(message_stamp(at_ms, read_at, false) == "Today 9:46 AM", "today in English: \{message_stamp(at_ms, read_at, false)}")
+  debug_assert(message_stamp(at_ms - 86400000L, read_at, true) == "12月6日 09:46", "yesterday in Chinese: \{message_stamp(at_ms - 86400000L, read_at, true)}")
+  debug_assert(message_stamp(at_ms - 86400000L, read_at, false) == "Dec 6, 9:46 AM", "yesterday in English")
+  // (16:30Z on the 6th is 00:30 on the 7th in Shanghai: today there, though not in UTC)
+  debug_assert(message_stamp(1796574600000L, read_at, true) == "今天 00:30", "local midnight, not UTC's: \{message_stamp(1796574600000L, read_at, true)}")
+  debug_assert(message_stamp(1764985560000L, read_at, true) == "2025年12月6日 09:46" && message_stamp(1764985560000L, read_at, false) == "Dec 6, 2025, 9:46 AM", "another year says it")
+  debug_assert(stamp(at_ms) == "Dec 7, 9:46 AM", "a file's stamp on the local clock too: \{stamp(at_ms)}")
+  // (New York, five hours behind: 01:46Z is 20:46 the evening before, and 03:00Z is 22:00 of that same evening)
+  set_local_offset(fn(_ms : Int64) { -300 })
+  debug_assert(message_stamp(at_ms, read_at, false) == "Today 8:46 PM", "behind UTC: \{message_stamp(at_ms, read_at, false)}")
+  // (nothing said: UTC, as before)
+  set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(message_stamp(at_ms, read_at, false) == "Today 1:46 AM" && stamp(fixture_now_ms) == "Jul 3, 9:46 AM", "UTC untold")
+}

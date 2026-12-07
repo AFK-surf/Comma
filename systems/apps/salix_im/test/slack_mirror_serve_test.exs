@@ -233,7 +233,7 @@ defmodule SalixIM.SlackMirrorServeTest do
         assert message["text"] =~ ~r/Deploy \d+/
         assert String.valid?(message["text"])
         assert String.length(message["text"]) <= 366
-        assert is_binary(message["permalink"])
+        assert String.starts_with?(message["permalink"], "https://mirror.slack.com/archives/")
       end
     end
   end
@@ -255,6 +255,7 @@ defmodule SalixIM.SlackMirrorServeTest do
     %{
       "tenant_id" => "ten1_mirror",
       "workspace_id" => "T_MIRROR",
+      "workspace_url" => "https://mirror.slack.com",
       "channel_id" => "C_MIRROR"
     }
   end

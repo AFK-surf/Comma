@@ -24,6 +24,18 @@ defmodule Comma.RecommendationMemberSelection do
     }
   end
 
+  def candidates(%{
+        member_candidates: candidates,
+        sources: sources,
+        prepared_at: %DateTime{} = now
+      })
+      when is_list(candidates) and is_map(sources) do
+    Enum.filter(candidates, fn candidate ->
+      toolkit = get_in(sources, [candidate["source"], "toolkit"])
+      current_candidate?(toolkit, candidate["facts"] || %{}, now)
+    end)
+  end
+
   def candidates(%{member_candidates: candidates}), do: candidates
 
   def candidates(context) do
@@ -390,15 +402,34 @@ defmodule Comma.RecommendationMemberSelection do
   # A historical assignment is not evidence of current work. This conservative
   # window limits recall; the model still has to establish work relevance.
   defp current_candidate?("github", %{"updated_at" => timestamp}, now)
-       when is_binary(timestamp) do
+       when is_binary(timestamp),
+       do: within_open_work_window?(timestamp, now)
+
+  defp current_candidate?("github", _record, _now), do: false
+
+  defp current_candidate?("linear", %{"updatedAt" => timestamp}, now)
+       when is_binary(timestamp),
+       do: within_open_work_window?(timestamp, now)
+
+  defp current_candidate?("linear", _record, _now), do: false
+
+  defp current_candidate?("notion", %{"modifiedTime" => timestamp}, now)
+       when is_binary(timestamp),
+       do: within_open_work_window?(timestamp, now)
+
+  defp current_candidate?("notion", %{"last_edited_time" => timestamp}, now)
+       when is_binary(timestamp),
+       do: within_open_work_window?(timestamp, now)
+
+  defp current_candidate?("notion", _record, _now), do: false
+  defp current_candidate?(_toolkit, _record, _now), do: true
+
+  defp within_open_work_window?(timestamp, now) do
     case DateTime.from_iso8601(timestamp) do
-      {:ok, updated, _} -> DateTime.diff(now, updated) in 0..2_592_000
+      {:ok, updated, _} -> DateTime.diff(now, updated) in -300..2_592_000
       _ -> false
     end
   end
-
-  defp current_candidate?("github", _record, _now), do: false
-  defp current_candidate?(_toolkit, _record, _now), do: true
 
   defp records("linear", %{"issues" => %{"nodes" => records}}), do: {records, "title", "url"}
   defp records("github", %{"issues" => records}), do: {records, "title", "html_url"}

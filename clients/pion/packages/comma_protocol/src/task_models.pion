@@ -1,0 +1,101 @@
+// The models a Task in Comma's cloud can run on, as the New task window's model chip lists them (core models.ts
+// `cloudTaskModels` over `modelsView`), from the catalog, the workspace's first page of profiles and its Agents
+// (workspace_extra.pion's reads). A Team Workspace names the models its cloud Tasks may use (`cloud_task_model_ids`);
+// any other workspace offers the models one of its usable profiles serves (`servable`). The Workspace's own choice
+// (`task_model.selection`) is first.
+
+import "json"
+
+// The Workspace's Task model and the models its cloud Tasks may use (a Team Workspace's `cloud_task_model_ids`; None
+// for any other).
+#derive(Eq, Debug)
+pub struct TaskAgents {
+  pub selection : ModelChoice
+  pub platform_ids : Option[Array[String]]
+}
+
+pub fn decode_task_agents(v : json::Json, path : String) -> Result[TaskAgents, DecodeError] {
+  let agents = decode_agent_models(v, path)?
+  let platform_ids = match v.get("cloud_task_model_ids") {
+    Some(json::Json::Array(_)) => opt_str_array(v, "cloud_task_model_ids", path)?
+    _ => None
+  }
+  Ok(TaskAgents::{ selection: agents.task, platform_ids })
+}
+
+// A model a cloud Task can run on (`CloudTaskModel`): a catalog model (`id`), or Comma's built-in one (`id` "", sent
+// as `{kind: platform}` where `explicit`, else not named at all); `default`: the Workspace's own choice.
+#derive(Eq, Debug)
+pub struct CloudTaskModel {
+  pub id : String
+  pub name : String
+  pub vendor : String
+  pub family : String
+  pub explicit : Bool
+  pub default : Bool
+}
+
+///|
+/// The models a cloud Task can run on, the Workspace's default first (`cloudTaskModels`): a Team Workspace's platform
+/// models, else those a usable profile serves; Comma's built-in one where the Workspace chose it, or last in a Team
+/// Workspace that chose a catalog model.
+pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile], agents : TaskAgents) -> Array[CloudTaskModel] {
+  let team = agents.platform_ids is Some(_)
+  let models : Array[CatalogModel] = []
+  match agents.platform_ids {
+    Some(ids) => {
+      for m in catalog.models {
+        if ids.contains(m.id) {
+          models.push(m)
+        }
+      }
+    }
+    None => {
+      for m in choosable(catalog, profiles) {
+        let mut served = false
+        for p in profiles {
+          if profile_usable(p) && !p.disabled_models.contains(m.id) && servable(m, p, catalog) {
+            served = true
+          }
+        }
+        if served {
+          models.push(m)
+        }
+      }
+    }
+  }
+  let (catalog_chosen, preferred) = match agents.selection {
+    ModelChoice::Catalog(id, _, _, _) => (true, id)
+    _ => (false, "")
+  }
+  let builtin_chosen = agents.selection == ModelChoice::Builtin
+  let mut known = false
+  for m in models {
+    if m.id == preferred {
+      known = true
+    }
+  }
+  let builtin = CloudTaskModel::{ id: "", name: "", vendor: "comma", family: "", explicit: team, default: builtin_chosen }
+  let builtin_first = builtin_chosen || (team && catalog_chosen && !known)
+  let out : Array[CloudTaskModel] = []
+  if builtin_first {
+    out.push(builtin)
+  }
+  let choice = fn(m : CatalogModel) -> CloudTaskModel {
+    CloudTaskModel::{ id: m.id, name: m.name, vendor: m.vendor, family: m.family, explicit: false, default: catalog_chosen && m.id == preferred }
+  }
+  for m in models {
+    if catalog_chosen && m.id == preferred {
+      out.push(choice(m))
+    }
+  }
+  for m in models {
+    if !(catalog_chosen && m.id == preferred) {
+      out.push(choice(m))
+    }
+  }
+  if team && catalog_chosen && !builtin_first {
+    out.push(builtin)
+  }
+  out
+}

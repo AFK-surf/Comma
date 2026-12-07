@@ -4,7 +4,7 @@
 // bottom-right while `online` says (green online, grey not).
 
 import "comma_icons"
-import "mbt_compat"
+import "utf16"
 import "comma_tokens"
 import "view"
 
@@ -100,7 +100,7 @@ pub fn initials(name : String) -> String {
         break
       }
       if at_start && taken < 2 {
-        out.write_string(mbt_compat::str_to_upper(name.view(from, to).to_string()))
+        out.write_string(utf16::to_upper(name.view(from, to).to_string()))
         taken += 1
       }
       at_start = false

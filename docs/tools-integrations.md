@@ -5,6 +5,7 @@
 ## Admission and disclosure
 
 Admission owns access. Resolve destinations before dispatch.
+A tool call takes a Tenant slot (default 8 per node, 64 for all Tenants) or waits within its deadline, oldest first. Past 32 waiters per Tenant or 256 per node it fails `dependency_saturated`.
 Keep secrets out of catalogs, logs, clients and user redirects.
 [Agent models](billing-models.md) and [Composio](identity-security.md#composio-trigger-authorization).
 Find MCP via `mcp.list`, IM via `im.provider_apis_list`, management, Calendar, inbound API and SSH via `help`. No hidden tools.

@@ -19,24 +19,63 @@ import "comma_core"
 import "comma_protocol"
 import "comma_ui"
 import "hostapi"
+import "signals"
 import "ui"
 import "view"
+
+///|
+/// Infers server-accepted `client_platform` (`session_client_metadata.ex` `@client_platforms`) from an optional
+/// `?platform=` override and `navigator.userAgent`, matching React `web-auth.ts` `clientMetadata(userAgent)`.
+pub fn client_platform_from_ua(ua : String, explicit~ : String = "") -> String {
+  let p = comma_protocol::ascii_lower(explicit.trim(" ").to_string())
+  if p == "mac" || p == "macos" {
+    return "macos"
+  } else if p == "win" || p == "windows" {
+    return "windows"
+  } else if p == "linux" {
+    return "linux"
+  } else if p == "ios" {
+    return "ios"
+  } else if p == "android" {
+    return "android"
+  } else if p == "watchos" {
+    return "watchos"
+  }
+  let u = comma_protocol::ascii_lower(ua)
+  if u.contains("android") {
+    "android"
+  } else if u.contains("iphone") || u.contains("ipad") || u.contains("ipod") {
+    "ios"
+  } else if u.contains("windows") {
+    "windows"
+  } else if u.contains("mac os") || u.contains("macintosh") {
+    "macos"
+  } else if u.contains("linux") {
+    "linux"
+  } else {
+    "unknown"
+  }
+}
+
+// Client platform metadata accepted by the server (`session_client_metadata.ex` @client_platforms).
+pub fn client_platform_now() -> String {
+  client_platform_from_ua(ui::env("__ua"), explicit=ui::env("platform"))
+}
 
 pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64) -> comma_core::HostInfo {
   comma_core::HostInfo::{
     channel,
-    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "web", version: Some("0.1.0-pion") },
-    // (comma_protocol has no Web kind yet: the desktop's sign-in flows are the ones the demo answers)
-    client_kind: comma_protocol::ClientKind::Electron,
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: client_platform_now(), version: Some("0.1.0-pion") },
+    client_kind: comma_protocol::ClientKind::Web,
     seed,
     google: true,
     timezone: None,
   }
 }
 
-// The browser's platform (`?platform=mac` for Cmd shortcuts; else Ctrl, as on Windows and Linux).
+// The browser's platform (`?platform=mac` or macOS user agent for Cmd shortcuts; else Ctrl, as on Windows and Linux).
 pub fn platform_now() -> comma_app_state::Platform {
-  if ui::env("platform") == "mac" { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux }
+  if client_platform_now() == "macos" { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux }
 }
 
 // A rail place, no Settings tab over it. (A named function, not a closure: with pionc 8831d5dd9b a closure's
@@ -109,4 +148,463 @@ pub fn start_app(page : String, dark : Option[Bool], palette : Bool) -> comma_br
     }
   }
   b
+}
+
+///|
+/// Resolves a browser pathname/hash (or optional `?route=` query) into a normalized web route path for
+/// `MoreAct::OpenRoute`, matching `/im-claim/<token>`, `#/im-claim/<token>`, `/a/<token>`, `#/apps/link/<token>`,
+/// `#/collaborations/<g>/<t>/apps/<app>`, and `#/documents/window?w=&g=&c=&n=`.
+pub fn resolve_web_route(pathname : String, hash : String, query_route~ : String = "") -> Option[String] {
+  match comma_app_state::im_claim_token(pathname, hash) {
+    Some(t) => return Some("/im-claim/" + t)
+    None => ()
+  }
+  match comma_app_state::app_link_token(pathname, hash) {
+    Some(t) => return Some("/apps/link/" + t)
+    None => ()
+  }
+  match comma_app_state::public_share_token(pathname, hash) {
+    Some(t) => return Some("/s/" + t)
+    None => ()
+  }
+  let h = if hash.starts_with("#") { hash.slice(1, hash.length()) } else { hash }
+  if h != "" {
+    match comma_app_state::parse_web_route(h) {
+      Some(_) => return Some(h)
+      None => ()
+    }
+  }
+  let q = query_route.trim(" ").to_string()
+  if q != "" {
+    match comma_app_state::parse_web_route(q) {
+      Some(_) => return Some(q)
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// A shell hash route (matching React `clients/packages/app/src/index.tsx` hash router).
+#derive(Eq, Debug)
+pub enum ShellHash {
+  Home
+  Tasks(Option[comma_app_state::TasksView], Option[comma_app_state::TaskState])
+  TaskDetail(String, String, String)
+  Inbox
+  InboxDetail(String, String, String)
+  Drive
+  Plugins
+  Apps
+  People
+  Settings(comma_app_state::SettingsTab)
+}
+
+fn web_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+fn web_decode(s : String, plus : Bool) -> String {
+  let src = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let c = src[i].to_int()
+    if c == 0x25 && i + 2 < src.length() && web_hex(src[i + 1].to_int()) >= 0 && web_hex(src[i + 2].to_int()) >= 0 {
+      out.push((web_hex(src[i + 1].to_int()) * 16 + web_hex(src[i + 2].to_int())).to_byte())
+      i = i + 3
+    } else if c == 0x2B && plus {
+      out.push(0x20.to_byte())
+      i = i + 1
+    } else {
+      out.push(src[i])
+      i = i + 1
+    }
+  }
+  let b = Bytes::new(out.length())
+  for j in 0..<out.length() {
+    b[j] = out[j]
+  }
+  b.to_string()
+}
+
+fn web_query_param(query : String, key : String) -> String {
+  for part in query.split("&") {
+    let s = part.to_string()
+    let eq = s.index_of("=")
+    if eq >= 0 && web_decode(s.slice(0, eq), true) == key {
+      return web_decode(s.slice(eq + 1, s.length()), true)
+    }
+  }
+  ""
+}
+
+fn web_seg_ok(s : String) -> Bool {
+  s != "" && s != "." && s != ".." && !s.contains("/") && !s.contains("\\") && !s.contains("?") && !s.contains("#")
+}
+
+///|
+/// Parses a browser hash (`#/...`) into a `ShellHash` matching React `index.tsx` routes.
+pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
+  let raw = hash.trim(" ").to_string()
+  if raw == "" {
+    return None
+  }
+  let h = if raw.starts_with("#") { raw.slice(1, raw.length()) } else { raw }
+  if h == "" || h == "/" {
+    return Some(ShellHash::Home)
+  }
+  let q_at = h.index_of("?")
+  let path = if q_at >= 0 { h.slice(0, q_at) } else { h }
+  let query = if q_at >= 0 { h.slice(q_at + 1, h.length()) } else { "" }
+  let segs : Array[String] = []
+  for part in path.split("/") {
+    let s = part.to_string()
+    if s != "" {
+      segs.push(web_decode(s, false))
+    }
+  }
+  if segs.length() == 0 {
+    return Some(ShellHash::Home)
+  }
+  let head = segs[0]
+  if head == "tasks" {
+    if segs.length() == 1 {
+      let v_raw = web_query_param(query, "view")
+      let view = if v_raw == "feed" {
+        Some(comma_app_state::TasksView::Feed)
+      } else if v_raw == "list" {
+        Some(comma_app_state::TasksView::List)
+      } else if v_raw == "board" {
+        Some(comma_app_state::TasksView::Board)
+      } else {
+        None
+      }
+      let s_raw = web_query_param(query, "status")
+      let status = if s_raw != "" { comma_app_state::task_state_of(s_raw) } else { None }
+      return Some(ShellHash::Tasks(view, status))
+    }
+    if segs.length() == 4 && web_seg_ok(segs[1]) && web_seg_ok(segs[2]) && web_seg_ok(segs[3]) {
+      return Some(ShellHash::TaskDetail(segs[1], segs[2], segs[3]))
+    }
+    return None
+  }
+  if head == "inbox" {
+    if segs.length() == 1 {
+      return Some(ShellHash::Inbox)
+    }
+    if segs.length() == 4 && web_seg_ok(segs[1]) && web_seg_ok(segs[2]) && web_seg_ok(segs[3]) {
+      return Some(ShellHash::InboxDetail(segs[1], segs[2], segs[3]))
+    }
+    if segs.length() == 3 && (segs[1] == "request" || segs[1] == "invitation") && web_seg_ok(segs[2]) {
+      return Some(ShellHash::Inbox)
+    }
+    return None
+  }
+  if head == "drive" && segs.length() == 1 {
+    return Some(ShellHash::Drive)
+  }
+  if head == "plugins" && segs.length() == 1 {
+    return Some(ShellHash::Plugins)
+  }
+  if head == "apps" && segs.length() == 1 {
+    return Some(ShellHash::Apps)
+  }
+  if head == "people" && segs.length() == 1 {
+    return Some(ShellHash::People)
+  }
+  if head == "settings" && segs.length() == 1 {
+    let cat = web_query_param(query, "category")
+    let tab = if cat != "" { comma_app_state::settings_tab_of(cat) } else { comma_app_state::SettingsTab::General }
+    return Some(ShellHash::Settings(tab))
+  }
+  None
+}
+
+fn format_web_route_hash(r : comma_app_state::WebRoute) -> String {
+  match r {
+    comma_app_state::WebRoute::ImClaim(t) => "#/im-claim/" + comma_protocol::enc(t)
+    comma_app_state::WebRoute::AppLink(t) => "#/apps/link/" + comma_protocol::enc(t)
+    comma_app_state::WebRoute::CollaborationApp(g, t, a) =>
+      "#/collaborations/" + comma_protocol::enc(g) + "/" + comma_protocol::enc(t) + "/apps/" + comma_protocol::enc(a)
+    comma_app_state::WebRoute::DocumentWindow(w, g, c, n) =>
+      "#/documents/window?w=" + comma_protocol::enc(w) + "&g=" + comma_protocol::enc(g) + "&c=" + comma_protocol::enc(c) + "&n=" + comma_protocol::enc(n)
+    comma_app_state::WebRoute::PublicShare(t) => "#/s/" + comma_protocol::enc(t)
+  }
+}
+
+///|
+/// Formats the current `Bridge` state as a browser `#/...` hash (returns `None` while signed out without a
+/// `WebRoute`, or while a task route's workspace/group is not yet loaded so deep links are not clobbered).
+pub fn format_web_hash(b : comma_bridge::Bridge) -> Option[String] {
+  signals::untracked(fn() {
+    match b.model.more.route.get() {
+      Some(wr) => return Some(format_web_route_hash(wr))
+      None => ()
+    }
+    let route = b.model.route.get()
+    if route == comma_app_state::Route::Login {
+      return None
+    }
+    match b.model.settings.get() {
+      Some(tab) => return Some("#/settings?category=" + tab.id())
+      None => ()
+    }
+    match route {
+      comma_app_state::Route::Login => None
+      comma_app_state::Route::Home | comma_app_state::Route::Place(comma_app_state::Nav::Home) => Some("#/")
+      comma_app_state::Route::Chat(id) => {
+        let (ws, group) = b.task_location(id)
+        if ws != "" && group != "" {
+          Some("#/tasks/" + comma_protocol::enc(ws) + "/" + comma_protocol::enc(group) + "/" + comma_protocol::enc(id))
+        } else {
+          None
+        }
+      }
+      comma_app_state::Route::Tasks(view, status, open_id) =>
+        match open_id {
+          Some(id) => {
+            let (ws, group) = b.task_location(id)
+            if ws != "" && group != "" {
+              Some("#/tasks/" + comma_protocol::enc(ws) + "/" + comma_protocol::enc(group) + "/" + comma_protocol::enc(id))
+            } else {
+              None
+            }
+          }
+          None => {
+            let parts : Array[String] = []
+            match view {
+              comma_app_state::TasksView::Feed => parts.push("view=feed")
+              comma_app_state::TasksView::List => parts.push("view=list")
+              comma_app_state::TasksView::Board => ()
+            }
+            match status {
+              Some(s) => parts.push("status=" + s.id())
+              None => ()
+            }
+            if parts.length() == 0 {
+              Some("#/tasks")
+            } else if parts.length() == 1 {
+              Some("#/tasks?" + parts[0])
+            } else {
+              Some("#/tasks?" + parts[0] + "&" + parts[1])
+            }
+          }
+        }
+      comma_app_state::Route::InboxOpen(id) => {
+        let (ws, group) = b.task_location(id)
+        if ws != "" && group != "" {
+          Some("#/inbox/" + comma_protocol::enc(ws) + "/" + comma_protocol::enc(group) + "/" + comma_protocol::enc(id))
+        } else {
+          None
+        }
+      }
+      comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => Some("#/inbox")
+      comma_app_state::Route::Place(comma_app_state::Nav::Drive) => Some("#/drive")
+      comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => Some("#/plugins")
+      comma_app_state::Route::Place(comma_app_state::Nav::Apps) => Some("#/apps")
+      comma_app_state::Route::Place(comma_app_state::Nav::People) => Some("#/people")
+      comma_app_state::Route::Place(comma_app_state::Nav::Tasks) => Some("#/tasks")
+    }
+  })
+}
+
+fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
+  if signals::untracked(fn() { b.model.more.route.get().is_some() }) {
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("")))
+  }
+  match target {
+    ShellHash::Settings(tab) => b.act(comma_app_state::AppAction::OpenSettings(tab))
+    ShellHash::TaskDetail(ws, group, conv) =>
+      b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask(ws, group, conv)))
+    ShellHash::InboxDetail(ws, group, conv) => {
+      let cur_ws = signals::untracked(fn() { b.model.ui.workspace_id.get() })
+      if ws != "" && cur_ws != "" && cur_ws != ws {
+        b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask(ws, group, conv)))
+      } else {
+        b.act(comma_app_state::AppAction::CloseSettings)
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen(conv)))
+      }
+    }
+    ShellHash::Home => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    }
+    ShellHash::Tasks(view, status) => {
+      let v = match view {
+        Some(v) => v
+        None => signals::untracked(fn() { b.model.tasks_view.get() })
+      }
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(v, status, None)))
+    }
+    ShellHash::Inbox => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+    }
+    ShellHash::Drive => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+    }
+    ShellHash::Plugins => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+    }
+    ShellHash::Apps => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+    }
+    ShellHash::People => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
+    }
+  }
+}
+
+///|
+/// Applies a browser pathname/hash (or `?route=`) to `b`: first tries `WebRoute` deep links (`MoreAct::OpenRoute`),
+/// then shell hash routes (`#/...`, applied when signed in). Returns whether a route matched and was applied.
+pub fn apply_web_location(b : comma_bridge::Bridge, pathname : String, hash : String, query_route~ : String = "") -> Bool {
+  match resolve_web_route(pathname, hash, query_route~) {
+    Some(path) => {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute(path)))
+      return true
+    }
+    None => ()
+  }
+  match parse_shell_hash(hash) {
+    Some(sh) => {
+      if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login {
+        return false
+      }
+      apply_shell_hash(b, sh)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Two-way browser hash router: keeps `window.location.hash` and `Bridge` in lockstep without self-bounce,
+/// deferring signed-in shell hashes across Login until sign-in finishes.
+/// Browser-initiated hash changes never call `pushState`; initial post-login normalization uses `replaceState`,
+/// and only subsequent model-driven route changes call `pushState`.
+pub struct WebRouter {
+  pub mut last_hash : String
+  pub mut last_model_hash : Option[String]
+  pub mut last_rev : Int
+  pub mut was_signed_in : Bool
+  pub mut pending_shell : Option[ShellHash]
+}
+
+pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String, query_route~ : String = "") -> WebRouter {
+  let signed_in = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
+  let r = WebRouter::{
+    last_hash: hash,
+    last_model_hash: None,
+    last_rev: -1,
+    was_signed_in: signed_in,
+    pending_shell: None,
+  }
+  match resolve_web_route(pathname, hash, query_route~) {
+    Some(path) => {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute(path)))
+      r.last_rev = signals::untracked(fn() { b.model.rev.get() })
+      r.last_model_hash = format_web_hash(b)
+      return r
+    }
+    None => ()
+  }
+  match parse_shell_hash(hash) {
+    Some(sh) =>
+      if !signed_in {
+        r.pending_shell = Some(sh)
+      } else {
+        apply_shell_hash(b, sh)
+      }
+    None => ()
+  }
+  r.last_rev = signals::untracked(fn() { b.model.rev.get() })
+  r.last_model_hash = format_web_hash(b)
+  r
+}
+
+///|
+/// Synchronizes `b` with browser `now_hash`. `set_hash(next, replace)` writes to `history.replaceState` when
+/// `replace` is true (initial post-login landing) and `history.pushState` when false (in-app navigation).
+pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : String, now_hash : String, set_hash : (String, Bool) -> Unit) -> Unit {
+  if now_hash != self.last_hash {
+    self.last_hash = now_hash
+    let signed_now = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
+    match resolve_web_route(pathname, now_hash) {
+      Some(path) => {
+        self.pending_shell = None
+        b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute(path)))
+      }
+      None => {
+        let parsed = if now_hash == "" && signed_now { Some(ShellHash::Home) } else { parse_shell_hash(now_hash) }
+        match parsed {
+          Some(sh) =>
+            if !signed_now {
+              self.pending_shell = Some(sh)
+            } else {
+              self.pending_shell = None
+              apply_shell_hash(b, sh)
+            }
+          None => ()
+        }
+      }
+    }
+    // Browser URL is authoritative for this tick: snapshot model state without pushing or clobbering extra params.
+    self.last_rev = signals::untracked(fn() { b.model.rev.get() })
+    self.was_signed_in = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
+    self.last_model_hash = format_web_hash(b)
+    return
+  }
+  let signed_in = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
+  let just_signed_in = signed_in && !self.was_signed_in
+  if signed_in {
+    match self.pending_shell {
+      Some(sh) => {
+        self.pending_shell = None
+        apply_shell_hash(b, sh)
+      }
+      None => ()
+    }
+  }
+  let cur_rev = signals::untracked(fn() { b.model.rev.get() })
+  if cur_rev == self.last_rev && signed_in == self.was_signed_in {
+    return
+  }
+  self.last_rev = cur_rev
+  self.was_signed_in = signed_in
+  let want = format_web_hash(b)
+  if want == self.last_model_hash {
+    return
+  }
+  self.last_model_hash = want
+  match want {
+    Some(h) =>
+      if h != self.last_hash {
+        if just_signed_in {
+          // On initial landing after Login, replace (never push) so browser Back never traps on `#/`.
+          if self.last_hash == "" {
+            self.last_hash = h
+            set_hash(h, true)
+          }
+        } else {
+          self.last_hash = h
+          set_hash(h, false)
+        }
+      }
+    None => ()
+  }
 }

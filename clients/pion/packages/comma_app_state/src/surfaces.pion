@@ -1,6 +1,7 @@
 // The rest of the shell's places and surfaces as data without IO: the Inbox (its rows, day groups, compact times and
-// stepping: inbox/InboxView.tsx, InboxGroup.tsx, tasks/TaskSequenceNavigator.tsx), the command palette's groups and
-// matching (search/AppCommandPalette.tsx, searchText.ts titleMatches), the Chat Sidebar's tabs and width
+// stepping: inbox/InboxView.tsx, InboxGroup.tsx, tasks/TaskSequenceNavigator.tsx), the command palette's groups,
+// matching, marks and the excerpts of what the server found (search/AppCommandPalette.tsx, searchText.ts), the Chat
+// Sidebar's tabs and width
 // (right-sidebar/RightSidebar.tsx), the cards an agent puts in a chat (question/QuestionCard.tsx, the dynamic UI
 // cards' options and stages layouts in chat-contract/src/dynamic-ui/cards.ts, requests/AgentRequestCard.tsx's fields),
 // Drive's spaces and files (drive/), Plugins (plugins/PluginsRoute.tsx, ui/components/plugins/Plugins.tsx), Mini Apps
@@ -138,12 +139,161 @@ pub fn inbox_position(rows : Array[TaskItem], id : String) -> (Int, Int) {
 // ---- Command palette
 
 ///|
-/// What a palette row opens: a task, an app command, or a file in Drive.
+/// What a palette row opens: a task, an app command, an application menu command, or a file in Drive; what the
+/// server found for the words typed: a Task (its conversation) or a file a Task's Agents attached (its Task, Message
+/// and index in it).
 #derive(Eq, Debug)
 pub enum PaletteEntry {
   PaletteTask(String)
   PaletteAction(Shortcut)
   PaletteFile(String)
+  PaletteMenu(MenuCommand)
+  PaletteHit(String)
+  PaletteTaskFile(String, String, Int)
+}
+
+///|
+/// A command of the desktop app's application menu the palette offers after the shortcuts' (AppCommandPalette
+/// `menuPaletteActions`), each while what owns it has it enabled.
+#derive(Eq, Debug)
+pub enum MenuCommand {
+  CheckUpdates
+  RecordStart
+  RecordPause
+  RecordResume
+  RecordStop
+  DriveUpload
+  DriveUploadFolder
+  DriveAddFolder
+  DriveDownload
+  BrowserNewTab
+  BrowserCloseTab
+  GoRoutines
+  GoShortcuts
+  GoRecordingSettings
+}
+
+///|
+/// The menu's commands in the palette's order (`menuPaletteActions`).
+pub fn menu_commands() -> Array[MenuCommand] {
+  [
+    MenuCommand::CheckUpdates,
+    MenuCommand::RecordStart,
+    MenuCommand::RecordPause,
+    MenuCommand::RecordResume,
+    MenuCommand::RecordStop,
+    MenuCommand::DriveUpload,
+    MenuCommand::DriveUploadFolder,
+    MenuCommand::DriveAddFolder,
+    MenuCommand::DriveDownload,
+    MenuCommand::BrowserNewTab,
+    MenuCommand::BrowserCloseTab,
+    MenuCommand::GoRoutines,
+    MenuCommand::GoShortcuts,
+    MenuCommand::GoRecordingSettings,
+  ]
+}
+
+///|
+/// The i18n key of a menu command's title in the palette.
+pub fn MenuCommand::title_key(self : MenuCommand) -> String {
+  match self {
+    MenuCommand::CheckUpdates => "search_palette_check_updates"
+    MenuCommand::RecordStart => "search_palette_record_start"
+    MenuCommand::RecordPause => "search_palette_record_pause"
+    MenuCommand::RecordResume => "search_palette_record_resume"
+    MenuCommand::RecordStop => "search_palette_record_stop"
+    MenuCommand::DriveUpload => "search_palette_drive_upload"
+    MenuCommand::DriveUploadFolder => "search_palette_drive_upload_folder"
+    MenuCommand::DriveAddFolder => "search_palette_drive_add_folder"
+    MenuCommand::DriveDownload => "search_palette_drive_download"
+    MenuCommand::BrowserNewTab => "search_palette_browser_new_tab"
+    MenuCommand::BrowserCloseTab => "search_palette_browser_close_tab"
+    MenuCommand::GoRoutines => "search_palette_go_routines"
+    MenuCommand::GoShortcuts => "search_palette_go_shortcuts"
+    MenuCommand::GoRecordingSettings => "search_palette_recording_settings"
+  }
+}
+
+///|
+/// The other words a menu command is found by (`menuPaletteActions` `keywords`).
+pub fn MenuCommand::keywords(self : MenuCommand) -> Array[String] {
+  match self {
+    MenuCommand::RecordStart => ["录制", "开始录制", "会议录制", "会议录音"]
+    MenuCommand::RecordPause => ["暂停录制"]
+    MenuCommand::RecordResume => ["继续录制"]
+    MenuCommand::RecordStop => ["停止录制", "保存录制"]
+    MenuCommand::GoRecordingSettings => ["录制设置"]
+    _ => []
+  }
+}
+
+///|
+/// Whether choosing it takes the person elsewhere (a page or a tab opened), so the focus is not given back to where
+/// it was (AppCommandPalette `runMenuCommand`: `go-*` and `browser-new-tab`).
+pub fn MenuCommand::moves(self : MenuCommand) -> Bool {
+  match self {
+    MenuCommand::GoRoutines | MenuCommand::GoShortcuts | MenuCommand::GoRecordingSettings | MenuCommand::BrowserNewTab => true
+    _ => false
+  }
+}
+
+///|
+/// A Task the server found for the words typed (`taskSearchResultSchema` as AppCommandPalette shows it): its
+/// conversation, its title and the spans of it marked, the excerpt of the Message that matched and its spans ("" none),
+/// that Message ("" none), and when it changed (0 unknown).
+#derive(Eq, Debug)
+pub struct TaskHit {
+  id : String
+  title : String
+  title_marks : Array[(Int, Int)]
+  excerpt : String
+  excerpt_marks : Array[(Int, Int)]
+  message : String
+  updated_ms : Int64
+}
+
+///|
+/// A file a Task's Agents attached whose name holds the words (`taskFileSchema`): its Task and that Task's title, the
+/// Message and its index in it, its name, whether it is an image, its media type and size, and when it came.
+#derive(Eq, Debug)
+pub struct TaskFileHit {
+  task : String
+  task_title : String
+  message : String
+  index : Int
+  name : String
+  image : Bool
+  mime : String
+  size : Int64
+  created_ms : Int64
+}
+
+///|
+/// What the server found for `query` (useTaskSearch, useTaskFileSearch): searching | ready | invalid | error, the
+/// Tasks, and the files (shown once their search answered).
+#derive(Eq, Debug)
+pub struct PaletteFound {
+  query : String
+  status : String
+  hits : Array[TaskHit]
+  files : Array[TaskFileHit]
+}
+
+///|
+/// What the palette's list shows (CommandPalette): its rows, the Comma mark while it waits for Tasks with nothing else
+/// to show (`waitsForTasks`), or, with nothing, why (the i18n key: none found, an invalid search, the search failed).
+#derive(Eq, Debug)
+pub enum PaletteShows {
+  PaletteRows
+  PaletteWaits
+  PaletteEmpty(String)
+}
+
+///|
+/// The key of a found file's media (`att:<message>:<index>`, as the Chat Sidebar's preview tabs go by).
+pub fn task_file_key(message : String, index : Int) -> String {
+  "att:" + message + ":" + index.to_string()
 }
 
 ///|
@@ -215,6 +365,163 @@ fn lower(s : String) -> String {
   b.to_string()
 }
 
+// (a UTF-8 byte that begins a code point: not 10xxxxxx)
+fn starts_point(b : Int) -> Bool {
+  b < 0x80 || b >= 0xC0
+}
+
+///|
+/// The words as the palette's searches take them (`boundedTaskQuery`): trimmed, at most 128 code points.
+pub fn palette_query(q : String) -> String {
+  let t = q.trim(" ").to_string()
+  let mut n = 0
+  let mut i = 0
+  while i < t.length() {
+    if starts_point(t.code_unit_at(i)) {
+      if n == 128 {
+        return t.view(0, i).to_string()
+      }
+      n += 1
+    }
+    i += 1
+  }
+  t
+}
+
+///|
+/// A span the server gives in UTF-16 code units of `text` (`taskSearchHighlightSchema`) as this string's own offsets
+/// (UTF-8 bytes): a code point past U+FFFF counts two units; one past the text's end stays at its end.
+pub fn utf16_span(text : String, span : (Int, Int)) -> (Int, Int) {
+  let at = fn(units : Int) -> Int {
+    let mut u = 0
+    let mut i = 0
+    while i < text.length() {
+      let b = text.code_unit_at(i)
+      if starts_point(b) {
+        if u >= units {
+          return i
+        }
+        u += if b >= 0xF0 { 2 } else { 1 }
+      }
+      i += 1
+    }
+    text.length()
+  }
+  (at(span.0), at(span.1))
+}
+
+// (a search's words: split on spaces, each once, the longest first, as `findTextHighlights` tries them)
+fn mark_words(query : String) -> Array[String] {
+  let words : Array[String] = []
+  for w in query.split(" ") {
+    let t = w.to_string()
+    if t != "" && !words.contains(t) {
+      words.push(t)
+    }
+  }
+  let n = words.length()
+  let mut i = 1
+  while i < n {
+    let mut j = i
+    while j > 0 && words[j].length() > words[j - 1].length() {
+      let x = words[j]
+      words[j] = words[j - 1]
+      words[j - 1] = x
+      j -= 1
+    }
+    i += 1
+  }
+  words
+}
+
+///|
+/// findTextHighlights: where the words of `query` are in `text` (any case), left to right, a span meeting the one
+/// before it joined with it; each as (start, end) in this string's offsets.
+pub fn find_text_highlights(text : String, query : String) -> Array[(Int, Int)] {
+  let words : Array[String] = []
+  for w in mark_words(query) {
+    words.push(lower(w))
+  }
+  let out : Array[(Int, Int)] = []
+  if words.length() == 0 {
+    return out
+  }
+  let hay = lower(text)
+  let mut i = 0
+  while i < hay.length() {
+    let mut took = 0
+    for w in words {
+      if i + w.length() <= hay.length() && hay.view(i, i + w.length()).to_string() == w {
+        took = w.length()
+        break
+      }
+    }
+    if took == 0 {
+      i += 1
+      continue
+    }
+    let end = i + took
+    let n = out.length()
+    if n > 0 && i <= out[n - 1].1 {
+      let (s, e) = out[n - 1]
+      out[n - 1] = (s, if end > e { end } else { e })
+    } else {
+      out.push((i, end))
+    }
+    i = end
+  }
+  out
+}
+
+// (where each code point of `text` begins)
+fn point_starts(text : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < text.length() {
+    if starts_point(text.code_unit_at(i)) {
+      out.push(i)
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// firstHighlightExcerpt: the first span (`marks`, in this string's offsets: `utf16_span`) kept near the start of a
+/// one-line subtitle, 12 characters before it and 36 after, an ellipsis where the text is cut; the span moved with it.
+/// No valid span: the text as it is.
+pub fn first_highlight_excerpt(text : String, marks : Array[(Int, Int)]) -> (String, Array[(Int, Int)]) {
+  if marks.length() == 0 {
+    return (text, [])
+  }
+  let (start, end) = marks[0]
+  if start < 0 || start >= end || end > text.length() {
+    return (text, [])
+  }
+  let points = point_starts(text)
+  let mut at = -1
+  let mut after = points.length()
+  for k, p in points {
+    let next = if k + 1 < points.length() { points[k + 1] } else { text.length() }
+    if at < 0 && p <= start && start < next {
+      at = k
+    }
+    if after == points.length() && p >= end {
+      after = k
+    }
+  }
+  if at < 0 {
+    return (text, [])
+  }
+  let from_k = if at - 12 < 0 { 0 } else { at - 12 }
+  let to_k = if after + 36 > points.length() { points.length() } else { after + 36 }
+  let from = if from_k < points.length() { points[from_k] } else { 0 }
+  let to = if to_k < points.length() { points[to_k] } else { text.length() }
+  let prefix = if from > 0 { "…" } else { "" }
+  let suffix = if to < text.length() { "…" } else { "" }
+  (prefix + text.view(from, to).to_string() + suffix, [(prefix.length() + start - from, prefix.length() + end - from)])
+}
+
 ///|
 /// titleMatches: every word of `query` (split on spaces, case-folded) is in one of `titles`.
 pub fn title_matches(query : String, titles : Array[String]) -> Bool {
@@ -243,14 +550,20 @@ pub fn title_matches(query : String, titles : Array[String]) -> Bool {
 
 ///|
 /// The palette's groups for `query` (AppCommandPalette): with nothing typed, Tasks (the latest 20, newest first) then
-/// Actions; with words typed, the Actions they name, then the Tasks and the Files whose titles hold them. `title` gives
-/// a command's title in the locale shown (`english` its English name, which also matches); empty groups are left out.
+/// Actions; with words typed, the Actions they name, then the Tasks and the files the server found for them (`found`,
+/// none while it is still searching those words). Actions are the app's commands, then the application menu's
+/// enabled ones (`menus`: each with its title in the locale shown and in English, both matching, and its keywords).
+/// `title` gives a command's title in the locale shown (`english` its English name, which also matches). Where no
+/// search is known at all (`found` None: a host that searches nothing), the Tasks and Drive's files whose titles hold
+/// the words. Empty groups are left out.
 pub fn palette_groups(
   query : String,
   tasks : Array[TaskItem],
   files : Array[DriveFile],
   title : (Shortcut) -> String,
   english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
+  menus~ : Array[(MenuCommand, String, String)] = [],
+  found~ : Option[PaletteFound] = None,
 ) -> Array[PaletteGroup] {
   let q = query.trim(" ").to_string()
   let actions : Array[PaletteEntry] = []
@@ -259,20 +572,43 @@ pub fn palette_groups(
       actions.push(PaletteEntry::PaletteAction(a))
     }
   }
-  let task_rows : Array[PaletteEntry] = []
-  for t in filter_tasks(tasks, None) {
-    if task_rows.length() >= 20 {
-      break
+  for mc in menus {
+    let (c, t, en) = mc
+    let names = [t, en]
+    for k in c.keywords() {
+      names.push(k)
     }
-    if q == "" || title_matches(q, [t.title]) {
-      task_rows.push(PaletteEntry::PaletteTask(t.id))
+    if q == "" || title_matches(q, names) {
+      actions.push(PaletteEntry::PaletteMenu(c))
     }
   }
+  let task_rows : Array[PaletteEntry] = []
   let file_rows : Array[PaletteEntry] = []
-  if q != "" {
-    for f in files {
-      if !f.folder && title_matches(q, [f.name]) {
-        file_rows.push(PaletteEntry::PaletteFile(f.id))
+  match (q == "", found) {
+    (false, Some(f)) =>
+      if f.query == palette_query(q) {
+        for h in f.hits {
+          task_rows.push(PaletteEntry::PaletteHit(h.id))
+        }
+        for fl in f.files {
+          file_rows.push(PaletteEntry::PaletteTaskFile(fl.task, fl.message, fl.index))
+        }
+      }
+    _ => {
+      for t in filter_tasks(tasks, None) {
+        if task_rows.length() >= 20 {
+          break
+        }
+        if q == "" || title_matches(q, [t.title]) {
+          task_rows.push(PaletteEntry::PaletteTask(t.id))
+        }
+      }
+      if q != "" {
+        for f in files {
+          if !f.folder && title_matches(q, [f.name]) {
+            file_rows.push(PaletteEntry::PaletteFile(f.id))
+          }
+        }
       }
     }
   }
@@ -292,6 +628,100 @@ pub fn palette_groups(
     }
   }
   out
+}
+
+///|
+/// What the palette's list shows for `query` with `groups` (CommandPalette's `loading` and empty title): the Comma mark
+/// while the words' Tasks are still searched and no action matches (`waitsForTasks`), else the rows, else why none:
+/// the search failed (`search_palette_unavailable`), was refused (`search_palette_invalid_query`), or found nothing.
+pub fn palette_shows(query : String, groups : Array[PaletteGroup], found : Option[PaletteFound]) -> PaletteShows {
+  let q = palette_query(query)
+  let mut actions = 0
+  let mut rows = 0
+  for g in groups {
+    rows += g.entries.length()
+    if g.heading == "search_palette_actions" {
+      actions += g.entries.length()
+    }
+  }
+  let status = match found {
+    Some(f) => if q == "" { "ready" } else if f.query == q { f.status } else { "searching" }
+    None => "ready"
+  }
+  if actions == 0 && q != "" && status == "searching" {
+    return PaletteShows::PaletteWaits
+  }
+  if rows > 0 {
+    return PaletteShows::PaletteRows
+  }
+  PaletteShows::PaletteEmpty(if q != "" && status == "error" { "search_palette_unavailable" } else if q != "" && status == "invalid" { "search_palette_invalid_query" } else { "search_palette_no_results" })
+}
+
+///|
+/// The Task the palette's preview shows (AppCommandPalette's `previewValue`): the one the pointer settled on or the
+/// keys lit (`chosen`) while it is still listed, else the first row's if it is a Task (the row lit as the rows came),
+/// else the first Task listed; "" none. Only a Task has a preview: the pointer lighting a row, or the keys an action,
+/// leave the pane on the Task it showed.
+pub fn palette_preview(rows : Array[PaletteEntry], chosen : String) -> String {
+  let active = 0
+  let ids : Array[String] = []
+  for e in rows {
+    match e {
+      PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => ids.push(id)
+      _ => ()
+    }
+  }
+  if chosen != "" && ids.contains(chosen) {
+    return chosen
+  }
+  if active >= 0 && active < rows.length() {
+    match rows[active] {
+      PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => return id
+      _ => ()
+    }
+  }
+  if ids.length() > 0 { ids[0] } else { "" }
+}
+
+///|
+/// The Task a palette row is ("" an action or a file).
+pub fn PaletteEntry::task(self : PaletteEntry) -> String {
+  match self {
+    PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => id
+    _ => ""
+  }
+}
+
+///|
+/// The Task found as `id` in `found`.
+pub fn found_hit(found : Option[PaletteFound], id : String) -> Option[TaskHit] {
+  match found {
+    Some(f) => {
+      for h in f.hits {
+        if h.id == id {
+          return Some(h)
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+///|
+/// The file found at (`task`, `message`, `index`) in `found`.
+pub fn found_file(found : Option[PaletteFound], task : String, message : String, index : Int) -> Option[TaskFileHit] {
+  match found {
+    Some(f) => {
+      for x in f.files {
+        if x.task == task && x.message == message && x.index == index {
+          return Some(x)
+        }
+      }
+    }
+    None => ()
+  }
+  None
 }
 
 ///|
@@ -408,11 +838,26 @@ pub struct RequestField {
 }
 
 ///|
-/// A card in a chat: a question to answer (one of its choices, or skip), a dynamic UI options card, a dynamic UI
-/// stages card, or an agent's request for values to fill in.
+/// How a question card is answered (ChatQuestionPart): `multi` its choices are checkboxes, several picked
+/// (`multi_select`); `allow_other` it has the Other row, the person's own words (`allow_other`); `dismiss` its skip
+/// dismisses it (`skip_behavior: "dismiss"`: Dismiss, not Skip).
+#derive(Eq, Debug)
+pub struct QuestionMeta {
+  multi : Bool
+  allow_other : Bool
+  dismiss : Bool
+}
+
+///|
+/// A question answered by one of its choices alone (an Agent request's decision drawn as a question card).
+pub let question_plain : QuestionMeta = QuestionMeta::{ multi: false, allow_other: false, dismiss: false }
+
+///|
+/// A card in a chat: a question to answer (its choices, its Other words, or skip), a dynamic UI options card, a
+/// dynamic UI stages card, or an agent's request for values to fill in.
 #derive(Eq, Debug)
 pub enum Card {
-  Question(String, String, Array[Choice])
+  Question(String, String, Array[Choice], QuestionMeta)
   Options(String, String, Array[CardOption])
   Stages(String, String, Array[Stage], String)
   Request(String, String, String, Array[RequestField])
@@ -437,24 +882,41 @@ pub enum CardAnswer {
 }
 
 ///|
-/// A card's state: its pick so far (a choice or option id, "" none), the values typed into its fields, and its answer.
+/// A card's state: its pick so far (a choice or option id, "" none; a one-pick question keeps it while its Other
+/// words are chosen, to give it back when they are emptied: QuestionCard.tsx `lastPick`), the values typed into its
+/// fields, its answer; a question's picks where it takes several (in its choices' order), and its Other words and
+/// whether they are chosen; whether its answer was refused (`failed`: QuestionCard.tsx `part.state.status === "failed"`,
+/// the card open again with what was sent, its error and Retry shown until it is sent again).
 #derive(Eq, Debug)
 pub struct CardState {
   pick : String
   values : Array[(String, String)]
   answer : CardAnswer
+  picks : Array[String]
+  other_on : Bool
+  other : String
+  failed : Bool
 }
 
 ///|
-/// A card nothing has been done to: a question or options card starts on its recommended choice.
+/// A card's state with nothing in it.
+pub fn card_state_blank() -> CardState {
+  CardState::{ pick: "", values: [], answer: CardAnswer::Open, picks: [], other_on: false, other: "", failed: false }
+}
+
+///|
+/// A card nothing has been done to: a question that takes one pick, or an options card, starts on its recommended
+/// choice (QuestionCard.tsx: a question that takes several starts on none).
 pub fn card_state_new(c : Card) -> CardState {
   let pick = match c {
-    Card::Question(_, _, choices) => {
+    Card::Question(_, _, choices, meta) => {
       let mut p = ""
-      for ch in choices {
-        if ch.recommended {
-          p = ch.id
-          break
+      if !meta.multi {
+        for ch in choices {
+          if ch.recommended {
+            p = ch.id
+            break
+          }
         }
       }
       p
@@ -471,7 +933,176 @@ pub fn card_state_new(c : Card) -> CardState {
     }
     _ => ""
   }
-  CardState::{ pick, values: [], answer: CardAnswer::Open }
+  CardState::{ ..card_state_blank(), pick: pick }
+}
+
+///|
+/// What was done to card `id` so far as the model holds it (None: nothing), not followed.
+pub fn AppModel::card_now(self : AppModel, id : String) -> Option[CardState] {
+  for x in signals::untracked(fn() { self.cards.get() }) {
+    if x.0 == id {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+///|
+/// The pick that chooses a question card's Other row (`CardPick`), beside its choices' ids.
+pub let card_other : String = "comma:other"
+
+///|
+/// What picking `choice` makes of `s` on card `c` (QuestionCard.tsx `choose`, the Other row's own pick): on a question
+/// that takes one, the choice alone (its Other words no longer chosen); that takes several, the choice toggled among
+/// its picks; `card_other`, the Other words chosen (toggled where it takes several). Only while it is open, and only
+/// its own choices.
+pub fn card_pick(c : Option[Card], s : CardState, choice : String) -> CardState {
+  if s.answer != CardAnswer::Open {
+    return s
+  }
+  match c {
+    Some(Card::Question(_, _, choices, meta)) =>
+    if choice == card_other {
+      if !meta.allow_other {
+        s
+      } else if meta.multi {
+        CardState::{ ..s, other_on: !s.other_on }
+      } else {
+        CardState::{ ..s, other_on: true }
+      }
+    } else {
+      let mut known = false
+      for ch in choices {
+        if ch.id == choice {
+          known = true
+        }
+      }
+      if !known {
+        s
+      } else if meta.multi {
+        let on = s.picks.contains(choice)
+        let picks : Array[String] = []
+        for ch in choices {
+          if (ch.id == choice && !on) || (ch.id != choice && s.picks.contains(ch.id)) {
+            picks.push(ch.id)
+          }
+        }
+        CardState::{ ..s, picks: picks }
+      } else {
+        CardState::{ ..s, pick: choice, other_on: false }
+      }
+    }
+    _ => CardState::{ ..s, pick: choice }
+  }
+}
+
+///|
+/// What typing `words` into a question card's Other makes of `s` (QuestionCard.tsx `followOther`): words chose the
+/// Other row, emptied it is let go (a one-pick question back on its pick).
+pub fn card_other_typed(s : CardState, words : String) -> CardState {
+  if s.answer != CardAnswer::Open {
+    return s
+  }
+  CardState::{ ..s, other: words, other_on: words.trim(" \t\r\n").to_string() != "" }
+}
+
+///|
+/// A question card's choices picked as its answer would send them: where it takes several, its picks; else its pick,
+/// unless its Other words are chosen.
+pub fn question_picks(c : Card, s : CardState) -> Array[String] {
+  match c {
+    Card::Question(_, _, _, meta) =>
+    if meta.multi {
+      s.picks
+    } else if s.other_on || s.pick == "" {
+      []
+    } else {
+      [s.pick]
+    }
+    _ => if s.pick == "" { [] } else { [s.pick] }
+  }
+}
+
+///|
+/// A question card's Other words as its answer would send them: None unless chosen and written.
+pub fn question_other(s : CardState) -> Option[String] {
+  let o = s.other.trim(" \t\r\n").to_string()
+  if s.other_on && o != "" {
+    Some(o)
+  } else {
+    None
+  }
+}
+
+///|
+/// Why a question card's answer cannot go yet, as its message key (QuestionCard.tsx `submit`:
+/// `chat_question_other_empty`, `chat_question_pick_one`, `chat_question_pick_any`, then `chat_upload_failed` and
+/// `chat_question_wait_upload` for the Other answer's images); "" when it can. `images` the images added to its Other
+/// answer (`card_images`): they are an Other answer of their own (`hasOther`).
+pub fn question_blocked(c : Card, s : CardState, images~ : Attachments = Attachments::new()) -> String {
+  let multi = match c {
+    Card::Question(_, _, _, meta) => meta.multi
+    _ => false
+  }
+  let typed = match question_other(s) {
+    Some(o) => o != ""
+    None => false
+  }
+  let words = typed || (s.other_on && images.items.length() > 0)
+  if question_picks(c, s).length() > 0 || words {
+    if s.other_on {
+      for it in images.items {
+        match it.status {
+          AttachmentStatus::AttachFailed(_) => return "chat_upload_failed"
+          _ => ()
+        }
+      }
+      for it in images.items {
+        match it.status {
+          AttachmentStatus::Uploaded(_) => ()
+          _ => return "chat_question_wait_upload"
+        }
+      }
+    }
+    return ""
+  }
+  if multi {
+    "chat_question_pick_any"
+  } else if s.other_on {
+    "chat_question_other_empty"
+  } else {
+    "chat_question_pick_one"
+  }
+}
+
+///|
+/// What a question card's receipt says it was answered with (QuestionCard.tsx `answerLabel`): its picks' labels, then
+/// its Other words, joined by `separator`.
+pub fn question_answer_words(c : Card, s : CardState, separator : String) -> String {
+  let choices = match c {
+    Card::Question(_, _, ch, _) => ch
+    _ => []
+  }
+  let picks = match s.answer {
+    CardAnswer::Picked(p) => if s.picks.length() > 0 { s.picks } else if p == "" { [] } else { [p] }
+    _ => question_picks(c, s)
+  }
+  let parts : Array[String] = []
+  for ch in choices {
+    if picks.contains(ch.id) {
+      parts.push(ch.label)
+    }
+  }
+  if parts.length() == 0 {
+    for p in picks {
+      parts.push(p)
+    }
+  }
+  match question_other(s) {
+    Some(o) => if o != "" { parts.push(o) }
+    None => ()
+  }
+  parts.join(separator)
 }
 
 ///|
@@ -602,6 +1233,79 @@ pub fn kind_of_name(name : String) -> FileKind {
   }
 }
 
+///|
+/// How a Drive file's preview shows it, by its name's extension (FilePreviewContent.tsx `previewKindByExtension`):
+/// Markdown and code drawn from their text, plain text as it is (`.txt`, `.log`), a table (`.csv`, `.tsv`), a web
+/// page's source (`.html`), a vector picture (`.svg`), a picture, audio or video in the player, a PDF in the host's
+/// document view, an Office document read natively; None has no preview.
+#derive(Eq, Debug)
+pub enum PreviewAs {
+  AsMarkdown
+  AsCode
+  AsText
+  AsTable
+  AsHtml
+  AsSvg
+  AsImage
+  AsAudio
+  AsVideo
+  AsPdf
+  AsOffice
+  AsNone
+}
+
+// (what follows a name's last dot, lower case; "" none)
+fn extension_of(name : String) -> String {
+  let l = lower(name)
+  let mut i = l.length() - 1
+  while i > 0 {
+    if l.code_unit_at(i) == 0x2E {
+      return l.slice(i + 1, l.length())
+    }
+    i -= 1
+  }
+  ""
+}
+
+///|
+/// The preview a file named `name` has.
+pub fn preview_as(name : String) -> PreviewAs {
+  match kind_of_name(name) {
+    FileKind::KindMarkdown => return PreviewAs::AsMarkdown
+    FileKind::KindImage => return PreviewAs::AsImage
+    FileKind::KindPdf => return PreviewAs::AsPdf
+    FileKind::KindOffice => return PreviewAs::AsOffice
+    FileKind::KindCode => return PreviewAs::AsCode
+    _ => ()
+  }
+  let ext = extension_of(name)
+  if ext == "txt" || ext == "log" || ext == "text" {
+    PreviewAs::AsText
+  } else if ext == "csv" || ext == "tsv" {
+    PreviewAs::AsTable
+  } else if ext == "html" || ext == "htm" {
+    PreviewAs::AsHtml
+  } else if ext == "svg" {
+    PreviewAs::AsSvg
+  } else if ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "aac" || ext == "m4a" || ext == "flac" {
+    PreviewAs::AsAudio
+  } else if ext == "mp4" || ext == "webm" || ext == "mov" || ext == "m4v" {
+    PreviewAs::AsVideo
+  } else if ["yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "env", "jsonl", "ndjson", "jsonc", "css", "scss", "mjs", "cjs", "jsx", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "rb", "php", "lua", "sql", "graphql", "proto", "tf", "diff", "patch", "bash", "zsh"].contains(ext) {
+    PreviewAs::AsCode
+  } else {
+    PreviewAs::AsNone
+  }
+}
+
+///|
+/// Whether a file's preview is drawn from its bytes as the core reads them (not its text in the model's listing: only
+/// Markdown and the code files `kind_of_name` names are read as text there).
+pub fn preview_reads_bytes(name : String) -> Bool {
+  let k = kind_of_name(name)
+  k != FileKind::KindMarkdown && k != FileKind::KindCode && preview_as(name) != PreviewAs::AsNone
+}
+
 fn same_path(a : Array[String], b : Array[String]) -> Bool {
   if a.length() != b.length() {
     return false
@@ -704,7 +1408,7 @@ pub enum PluginStatus {
 
 ///|
 /// A plugin (PluginDefinition): its id, name, summary, description, its brand's icon export name, kind, category's
-/// i18n key or name, status and tools.
+/// i18n key or name, status, MCP tools, skills, and capability flags (`stations`, `tool_groups`, `locked`).
 #derive(Eq, Debug)
 pub struct Plugin {
   id : String
@@ -716,19 +1420,87 @@ pub struct Plugin {
   category : String
   status : PluginStatus
   tools : Array[String]
+  skills : Array[String]
+  stations : Bool
+  tool_groups : Bool
+  locked : Bool
 }
 
 ///|
 /// The fixture's plugins.
 pub fn fixture_plugins() -> Array[Plugin] {
   [
-    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"] },
-    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"] },
-    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"] },
-    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"] },
-    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"] },
-    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"] },
+    Plugin::{ id: "slack", name: "Slack", summary: "Talk to Comma in Slack channels and DMs", description: "Add the Comma bot to your Slack workspace. Mention it in a channel or send it a direct message to start a task.", icon: "SlackBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read channel"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "feishu", name: "Feishu / Lark", summary: "Hand tasks to Comma from Feishu chats", description: "Create a Comma bot in your Feishu or Lark tenant and chat with it in groups and DMs.", icon: "ChatBubbleIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::Connected, tools: ["Send message", "Read chat"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "telegram", name: "Telegram", summary: "Message Comma from Telegram", description: "Connect a Telegram bot so you can send Comma tasks from your phone.", icon: "TelegramBrandIcon", kind: PluginKind::Channel, category: "Channels", status: PluginStatus::NeedsSetup, tools: ["Send message"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "linear", name: "Linear", summary: "Issues, projects and cycles", description: "Let Comma read and update Linear issues, projects and cycles through Linear's MCP server.", icon: "LinearBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Connected, tools: ["Search issues", "Create issue", "Update issue"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "github", name: "GitHub", summary: "Repositories, pull requests and issues", description: "Connect GitHub so Comma can open pull requests, review code and triage issues.", icon: "GithubBrandIcon", kind: PluginKind::Account, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Open pull request", "Comment"], skills: [], stations: false, tool_groups: false, locked: false },
+    Plugin::{ id: "notion", name: "Notion", summary: "Pages and databases", description: "Let Comma search and write Notion pages and databases.", icon: "NotionBrandIcon", kind: PluginKind::Mcp, category: "plugins_category_integrations", status: PluginStatus::Available, tools: ["Search pages", "Create page"], skills: [], stations: false, tool_groups: false, locked: false },
   ]
+}
+
+///|
+/// Where the catalog's read is (PluginsValue `status`): not read yet, listed, or it could not be read.
+#derive(Eq, Debug)
+pub enum PluginsLoad {
+  PluginsLoading
+  PluginsReady
+  PluginsFailed
+}
+
+///|
+/// What a plugin is at (PluginActivity): its install or its uninstall asked of the server, or its install waiting on the
+/// person in the browser.
+#derive(Eq, Debug)
+pub enum PluginActivity {
+  PluginInstalling
+  PluginUninstalling
+  PluginAuthorizing
+}
+
+///|
+/// The catalog as it is worked on: its read, and each plugin at something (the rest rest).
+#derive(Eq, Debug)
+pub struct PluginsFeed {
+  load : PluginsLoad
+  acting : Array[(String, PluginActivity)]
+}
+
+///|
+/// What plugin `id` is at, if anything.
+pub fn PluginsFeed::activity(self : PluginsFeed, id : String) -> Option[PluginActivity] {
+  for x in self.acting {
+    if x.0 == id {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+///|
+/// Whether a request of plugin `id` is in flight (PluginsRoute `pendingIds`): its button waits. A sign-in in the browser
+/// is not one.
+pub fn PluginsFeed::pending(self : PluginsFeed, id : String) -> Bool {
+  match self.activity(id) {
+    Some(PluginActivity::PluginInstalling) | Some(PluginActivity::PluginUninstalling) => true
+    _ => false
+  }
+}
+
+///|
+/// The catalog parted as Plugins shows it: the plugins added, then those that can be. One whose install waits on the
+/// browser is not added yet.
+pub fn parted_plugins(ps : Array[Plugin], feed : PluginsFeed) -> (Array[Plugin], Array[Plugin]) {
+  let added : Array[Plugin] = []
+  let rest : Array[Plugin] = []
+  for p in ps {
+    if p.status == PluginStatus::Available || feed.activity(p.id) == Some(PluginActivity::PluginAuthorizing) {
+      rest.push(p)
+    } else {
+      added.push(p)
+    }
+  }
+  (added, rest)
 }
 
 ///|
@@ -886,7 +1658,7 @@ pub let sample_question : Card = Card::Question("q-ship", "这个版本要怎么
   Choice::{ id: "staged", label: "先发 Staging，再推生产", detail: "按主线发布流程：Staging 验证通过后再推生产。", recommended: true },
   Choice::{ id: "now", label: "直接发布生产", detail: "跳过 Staging，风险更高。", recommended: false },
   Choice::{ id: "later", label: "下周再发", detail: "等 Kai 完成桌面端验收。", recommended: false },
-])
+], QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
 
 ///|
 /// The options card the sample carries (dynamic UI `options`, pick layout: no option has a secondary line).
@@ -937,6 +1709,36 @@ pub fn fixture_card_chat() -> Array[Message] {
 /// A card's id.
 pub fn Card::id(self : Card) -> String {
   match self {
-    Card::Question(id, _, _) | Card::Options(id, _, _) | Card::Stages(id, _, _, _) | Card::Request(id, _, _, _) => id
+    Card::Question(id, _, _, _) | Card::Options(id, _, _) | Card::Stages(id, _, _, _) | Card::Request(id, _, _, _) => id
   }
+}
+
+///|
+/// The thread a question card's Other images are held under (`MoreCmd::Attach`, `AppModel::pasted_for`): one per card,
+/// never a composer's (QuestionCard.tsx: "The card's answer takes these files, not the conversation's draft around it").
+pub fn card_thread(id : String) -> String {
+  "card:" + id
+}
+
+///|
+/// The images added to question card `id`'s Other answer.
+pub fn AppModel::card_images(self : AppModel, id : String) -> Attachments {
+  self.pasted_for(card_thread(id))
+}
+
+///|
+/// The images an answer carries (name, path each, uploaded ones in order): none unless its Other answer is chosen
+/// (conversationChannel.ts:1203-1209: the card's images belong to its Other answer).
+pub fn card_image_files(s : CardState, images : Attachments) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if !s.other_on || s.answer == CardAnswer::Skipped {
+    return out
+  }
+  for it in images.items {
+    match it.status {
+      AttachmentStatus::Uploaded(p) => out.push((it.name, p))
+      _ => ()
+    }
+  }
+  out
 }

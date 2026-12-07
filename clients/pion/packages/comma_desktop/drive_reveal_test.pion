@@ -1,0 +1,70 @@
+// Reveal in Finder from Drive's preview (more_host.pion over browser_host.pion's keep): the system's file manager is
+// given the absolute path of the file just saved, the new one where its name was taken (`a (2).pdf`).
+
+import "comma_app_state"
+import "hostapi"
+import "ui"
+
+test "P1-223 reveal: the file saved through the host's keep is shown by its absolute path, no failure said" {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let b = signed_in_bridge()
+  install_surfaces(b, [])
+  let shown : Array[String] = []
+  let h = MoreHost::new(b, reveal=fn(p : String) { shown.push(p); true })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  h.effect(comma_app_state::MoreCmd::Reveal("synch:comma-drive:greet.ts"))
+  for _ in 0..<4 {
+    t.draw()
+    tick_keeps()
+    h.tick()
+  }
+  // (old: the save answered "Saved to Downloads", which no file manager can show; with no `save_file` here, nothing)
+  debug_assert(shown == ["/home/lin/Downloads/greet.ts"], "the saved file's path: \{shown.length()} shown")
+  debug_assert(t.kept().length() == 1 && t.kept()[0].0 == "greet.ts", "kept once, by its name")
+  let rows = b.model.ui.transfers.get()
+  debug_assert(rows[rows.length() - 1].stage == comma_app_state::TransferStage::Moved("/home/lin/Downloads/greet.ts") && !h.waits() && !keeps_wait(), "its row says where it is; nothing left waiting")
+  t.dispose()
+}
+
+test "P1-223 reveal: a name already taken is shown as the new file the system named, once the system has it" {
+  let b = signed_in_bridge()
+  let names : Array[String] = []
+  // (the system's Downloads already holding release-plan.pdf: the next is `release-plan (2).pdf`, told a look later)
+  let keep = fn(name : String, _data : Bytes) -> Option[() -> hostapi::Kept] {
+    names.push(name)
+    let at = "/Users/lin/Downloads/" + (if names.length() == 1 { name } else { "release-plan (2).pdf" })
+    let looks = [0]
+    Some(fn() {
+      looks[0] = looks[0] + 1
+      if looks[0] < 2 { hostapi::Kept::Keeping } else { hostapi::Kept::KeptAt(at) }
+    })
+  }
+  let last : Array[String] = []
+  install_surfaces(b, [], saved=fn(n : String) { last.push(n) }, keep~)
+  let shown : Array[String] = []
+  let h = MoreHost::new(b, reveal=fn(p : String) { shown.push(p); true })
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let pdf = "synch:comma-drive:release-plan.pdf"
+  h.effect(comma_app_state::MoreCmd::Reveal(pdf))
+  debug_assert(shown.length() == 0 && keeps_wait() && h.waits(), "the system has not answered yet: nothing shown")
+  tick_keeps()
+  h.tick()
+  debug_assert(shown == ["/Users/lin/Downloads/release-plan.pdf"], "the first: its own name")
+  h.effect(comma_app_state::MoreCmd::Reveal(pdf))
+  tick_keeps()
+  h.tick()
+  debug_assert(shown.length() == 2 && shown[1] == "/Users/lin/Downloads/release-plan (2).pdf", "the second: the file the system named")
+  debug_assert(last == ["release-plan.pdf", "release-plan (2).pdf"], "the menu's last download the same files")
+  // (a keep the system failed: said in the row, nothing shown)
+  let failing = fn(_n : String, _d : Bytes) -> Option[() -> hostapi::Kept] { Some(fn() { hostapi::Kept::Failed }) }
+  install_surfaces(b, [], keep=failing)
+  h.effect(comma_app_state::MoreCmd::Reveal(pdf))
+  tick_keeps()
+  h.tick()
+  let rows = b.model.ui.transfers.get()
+  debug_assert(shown.length() == 2 && !h.waits(), "a failed keep shows nothing")
+  match rows[rows.length() - 1].stage {
+    comma_app_state::TransferStage::Refused(_) => ()
+    _ => debug_assert(false, "its row refused")
+  }
+}

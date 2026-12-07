@@ -1145,11 +1145,26 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
              CommaWeb.RecommendationGoogleMemberSource.read("gmail", request, now)
   end
 
-  test "queries the authenticated member and excludes unrelated or completed work", ctx do
+  test "queries the authenticated member and excludes unrelated, completed, or stale work", ctx do
+    stale =
+      SystemsClock.utc_now()
+      |> DateTime.add(-31 * 86_400, :second)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
+    far_future =
+      SystemsClock.utc_now()
+      |> DateTime.add(600, :second)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
     Req.Test.expect(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
-      query = Jason.decode!(body)["query"]
+      decoded = Jason.decode!(body)
+      query = decoded["query"]
       assert query =~ "assignedIssues(first: 40"
+      assert query =~ "updatedAt: { gte: $openSince }"
+      assert is_binary(get_in(decoded, ["variables", "openSince"]))
       assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer member-token"]
 
       Req.Test.json(
@@ -1160,6 +1175,8 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
             "description",
             "Awaiting your review of the checkout flow."
           ),
+          Map.put(issue("stale", "viewer", "unstarted"), "updatedAt", stale),
+          Map.put(issue("future", "viewer", "unstarted"), "updatedAt", far_future),
           issue("other", "other", "started"),
           issue("done", "viewer", "completed")
         ])
@@ -2029,9 +2046,11 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert data.source_warnings == [{:oauth_provider_http, 502}]
   end
 
-  test "Notion keeps the task databases it can read when one is throttled" do
+  test "Notion keeps the task databases it can read when one is throttled and drops stale tasks" do
     now = SystemsClock.utc_now()
     recent = now |> DateTime.add(-3600) |> DateTime.to_iso8601()
+    stale = now |> DateTime.add(-31 * 86_400) |> DateTime.to_iso8601()
+    far_future = now |> DateTime.add(600) |> DateTime.to_iso8601()
 
     database = fn id ->
       %{
@@ -2053,19 +2072,33 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       }
     end
 
-    task = %{
-      "id" => "task",
-      "url" => "https://www.notion.so/task",
-      "last_edited_time" => recent,
-      "parent" => %{"data_source_id" => "tasks"},
+    task = fn id, edited_at ->
+      %{
+        "id" => id,
+        "url" => "https://www.notion.so/" <> id,
+        "last_edited_time" => edited_at,
+        "parent" => %{"data_source_id" => "tasks"},
+        "properties" => %{
+          "Owner" => %{"id" => "owner", "type" => "people", "people" => [%{"id" => "member"}]},
+          "Status" => %{
+            "id" => "status",
+            "type" => "status",
+            "status" => %{"name" => "In progress"}
+          },
+          "Name" => %{"type" => "title", "title" => [%{"plain_text" => "Ship the guide"}]}
+        }
+      }
+    end
+
+    dirty_doc = %{
+      "id" => "dirty-doc",
+      "url" => "https://www.notion.so/dirty-doc",
+      "created_by" => %{"id" => "member"},
+      "created_time" => recent,
+      "last_edited_by" => %{"id" => "other"},
+      "last_edited_time" => "not-a-timestamp",
       "properties" => %{
-        "Owner" => %{"id" => "owner", "type" => "people", "people" => [%{"id" => "member"}]},
-        "Status" => %{
-          "id" => "status",
-          "type" => "status",
-          "status" => %{"name" => "In progress"}
-        },
-        "Name" => %{"type" => "title", "title" => [%{"plain_text" => "Ship the guide"}]}
+        "Name" => %{"type" => "title", "title" => [%{"plain_text" => "Fresh draft"}]}
       }
     }
 
@@ -2076,17 +2109,48 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       "notion", :post, "https://api.notion.com/v1/search", options ->
         case get_in(options, [:json, "filter", "value"]) do
           "data_source" -> {:ok, %{"values" => [database.("busy"), database.("tasks")]}}
-          "page" -> {:ok, %{"values" => []}}
+          "page" -> {:ok, %{"values" => [dirty_doc]}}
         end
 
       "notion", :post, "https://api.notion.com/v1/data_sources/busy/query", _options ->
         {:error, {:oauth_provider_http, 429}}
 
-      "notion", :post, "https://api.notion.com/v1/data_sources/tasks/query", _options ->
-        {:ok, %{"values" => [task]}}
+      "notion", :post, "https://api.notion.com/v1/data_sources/tasks/query", options ->
+        assert Enum.any?(
+                 get_in(options, [:json, "filter", "and"]) || [],
+                 &match?(
+                   %{
+                     "timestamp" => "last_edited_time",
+                     "last_edited_time" => %{"on_or_after" => _}
+                   },
+                   &1
+                 )
+               )
+
+        {:ok,
+         %{
+           "values" => [
+             task.("task", recent),
+             task.("stale-task", stale),
+             task.("future-task", far_future)
+           ]
+         }}
+
+      "notion", :get, "https://api.notion.com/v1/blocks/dirty-doc/children", _options ->
+        {:ok, %{"values" => []}}
     end
 
-    assert {:ok, %{"values" => [%{"id" => "task", "memberRelation" => "involves_you"}]} = data} =
+    assert {:ok,
+            %{
+              "values" => [
+                %{"id" => "task", "memberRelation" => "involves_you", "modifiedTime" => ^recent},
+                %{
+                  "id" => "dirty-doc",
+                  "memberRelation" => "edited_by_you",
+                  "modifiedTime" => ^recent
+                }
+              ]
+            } = data} =
              CommaWeb.RecommendationNotionMemberSource.read(
                %{"provider_user_id" => "member"},
                request,
@@ -2964,6 +3028,8 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
       "url" => "https://linear.app/team/issue/" <> id,
       "title" => id,
       "priority" => 2,
+      "updatedAt" =>
+        SystemsClock.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       "state" => %{"type" => state},
       "assignee" => %{"id" => user}
     }

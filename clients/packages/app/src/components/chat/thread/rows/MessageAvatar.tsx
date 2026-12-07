@@ -62,7 +62,7 @@ export function MessageAvatar({
           size="xs"
         />
       ) : commaMark ? (
-        <CommaProductMark viewBox="2 2 16 16" />
+        <CommaProductMark />
       ) : (
         <SparklesIcon />
       )}

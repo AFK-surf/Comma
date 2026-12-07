@@ -1,0 +1,225 @@
+// The cards an Agent puts in a chat, end to end over the demo core (comma_core's `FakeHost` and the scripted API), in
+// each place a chat is shown: Home's Router chat, a Task opened beside the board, and a Task opened from the Inbox. A
+// question card (its recommended choice picked at first, its Other words, Dismiss or Skip, several picks), generated
+// UI and an Agent's request show in the chat; their answers reach the server as the Electron client sends them
+// (`question_answer` under `question-answer:<message>`, replying to the question); a chat opened again with its
+// answer shows the receipt, not the open card.
+
+import "comma_app_state"
+import "comma_core"
+
+let HOME_EVENTS : String = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+
+// The Agent's question in Home's Router chat: its words, the text the server keeps for clients that draw no card
+// (`fallback_for: "question"`), the card (recommended first choice, Other allowed, its skip a dismissal), then
+// generated UI (block 3).
+let HOME_QUESTION : String = ",{\"type\":\"text\",\"text\":\"Pick one: Show me the screenshots / Not now\",\"fallback_for\":\"question\"}" +
+",{\"type\":\"question\",\"prompt\":\"Want me to pull up the screenshots?\",\"allow_other\":true,\"skip_behavior\":\"dismiss\",\"choices\":[" +
+"{\"id\":\"show\",\"label\":\"Show me the screenshots\",\"description\":\"I'll gather the images from the thread.\",\"recommended\":true}," +
+"{\"id\":\"later\",\"label\":\"Not now\"}]}" +
+",{\"type\":\"dynamic_ui\",\"title\":\"上海出差 · 酒店\",\"summary\":\"3 家酒店\",\"ui_ref\":\"ui_hotels\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}"
+
+fn home_question_message() -> String {
+  demo_msg("m-hq", 5, "agent", "I found the review thread.", "", more=HOME_QUESTION)
+}
+
+// The Agent's request in Home's Router chat, under its question.
+let HOME_REQUEST : String = "{\"id\":\"rq-linear\",\"type\":\"plugin_install\",\"status\":\"pending\",\"source_message_id\":\"m-hq\",\"plugin\":{\"id\":\"linear\",\"name\":\"Linear\",\"reason\":\"建跟进 issue\",\"workspace_id\":\"ws_demo\"}}"
+
+fn model_card(msgs : Array[comma_app_state::Message], id : String) -> Option[comma_app_state::Card] {
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Card(c) => if c.id() == id { return Some(c) }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn must_card(msgs : Array[comma_app_state::Message], id : String) -> comma_app_state::Card {
+  match model_card(msgs, id) {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the card " + id + " in the thread")
+      comma_app_state::Card::Stages(id, "", [], "")
+    }
+  }
+}
+
+// The bodies of the messages the server was sent on `conv`.
+fn posted(r : Run, conv : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with("/v1/comma/groups/g_demo/conversations/" + conv + "/messages?") {
+      out.push(s.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+// Signed in at Home, the Agent's question in the Router chat.
+fn home_with_question() -> Run {
+  let r = signed_in()
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + home_question_message() + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  r
+}
+
+test "Home cards: the Router chat's question card shows in Home with its recommended choice picked, never its fallback text" {
+  let r = home_with_question()
+  let m = r.b.model
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "at Home")
+  let card = match model_card(m.chat.get(), "m-hq") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the question card is in Home's thread (old behavior: Home dropped every card)")
+      return
+    }
+  }
+  match card {
+    comma_app_state::Card::Question(_, prompt, choices, meta) => {
+      debug_assert(prompt == "Want me to pull up the screenshots?" && choices.length() == 2, "its prompt and choices")
+      debug_assert(choices[0].recommended && choices[0].detail == "I'll gather the images from the thread.", "the recommended choice and its description")
+      debug_assert(meta.allow_other && meta.dismiss && !meta.multi, "Other allowed, its skip a dismissal, one pick")
+    }
+    _ => debug_assert(false, "a question card")
+  }
+  debug_assert(said(m.chat.get(), "I found the review thread."), "the message's own words")
+  debug_assert(!said(m.chat.get(), "Pick one: Show me the screenshots / Not now"), "the fallback text is not shown beside the card")
+  let s = m.card_state(card)
+  debug_assert(s.pick == "show" && s.answer == comma_app_state::CardAnswer::Open, "the recommended choice picked at first: " + s.pick)
+}
+
+test "Home cards: the recommended choice sent as it was picked reaches the server as a question_answer replying to the question" {
+  let r = home_with_question()
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  // (Send straight away: the recommended choice is the answer)
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(sent(r, "AnswerCard") == 1, "answered in the core")
+  let bodies = posted(r, "r-demo")
+  debug_assert(bodies.length() == 1, "one message to the Router chat: " + bodies.length().to_string())
+  let b = bodies[0]
+  debug_assert(b.contains("\"type\":\"question_answer\"") && b.contains("\"question_message_id\":\"m-hq\"") && b.contains("\"choice_ids\":[\"show\"]"), "the answer block: " + b)
+  debug_assert(b.contains("\"client_request_id\":\"question-answer:m-hq\"") && b.contains("\"reply_to_message_id\":\"m-hq\""), "one per question, replying to it: " + b)
+  debug_assert(b.contains("\"text\":\"Show me the screenshots\"") && !b.contains("\"other\""), "the choice's words, no Other: " + b)
+  match r.app.host.core.chat_cards("r-demo").questions[0].state {
+    comma_core::CardState::Answered(a) => debug_assert(a.choice_ids == ["show"], "the server's answer")
+    _ => debug_assert(false, "answered")
+  }
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked("show"), "the card closed into its receipt")
+  // (a second Send sends nothing)
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "r-demo").length() == 1, "once")
+}
+
+test "Home cards: the Other words replace the pick and go as `other`; Dismiss goes as a skip" {
+  let r = home_with_question()
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  r.b.act(comma_app_state::AppAction::CardType("m-hq", comma_app_state::card_other, "Only the To decide page"))
+  let s = m.card_state(card)
+  debug_assert(s.other_on && comma_app_state::question_picks(card, s).length() == 0, "typing chose Other, the radio left the recommended choice")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  let b = posted(r, "r-demo")[0]
+  debug_assert(b.contains("\"choice_ids\":[]") && b.contains("\"other\":\"Only the To decide page\""), "the Other words: " + b)
+  debug_assert(b.contains("\"text\":\"Only the To decide page\"") && b.contains("\"client_request_id\":\"question-answer:m-hq\""), "its words and request id: " + b)
+  debug_assert(comma_app_state::question_answer_words(card, m.card_state(card), "、") == "Only the To decide page", "the receipt says the Other words")
+  // Dismiss, in a Router chat of its own.
+  let r2 = home_with_question()
+  r2.b.act(comma_app_state::AppAction::CardSkip("m-hq"))
+  let b2 = posted(r2, "r-demo")[0]
+  debug_assert(b2.contains("\"skipped\":true") && b2.contains("\"choice_ids\":[]") && b2.contains("\"text\":\"Dismissed.\""), "dismissed: " + b2)
+  debug_assert(r2.b.model.card_state(card).answer == comma_app_state::CardAnswer::Skipped, "the card closed")
+}
+
+test "Home cards: a Router chat opened again with its answer shows the receipt, not the open card" {
+  let r = signed_in()
+  let answer = demo_msg("u-hq", 6, "user", "Only the To decide page", "question-answer:m-hq", more=",{\"type\":\"question_answer\",\"question_message_id\":\"m-hq\",\"choice_ids\":[],\"other\":\"Only the To decide page\"}")
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + home_question_message() + "," + answer + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  let s = m.card_state(card)
+  debug_assert(s.answer == comma_app_state::CardAnswer::Picked(""), "answered, not open (old behavior: the card opened again)")
+  debug_assert(s.other_on && s.other == "Only the To decide page", "its Other words from the server")
+  debug_assert(comma_app_state::question_answer_words(card, s, "、") == "Only the To decide page", "the receipt's words")
+  // (nothing more goes: the server holds the answer)
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "r-demo").length() == 0 && sent(r, "AnswerCard") == 0, "no second answer")
+}
+
+test "Home cards: generated UI and an Agent's request in the Router chat; its requests followed only while Home shows it" {
+  let r = home_with_question()
+  let m = r.b.model
+  debug_assert(sent(r, "WatchRequests") == 1, "Home's requests followed (old behavior: never)")
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/r-demo/requests/events") == 1, "its requests stream opened")
+  // Generated UI: asked for once, drawn as its card.
+  debug_assert(sent(r, "LoadDynamicUi") == 1, "its generated UI asked for")
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/r-demo/messages/m-hq/attachments/3", 200, DEMO_HOTELS), "the UI read")
+  r.app.settle()
+  match model_card(m.chat.get(), "ui:m-hq:3") {
+    Some(comma_app_state::Card::Options(_, title, items)) => debug_assert(title == "上海出差 · 酒店" && items.length() == 2, "the hotels as options")
+    _ => debug_assert(false, "generated UI as an options card in Home")
+  }
+  // An Agent's request: a decision card under its message; allowed, the server gets the decision.
+  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/requests/events", "event: request\ndata: " + HOME_REQUEST + "\n\n"), "the request streamed")
+  r.app.settle()
+  let request = match model_card(m.chat.get(), "rq:rq-linear") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the Agent's request in Home")
+      return
+    }
+  }
+  r.b.act(comma_app_state::AppAction::CardPick("rq:rq-linear", "allow"))
+  r.b.act(comma_app_state::AppAction::CardSubmit(request))
+  debug_assert(sent(r, "DecideRequest") == 1, "decided")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/requests/rq-linear/decision") == 1, "the server got the decision")
+  debug_assert(m.card_state(request).answer == comma_app_state::CardAnswer::Picked("allow"), "the card answered")
+  // Away from Home: let go; back: followed again.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(sent(r, "UnwatchRequests") == 1, "no longer followed away from Home")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(sent(r, "WatchRequests") == 2, "followed again at Home")
+}
+
+test "Task cards: a question taking several picks in a Task beside the board, and the same card from the Inbox" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  let multi = demo_msg("m-mq", 7, "agent", "Which checks?", "", more=",{\"type\":\"question\",\"prompt\":\"Which checks should run?\",\"multi_select\":true,\"choices\":[{\"id\":\"lint\",\"label\":\"Lint\",\"recommended\":true},{\"id\":\"unit\",\"label\":\"Unit tests\"},{\"id\":\"e2e\",\"label\":\"E2E\"}]}")
+  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/t-trip/events", "data: {\"type\":\"snapshot\",\"messages\":[" + multi + "]}\n\n"), "the Task's chat is live")
+  r.app.settle()
+  let card = match model_card(m.thread_messages("t-trip"), "m-mq") {
+    Some(c) => c
+    None => {
+      debug_assert(false, "the question card in the Task")
+      return
+    }
+  }
+  debug_assert(m.card_state(card).picks.length() == 0 && m.card_state(card).pick == "", "several picks: none picked at first, the recommended one too")
+  // Nothing picked: Send does nothing (the card says to choose).
+  debug_assert(comma_app_state::question_blocked(card, m.card_state(card)) == "chat_question_pick_any", "choose at least one")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "t-trip").length() == 0, "nothing sent")
+  r.b.act(comma_app_state::AppAction::CardPick("m-mq", "e2e"))
+  r.b.act(comma_app_state::AppAction::CardPick("m-mq", "lint"))
+  r.b.act(comma_app_state::AppAction::CardPick("m-mq", "unit"))
+  r.b.act(comma_app_state::AppAction::CardPick("m-mq", "e2e"))
+  debug_assert(m.card_state(card).picks == ["lint", "unit"], "toggled, in the choices' order")
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  let b = posted(r, "t-trip")[0]
+  debug_assert(b.contains("\"choice_ids\":[\"lint\",\"unit\"]") && b.contains("\"text\":\"Lint, Unit tests\"") && b.contains("\"client_request_id\":\"question-answer:m-mq\""), "both picks: " + b)
+  // A Task opened from the Inbox: its cards are there too, its requests followed.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let watched = sent(r, "WatchRequests")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-trip")))
+  debug_assert(sent(r, "OpenInboxItem") == 1, "opened through the Inbox")
+  debug_assert(sent(r, "WatchRequests") > watched, "its requests followed from the Inbox")
+  let from_inbox = m.thread_messages("t-trip")
+  debug_assert(model_card(from_inbox, "m-q").is_some() && model_card(from_inbox, "rq:rq-linear").is_some() && model_card(from_inbox, "ui:m-q:2").is_some(), "the question, the request and the generated UI from the Inbox")
+}

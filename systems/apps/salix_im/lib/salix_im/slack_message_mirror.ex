@@ -129,8 +129,12 @@ defmodule SalixIM.SlackMessageMirror do
 
   defp append(kind, row, connect) do
     case outbox().append(row, kind, Map.take(connect, ~w(group_id connect_id connect_generation))) do
-      :ok -> :ok
-      {:error, reason} -> persist_failed(:outbox_unavailable, inspect(reason))
+      :ok ->
+        SalixIM.SlackMessageMirror.OutboxDrainer.notify()
+        :ok
+
+      {:error, reason} ->
+        persist_failed(:outbox_unavailable, inspect(reason))
     end
   end
 

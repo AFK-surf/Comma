@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   archived_at INTEGER,
   archived_by TEXT,
   shown_at INTEGER,
-  cwd TEXT
+  cwd TEXT,
+  host TEXT
 );
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -395,7 +396,8 @@ CREATE TABLE IF NOT EXISTS task_index (
   rev INTEGER NOT NULL,
   json TEXT NOT NULL,
   removed INTEGER NOT NULL DEFAULT 0,
-  marked TEXT
+  marked TEXT,
+  host TEXT
 );
 CREATE INDEX IF NOT EXISTS task_index_rev ON task_index (rev);
 -- The Stats index (stats/index.ts): the station's statistics in one structure, from every source of them (its own,
@@ -431,9 +433,10 @@ const has = (db: DatabaseSync, table: string, column: string): boolean =>
 /// add_archive_columns: columns archiving came with, added to a database made before them. When they come, each
 /// session's first chat on the page is taken as its own, and chats of sessions archived then as archived with them.
 export function addArchiveColumns(db: DatabaseSync): void {
-  for (const [column, kind] of [["archived_by", "TEXT"], ["shown_at", "INTEGER"], ["cwd", "TEXT"], ["fast", "INTEGER"]]) {
+  for (const [column, kind] of [["archived_by", "TEXT"], ["shown_at", "INTEGER"], ["cwd", "TEXT"], ["fast", "INTEGER"], ["host", "TEXT"]]) {
     if (!has(db, "sessions", column!)) db.exec(`ALTER TABLE sessions ADD COLUMN ${column} ${kind}`);
   }
+  if (!has(db, "task_index", "host")) db.exec("ALTER TABLE task_index ADD COLUMN host TEXT");
   // Came with waiting's limit, after the turns table.
   if (!has(db, "turns", "wait_seconds")) db.exec("ALTER TABLE turns ADD COLUMN wait_seconds INTEGER");
   // Came with saying what a wait is for (chat_state waiting `for`).

@@ -863,6 +863,27 @@ defmodule SalixAgent.SubscriptionStore do
     end
   end
 
+  @doc """
+  The names of `ids` among the accounts of `tenant`, whatever their state, as
+  the accounts page shows them: `%{id => name}`. One without a name is left out.
+  """
+  def account_names(tenant, ids) when is_list(ids) do
+    query(
+      """
+      SELECT id, coalesce(nullif(value->>'name', ''), value->>'email') FROM subscription_accounts
+      WHERE tenant_id=$1 AND id = ANY($2)
+      """,
+      [tenant, Enum.take(ids, 500)]
+    )
+    |> case do
+      {:ok, %{rows: rows}} ->
+        {:ok, for([id, name] <- rows, is_binary(name), into: %{}, do: {id, name})}
+
+      _ ->
+        {:error, :account_pool_unavailable}
+    end
+  end
+
   # Discovery needs one enabled account, even when its inference quota is exhausted.
   def discovery_account(tenant, provider) do
     sql = """

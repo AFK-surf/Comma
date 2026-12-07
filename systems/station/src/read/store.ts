@@ -33,7 +33,7 @@ export type SessionRow = {
   key: string; connect: string; scope: "thread" | "all"; title: string | null; createdBy: string | null; runtime: string;
   profile: string; profilePinned: boolean; model: string | null; effort: string | null; fast: boolean | null;
   runtimeSessionId: string | null; workspace: string; cwd: string | null; running: boolean; createdAt: number;
-  lastActiveAt: number; archivedAt: number | null; archivedBy: string | null; shownAt: number | null;
+  lastActiveAt: number; archivedAt: number | null; archivedBy: string | null; shownAt: number | null; host: string | null;
 };
 
 export type ThreadRow = {
@@ -171,6 +171,7 @@ function toSession(r: Json): SessionRow {
     fast: r.fast === null || r.fast === undefined ? null : r.fast !== 0, runtimeSessionId: r.runtime_session_id,
     workspace: r.workspace, cwd: r.cwd ?? null, running: r.running === 1, createdAt: r.created_at,
     lastActiveAt: r.last_active_at, archivedAt: r.archived_at, archivedBy: r.archived_by, shownAt: r.shown_at,
+    host: r.host ?? null,
   };
 }
 

@@ -278,6 +278,104 @@ defmodule SalixStore.Loops do
     _ -> {:error, :unavailable}
   end
 
+  @doc """
+  The newest `limit` Loops owned by any of `agent_ids` or held by `group_id`,
+  newest first: the admin dashboard's read of one Swarm. Both disjuncts are
+  index-backed (`agent_loops_agent_id_index`, `agent_loops_group_id_index`),
+  so the read never scans the table, and unrelated rows are neither queried
+  nor transferred. Each row carries only the listed fields: no program
+  config, checkpoint, pending events or webhook secret. `creator` is the
+  encoded principal the row records, and `proactive` marks a product monitor
+  (`CommaWeb.ProactiveWatch`).
+  """
+  @spec list_for_owners([String.t()], String.t() | nil, pos_integer() | nil) ::
+          {:ok, [loop_record()]} | {:error, :unavailable}
+  def list_for_owners(agent_ids, group_id, limit \\ nil)
+      when is_list(agent_ids) and (is_binary(group_id) or is_nil(group_id)) and
+             (is_nil(limit) or (is_integer(limit) and limit > 0 and limit <= 500)) do
+    live = owners_query(agent_ids, group_id, limit, :live) |> Repo.all()
+
+    ended =
+      cond do
+        is_nil(limit) ->
+          owners_query(agent_ids, group_id, nil, :ended) |> Repo.all()
+
+        length(live) < limit ->
+          owners_query(agent_ids, group_id, limit - length(live), :ended) |> Repo.all()
+
+        true ->
+          []
+      end
+
+    {:ok, Enum.map(live ++ ended, &stringify_keys/1)}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc false
+  # Access-plan probe for the regression suite: the EXPLAIN of exactly the
+  # query `list_for_owners/3` executes.
+  def explain_list_for_owners(agent_ids, group_id, limit \\ nil, part \\ :live) do
+    Ecto.Adapters.SQL.explain(Repo, :all, owners_query(agent_ids, group_id, limit, part))
+  end
+
+  # Live Loops (not ended) newest first, then ended ones latest ended
+  # first: an ended Loop never pushes a live one out of the page.
+  defp owners_query(agent_ids, group_id, limit, part) do
+    query =
+      case group_id do
+        nil -> from(r in Row, where: r.agent_id in ^agent_ids)
+        group_id -> from(r in Row, where: r.agent_id in ^agent_ids or r.group_id == ^group_id)
+      end
+
+    query =
+      case part do
+        :live ->
+          from(r in query, where: r.status != "ended", order_by: [desc: r.created_at, desc: r.id])
+
+        :ended ->
+          from(r in query,
+            where: r.status == "ended",
+            order_by: [desc_nulls_last: r.ended_at, desc: r.id]
+          )
+      end
+
+    query = if is_integer(limit), do: from(r in query, limit: ^limit), else: query
+
+    from(r in query,
+      select: %{
+        id: r.id,
+        group_id: r.group_id,
+        agent_id: r.agent_id,
+        name: r.name,
+        task_conversation_id: r.task_conversation_id,
+        trigger: r.trigger,
+        product_event: r.product_event,
+        max_runs: r.max_runs,
+        ends_at: r.ends_at,
+        run_count: r.run_count,
+        last_run_at: r.last_run_at,
+        next_run_at: r.next_run_at,
+        status: r.status,
+        paused_by: r.paused_by,
+        ended_at: r.ended_at,
+        ended_reason: r.ended_reason,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        creator: fragment("?->>'creator'", r.ifc),
+        origin_chat: fragment("?->'origin_chat'", r.ifc),
+        proactive:
+          fragment(
+            "(?->'comma_proactive' IS NOT NULL OR ?->'comma_mail' IS NOT NULL)",
+            r.config,
+            r.config
+          )
+      }
+    )
+  end
+
+  defp stringify_keys(map), do: Map.new(map, fn {key, value} -> {Atom.to_string(key), value} end)
+
   @doc "The Task whose Loop the Session `session_id` of `agent_id` runs, or nil."
   @spec session_task(String.t(), String.t()) :: {:ok, String.t() | nil} | {:error, :unavailable}
   def session_task(agent_id, session_id) when is_binary(agent_id) and is_binary(session_id) do

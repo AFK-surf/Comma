@@ -546,6 +546,25 @@ defmodule SalixIM.PrivateChatStatusTest do
              SalixIM.IMessageStatusTransport.send(c.connect, c.target, :typing, nil, "")
   end
 
+  @tag imessage: "photon"
+  test "Photon SMS fallback skips typing indicators", c do
+    Runtime.put({:ok, active(c, "is thinking...")})
+    sms_target = Map.put(c.target, "message_transport", "sms")
+
+    refute SalixIM.IMessageStatusTransport.authorized?(c.connect, sms_target)
+
+    assert :ok =
+             PrivateChatStatus.record_inbound(
+               c.connect["group_id"],
+               sms_target,
+               c.source,
+               c.agent_id,
+               c.session_id
+             )
+
+    settle_refute_receive({:api, "typing", _}, 100)
+  end
+
   @tag imessage: "product_relay"
   test "the relay iMessage transport has no typing indicator", c do
     Runtime.put({:ok, active(c, "is thinking...")})

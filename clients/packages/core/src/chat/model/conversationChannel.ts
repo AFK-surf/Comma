@@ -5714,6 +5714,13 @@ function sendErrorDetail(error: unknown, locale: CommaLocale) {
     if (error.body?.error === "billing_unavailable") {
       switch (error.body.reason) {
         case "insufficient_credits":
+          if (error.body.exhaustion_scope === "team_member_cap")
+            return commaMessages.billing_team_member_cap_detail({}, { locale });
+          if (
+            error.body.exhaustion_scope === "team_pool_exhausted" ||
+            error.body.exhaustion_scope === "org_spend_cap_exceeded"
+          )
+            return commaMessages.billing_team_pool_exhausted_detail({}, { locale });
           return commaMessages.chat_insufficient_credits({}, { locale });
         case "account_inactive":
           return commaMessages.chat_billing_account_inactive({}, { locale });

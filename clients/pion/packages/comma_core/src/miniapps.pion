@@ -58,6 +58,8 @@ pub enum MiniAppCmd {
   Uninstall(String)
   Report(String, String)
   Remix(String)
+  // An app's icon or cover URL read through the access path (`miniAppImage`), once while the account's session lasts.
+  ReadImage(String, comma_protocol::MiniAppVia)
 }
 
 // What a Mini Apps request's answer is for.
@@ -77,6 +79,8 @@ enum MiniReq {
   // (workspace, app, what the answer is: app | versions | gone | link | unlinked | secrets | none | remix)
   Change(String, String, String)
   Resolve(String)
+  // (an image's key: the access path and its URL)
+  Image(String)
 }
 
 ///|
@@ -133,6 +137,16 @@ pub struct MiniAppDetail {
 }
 
 ///|
+/// An app's icon or cover as read (`miniAppImage`): read now, its bytes and their type, or none to show (no image
+/// there, or it could not be read).
+#derive(Eq, Debug)
+pub enum MiniAppImage {
+  ImageLoading
+  ImageReady(Bytes, String)
+  ImageNone
+}
+
+///|
 /// A link resolved: loading, the app it opens and its Version, or why not.
 pub enum MiniAppLinkStatus {
   LinkResolving
@@ -168,6 +182,11 @@ struct MiniAppsState {
   bundle_order : Array[String]
   // Answers to calls the host has not taken: (session key, call id, the answer).
   answers : Array[(String, String, comma_protocol::MiniAppAnswer)]
+  // Icons and covers read, by key (the access path and the URL), and their keys oldest first (miniapps.ts
+  // ICON_CACHE_ENTRIES 64, COVER_CACHE_ENTRIES 48: a cover at most 160 KiB, so they stay under about 10 MB).
+  images : Map[String, MiniAppImage]
+  icon_order : Array[String]
+  cover_order : Array[String]
 }
 
 fn new_mini_apps() -> MiniAppsState {
@@ -192,6 +211,9 @@ fn new_mini_apps() -> MiniAppsState {
     bundles: Map::new(),
     bundle_order: [],
     answers: [],
+    images: Map::new(),
+    icon_order: [],
+    cover_order: [],
   }
 }
 
@@ -201,6 +223,8 @@ pub struct MiniAppsView {
   pub workspace_id : Option[String]
   pub apps : Array[comma_protocol::MiniApp]
   pub loading : Bool
+  // Whether the list was read once for this workspace.
+  pub loaded : Bool
   pub error : Option[String]
   pub busy : Array[String]
   pub action_error : Option[String]
@@ -240,6 +264,7 @@ pub fn Core::mini_apps(self : Core) -> MiniAppsView {
     workspace_id: if s.workspace == "" { None } else { Some(s.workspace) },
     apps: s.apps,
     loading: s.loading,
+    loaded: s.loaded,
     error: s.error,
     busy: s.busy,
     action_error: s.action_error,
@@ -253,6 +278,16 @@ pub fn Core::mini_app_detail(self : Core, app : String) -> Option[MiniAppDetail]
 
 pub fn Core::mini_app_link(self : Core, token : String) -> Option[MiniAppLinkStatus] {
   self.mini.links.get(token)
+}
+
+fn image_key(url : String, via : comma_protocol::MiniAppVia) -> String {
+  comma_protocol::mini_app_via_header(via) + "\u{0}" + url
+}
+
+///|
+/// The image `url` reached through `via` as read (MiniAppCmd::ReadImage); None: not asked for.
+pub fn Core::mini_app_image(self : Core, url : String, via : comma_protocol::MiniAppVia) -> Option[MiniAppImage] {
+  self.mini.images.get(image_key(url, via))
 }
 
 fn link_only(s : MiniSession) -> Bool {
@@ -528,6 +563,7 @@ fn Core::on_mini_http(self : Core, gen : Int, req : MiniReq, r : HttpResult, tim
     MiniReq::Grant(key, cap, call, op, args) => self.on_mini_grant(key, cap, call, op, args, json_of(got))
     MiniReq::Change(ws, app, kind) => self.on_mini_change(ws, app, kind, json_of(got))
     MiniReq::Resolve(token) => self.on_mini_resolve(token, json_of(got))
+    MiniReq::Image(key) => self.on_mini_image(key, got)
   }
   self.bump_mini()
 }
@@ -553,6 +589,7 @@ fn Core::on_mini_cmd(self : Core, c : MiniAppCmd) -> Unit {
     MiniAppCmd::OpenSession(key, client, app, via, platform, version) => self.open_mini_session(key, client, app, via, platform, version)
     MiniAppCmd::CloseSession(key) => self.close_mini_session(key)
     MiniAppCmd::LoadBundle(key) => self.load_mini_bundle(key)
+    MiniAppCmd::ReadImage(url, via) => self.read_mini_image(url, via)
     MiniAppCmd::Invoke(key, call, op, args, confirmed) => self.invoke_mini(key, call, op, parse_args(args), confirmed)
     MiniAppCmd::GrantAndInvoke(key, cap, call, op, args) => self.grant_mini(key, cap, call, op, args)
     MiniAppCmd::Create(name, description) => {
@@ -948,6 +985,65 @@ fn only_asked(grants : Array[String], capabilities : Array[String]) -> Array[Str
     }
   }
   out
+}
+
+// (the key moved last in `order`, the oldest let go past `most`)
+fn Core::keep_image(self : Core, order : Array[String], key : String, most : Int) -> Unit {
+  let rest : Array[String] = []
+  for k in order {
+    if k != key {
+      rest.push(k)
+    }
+  }
+  rest.push(key)
+  order.clear()
+  for k in rest {
+    order.push(k)
+  }
+  while order.length() > most {
+    self.mini.images.remove(order[0])
+    drop_first(order)
+  }
+}
+
+// `#image` (miniapps.ts:1414): an app's icon or cover, read with the account's session and the access path, as an
+// `<img>` cannot; kept while the account's session lasts, a read gone wrong kept as none (read again only in another
+// session), so a card shown again never asks again.
+fn Core::read_mini_image(self : Core, url : String, via : comma_protocol::MiniAppVia) -> Unit {
+  let kind = match comma_protocol::mini_app_image_kind(url) {
+    Some(k) => k
+    None => return
+  }
+  let key = image_key(url, via)
+  let (order, most) = if kind == "icon" { (self.mini.icon_order, 64) } else { (self.mini.cover_order, 48) }
+  if self.mini.images.get(key).is_none() {
+    if !self.mini_request("GET", url, None, "", comma_protocol::mini_app_runtime_headers(via, None), MiniReq::Image(key), accept="image/*") {
+      return
+    }
+    self.mini.images.set(key, MiniAppImage::ImageLoading)
+  }
+  self.keep_image(order, key, most)
+}
+
+fn Core::on_mini_image(self : Core, key : String, r : Result[(Int, Array[(String, String)], Bytes), comma_protocol::ApiError]) -> Unit {
+  if self.mini.images.get(key).is_none() {
+    return
+  }
+  let shown = match r {
+    Ok((_, headers, body)) => {
+      let raw = comma_protocol::ascii_lower(header_of(headers, "content-type").unwrap_or(""))
+      let semi = raw.index_of(";")
+      let kind = (if semi >= 0 { raw.slice(0, semi) } else { raw }).trim(" ").to_string()
+      if ["image/png", "image/jpeg", "image/webp", "image/svg+xml"].contains(kind) && body.length() > 0 && body.length() <= 2097152 {
+        MiniAppImage::ImageReady(body, kind)
+      } else {
+        MiniAppImage::ImageNone
+      }
+    }
+    // (an app without an image to show here (removed, a Version not live) shows none, as does one that failed)
+    Err(_) => MiniAppImage::ImageNone
+  }
+  self.mini.images.set(key, shown)
 }
 
 fn Core::on_mini_resolve(self : Core, token : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
@@ -1401,15 +1497,21 @@ fn Core::mini_drive(self : Core, session : MiniSession, call : String, op : Stri
   } else if op == "drive.read" {
     self.mini_request("GET", base + "/file" + q, None, "", headers, req, timeout=comma_protocol::MINI_APP_DRIVE_TIMEOUT_MS, accept="*/*")
   } else {
-    // (text: the host's web view hands the core text; bytes come as `{"$bytes": base64}` and go as their text)
-    let text = match args.get("data") {
-      Some(json::Json::Str(t)) => t
-      _ => return Some(refused("invalid", "Drive files written from this host are text."))
+    // (text goes as UTF-8 text; bytes (`{"$bytes": base64}`: an ArrayBuffer or a typed array) as they are, each byte
+    // kept: a request's body carries any bytes)
+    let (body, size, content_type) = match args.get("data") {
+      Some(json::Json::Str(t)) => (t, t.length(), "text/plain; charset=utf-8")
+      Some(d) =>
+      match comma_protocol::mini_app_bytes_of(d) {
+        Some(b) => (b.to_string(), b.length(), "application/octet-stream")
+        None => return Some(refused("invalid", "data is text or bytes"))
+      }
+      None => return Some(refused("invalid", "data is text or bytes"))
     }
-    if text.to_bytes().length() > comma_protocol::MINI_APP_DRIVE_MAX_BYTES {
+    if size > comma_protocol::MINI_APP_DRIVE_MAX_BYTES {
       return Some(refused("quota_exceeded", "A Drive file is at most 20 MiB."))
     }
-    self.mini_request("PUT", base + "/file" + q, Some(text), "text/plain; charset=utf-8", headers, req, timeout=comma_protocol::MINI_APP_DRIVE_TIMEOUT_MS)
+    self.mini_request("PUT", base + "/file" + q, Some(body), content_type, headers, req, timeout=comma_protocol::MINI_APP_DRIVE_TIMEOUT_MS)
   }
   if sent { None } else { Some(refused("unavailable", "Signed out.")) }
 }
@@ -1450,12 +1552,17 @@ fn Core::mini_backend(self : Core, session : MiniSession, call : String, args : 
   if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(method) {
     return Some(refused("invalid", "method is not one a backend takes"))
   }
+  // (text as UTF-8; bytes (`{"$bytes": base64}`) as they are)
   let body = match args.get("body") {
     None | Some(json::Json::Null) => ""
     Some(json::Json::Str(t)) => t
-    _ => return Some(refused("invalid", "body is text"))
+    Some(d) =>
+    match comma_protocol::mini_app_bytes_of(d) {
+      Some(b) => b.to_string()
+      None => return Some(refused("invalid", "body is text or bytes"))
+    }
   }
-  if body.to_bytes().length() > comma_protocol::MINI_APP_BACKEND_MAX_BODY {
+  if body.length() > comma_protocol::MINI_APP_BACKEND_MAX_BODY {
     return Some(refused("invalid", "body is at most 1 MiB"))
   }
   let headers = comma_protocol::mini_app_runtime_headers(session.via, session.pinned)

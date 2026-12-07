@@ -1,4 +1,6 @@
 defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
+  require SystemsRuntime.Proc
+
   @moduledoc """
   Moves Slack mirror rows from `SalixStore.SlackMirrorOutbox` into ClickHouse.
 
@@ -17,10 +19,11 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
 
   ## What bounds this
 
-  One batch of `batch_size` rows per tick per Pod, and an immediate next tick
-  only while batches come back full. A backlog therefore drains at
-  `batch_size` rows per ClickHouse round trip and an idle outbox costs one
-  cheap claim and one primary-key probe per `drain_ms`.
+  One batch of `batch_size` rows per tick per Pod. Appending a live row wakes
+  the local drainer immediately (coalesced while a batch is in flight); an
+  immediate next tick also runs while batches come back full, and the periodic
+  `drain_ms` timer remains as fallback. After writing live event triggers, the
+  drainer wakes the ClickHouse Triage patrol cursors and local patrol worker.
 
   Model: `tla/salix/SlackMirrorOutbox.tla`.
   """
@@ -30,7 +33,8 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
   require Logger
 
   alias SalixIM.SlackMessageMirror
-  alias SalixStore.SlackMirrorOutbox
+  alias SalixIM.Triage.ClickHousePatrolWorker
+  alias SalixStore.{SlackMirrorOutbox, TriagePatrolCursors}
 
   @default_drain_ms 2_000
   @default_batch_size 200
@@ -55,41 +59,58 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
   @spec task_supervisor_name() :: atom()
   def task_supervisor_name, do: @task_supervisor
 
+  @doc "Best-effort nudge to drain newly appended outbox rows without waiting for `drain_ms`."
+  @spec notify(GenServer.server()) :: :ok
+  def notify(server \\ __MODULE__) do
+    case whereis_target(server) do
+      pid when SystemsRuntime.Proc.is_process(pid) -> SystemsRuntime.Proc.send(pid, :wake)
+      nil -> :ok
+    end
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
   @impl true
   def init(opts) do
-    SystemsClock.send_after(
-      SystemsRuntime.Proc.self(),
-      :tick,
-      setting(opts, :start_delay_ms, 1_000)
-    )
-
-    {:ok, %{opts: opts, task: nil}}
+    state = %{opts: opts, task: nil, timer: nil, wake_pending: false}
+    {:ok, schedule_tick(state, setting(opts, :start_delay_ms, 1_000))}
   end
 
   @impl true
-  def handle_info(:tick, %{task: nil} = state) do
-    opts = state.opts
-
-    task =
-      SystemsRuntime.TaskSupervisor.async_nolink(task_supervisor(state), fn ->
-        drain_once(opts)
-      end)
-
-    {:noreply, %{state | task: task}}
+  def handle_info({:timeout, ref, :tick}, %{timer: {ref, _timer_ref}} = state) do
+    {:noreply, start_drain(%{state | timer: nil})}
   end
 
-  def handle_info(:tick, state), do: {:noreply, state}
+  def handle_info(:tick, state) do
+    {:noreply, state |> cancel_timer() |> start_drain()}
+  end
+
+  def handle_info(:wake, %{task: nil} = state) do
+    {:noreply, state |> cancel_timer() |> start_drain()}
+  end
+
+  def handle_info(:wake, state) do
+    {:noreply, %{state | wake_pending: true}}
+  end
 
   def handle_info({ref, result}, %{task: %Task{ref: ref}} = state) do
     SystemsRuntime.Proc.demonitor(ref, [:flush])
-    SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, next_delay(state.opts, result))
-    {:noreply, %{state | task: nil}}
+
+    delay =
+      if state.wake_pending and result == :idle,
+        do: 0,
+        else: next_delay(state.opts, result)
+
+    {:noreply, schedule_tick(%{state | task: nil, wake_pending: false}, delay)}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %Task{ref: ref}} = state) do
     Logger.error("slack mirror outbox drain crashed: #{inspect(reason)}")
-    SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, @failure_backoff_ms)
-    {:noreply, %{state | task: nil}}
+    {:noreply, schedule_tick(%{state | task: nil, wake_pending: false}, @failure_backoff_ms)}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -127,13 +148,15 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
           reactions = for entry <- entries, entry.kind == "reaction", do: entry.row
           pins = for entry <- entries, entry.kind == "pin", do: entry.row
           metadata = for entry <- entries, entry.kind == "metadata", do: entry.row
+          triggers = event_triggers(messages)
 
-          case write_claimed(writer, messages, reactions, pins, metadata) do
+          case write_claimed(writer, messages, triggers, reactions, pins, metadata) do
             :ok ->
               # A delete that fails leaves the rows to be written again after the
               # claim expires. That is a duplicate insert, not a loss.
               _ = outbox.delete(ids)
               emit(:drained, length(ids))
+              notify_patrol(triggers, opts)
               if length(entries) >= batch_size, do: :more, else: :idle
 
             {:error, reason} ->
@@ -197,14 +220,84 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
     function_exported?(writer, :enabled?, 0) == false or writer.enabled?()
   end
 
-  defp write_claimed(writer, messages, reactions, pins, metadata) do
+  defp write_claimed(writer, messages, triggers, reactions, pins, metadata) do
     with :ok <- write_if_present(writer, :write_batch, messages),
-         :ok <- write_if_present(writer, :write_event_triggers, event_triggers(messages)),
+         :ok <- write_if_present(writer, :write_event_triggers, triggers),
          :ok <- write_if_present(writer, :write_reaction_batch, reactions),
          :ok <- write_if_present(writer, :write_pin_batch, pins) do
       write_if_present(writer, :write_metadata_batch, metadata)
     end
   end
+
+  defp notify_patrol([], _opts), do: :ok
+
+  defp notify_patrol(triggers, opts) do
+    channels =
+      triggers
+      |> Enum.map(&{&1["tenant_id"], &1["channel_id"]})
+      |> Enum.reject(fn {tenant_id, channel_id} ->
+        not is_binary(tenant_id) or tenant_id == "" or not is_binary(channel_id) or
+          channel_id == ""
+      end)
+      |> Enum.uniq()
+
+    if channels != [] do
+      case Keyword.get(opts, :patrol_notifier) do
+        fun when is_function(fun, 1) ->
+          _ = fun.(channels)
+
+        _default ->
+          case TriagePatrolCursors.wake_channels(channels) do
+            {:ok, count} when count > 0 ->
+              _ = ClickHousePatrolWorker.notify()
+              :ok
+
+            _other ->
+              :ok
+          end
+      end
+    end
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
+  defp start_drain(%{task: nil} = state) do
+    opts = state.opts
+
+    task =
+      SystemsRuntime.TaskSupervisor.async_nolink(task_supervisor(state), fn ->
+        drain_once(opts)
+      end)
+
+    %{state | task: task, wake_pending: false}
+  end
+
+  defp start_drain(state), do: state
+
+  defp schedule_tick(state, delay_ms) do
+    state = cancel_timer(state)
+    ref = SystemsRuntime.Proc.make_ref()
+
+    timer_ref =
+      SystemsClock.send_after(SystemsRuntime.Proc.self(), {:timeout, ref, :tick}, delay_ms)
+
+    %{state | timer: {ref, timer_ref}}
+  end
+
+  defp cancel_timer(%{timer: {_ref, timer_ref}} = state) do
+    _ = SystemsClock.cancel_timer(timer_ref)
+    %{state | timer: nil}
+  end
+
+  defp cancel_timer(state), do: state
+
+  defp whereis_target(pid) when SystemsRuntime.Proc.is_process(pid), do: pid
+  defp whereis_target(name) when is_atom(name), do: SystemsRuntime.Proc.whereis(name)
+  defp whereis_target(_other), do: nil
 
   defp event_triggers(messages) do
     messages

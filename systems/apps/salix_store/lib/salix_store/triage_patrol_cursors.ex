@@ -199,6 +199,48 @@ defmodule SalixStore.TriagePatrolCursors do
 
   def claim_due(_holder, _opts), do: {:error, :invalid}
 
+  @doc "Marks active idle cursors for recently mirrored channels due now without altering leases, revisions, or failure backoff."
+  @spec wake_channels([{String.t(), String.t()}]) ::
+          {:ok, non_neg_integer()} | {:error, :unavailable}
+  def wake_channels(channels) when is_list(channels) do
+    pairs =
+      channels
+      |> Enum.filter(fn
+        {tenant_id, channel_id} -> valid_strings?([tenant_id, channel_id])
+        _other -> false
+      end)
+      |> Enum.uniq()
+
+    pairs
+    |> Enum.chunk_every(@max_limit)
+    |> Enum.reduce_while({:ok, 0}, fn chunk, {:ok, total} ->
+      {tenants, channel_ids} = Enum.unzip(chunk)
+
+      case Repo.query(
+             """
+             UPDATE triage_patrol_cursors AS cursor
+             SET next_due_at = LEAST(cursor.next_due_at, statement_timestamp()),
+                 updated_at = statement_timestamp()
+             FROM unnest($1::text[], $2::text[]) AS target(tenant_id, channel_id)
+             WHERE cursor.tenant_id = target.tenant_id
+               AND cursor.channel_id = target.channel_id
+               AND COALESCE(cursor.last_outcome, '') NOT IN ('inactive', 'failed')
+               AND cursor.next_due_at > statement_timestamp()
+             """,
+             [tenants, channel_ids]
+           ) do
+        {:ok, %{num_rows: count}} -> {:cont, {:ok, total + count}}
+        {:error, _reason} -> {:halt, {:error, :unavailable}}
+      end
+    end)
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def wake_channels(_channels), do: {:ok, 0}
+
   @doc "Advances one exact claim only after its complete CH batch settled."
   def settle(claim, result, opts \\ [])
 

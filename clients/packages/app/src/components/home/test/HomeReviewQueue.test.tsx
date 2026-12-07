@@ -716,6 +716,74 @@ describe("HomeFirstPrinciples (Two-Hemisphere Executive Desk)", () => {
     setHomeDeskEnabled(true);
     expect(readHomeDeskEnabled()).toBe(true);
   });
+
+  it("includes the year when an origin timestamp is from a previous year", () => {
+    const priorYearTs = Date.UTC(2025, 11, 29, 12, 0, 0);
+    const sameYearTs = FIXED_NOW - 3 * 24 * 60 * 60_000;
+    const baseItem = sampleItems()[0]!;
+
+    const priorYearItem: HomeReviewItem = {
+      ...baseItem,
+      id: "routine:linear:prior-year",
+      title: "Prior year Linear issue",
+      origin: {
+        occurredAt: priorYearTs,
+        relationship: "assigned",
+      },
+      body: {
+        kind: "task_action",
+        summary: "Status Todo",
+      },
+    };
+
+    const sameYearItem: HomeReviewItem = {
+      ...baseItem,
+      id: "routine:linear:same-year",
+      title: "Same year Linear issue",
+      origin: {
+        occurredAt: sameYearTs,
+        relationship: "assigned",
+      },
+      body: {
+        kind: "task_action",
+        summary: "Status Todo",
+      },
+    };
+
+    const invalidTimeItem: HomeReviewItem = {
+      ...baseItem,
+      id: "routine:linear:invalid-time",
+      title: "Out-of-range timestamp Linear issue",
+      origin: {
+        occurredAt: 1e20,
+        relationship: "assigned",
+      },
+      body: {
+        kind: "task_action",
+        summary: "Status Todo",
+      },
+    };
+
+    render(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          items={[priorYearItem, sameYearItem, invalidTimeItem]}
+          onExecute={vi.fn()}
+          onOpenUrl={vi.fn()}
+          renderRouterChat={() => <div />}
+          workspaceId="ws-origin-time"
+        />
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByTestId(`fp-origin-${priorYearItem.id}`)).toHaveTextContent(
+      "2025"
+    );
+    expect(screen.getByTestId(`fp-origin-${sameYearItem.id}`)).not.toHaveTextContent(
+      String(new Date(FIXED_NOW).getFullYear())
+    );
+    expect(screen.queryByTestId(`fp-origin-${invalidTimeItem.id}`)).toBeNull();
+  });
 });
 
 const routineItem: HomeReviewItem = {

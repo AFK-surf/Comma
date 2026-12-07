@@ -8,6 +8,11 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
       SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:read_thread, scope, root_ts, opts})
       Process.get(:thread_page)
     end
+
+    def read_channel(scope, window, opts) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:read_channel, scope, window, opts})
+      Process.get(:thread_page)
+    end
   end
 
   test "reads one exact CH thread and preserves bounded reaction and source-state context" do
@@ -37,6 +42,39 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReaderTest do
                       "workspace_id" => "T1",
                       "channel_id" => "C1"
                     }, "100.000001", [limit: 200, max_bytes: 1_048_576]}
+  end
+
+  test "reads adjacent channel context with root_thread_ts when source_window is supplied for a thread authority" do
+    Process.put(:thread_page, {:ok, page()})
+
+    window = %{
+      "oldest_ts_us" => 0,
+      "latest_ts_us" => 100_000_001,
+      "thread_roots" => ["100.000001"]
+    }
+
+    assert {:ok, %{"messages" => [root, reply], "source_snapshot" => snapshot}} =
+             ClickHouseTriageThreadReader.read(authority(), connect(),
+               reader: Reader,
+               source_window: window
+             )
+
+    assert root["root_thread_ts"] == "100.000001"
+    assert reply["root_thread_ts"] == "101.000001"
+
+    assert snapshot == %{
+             "schema" => "comma.triage-clickhouse-channel-snapshot.v1",
+             "complete" => true,
+             "message_count" => 2,
+             "reaction_count" => 1
+           }
+
+    assert_received {:read_channel,
+                     %{
+                       "tenant_id" => "tenant-1",
+                       "workspace_id" => "T1",
+                       "channel_id" => "C1"
+                     }, ^window, [limit: 200, max_bytes: 1_048_576, trim_background: true]}
   end
 
   test "frozen message text withholds Bearer spans before the snapshot is hashed" do

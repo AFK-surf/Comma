@@ -3,9 +3,16 @@ import type { SynchronicityProvider } from "./index";
 
 /** The existing default Drive mount, including a custom or retained legacy source. */
 export async function resolveLocalDriveTarget(
-  drive: Pick<SynchronicityProvider, "state">
+  drive: Pick<SynchronicityProvider, "state" | "whenStarted">,
+  options?: { signal?: AbortSignal | undefined }
 ) {
-  const state = await drive.state();
+  let state = await drive.state();
+  if (state.status !== "ready" && drive.whenStarted && !options?.signal?.aborted) {
+    await drive.whenStarted(options?.signal);
+    if (!options?.signal?.aborted) {
+      state = await drive.state();
+    }
+  }
   const source = state.spaces.find((space) => space.id === state.defaultSpace);
   const localRoot = source?.sourcePath;
   if (

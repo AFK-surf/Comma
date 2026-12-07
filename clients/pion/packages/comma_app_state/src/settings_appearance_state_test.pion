@@ -1,0 +1,42 @@
+// Settings' model (Wave E-5k): Escape closes a dialog over Settings before Settings (P1-061); the theme choice and
+// Theme Studio's sample are this device's preferences under the React keys and come back with them (P1-251); the
+// search finds a setting by its own words and ranks its title first (P1-158).
+
+test "Escape over Settings closes its dialog first, Settings kept" {
+  let m = AppModel::new(platform=Platform::MacOS)
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::SystemPrompt)))
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 10.0, false))
+  debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog && m.settings.get() == Some(SettingsTab::General), "the dialog alone")
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 20.0, false))
+  debug_assert(m.settings.get() == None, "then Settings")
+}
+
+test "the theme and Theme Studio's sample are kept as preferences and read back" {
+  let m = AppModel::new()
+  let fx = m.dispatch(AppAction::SetStudio(Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: Scheme::Dark }))
+  debug_assert(fx.contains(Effect::Settings(SettingsCmd::SetPref("theme", "custom"))), "the host told to keep it")
+  debug_assert(m.pref("customScheme", "") == "dark" && m.pref("theme", "") == "custom", "kept")
+  let again = AppModel::new()
+  let _ = again.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded(m.prefs.get())))
+  debug_assert(again.theme.get() == ThemeChoice::Custom, "Custom back")
+  debug_assert(again.studio.get() == Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: Scheme::Dark }, "the sample back")
+  let _ = again.dispatch(AppAction::SetThemeChoice(ThemeChoice::SignalDark))
+  debug_assert(again.pref("theme", "") == "signal-dark", "a preset kept")
+  debug_assert(theme_choice_of("twilight") == ThemeChoice::Dark && theme_choice_of("system") == ThemeChoice::Default, "retired names")
+}
+
+test "the search finds a setting by its words, its title first, grouped by category and section" {
+  let label = fn(t : SettingsTab) { t.id() }
+  let items = [
+    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Language", description: "Launch the app in this language", keywords: [] },
+    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Launch at login", description: "Open Comma when you log in", keywords: [] },
+    SettingsItem::{ tab: SettingsTab::UsageBilling, section: "Redeem credits", title: "Redeem code", description: "Add credits", keywords: [] },
+  ]
+  let found = settings_search(items, "  Launch ", label)
+  debug_assert(found.length() == 1 && found[0].2.length() == 2 && found[0].2[0].title == "Launch at login", "the title first")
+  let redeem = settings_search(items, "redeem", label)
+  debug_assert(redeem.length() == 1 && redeem[0].0 == SettingsTab::UsageBilling && redeem[0].1 == "Redeem credits", "under its section")
+  debug_assert(settings_search(items, "", label).length() == 0 && settings_search(items, "zzz", label).length() == 0, "nothing")
+  debug_assert(settings_search_context(items[0], "launch") == "Launch the app in this language", "its words under it")
+}

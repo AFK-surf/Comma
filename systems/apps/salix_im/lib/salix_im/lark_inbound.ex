@@ -492,6 +492,15 @@ defmodule SalixIM.LarkInbound do
     end
   end
 
+  defp dispatch(
+         connect,
+         %{"header" => %{"event_type" => "im.message.reaction.created_v1"}} = envelope,
+         _request_id
+       ) do
+    SalixIM.GroupTriage.LarkSuite.observe_reaction("lark", connect, envelope)
+    {:ok, :reaction_observed}
+  end
+
   defp dispatch(_connect, _envelope, _request_id), do: {:ignored, :event_not_routed}
 
   defp route_menu(connect, envelope, menu, request_id) do

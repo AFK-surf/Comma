@@ -183,7 +183,8 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   # computer or its network; the sandbox's `env.*` tools stay.
   test "a Team Workspace's agents get no tool that reaches a member's own computer" do
     local =
-      ~w(device.create_station_install_command device.ask_local_account device.use_local_account
+      ~w(device.list device.get device.screens
+         device.create_station_install_command device.ask_local_account device.use_local_account
          device.lan_discover device.lan_request device.lan_script device.lan_tcp_send
          device.secret_save device.secret_list device.secret_delete)
 
@@ -314,5 +315,92 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     cleared = LLMMetering.capture_decision(paid_captured, :ok)
     refute Map.has_key?(cleared, :authorized_at)
     refute Map.has_key?(cleared, :binding_version)
+  end
+
+  test "Team Workspace prompts declare cloud-only boundary and omit local-computer guidance" do
+    for role <- ["router", "worker"] do
+      team_disclosure =
+        ToolDisclosure.materialize_static(role, :internal, %{
+          workspace_kind: "team",
+          org_id: "org_1",
+          workspace_status: "active"
+        })
+        |> Map.put("workspace_kind", "team")
+        |> Map.put("org_id", "org_1")
+        |> Map.put("workspace_status", "active")
+        |> Map.put("cloud_vm_retired", true)
+
+      std_disclosure =
+        ToolDisclosure.materialize_static(role, :internal, %{workspace_kind: "standard"})
+        |> Map.put("workspace_kind", "standard")
+        |> Map.put("cloud_vm_retired", true)
+
+      team_prompt = ToolPolicy.session_prompt(role, %{}, nil, :internal, team_disclosure, %{})
+      std_prompt = ToolPolicy.session_prompt(role, %{}, nil, :internal, std_disclosure, %{})
+
+      assert team_prompt =~ "organization-managed Team Workspace"
+      assert team_prompt =~ "runs only in the cloud"
+      assert team_prompt =~ "Never tell the person to install or open the Comma desktop app"
+      refute team_prompt =~ "station.list lists the workspace's Stations"
+      refute team_prompt =~ "opening the Comma desktop app lets you retry from their computer"
+      refute team_prompt =~ "## Showing a screen"
+      refute team_prompt =~ "Attached local files on the sender's computer:"
+      refute team_prompt =~ "stillfail_stations"
+
+      refute std_prompt =~ "organization-managed Team Workspace"
+      assert std_prompt =~ "station.list lists the workspace's Stations"
+      assert std_prompt =~ "opening the Comma desktop app lets you retry from their computer"
+    end
+  end
+
+  test "Team Workspace skill prompt section omits local-computer built-in skills but keeps comma-settings" do
+    {:ok, %{skills: skills}} = SalixAgent.BuiltinSkills.snapshot()
+    sorted = skills |> Map.values() |> Enum.sort_by(&(&1["skill_id"] || ""))
+
+    team_grants =
+      SalixAgent.WorkspacePolicy.tool_grants(%{workspace_kind: "team", org_id: "org_1"})
+
+    std_grants = SalixAgent.WorkspacePolicy.tool_grants(%{workspace_kind: "standard"})
+
+    team_section =
+      SalixAgent.SkillProjection.render_prompt_section(sorted,
+        role: "router",
+        workspace_grants: team_grants
+      )
+
+    std_section =
+      SalixAgent.SkillProjection.render_prompt_section(sorted,
+        role: "router",
+        workspace_grants: std_grants
+      )
+
+    for local_skill <-
+          ~w(connect-device comma-client computer-use show-screen shared-screen browser-use) do
+      assert std_section =~ local_skill, "Expected #{local_skill} in standard workspace"
+      refute team_section =~ local_skill, "Expected #{local_skill} omitted in team workspace"
+    end
+
+    worker_team_section =
+      SalixAgent.SkillProjection.render_prompt_section(sorted,
+        role: "worker",
+        workspace_grants: team_grants
+      )
+
+    worker_std_section =
+      SalixAgent.SkillProjection.render_prompt_section(sorted,
+        role: "worker",
+        workspace_grants: std_grants
+      )
+
+    for local_worker_skill <- ~w(comma-client computer-use show-screen shared-screen browser-use) do
+      assert worker_std_section =~ local_worker_skill
+      refute worker_team_section =~ local_worker_skill
+    end
+
+    for miniskill <- ~w(home-gateway lan-printer apple-pim) do
+      assert skills[miniskill]["workspace_capability"] == :local_computers
+    end
+
+    assert team_section =~ "comma-settings"
   end
 end

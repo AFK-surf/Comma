@@ -7,6 +7,7 @@ import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
 import "comma_ui"
+import "json"
 import "ui"
 import "view"
 
@@ -193,8 +194,11 @@ test "Cards: a chat's question card, generated UI and Agent request show in it; 
   let r = signed_in()
   let m = r.b.model
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  // (Home's Router chat's requests were followed while Home showed it, and let go on leaving it)
+  let watched = sent(r, "WatchRequests")
+  let unwatched = sent(r, "UnwatchRequests")
   r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
-  debug_assert(sent(r, "WatchRequests") == 1, "the chat's requests followed")
+  debug_assert(sent(r, "WatchRequests") == watched + 1, "the chat's requests followed")
   debug_assert(sent(r, "LoadDynamicUi") == 1, "its generated UI asked for")
   let msgs = m.thread_messages("t-trip")
   let question = match card_in(msgs, "m-q") {
@@ -234,7 +238,7 @@ test "Cards: a chat's question card, generated UI and Agent request show in it; 
   debug_assert(m.card_state(request).answer == comma_app_state::CardAnswer::Picked("allow"), "the card answered")
   // Leaving the chat lets its requests go.
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  debug_assert(sent(r, "UnwatchRequests") == 1, "no longer followed")
+  debug_assert(sent(r, "UnwatchRequests") == unwatched + 1, "no longer followed")
 }
 
 test "Drive: the core's spaces and files with their folders; a Markdown file previewed is read; a PDF, an image and an Office document's bytes" {
@@ -367,7 +371,7 @@ test "in the window, what the pages change with no effect still reaches the core
   t.dispose()
 }
 
-test "New task: the panel opened in the window, Create makes the Task once on the server and opens it" {
+test "New task: the panel opened in the window, Create makes the Task once on the server; its toast opens it" {
   let r = signed_in()
   let m = r.b.model
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
@@ -390,7 +394,17 @@ test "New task: the panel opened in the window, Create makes the Task once on th
   }
   debug_assert(body.contains("\"text\":\"Summarize the weekly feedback\"") && body.contains("\"client_request_id\":\"task_"), body)
   debug_assert(m.new_task.get() == None, "the panel closed")
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-new")), "the Task opens beside the board")
+  // (the board stays where it was; the created toast's Open opens the Task beside it: NewStationTaskDialog `created`)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the board stays")
+  match m.ui.notice.get() {
+    Some(n) => {
+      debug_assert(n.said == "station_task_created" && n.actions.length() == 1 && n.actions[0].0 == "chat_task_open", "the created toast with Open")
+      m.act(n.actions[0].1)
+      r.b.sync()
+    }
+    None => debug_assert(false, "the created toast")
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-new")), "its Open opens the Task beside the board")
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-new/messages") == 1, "its conversation read")
   t.dispose()
 }
@@ -500,4 +514,227 @@ test "Sign-in: Try again sends the refused code once more, and a second refusal 
   let _ = host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_t\",\"user\":{\"id\":\"u_t\",\"email\":\"lin@example.com\"}}")
   settle()
   debug_assert(b.model.login.get() == comma_app_state::LoginStage::SignedIn || b.model.route.get() != comma_app_state::Route::Login, "signed in")
+}
+
+test "thread_of omits internal Thinking/ToolUse blocks like React and skips ToolResult-only rows" {
+  let m1 = comma_protocol::SalixMessage::{
+    message_id: "m-agent-1",
+    reply_to_message_id: None,
+    thread_root_message_id: None,
+    kind: "message",
+    actor_type: "agent",
+    agent_id: Some("ag-1"),
+    user_id: None,
+    role_label: Some("Comma"),
+    content: [
+      comma_protocol::ContentPart::Thinking("Internal reasoning."),
+      comma_protocol::ContentPart::ToolUse("tu-1", "read_file", comma_protocol::jobj([("path", json::Json::Str("/secret/config"))])),
+      comma_protocol::ContentPart::Text("Checked the config."),
+    ],
+    client_request_id: None,
+    created_at: Some(1796580000000.0),
+    seq: Some(1L),
+    raw: json::Json::Null,
+  }
+  let m2 = comma_protocol::SalixMessage::{
+    message_id: "m-tool-res",
+    reply_to_message_id: None,
+    thread_root_message_id: None,
+    kind: "message",
+    actor_type: "tool",
+    agent_id: None,
+    user_id: None,
+    role_label: None,
+    content: [
+      comma_protocol::ContentPart::ToolResult("tu-1", json::Json::Str("ok: 42 lines")),
+    ],
+    client_request_id: None,
+    created_at: Some(1796580001000.0),
+    seq: Some(2L),
+    raw: json::Json::Null,
+  }
+  let chat = comma_core::ChatView::{
+    conversation_id: "c-1",
+    group_id: "g-1",
+    title: "Config check",
+    rows: [comma_core::ChatRow::Message(m1), comma_core::ChatRow::Message(m2)],
+    composer: "",
+    has_older: false,
+    loading: false,
+    loading_older: false,
+    live: true,
+    error: None,
+    history_known: true,
+    reply_to: None,
+    participant_status: None,
+  }
+  let msgs = thread_of(Some(chat))
+  debug_assert(msgs.length() == 1, "ToolResult-only message does not emit an empty bubble: \{msgs.length()}")
+  debug_assert(msgs[0].parts == [comma_app_state::Part::Markdown("Checked the config.")], "normal chat bubble keeps only visible text")
+}
+
+test "deep link OpenTaskIn opens a group/conversation directly via HTTP even when not in paged tasks" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_d\",\"expires_in\":600}"), "login requested")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_d\",\"token\":\"t-deep\",\"user\":{\"id\":\"u_d\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verified")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTaskIn("g-deep-42", "c-deep-99"))))
+  settle()
+  debug_assert(host.has_request("GET", "/v1/comma/groups/g-deep-42/conversations/c-deep-99/messages"), "OpenTaskIn fetches messages directly for the deep-linked group and conversation")
+}
+
+test "bridge LeaveTeam switches to personal workspace, closes Settings, toasts, and avoids LostWorkspace modal; AcceptInvitation sends binding_version and switches workspace" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_inv\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_inv\",\"token\":\"t-inv\",\"user\":{\"id\":\"u_inv\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_inv\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_team\",\"name\":\"Acme Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}")
+  settle()
+  // 1) Read invitations -> accept with binding_version -> switches to ws_new and posts accepted toast; failure posts error toast
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadInvitations)))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/team-workspace-invitations", 200, "{\"invitations\":[{\"binding_id\":\"b1\",\"binding_version\":3,\"org_id\":\"o1\",\"org_name\":\"Acme New\",\"comma_email\":\"lin@acme.comma.surf\",\"invited_by_name\":\"Alex\"},{\"binding_id\":\"b2\",\"binding_version\":2,\"org_id\":\"o2\",\"org_name\":\"Beta\",\"comma_email\":\"lin@beta.comma.surf\"}],\"degraded\":false}"), "invitations read")
+  settle()
+  debug_assert(b.model.more.invitations.get().length() == 2 && b.model.more.invitations.get()[0].binding_version == 3L, "invitations carry binding_version")
+  // Fail b2 decline -> shows error toast and clears busy so user can retry
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeclineInvitation("b2", 2L))))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/me/team-workspace-invitations/b2/decline", 500, "{\"error\":{\"code\":\"server_error\"}}"), "decline responded with error")
+  settle()
+  debug_assert(!b.model.more_busy("invite:b2"), "failed invitation clears busy")
+  debug_assert(match b.model.ui.notice.get() { Some(n) => n.tone == comma_app_state::NoticeTone::NoticeFailed; None => false }, "failed invitation posts error toast")
+  // Accept b1 -> sends binding_version: 3 and switches to ws_new
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AcceptInvitation("b1", 3L))))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/me/team-workspace-invitations/b1/accept", 200, "{\"workspace\":{\"group_id\":\"g_new\",\"id\":\"ws_new\",\"name\":\"Acme New\"}}"), "accept responded")
+  settle()
+  debug_assert(host.core.current_workspace() == Some("ws_new"), "accept switches to accepted workspace")
+  // 2) Switch to ws_team, open TeamGeneral settings, and leave -> switches to ws_personal, closes Settings, no LostWorkspace
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_team"))
+  settle()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LeaveTeam)))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_team/leave", 200, "{\"status\":\"left\"}"), "leave succeeded")
+  settle()
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  debug_assert(host.core.current_workspace() == Some("ws_personal"), "leaving team switches to personal workspace")
+  debug_assert(b.model.settings.get() == None, "leaving team closes Settings")
+  debug_assert(b.lost_workspace() == comma_app_state::LostWorkspace::Clear, "leaving team never shows LostWorkspace modal")
+}
+
+test "Chat polish bridge: filters system/context messages, decodes Home workspace attachments, populates replies & downloads" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let saved : Array[(String, Int)] = []
+  b.on_save(fn(name : String, bytes : Bytes) { saved.push((name, bytes.length())); Ok("/Downloads/" + name) })
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_cp\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_cp\",\"token\":\"t-cp\",\"user\":{\"id\":\"u_cp\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_cp\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  let _ = host.respond("POST", "/v1/comma/groups/g_p/assistant-chat", 200, "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  settle()
+  let msgs_body = "{\"data\":[" +
+    "{\"message_id\":\"m_sys\",\"seq\":1,\"kind\":\"text\",\"actor_type\":\"system\",\"agent_input\":{\"source\":\"new_task\"},\"content\":[{\"type\":\"text\",\"text\":\"Internal context only\"}]}," +
+    "{\"message_id\":\"m_ctx\",\"seq\":2,\"kind\":\"text\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] hidden handoff\"}]}," +
+    "{\"message_id\":\"m_user\",\"seq\":3,\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Quoted from this conversation:\\n> Prev quote\\n\\n[Lin](comma:share/u1) review this\\n\\nAttached files in your workspace:\\n- spec.md (workspace file: /uploads/0123456789abcdefghijkl-spec.md)\"}]}," +
+    "{\"message_id\":\"m_reply\",\"seq\":4,\"kind\":\"text\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"m_user\",\"thread_root_message_id\":\"m_user\",\"content\":[{\"type\":\"text\",\"text\":\"Looks great!\\n\\n[[comma-protocol]]\\nhidden\"},{\"type\":\"file\",\"file_name\":\"worker-out.pdf\",\"mime_type\":\"application/pdf\",\"path\":\"/worker/out.pdf\",\"size_bytes\":4096},{\"type\":\"local_file\",\"display_name\":\"notes.txt\",\"media_type\":\"text/plain\",\"local_file_ref\":\"/tmp/notes.txt\"}]}" +
+    "]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/conversations/r_home/messages", 200, msgs_body), "home chat history loaded")
+  settle()
+  let chat = b.model.chat.get()
+  debug_assert(chat.length() == 2, "hidden system & context messages filtered out: got \{chat.length()}")
+  debug_assert(chat[0].id == "m_user" && chat[1].id == "m_reply", "visible user & reply messages kept")
+  // User message decoded into Quote + formatted mention Said; agent reply stripped protocol markers.
+  debug_assert(chat[0].parts.length() == 2, "user message has Quote + Said")
+  debug_assert(match chat[0].parts[0] { comma_app_state::Part::Quote(q) => q == "Prev quote"; _ => false }, "quote extracted")
+  debug_assert(match chat[0].parts[1] { comma_app_state::Part::Said(s) => s == "@Lin review this"; _ => false }, "mention formatted and workspace attachment block stripped")
+  debug_assert(match chat[1].parts[0] { comma_app_state::Part::Markdown(md) => md == "Looks great!"; _ => false }, "protocol marker stripped from agent reply")
+  // Home chat workspace attachments, structured worker file blocks (kept on att:), and local_file display_name.
+  let cfiles = b.model.more.chat_files.get()
+  debug_assert(cfiles.length() == 3, "expected 3 chat files (workspace + worker file + local_file), got \{cfiles.length()}")
+  debug_assert(cfiles[0].name == "spec.md" && cfiles[0].path == "/uploads/0123456789abcdefghijkl-spec.md", "Home chat workspace attachment extracted")
+  debug_assert(cfiles[1].name == "worker-out.pdf" && comma_app_state::chat_file_key(cfiles[1]) == "att:m_reply:1", "structured worker file block keeps att: key even with path")
+  debug_assert(cfiles[2].name == "notes.txt" && cfiles[2].local && cfiles[2].path == "/tmp/notes.txt", "local_file reads display_name/media_type/local_file_ref")
+  let replies = b.model.more.chat_replies.get()
+  debug_assert(replies.length() == 1 && replies[0].message == "m_reply" && replies[0].reply_to == "m_user", "reply link populated")
+  // DownloadChatFile loads media and invokes SurfaceFx.save.
+  let key = comma_app_state::chat_file_key(cfiles[0])
+  debug_assert(key == "file:/uploads/0123456789abcdefghijkl-spec.md", "workspace attachment key is file:/uploads/0123456789abcdefghijkl-spec.md")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key, "spec.md"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/uploads/0123456789abcdefghijkl-spec.md", 200, "# Spec\nHello"), "workspace file bytes served")
+  settle()
+  debug_assert(saved.length() == 1 && saved[0].0 == "spec.md" && saved[0].1 == 12, "DownloadChatFile saved file bytes via SurfaceFx.save")
 }

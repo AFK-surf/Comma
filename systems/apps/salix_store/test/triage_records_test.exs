@@ -14,6 +14,7 @@ defmodule SalixStore.TriageRecordsTest do
     Lease,
     Repo,
     S3,
+    TriageIntake,
     TriageKeys,
     TriageRecords,
     TriageTransactions
@@ -46,6 +47,7 @@ defmodule SalixStore.TriageRecordsTest do
       triage_bucket_memberships,
       triage_recipient_aliases,
       triage_ambient_aliases,
+      triage_intake_events,
       triage_receipt_projections
     """)
 
@@ -582,6 +584,206 @@ defmodule SalixStore.TriageRecordsTest do
     assert_raise Postgrex.Error, ~r/native Triage evidence is append-only/, fn ->
       Repo.query!("DELETE FROM triage_intent_settlements")
     end
+  end
+
+  test "recovery_page skips buckets whose sealed generations all have non-released fences" do
+    namespace = "recovery-skip-settled"
+    settled_key = TriageKeys.ctl_im_triage_bucket(namespace, "scope-settled")
+    pending_key = TriageKeys.ctl_im_triage_bucket(namespace, "scope-pending")
+    released_key = TriageKeys.ctl_im_triage_bucket(namespace, "scope-released")
+
+    settled_bucket =
+      bucket("scope-settled", "open-settled")
+      |> Map.put("sealed_generations", [%{"generation" => "gen-settled"}])
+
+    pending_bucket =
+      bucket("scope-pending", "open-pending")
+      |> Map.put("sealed_generations", [%{"generation" => "gen-pending"}])
+
+    released_bucket =
+      bucket("scope-released", "open-released")
+      |> Map.put("sealed_generations", [%{"generation" => "gen-released"}])
+
+    for {key, record} <- [
+          {settled_key, settled_bucket},
+          {pending_key, pending_bucket},
+          {released_key, released_bucket}
+        ] do
+      assert {:ok, _} = TriageRecords.put(key, Jason.encode!(record), if_none_match: "*")
+    end
+
+    # Settled bucket has a terminal fence for gen-settled -> must be skipped.
+    settled_fence_key =
+      TriageKeys.ctl_im_triage_bucket_seal(namespace, "scope-settled", "gen-settled")
+
+    assert {:ok, _} =
+             TriageRecords.put(
+               settled_fence_key,
+               Jason.encode!(%{
+                 "schema" => "comma.triage-bucket-fence.v1",
+                 "run_id" => "run-settled",
+                 "terminal" => %{"status" => "evaluated"}
+               }),
+               if_none_match: "*"
+             )
+
+    # Released bucket has a released fence -> must be returned for re-evaluation.
+    released_fence_key =
+      TriageKeys.ctl_im_triage_bucket_seal(namespace, "scope-released", "gen-released")
+
+    assert {:ok, _} =
+             TriageRecords.put(
+               released_fence_key,
+               Jason.encode!(%{
+                 "schema" => "comma.triage-bucket-fence.v1",
+                 "run_id" => "run-released",
+                 "terminal" => nil,
+                 "identity_observation" => %{"state" => "released"}
+               }),
+               if_none_match: "*"
+             )
+
+    prefix = TriageKeys.ctl_im_triage_buckets_prefix(namespace)
+
+    # Collect every bucket returned by recovery_page until next is nil.
+    {returned_keys, steps} =
+      Enum.reduce_while(1..10, {[], nil, 0}, fn _, {acc, cursor, count} ->
+        opts = if cursor, do: [max_keys: 50, continuation_token: cursor], else: [max_keys: 50]
+        assert {:ok, %{records: records, next: next}} = TriageRecords.recovery_page(prefix, opts)
+        acc = acc ++ Enum.map(records, &elem(&1, 0))
+
+        if is_nil(next),
+          do: {:halt, {acc, count + 1}},
+          else: {:cont, {acc, next, count + 1}}
+      end)
+
+    assert Enum.sort(returned_keys) == Enum.sort([pending_key, released_key])
+    refute settled_key in returned_keys
+    assert steps == 2
+
+    # Once the remaining two buckets also have terminal fences, recovery_page returns empty with next: nil in 1 step.
+    for {scope, gen, run_id} <- [
+          {"scope-pending", "gen-pending", "run-pending"}
+        ] do
+      fkey = TriageKeys.ctl_im_triage_bucket_seal(namespace, scope, gen)
+
+      assert {:ok, _} =
+               TriageRecords.put(
+                 fkey,
+                 Jason.encode!(%{
+                   "schema" => "comma.triage-bucket-fence.v1",
+                   "run_id" => run_id,
+                   "terminal" => %{"status" => "evaluated"}
+                 }),
+                 if_none_match: "*"
+               )
+    end
+
+    assert {:ok, %{etag: rel_etag}} = TriageRecords.get(released_fence_key)
+
+    assert {:ok, _} =
+             TriageRecords.put(
+               released_fence_key,
+               Jason.encode!(%{
+                 "schema" => "comma.triage-bucket-fence.v1",
+                 "run_id" => "run-released",
+                 "terminal" => %{"status" => "evaluated"}
+               }),
+               if_match: rel_etag
+             )
+
+    assert {:ok, %{records: [], next: nil}} = TriageRecords.recovery_page(prefix, max_keys: 50)
+  end
+
+  test "settled_receipt_refs includes sealed indexed receipts and excludes open or unindexed receipts" do
+    namespace = "settled-receipt-filter"
+
+    open_receipt =
+      admission_receipt("ev-open", "connect-a",
+        generation: "01JQTRIAGEGENOPEN000000001",
+        message_ts: "1787019000.000001"
+      )
+
+    sealed_receipt =
+      admission_receipt("ev-sealed", "connect-b",
+        generation: "01JQTRIAGEGENSEALED0000001",
+        message_ts: "1787019000.000002"
+      )
+
+    unindexed_receipt =
+      admission_receipt("ev-unindexed", "connect-c",
+        generation: "01JQTRIAGEGENUNINDEXED0001",
+        message_ts: "1787019000.000003"
+      )
+
+    unadmitted_receipt =
+      admission_receipt("ev-unadmitted", "connect-d",
+        generation: "01JQTRIAGEGENUNADMITTED001",
+        message_ts: "1787019000.000004"
+      )
+
+    for r <- [open_receipt, sealed_receipt, unindexed_receipt, unadmitted_receipt] do
+      persist_receipt!(r)
+    end
+
+    assert {:ok, %{status: :accepted}} =
+             TriageTransactions.admit_receipt(admission(namespace, open_receipt, :directed))
+
+    assert :ok = TriageIntake.observe("grp-open", open_receipt)
+
+    sealed_admission = admission(namespace, sealed_receipt, :directed)
+
+    assert {:ok, %{status: :accepted, durable: sealed_durable}} =
+             TriageTransactions.admit_receipt(sealed_admission)
+
+    assert :ok = TriageIntake.observe("grp-sealed", sealed_receipt)
+
+    # Seal sealed_receipt's bucket generation so it is no longer open.
+    sealed_bucket_key =
+      TriageKeys.ctl_im_triage_bucket(namespace, sealed_admission.bucket_identity)
+
+    assert {:ok, %{etag: etag}} = TriageRecords.get(sealed_bucket_key)
+
+    sealed_updated =
+      sealed_durable
+      |> Map.put("open_generation", "next-generation-after-seal")
+      |> Map.put("open_receipts", [])
+      |> Map.put("sealed_generations", [%{"generation" => sealed_durable["open_generation"]}])
+
+    assert {:ok, _} =
+             TriageRecords.put(sealed_bucket_key, Jason.encode!(sealed_updated), if_match: etag)
+
+    # Admit and seal unindexed_receipt WITHOUT recording it in triage_intake_events.
+    unindexed_admission = admission(namespace, unindexed_receipt, :directed)
+
+    assert {:ok, %{status: :accepted, durable: unindexed_durable}} =
+             TriageTransactions.admit_receipt(unindexed_admission)
+
+    unindexed_bucket_key =
+      TriageKeys.ctl_im_triage_bucket(namespace, unindexed_admission.bucket_identity)
+
+    assert {:ok, %{etag: u_etag}} = TriageRecords.get(unindexed_bucket_key)
+
+    unindexed_updated =
+      unindexed_durable
+      |> Map.put("open_generation", "next-generation-unindexed")
+      |> Map.put("open_receipts", [])
+      |> Map.put("sealed_generations", [%{"generation" => unindexed_durable["open_generation"]}])
+
+    assert {:ok, _} =
+             TriageRecords.put(unindexed_bucket_key, Jason.encode!(unindexed_updated),
+               if_match: u_etag
+             )
+
+    refs = [
+      open_receipt["receipt_ref"],
+      sealed_receipt["receipt_ref"],
+      unindexed_receipt["receipt_ref"],
+      unadmitted_receipt["receipt_ref"]
+    ]
+
+    assert {:ok, settled} = TriageRecords.settled_receipt_refs(namespace, refs)
+    assert MapSet.to_list(settled) == [sealed_receipt["receipt_ref"]]
   end
 
   defp authoritative_commit(namespace, run_id) do

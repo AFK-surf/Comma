@@ -132,6 +132,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
       ) => Promise<void>)
     | undefined;
   #starting: Promise<AudioCaptureState> | undefined;
+  #startAbort: AbortController | undefined;
   #startCancelled = false;
   #cancelling: Promise<AudioCaptureState> | undefined;
   #closed = false;
@@ -259,7 +260,11 @@ export class AudioCaptureService implements AudioCaptureProvider {
   /** `meeting`: the meeting it records, its platform and the time its recording is archived by. */
   async start(
     input: AudioCaptureStartInput,
-    meeting?: { platform: string; archiveAtMs?: number | undefined }
+    meeting?: {
+      platform: string;
+      archiveAtMs?: number | undefined;
+      localStorageWorkspaceId?: string | undefined;
+    }
   ): Promise<AudioCaptureState> {
     const admission = getCurrentNativeSessionAdmission();
     if (this.#closed) throw new Error("Audio capture is closed.");
@@ -272,19 +277,34 @@ export class AudioCaptureService implements AudioCaptureProvider {
       throw new Error("A recording is already in progress.");
     }
     this.#startCancelled = false;
-    const starting = this.#start(input, admission.principalUserId, meeting);
+    const startAbort = new AbortController();
+    this.#startAbort = startAbort;
+    const starting = this.#start(
+      input,
+      admission.principalUserId,
+      startAbort.signal,
+      meeting
+    );
     this.#starting = starting;
     try {
       return await starting;
     } finally {
       this.#starting = undefined;
+      if (this.#startAbort === startAbort) {
+        this.#startAbort = undefined;
+      }
     }
   }
 
   async #start(
     input: AudioCaptureStartInput,
     ownerUserId: string,
-    meeting?: { platform: string; archiveAtMs?: number | undefined }
+    signal: AbortSignal,
+    meeting?: {
+      platform: string;
+      archiveAtMs?: number | undefined;
+      localStorageWorkspaceId?: string | undefined;
+    }
   ): Promise<AudioCaptureState> {
     const native = await this.#resolveNative();
     if (!native || this.#startCancelled) return this.#snapshot();
@@ -295,7 +315,18 @@ export class AudioCaptureService implements AudioCaptureProvider {
     }
 
     // Fix this recording's owner and logical target at the start.
-    const driveTarget = await this.#drive.target();
+    let driveTarget: RecordingDriveTarget;
+    try {
+      driveTarget = await this.#drive.target({
+        ...(meeting?.localStorageWorkspaceId
+          ? { localStorageWorkspaceId: meeting.localStorageWorkspaceId }
+          : {}),
+        signal,
+      });
+    } catch (error) {
+      if (this.#startCancelled) return this.#snapshot();
+      throw error;
+    }
     if (this.#startCancelled) return this.#snapshot();
     const startedAtMs = this.#clock.now();
     const path = join(this.#recordingsDir, recordingFileName(startedAtMs));
@@ -501,11 +532,17 @@ export class AudioCaptureService implements AudioCaptureProvider {
         status: "ready",
       };
     } catch (error) {
-      this.#logger?.warn("Recording save to Drive failed.", {
-        error: describeError(error),
-      });
-      const reason =
-        "The recording could not be saved to Drive. The WAV and M4A are retained in Comma's local recordings folder on this device.";
+      this.#logger?.warn(
+        capture.driveTarget.localOnly
+          ? "Recording save to local recordings folder failed."
+          : "Recording save to Drive failed.",
+        {
+          error: describeError(error),
+        }
+      );
+      const reason = capture.driveTarget.localOnly
+        ? "The recording could not be saved. The WAV and M4A are retained in Comma's local recordings folder on this device."
+        : "The recording could not be saved to Drive. The WAV and M4A are retained in Comma's local recordings folder on this device.";
       // Failure retains the completed file without retrying Put.
       this.#publish({ reason, status: "idle" });
       return { reason, status: "unavailable" };
@@ -535,6 +572,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
   async #cancel(): Promise<AudioCaptureState> {
     // Cancel invalidates admission even before a tap exists.
     this.#startCancelled = true;
+    this.#startAbort?.abort();
     const capture = this.#active;
     if (!capture && !this.#starting) return this.#snapshot();
     this.#publish({ status: "finalizing" });
@@ -599,6 +637,7 @@ export class AudioCaptureService implements AudioCaptureProvider {
   async close() {
     this.#closed = true;
     this.#startCancelled = true;
+    this.#startAbort?.abort();
     const capture = this.#active;
     if (!capture && !this.#starting) return;
     this.#publish({ status: "finalizing" });

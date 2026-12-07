@@ -52,6 +52,9 @@ defmodule SalixWeb.ConnectorSocket do
   @default_chunked_http_seconds 30
   # A Mini App deploy reads up to ~90 MB from its station and uploads it.
   @app_deploy_timeout_ms 300_000
+  # A Task post with files pulls up to 1 GiB from its station (`task.posted_file`),
+  # matching the station's `SALIX_FILE_POST_TIMEOUT` (30 min).
+  @task_file_post_timeout_ms 1_800_000
   # A station's list of its registry tools answers before the station stops
   # waiting (30 s); a call has its tool's own deadline.
   @tool_call_timeout_ms 25_000
@@ -133,6 +136,7 @@ defmodule SalixWeb.ConnectorSocket do
       mesh_read: nil,
       mesh_again: false,
       task_index_window: nil,
+      device_task_index: %{"epoch" => nil, "through" => 0},
       stats_index_window: nil
     ]
   end
@@ -783,19 +787,24 @@ defmodule SalixWeb.ConnectorSocket do
     # A post's files are read back over this connection (`task.posted_file`).
     view = station_connection(state)
 
-    start_request_reply(id, state, fn ->
-      result =
-        case method do
-          "task.hello" -> SalixWeb.StationTasks.hello(view, params)
-          "task.file" -> SalixWeb.StationTasks.file(view, params)
-          "task.post" -> SalixWeb.StationTasks.post(view, params)
-        end
+    start_request_reply(
+      id,
+      state,
+      fn ->
+        result =
+          case method do
+            "task.hello" -> SalixWeb.StationTasks.hello(view, params)
+            "task.file" -> SalixWeb.StationTasks.file(view, params)
+            "task.post" -> SalixWeb.StationTasks.post(view, params)
+          end
 
-      case result do
-        {:ok, result} -> %{"id" => id, "type" => "response", "result" => result}
-        {:error, reason} -> %{"id" => id, "type" => "error", "error" => inspect(reason)}
-      end
-    end)
+        case result do
+          {:ok, result} -> %{"id" => id, "type" => "response", "result" => result}
+          {:error, reason} -> %{"id" => id, "type" => "error", "error" => inspect(reason)}
+        end
+      end,
+      if(method == "task.post", do: task_post_timeout_ms(params))
+    )
   end
 
   # A Mini App build Task's Session deploys its app, or reads its logs
@@ -874,11 +883,17 @@ defmodule SalixWeb.ConnectorSocket do
         station_id = SalixWeb.StationTaskIndex.station_id(state.relay)
         view = station_connection(state)
         params = m["params"] || %{}
+        socket = SystemsRuntime.Proc.self()
+        cursor = state.device_task_index
 
         start_request_reply(id, %{state | task_index_window: window}, fn ->
-          case SalixWeb.StationTaskIndex.receive_page(station_id, view, params) do
-            {:ok, held} -> %{"id" => id, "type" => "response", "result" => held}
-            {:error, reason} -> %{"id" => id, "type" => "error", "error" => to_string(reason)}
+          case SalixWeb.StationTaskIndex.receive_page(station_id, view, params, cursor) do
+            {:ok, held} ->
+              SystemsRuntime.Proc.send(socket, {:device_task_index_held, held})
+              %{"id" => id, "type" => "response", "result" => held}
+
+            {:error, reason} ->
+              %{"id" => id, "type" => "error", "error" => to_string(reason)}
           end
         end)
 
@@ -1294,6 +1309,17 @@ defmodule SalixWeb.ConnectorSocket do
 
   defp request_task_timeout_ms(_kind),
     do: SystemsRuntime.get_env(:salix_web, :connector_request_task_timeout_ms, 60_000)
+
+  @doc false
+  def task_post_timeout_ms(%{"files" => files}) when is_list(files) and files != [] do
+    SystemsRuntime.get_env(
+      :salix_web,
+      :connector_task_file_post_timeout_ms,
+      @task_file_post_timeout_ms
+    )
+  end
+
+  def task_post_timeout_ms(_params), do: nil
 
   @doc false
   def meeting_event_timeout_ms(params) do
@@ -1951,6 +1977,7 @@ defmodule SalixWeb.ConnectorSocket do
 
     kind =
       if is_map(Map.get(operation, :patch)), do: "connector_metadata", else: "connector_heartbeat"
+
     outcome = if control_success?(result), do: "ok", else: "error"
 
     Salix.Telemetry.emit_operation(
@@ -2058,6 +2085,9 @@ defmodule SalixWeb.ConnectorSocket do
     SystemsClock.send_after(self(), :station_mesh_check, @mesh_check_ms)
     {:ok, push_device_mesh(state)}
   end
+
+  def handle_info({:device_task_index_held, held}, state) when is_map(held),
+    do: {:ok, %{state | device_task_index: held}}
 
   def handle_info(:station_mesh_untold, state),
     do: {:stop, {:shutdown, :station_mesh_untold}, state}

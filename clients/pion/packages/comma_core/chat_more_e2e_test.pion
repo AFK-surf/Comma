@@ -400,3 +400,205 @@ test "chat: a kept send keeps the message it replies to, and goes from the devic
   }
   debug_assert(!still, "gone from the device")
 }
+
+test "Wave 8A: IM guest claim anonymous preview (signed out) and authenticated redeem (409 replace + 200 done + 403 forbidden)" {
+  // Signed-out anonymous preview works with lease=None!
+  let h0 = FakeHost::new(test_host_info())
+  h0.start()
+  h0.cmd(mx(ChatMoreCmd::CheckImClaim("cimc_abc12345")))
+  match h0.find("GET", "/v1/comma/public/im-guest/claims/cimc_abc12345") {
+    Some(req) => debug_assert(req.req.lease.is_none(), "claim preview goes out anonymously with no lease")
+    None => debug_assert(false, "claim preview request emitted")
+  }
+  debug_assert(h0.respond("GET", "/v1/comma/public/im-guest/claims/cimc_abc12345", 200, "{\"provider\":\"telegram\",\"peer_hint\":\"@kai\",\"expires_at\":2000000000}"), "preview ok")
+  match h0.core.im_claim_state() {
+    Some((tok, ImClaimCoreState::ImClaimReady(p, replaces))) =>
+      debug_assert(tok == "cimc_abc12345" && p.provider == "telegram" && p.peer_hint == "@kai" && !replaces, "preview ready")
+    _ => debug_assert(false, "expected ImClaimReady")
+  }
+  h0.cmd(mx(ChatMoreCmd::CheckImClaim("cimc_gone1234")))
+  debug_assert(h0.respond("GET", "/v1/comma/public/im-guest/claims/cimc_gone1234", 404, "{\"error\":\"not_found\"}"), "404")
+  match h0.core.im_claim_state() {
+    Some((_, ImClaimCoreState::ImClaimInvalid)) => ()
+    _ => debug_assert(false, "expected ImClaimInvalid on 404")
+  }
+  // Signed-in redemption: 409 channel_already_linked flips replaces=true, retry with replace_existing=true succeeds.
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::CheckImClaim("cimc_live1234")))
+  debug_assert(h.respond("GET", "/v1/comma/public/im-guest/claims/cimc_live1234", 200, "{\"provider\":\"imessage\",\"peer_hint\":\"+14155550101\",\"expires_at\":2000000000}"), "preview")
+  h.cmd(mx(ChatMoreCmd::RedeemImClaim("cimc_live1234", Some("ws_1"), false)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/integrations/im-guest/claim") == "{\"token\":\"cimc_live1234\",\"workspace_id\":\"ws_1\"}", "redeem body")
+  debug_assert(h.respond("POST", "/v1/comma/integrations/im-guest/claim", 409, "{\"error\":{\"code\":\"channel_already_linked\",\"message\":\"linked\"}}"), "409 replace")
+  match h.core.im_claim_state() {
+    Some((_, ImClaimCoreState::ImClaimReady(_, replaces))) => debug_assert(replaces, "409 channel_already_linked asks replace")
+    _ => debug_assert(false, "expected ImClaimReady(replaces=true)")
+  }
+  h.cmd(mx(ChatMoreCmd::RedeemImClaim("cimc_live1234", Some("ws_1"), true)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/integrations/im-guest/claim").contains("\"replace_existing\":true"), "replace_existing sent")
+  // Transient 409 workspace_provisioning stays ImClaimConnecting and retries on bounded backoff timer.
+  debug_assert(h.respond("POST", "/v1/comma/integrations/im-guest/claim", 409, "{\"error\":{\"code\":\"workspace_provisioning\",\"message\":\"warming\"}}"), "409 transient")
+  match h.core.im_claim_state() {
+    Some((_, ImClaimCoreState::ImClaimConnecting(_, replaces))) => debug_assert(replaces, "stays connecting preserving replaces during retry")
+    _ => debug_assert(false, "expected ImClaimConnecting during 409 retry")
+  }
+  h.advance(1000L)
+  debug_assert(h.respond("POST", "/v1/comma/integrations/im-guest/claim", 200, "{\"provider\":\"imessage\",\"workspace_id\":\"ws_1\",\"already_redeemed\":false,\"return_url\":\"sms:+14155550101\",\"import\":{\"status\":\"completed\"}}"), "retry succeeded")
+  match h.core.im_claim_state() {
+    Some((_, ImClaimCoreState::ImClaimDone(p, already, ret, imp))) =>
+      debug_assert(p.provider == "imessage" && !already && ret == Some("sms:+14155550101") && imp == Some("completed"), "redeem done with sanitized return url and import status")
+    _ => debug_assert(false, "expected ImClaimDone")
+  }
+  // Strict sms: sanitization rejects arbitrary non-E.164/non-email targets and accepts email handles.
+  match comma_protocol::parse_body("{\"provider\":\"imessage\",\"already_redeemed\":false,\"return_url\":\"sms:foo bar?body=x\"}".to_bytes()) {
+    Some(j) =>
+      match comma_protocol::decode_im_claim_redeem(j, "$") {
+        Ok(r) => debug_assert(r.return_url.is_none(), "strict sms rejects spaces/query")
+        Err(_) => debug_assert(false, "bad_sms decode")
+      }
+    None => debug_assert(false, "bad_sms parse")
+  }
+  match comma_protocol::parse_body("{\"provider\":\"imessage\",\"already_redeemed\":false,\"return_url\":\"sms:lin@example.com\"}".to_bytes()) {
+    Some(j) =>
+      match comma_protocol::decode_im_claim_redeem(j, "$") {
+        Ok(r) => debug_assert(r.return_url == Some("sms:lin@example.com"), "strict sms accepts email")
+        Err(_) => debug_assert(false, "ok_sms decode")
+      }
+    None => debug_assert(false, "ok_sms parse")
+  }
+  // Signing out mid-redemption cancels ImClaimConnecting back to ImClaimReady so it never hangs.
+  h.cmd(mx(ChatMoreCmd::CheckImClaim("cimc_abort123")))
+  debug_assert(h.respond("GET", "/v1/comma/public/im-guest/claims/cimc_abort123", 200, "{\"provider\":\"telegram\",\"peer_hint\":\"@kai\",\"expires_at\":2000000000}"), "abort preview")
+  h.cmd(mx(ChatMoreCmd::RedeemImClaim("cimc_abort123", Some("ws_1"), false)))
+  h.cmd(CoreCmd::SignOut)
+  match h.core.im_claim_state() {
+    Some((_, ImClaimCoreState::ImClaimReady(p, false))) => debug_assert(p.provider == "telegram", "sign-out cancels ImClaimConnecting back to ImClaimReady")
+    _ => debug_assert(false, "expected ImClaimReady after sign-out during connecting")
+  }
+}
+
+test "Wave 8A: worker session history paging, 403 forbidden, and participant_status SSE decoding" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::LoadSessionHistory("g_1", "t1", "worker-1", None)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/participants/worker-1/history?limit=50", 200,
+    "{\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"records\":[{\"id\":\"r2\",\"kind\":\"tool_call\",\"content\":{\"tool_name\":\"read_file\"},\"timestamp_ms\":2000,\"execution\":{\"id\":\"e2\",\"lane\":\"tool\",\"started_at_ms\":1900,\"observed_at_ms\":2000,\"completed_at_ms\":2000,\"duration_ms\":100}}],\"has_more\":true,\"next_before\":\"r2\"}"), "page 1")
+  match h.core.session_history() {
+    Some(hv) => debug_assert(hv.records.length() == 1 && hv.has_more && hv.next_before == Some("r2") && hv.error == "", "page 1 loaded")
+    None => debug_assert(false, "expected history")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadSessionHistory("g_1", "t1", "worker-1", Some("r2"))))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/participants/worker-1/history?limit=50&before=r2", 200,
+    "{\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"records\":[{\"id\":\"r1\",\"kind\":\"model_turn\",\"content\":{\"text\":\"Plan\"},\"timestamp_ms\":1000}],\"has_more\":false,\"next_before\":null}"), "page 2")
+  match h.core.session_history() {
+    Some(hv) => debug_assert(hv.records.length() == 2 && hv.records[0].id == "r1" && hv.records[1].id == "r2" && !hv.has_more, "older page prepended")
+    None => debug_assert(false, "expected merged history")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadSessionHistory("g_1", "t1", "worker-2", None)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/participants/worker-2/history?limit=50", 403, "{\"error\":\"forbidden\"}"), "403")
+  match h.core.session_history() {
+    Some(hv) => debug_assert(hv.error == "forbidden", "403 mapped to forbidden")
+    None => debug_assert(false, "expected forbidden state")
+  }
+  // Live SSE participant_status (numeric reset_at), snapshot preservation, Send clear, and task_participant_statuses.
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/t1/events", 200, "")
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/t1/events",
+    "data: {\"type\":\"participant_status\",\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"state\":\"error\",\"status\":\"err\",\"updated_at\":1720000000,\"issue\":\"provider_quota_exhausted\",\"issue_detail\":{\"source\":\"openai\",\"profile_name\":\"Work\",\"reset_at\":1720003600}}\n\n")
+  // Snapshot without participant_status preserves existing status.
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/t1/events", "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  match h.core.chat_view("t1") {
+    Some(cv) =>
+      match cv.participant_status {
+        Some(ps) => debug_assert(ps.state == "error" && ps.issue == "provider_quota_exhausted" && ps.issue_source == "openai" && ps.issue_profile_name == "Work" && ps.issue_reset_at_ms == 1720003600000L, "participant_status decoded with numeric reset_at_ms and preserved across snapshot")
+        None => debug_assert(false, "expected participant_status")
+      }
+    None => debug_assert(false, "expected chat_view")
+  }
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/t1/events",
+    "data: {\"type\":\"participant_status_cleared\",\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"reason\":\"owner_unavailable\"}\n\n")
+  match h.core.chat_view("t1") {
+    Some(cv) => debug_assert(cv.participant_status.is_none(), "participant_status cleared on owner_unavailable")
+    None => debug_assert(false, "expected chat_view")
+  }
+  // Sending a new message clears a non-active error participant_status optimistically.
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/t1/events",
+    "data: {\"type\":\"participant_status\",\"conversation_id\":\"t1\",\"participant_id\":\"worker-1\",\"state\":\"error\",\"status\":\"err\",\"updated_at\":1720000000,\"issue\":\"rate_limited\"}\n\n")
+  h.cmd(CoreCmd::SetComposer("t1", "retry please"))
+  h.cmd(CoreCmd::Send("t1"))
+  match h.core.chat_view("t1") {
+    Some(cv) => debug_assert(cv.participant_status.is_none(), "Core::send clears non-active participant_status")
+    None => debug_assert(false, "expected chat_view")
+  }
+  // Group SSE task_participant_statuses populates real task participants without guessing.
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+  let _ = h.stream_push("/v1/comma/groups/g_1/conversations/events",
+    "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_1\",\"conversation_id\":\"t1\",\"participants\":[{\"conversation_id\":\"t1\",\"participant_id\":\"worker-real-9\",\"name\":\"Worker 9\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000000}]}\n\n")
+  let tps = h.core.task_participants("t1")
+  debug_assert(tps.length() == 1 && tps[0].participant_id == "worker-real-9" && tps[0].name == "Worker 9", "task_participant_statuses decoded")
+  // Signing out clears task_participants so another account never inherits them.
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.all_task_participants().length() == 0, "sign-out clears task_participants")
+}
+
+test "Wave 8A: credential-free Public Task Share summary, message paging, document summary, 404 and 429" {
+  let tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(mx(ChatMoreCmd::LoadPublicShare(tok)))
+  match h.find("GET", "/v1/comma/public/shares/" + tok) {
+    Some(req) => debug_assert(req.req.lease.is_none(), "public share sent without lease")
+    None => debug_assert(false, "public share request emitted")
+  }
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok, 200,
+    "{\"title\":\"Launch Plan\",\"shared_at\":1720000000,\"message_count\":2,\"artifacts\":[{\"type\":\"file\",\"seq\":2,\"index\":0,\"file_name\":\"plan.md\",\"mime_type\":\"text/markdown\",\"size\":512}],\"artifacts_truncated\":false}"), "summary ok")
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok + "/messages?after_seq=0&limit=100", 200,
+    "{\"messages\":[{\"seq\":1,\"role\":\"user\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Draft launch plan\"}]}],\"next_after_seq\":1}"), "messages page 1")
+  match h.core.public_share() {
+    Some((_, PublicShareCoreState::PublicShareTask(title, _, _, msgs, next_seq, loading_more, arts, _))) =>
+      debug_assert(title == "Launch Plan" && msgs.length() == 1 && next_seq == Some(1L) && !loading_more && arts.length() == 1, "page 1 ready")
+    _ => debug_assert(false, "expected PublicShareTask")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadPublicShareMore(tok, 1L)))
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok + "/messages?after_seq=1&limit=100", 200,
+    "{\"messages\":[{\"seq\":2,\"role\":\"assistant\",\"created_at\":1720000010,\"content\":[{\"type\":\"text\",\"text\":\"Here is the plan.\"}]}],\"next_after_seq\":null}"), "messages page 2")
+  match h.core.public_share() {
+    Some((_, PublicShareCoreState::PublicShareTask(_, _, _, msgs, next_seq, _, _, _))) =>
+      debug_assert(msgs.length() == 2 && msgs[1].text == "Here is the plan." && next_seq.is_none(), "page 2 appended")
+    _ => debug_assert(false, "expected PublicShareTask page 2")
+  }
+  // Empty page automatically follows next_after_seq up to EMPTY_PAGE_FOLLOW_LIMIT.
+  let tok_empty = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+  h.cmd(mx(ChatMoreCmd::LoadPublicShare(tok_empty)))
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok_empty, 200,
+    "{\"title\":\"Sparse Task\",\"shared_at\":1720000000,\"message_count\":1,\"artifacts\":[],\"artifacts_truncated\":false}"), "sparse summary")
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok_empty + "/messages?after_seq=0&limit=100", 200,
+    "{\"messages\":[],\"next_after_seq\":10}"), "empty page 1")
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok_empty + "/messages?after_seq=10&limit=100", 200,
+    "{\"messages\":[{\"seq\":11,\"role\":\"assistant\",\"created_at\":1720000020,\"content\":[{\"type\":\"text\",\"text\":\"Found on page 2\"},{\"type\":\"task_ref\"}]}],\"next_after_seq\":null}"), "page 2 after empty")
+  match h.core.public_share() {
+    Some((_, PublicShareCoreState::PublicShareTask(_, _, _, msgs, _, _, _, _))) =>
+      debug_assert(msgs.length() == 1 && msgs[0].text == "Found on page 2" && msgs[0].has_task_ref, "followed empty page and decoded task_ref")
+    _ => debug_assert(false, "expected PublicShareTask after empty page follow")
+  }
+  // Document share fetches /document bytes + content-type.
+  let tok_doc = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+  h.cmd(mx(ChatMoreCmd::LoadPublicShare(tok_doc)))
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok_doc, 200,
+    "{\"kind\":\"document\",\"file_name\":\"spec.md\",\"size\":12,\"shared_at\":1720000000}"), "doc summary")
+  match h.find("GET", "/v1/comma/public/shares/" + tok_doc + "/document") {
+    Some(req) => h.answer_id(req.id, 200, [("content-type", "text/markdown")], "# Spec Title".to_bytes())
+    None => debug_assert(false, "expected /document request")
+  }
+  match h.core.public_share() {
+    Some((_, PublicShareCoreState::PublicShareDocument(name, size, _, bytes, mime, loading))) =>
+      debug_assert(name == "spec.md" && size == 12L && !loading && mime == "text/markdown" && bytes.to_string() == "# Spec Title", "document bytes loaded")
+    _ => debug_assert(false, "expected PublicShareDocument")
+  }
+  // 404 and 429 error mapping.
+  let tok2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  h.cmd(mx(ChatMoreCmd::LoadPublicShare(tok2)))
+  debug_assert(h.respond("GET", "/v1/comma/public/shares/" + tok2, 429, "{}"), "429")
+  match h.core.public_share() {
+    Some((_, PublicShareCoreState::PublicShareFailed(why))) => debug_assert(why == "rate_limited", "429 -> rate_limited")
+    _ => debug_assert(false, "expected rate_limited")
+  }
+}

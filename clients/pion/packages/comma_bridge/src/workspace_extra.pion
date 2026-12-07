@@ -2,7 +2,9 @@
 // - model → core: a category shown (or People) reads its area (`ExtraCmd::Open`) once each time it is opened; each
 //   `SettingsCmd` the pages ask for becomes its `CoreCmd::Extra` (the language also the core's own setting);
 // - core → model: the core's `ExtraView` as the model's `SettingsFeed` (each change of `version_extra`), this device's
-//   preferences once at start, and a page the core asks to open (Stripe) opened once.
+//   preferences once at start, and a page the core asks to open (Stripe) opened once;
+// - a Task archived from the pages is said in a notice once the core is done with it (useTaskArchive.ts): Task
+//   archived once it left the Tasks, Could not update task where the server refused it (a 409 included).
 
 import "comma_app_state"
 import "comma_core"
@@ -14,20 +16,27 @@ import "signals"
 pub struct ExtraBridge {
   mut tab_seen : Option[comma_app_state::SettingsTab]
   mut people_seen : Bool
+  mut inbox_seen : Bool
   mut ver : Int
+  mut tasks_ver : Int
   mut page_seen : Int
   mut prefs_given : Bool
+  // The Tasks asked to be archived, not yet told how it went.
+  archiving : Array[String]
 }
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, people_seen: false, ver: -1, page_seen: 0, prefs_given: false }
+  ExtraBridge::{ tab_seen: None, people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, prefs_given: false, archiving: [] }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
 fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   self.tab_seen = None
   self.people_seen = false
+  self.inbox_seen = false
   self.ver = -1
+  self.tasks_ver = -1
+  self.archiving.clear()
 }
 
 fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
@@ -60,24 +69,51 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::DeleteLabel(id) => send(extra(comma_core::ExtraCmd::DeleteLabel(id)))
     comma_app_state::SettingsCmd::SetLabelPolicy(a) => send(extra(comma_core::ExtraCmd::SetLabelPolicy(a)))
     comma_app_state::SettingsCmd::Unarchive(id) => send(extra(comma_core::ExtraCmd::Unarchive(id)))
-    comma_app_state::SettingsCmd::ArchiveTask(id) => send(extra(comma_core::ExtraCmd::Archive(id)))
+    comma_app_state::SettingsCmd::ArchiveTask(id) => {
+      if !self.extra.archiving.contains(id) {
+        self.extra.archiving.push(id)
+      }
+      send(extra(comma_core::ExtraCmd::Archive(id)))
+    }
+    comma_app_state::SettingsCmd::AcceptTask(id) => send(extra(comma_core::ExtraCmd::AcceptTask(id)))
     comma_app_state::SettingsCmd::MoreArchived => send(extra(comma_core::ExtraCmd::MoreArchived))
     comma_app_state::SettingsCmd::StopSharing(id) => send(extra(comma_core::ExtraCmd::StopSharing(id)))
     comma_app_state::SettingsCmd::MoreShared => send(extra(comma_core::ExtraCmd::MoreShared))
     comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
     comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
+    comma_app_state::SettingsCmd::VoiceVerifyStart(e, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyStart(e, line)))
+    comma_app_state::SettingsCmd::VoiceVerifyCheck(e, code, line) => send(extra(comma_core::ExtraCmd::VoiceVerifyCheck(e, code, line)))
+    comma_app_state::SettingsCmd::ClearVoiceVerify => send(extra(comma_core::ExtraCmd::ClearVoiceVerify))
+    comma_app_state::SettingsCmd::VoiceSetPin(e, pin) => send(extra(comma_core::ExtraCmd::VoiceSetPin(e, pin)))
+    comma_app_state::SettingsCmd::VoiceSetPreferences(v, rc) => send(extra(comma_core::ExtraCmd::VoiceSetPreferences(v, rc)))
+    comma_app_state::SettingsCmd::VoiceCreateCustom(d, n) => send(extra(comma_core::ExtraCmd::VoiceCreateCustom(d, n)))
+    comma_app_state::SettingsCmd::VoicePreview(k, n, l) => send(extra(comma_core::ExtraCmd::VoicePreview(k, n, l)))
+    comma_app_state::SettingsCmd::VoiceCreateKey(n) => send(extra(comma_core::ExtraCmd::VoiceCreateKey(n)))
+    comma_app_state::SettingsCmd::VoiceSetKeyActive(k, on) => send(extra(comma_core::ExtraCmd::VoiceSetKeyActive(k, on)))
+    comma_app_state::SettingsCmd::ClearVoiceCreatedKey => send(extra(comma_core::ExtraCmd::ClearVoiceCreatedKey))
     comma_app_state::SettingsCmd::DeleteVoiceKey(k) => send(extra(comma_core::ExtraCmd::DeleteVoiceKey(k)))
-    comma_app_state::SettingsCmd::SetModel(w, model, p) => send(extra(comma_core::ExtraCmd::SetModel(w, model, p)))
+    comma_app_state::SettingsCmd::SetModel(w, model, p, e, paid) => send(extra(comma_core::ExtraCmd::SetModel(w, model, p, e, paid)))
     comma_app_state::SettingsCmd::SetTaskPlace(p) => send(extra(comma_core::ExtraCmd::SetTaskPlace(p)))
     comma_app_state::SettingsCmd::SetReplyStyle(s) => send(extra(comma_core::ExtraCmd::SetReplyStyle(s)))
     comma_app_state::SettingsCmd::AddProfile(s, k, n) => send(extra(comma_core::ExtraCmd::AddProfile(s, k, n)))
+    comma_app_state::SettingsCmd::ChangeProfile(id, f, v) => send(extra(comma_core::ExtraCmd::ChangeProfile(id, f, v)))
+    comma_app_state::SettingsCmd::DeleteProfile(id) => send(extra(comma_core::ExtraCmd::DeleteProfile(id)))
+    comma_app_state::SettingsCmd::CheckProfile(id) => send(extra(comma_core::ExtraCmd::CheckProfile(id)))
     comma_app_state::SettingsCmd::SaveInstructions(t) => send(extra(comma_core::ExtraCmd::SaveInstructions(t)))
     comma_app_state::SettingsCmd::SetRequestMode(g, a) => send(extra(comma_core::ExtraCmd::SetRequestMode(g, a)))
     comma_app_state::SettingsCmd::RevokeGrant(g) => send(extra(comma_core::ExtraCmd::RevokeGrant(g)))
     comma_app_state::SettingsCmd::Block(u) => send(extra(comma_core::ExtraCmd::Block(u)))
     comma_app_state::SettingsCmd::Unblock(u) => send(extra(comma_core::ExtraCmd::Unblock(u)))
     comma_app_state::SettingsCmd::SendRequest(g, k, w) => send(extra(comma_core::ExtraCmd::SendRequest(g, k, w)))
+    comma_app_state::SettingsCmd::AcceptTaskRequest(id) => send(extra(comma_core::ExtraCmd::AcceptTaskRequest(id)))
+    comma_app_state::SettingsCmd::DeclineTaskRequest(id, reason) => send(extra(comma_core::ExtraCmd::DeclineTaskRequest(id, reason)))
     comma_app_state::SettingsCmd::SetPref(k, v) => send(extra(comma_core::ExtraCmd::SetPref(k, v)))
+    comma_app_state::SettingsCmd::SetCondensedEnabled(on) => send(extra(comma_core::ExtraCmd::SetCondensedEnabled(on)))
+    comma_app_state::SettingsCmd::AddCondensed(t) => send(extra(comma_core::ExtraCmd::AddCondensed(t)))
+    comma_app_state::SettingsCmd::ReplaceCondensed(id, t) => send(extra(comma_core::ExtraCmd::ReplaceCondensed(id, t)))
+    comma_app_state::SettingsCmd::RemoveCondensed(id) => send(extra(comma_core::ExtraCmd::RemoveCondensed(id)))
+    comma_app_state::SettingsCmd::EnrollDevice => send(extra(comma_core::ExtraCmd::EnrollDevice))
+    comma_app_state::SettingsCmd::ClearEnrollment => send(extra(comma_core::ExtraCmd::ClearEnrollment))
   }
 }
 
@@ -105,6 +141,16 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
       (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("people")))
     }
   }
+  let in_inbox = match m.route.get() {
+    comma_app_state::Route::Place(comma_app_state::Nav::Inbox) | comma_app_state::Route::InboxOpen(_) => true
+    _ => false
+  }
+  if in_inbox != x.inbox_seen {
+    x.inbox_seen = in_inbox
+    if in_inbox {
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("incoming_requests")))
+    }
+  }
 }
 
 // Seconds or milliseconds since the epoch as milliseconds (the wire carries seconds; a larger number is already ms).
@@ -118,17 +164,67 @@ fn price_of(p : comma_protocol::BillingPlan) -> String {
   upper_ascii(p.currency) + " " + whole.to_string() + "." + (if cents < 10L { "0" } else { "" }) + cents.to_string()
 }
 
-fn choice_of(c : comma_protocol::ModelChoice) -> (String, String) {
+// (model, profile, effort, allow_paid); a runtime's model reads as Comma's own, as useModelsCategory.tsx `choice`
+fn choice_of(c : comma_protocol::ModelChoice) -> (String, String, String, Bool) {
   match c {
-    comma_protocol::ModelChoice::Builtin => ("", "")
-    comma_protocol::ModelChoice::Catalog(model, p) => (model, p.unwrap_or(""))
-    comma_protocol::ModelChoice::Runtime(model) => (model, "")
+    comma_protocol::ModelChoice::Catalog(model, e, p, paid) => (model, p.unwrap_or(""), e.unwrap_or(""), paid)
+    _ => ("", "", "", false)
   }
 }
 
+// A quota window as the pages show it (model-view.ts `windowKind`): 5h, week or the provider's own period, what is
+// left in whole percent (-1 unknown).
+fn quota_row(w : comma_protocol::QuotaWindow) -> comma_app_state::QuotaRow {
+  let p = comma_protocol::ascii_lower(w.period.trim(" ").to_string())
+  let period = if ["5h", "five_hour", "short", "primary", "session"].contains(p) { "5h" } else if ["week", "weekly", "7d", "seven_day", "secondary"].contains(p) { "week" } else { w.period }
+  let percent = match w.remaining { Some(r) => if r <= 0.0 { 0 } else if r >= 100.0 { 100 } else { r.round().to_int() }; None => -1 }
+  comma_app_state::QuotaRow::{ period, model: w.model.unwrap_or(""), percent, reset_at: w.reset_at.unwrap_or("") }
+}
+
+// Model & API from the Agents, the profiles and the catalog (model-view.ts `modelsView`): every profile, off ones
+// included, and the models with the usable profiles serving each.
+fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -> comma_app_state::ModelsView {
+  let profiles : Array[comma_app_state::ProfileRow] = []
+  for p in v.profiles {
+    let mut provider = p.source
+    match v.catalog {
+      Some(c) => { for n in c.names { if n.0 == p.source { provider = n.1 } } }
+      None => ()
+    }
+    let windows : Array[comma_app_state::QuotaRow] = []
+    for w in p.windows {
+      windows.push(quota_row(w))
+    }
+    profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, provider, models: if p.disabled { [] } else { p.models }, subscription: p.subscription, disabled: p.disabled, status: p.status, key_hint: p.key_hint.unwrap_or(""), plan: p.plan, windows })
+  }
+  let models : Array[comma_app_state::PickModel] = []
+  match v.catalog {
+    Some(c) => {
+      for m in comma_protocol::choosable(c, v.profiles) {
+        let serving : Array[String] = []
+        for p in v.profiles {
+          if comma_protocol::profile_usable(p) && !p.disabled_models.contains(m.id) && comma_protocol::servable(m, p, c) {
+            serving.push(p.id)
+          }
+        }
+        models.push(comma_app_state::PickModel::{ id: m.id, name: m.name, family: m.family, vendor: m.vendor, efforts: m.efforts, serving })
+      }
+    }
+    None => ()
+  }
+  comma_app_state::ModelsView::{ router: choice_of(mm.router), task: choice_of(mm.task), place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_) }
+}
+
 ///|
-/// The core's Settings and People as the model's feed.
-pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsFeed {
+/// The core's Settings and People as the model's feed (`tasks`: loaded tasks for computing per-label task counts).
+pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol::TaskConversation] = [], tasks_loaded~ : Bool = true) -> comma_app_state::SettingsFeed {
+  let label_counts : Map[String, Int] = Map::new()
+  for t in tasks {
+    for lid in t.labels {
+      label_counts.set(lid, label_counts.get(lid).unwrap_or(0) + 1)
+    }
+  }
+  let has_counts = tasks_loaded
   comma_app_state::SettingsFeed::{
     sessions: match v.sessions {
       Some(rows) => {
@@ -173,15 +269,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
     billing_failed: v.billing_error.unwrap_or(""),
     redeemed: v.redeemed == "ok",
     models: match v.models {
-      Some(mm) => {
-        let profiles : Array[comma_app_state::ProfileRow] = []
-        for p in v.profiles {
-          if !p.disabled {
-            profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, models: p.models })
-          }
-        }
-        Some(comma_app_state::ModelsView::{ router: choice_of(mm.router), task: choice_of(mm.task), place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles })
-      }
+      Some(mm) => Some(models_view_of(mm, v))
       None => None
     },
     models_failed: v.models_error.unwrap_or(""),
@@ -190,7 +278,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
       Some(c) => {
         let out : Array[comma_app_state::LabelRow] = []
         for l in c.labels {
-          out.push(comma_app_state::LabelRow::{ id: l.id, name: l.name, color: l.color, description: l.description, created_ms: ms_of_time(l.created_at.unwrap_or(0.0)) })
+          let tc = if has_counts { Some(label_counts.get(l.id).unwrap_or(0)) } else { None }
+          out.push(comma_app_state::LabelRow::{ id: l.id, name: l.name, color: l.color, description: l.description, created_ms: ms_of_time(l.created_at.unwrap_or(0.0)), task_count: tc })
         }
         Some(out)
       }
@@ -239,6 +328,15 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
       (line, keys) => {
         let numbers : Array[(String, Bool, Bool)] = []
         let lines : Array[String] = []
+        let mut ready = false
+        let mut call_ready = false
+        let mut readiness_reason = ""
+        let mut voice_kind = ""
+        let mut voice_name = ""
+        let mut custom_voice_name = ""
+        let mut custom_voice_desc = ""
+        let mut router_calls = true
+        let mut voices : Array[String] = []
         match line {
           Some(l) => {
             for x in l.lines {
@@ -247,14 +345,40 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
             for n in l.numbers {
               numbers.push((n.e164, n.verified, n.pin_set))
             }
+            ready = l.ready
+            call_ready = l.call_ready
+            readiness_reason = l.readiness_reason
+            voice_kind = l.voice_kind
+            voice_name = l.voice_name
+            custom_voice_name = l.custom_voice_name
+            custom_voice_desc = l.custom_voice_desc
+            router_calls = l.router_calls
+            voices = l.voices
           }
           None => ()
         }
-        let ks : Array[(String, String, String)] = []
+        let ks : Array[(String, String, String, Bool)] = []
         for k in keys.unwrap_or([]) {
-          ks.push((k.key_id, k.name, k.prefix))
+          ks.push((k.key_id, k.name, k.prefix, k.active))
         }
-        Some(comma_app_state::VoiceView::{ lines, numbers, keys: ks })
+        Some(comma_app_state::VoiceView::{
+          lines,
+          numbers,
+          keys: ks,
+          ready,
+          call_ready,
+          readiness_reason,
+          voice_kind,
+          voice_name,
+          custom_voice_name,
+          custom_voice_desc,
+          router_calls,
+          voices,
+          verify_sent_e164: v.voice_verify_sent,
+          created_key_secret: match v.voice_created_key { Some(ck) => ck.key; None => "" },
+          created_key_readiness_url: match v.voice_created_key { Some(ck) => ck.readiness_url; None => "" },
+          preview_ready: v.voice_preview.is_some(),
+        })
       }
     },
     voice_failed: v.voice_error,
@@ -269,6 +393,41 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
       None => None
     },
     people_failed: v.people_error.unwrap_or(""),
+    condensed: match v.condensed {
+      Some(cw) => {
+        let stmts : Array[comma_app_state::CondensedStatementRow] = []
+        for s in cw.statements {
+          stmts.push(comma_app_state::CondensedStatementRow::{ id: s.id, text: s.text })
+        }
+        Some(comma_app_state::CondensedView::{ enabled: cw.enabled, statements: stmts, bytes: cw.bytes, recommended_max_bytes: cw.recommended_max_bytes })
+      }
+      None => None
+    },
+    condensed_failed: v.condensed_error,
+    enrollment: match v.enrollment {
+      Some(en) => Some(comma_app_state::DeviceEnrollmentView::{ command: en.command, expires_at: en.expires_at })
+      None => None
+    },
+    enrollment_failed: v.enrollment_error,
+    incoming_requests: match v.incoming_requests {
+      Some(rs) => {
+        let out : Array[comma_app_state::IncomingRequestRow] = []
+        for r in rs {
+          out.push(comma_app_state::IncomingRequestRow::{
+            id: r.id,
+            sender: if r.sender_name != "" { r.sender_name } else { r.sender_email },
+            email: r.sender_email,
+            title: r.title,
+            content: r.content,
+            status: r.status,
+            created_ms: ms_of_time(r.created_at.unwrap_or(0.0)),
+          })
+        }
+        Some(out)
+      }
+      None => None
+    },
+    incoming_requests_failed: v.incoming_requests_error,
     team: v.team,
     busy: v.busy,
     failed: v.failed,
@@ -279,16 +438,20 @@ pub fn settings_feed_of(v : comma_core::ExtraView) -> comma_app_state::SettingsF
 fn Bridge::extra_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let x = self.extra
-  if core.version_extra() == x.ver {
+  let ver_changed = core.version_extra() != x.ver
+  let tasks_changed = self.tasks_ver != x.tasks_ver && core.extra().labels.is_some()
+  if !ver_changed && !tasks_changed {
     return
   }
   x.ver = core.version_extra()
+  x.tasks_ver = self.tasks_ver
   let v = core.extra()
+  self.archives_told(v)
   if !x.prefs_given {
     x.prefs_given = true
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(v.prefs)))
   }
-  let feed = settings_feed_of(v)
+  let feed = settings_feed_of(v, tasks=self.tasks_seen, tasks_loaded=true)
   if feed != signals::untracked(fn() { self.model.settings_feed.get() }) {
     self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
   }
@@ -299,6 +462,44 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
         (self.ports.open_url)(url)
       }
     None => ()
+  }
+}
+
+// Each Task asked to be archived, once the core is done with it, said in a notice: refused (the core's failed change is
+// its `archive:<id>`) Could not update task; gone from the Tasks, Task archived. One still in flight, or not yet taken
+// by the core, waits.
+fn Bridge::archives_told(self : Bridge, v : comma_core::ExtraView) -> Unit {
+  let x = self.extra
+  if x.archiving.length() == 0 {
+    return
+  }
+  let tasks = self.ports.core.tasks_in(None)
+  let left : Array[String] = []
+  for id in x.archiving {
+    let key = "archive:" + id
+    let failed = match v.failed {
+      Some((k, _)) => k == key
+      None => false
+    }
+    let mut known = false
+    for t in tasks {
+      if t.id == id {
+        known = true
+      }
+    }
+    if v.busy.contains(key) {
+      left.push(id)
+    } else if failed {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    } else if !known {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("tasks_archive_success"), "", comma_app_state::NoticeTone::NoticeDone)))
+    } else {
+      left.push(id)
+    }
+  }
+  x.archiving.clear()
+  for id in left {
+    x.archiving.push(id)
   }
 }
 
@@ -316,6 +517,9 @@ pub struct DemoExtra {
   mut member : Bool
   mut schedule : Bool
   mut auto_sources : Bool
+  mut hour : Int
+  mut minute : Int
+  mut zone : String
   mut name : String
   mut instructions : String
   mut style : String
@@ -335,6 +539,9 @@ pub fn DemoExtra::new() -> DemoExtra {
     member: true,
     schedule: true,
     auto_sources: true,
+    hour: 9,
+    minute: 0,
+    zone: "Asia/Shanghai",
     name: "Lin",
     instructions: "",
     style: "default",
@@ -359,7 +566,7 @@ fn DemoExtra::catalog(self : DemoExtra) -> String {
 
 fn DemoExtra::briefing(self : DemoExtra) -> String {
   "{\"state\":\"fresh\",\"snapshot\":" + DEMO_ROUTINES_SNAPSHOT + ",\"settings\":{\"relevanceMode\":\"" + (if self.member { "member" } else { "generic" }) + "\",\"autoEnableNewSources\":" + self.auto_sources.to_string() +
-  ",\"schedule\":{\"enabled\":" + self.schedule.to_string() + ",\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
+  ",\"schedule\":{\"enabled\":" + self.schedule.to_string() + ",\"hour\":" + self.hour.to_string() + ",\"minute\":" + self.minute.to_string() + ",\"timezone\":" + js(self.zone) + "},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
   "{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"c-slack\",\"enabled\":true,\"kind\":\"composio\",\"label\":\"Smoke Workspace\"}," +
   "{\"appId\":\"linear\",\"appName\":\"Linear\",\"connectionId\":\"c-linear\",\"enabled\":false,\"kind\":\"native_mcp_oauth\",\"label\":\"Smoke\"}]}}"
 }
@@ -460,8 +667,9 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     None => ()
   }
   answer("GET", ws + "/agent-models", self.agents())
-  answer("GET", ws + "/subscription-accounts", "{\"data\":[],\"has_more\":false}")
-  answer("POST", ws + "/subscription-accounts", "{\"id\":\"pf_demo\",\"credential_kind\":\"provider_api_key\",\"source\":\"openai\",\"name\":\"OpenAI\",\"key_hint\":\"sk-…demo\",\"disabled\":false,\"status\":\"ok\",\"version\":\"1\",\"models\":[\"gpt-demo\"]}")
+  answer("GET", ws + "/subscription-accounts?", "{\"accounts\":[],\"next\":\"\"}")
+  answer("GET", "/v1/comma/model-catalog", "{\"sources\":{\"openai\":{\"name\":\"OpenAI\",\"kind\":\"api_key\"}},\"models\":[{\"id\":\"gpt-demo\",\"name\":\"GPT Demo\",\"vendor\":\"openai\",\"efforts\":[\"low\",\"high\"],\"routes\":{\"openai\":{\"model\":\"gpt-demo\",\"protocol\":\"responses\"}}}]}")
+  answer("POST", ws + "/subscription-accounts", "{\"id\":\"pf_demo\",\"credential_kind\":\"provider_api_key\",\"source\":\"openai\",\"name\":\"OpenAI\",\"key_hint\":\"sk-…demo\",\"disabled\":false,\"status\":\"active\",\"version\":\"1\",\"models\":[\"gpt-demo\"]}")
   answer("PUT", ws + "/task-model", "{\"selection\":{\"kind\":\"builtin\"}}")
   answer("PUT", ws + "/task-place", "{\"place\":{\"kind\":\"salix\"}}")
   answer("PUT", ws + "/agents/", "{}")
@@ -554,26 +762,40 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
       }
     None => ()
   }
-  // Briefing.
+  // Briefing: a change is the whole settings or a 400, as recommendations.ex `normalize_settings` takes it.
   match h.find("PATCH", ws + "/recommendations/settings") {
-    Some(r) => {
-      let b = r.req.body.unwrap_or("")
-      if b.contains("relevanceMode") {
-        self.member = b.contains("\"member\"")
+    Some(r) =>
+      match demo_briefing_patch(r.req.body.unwrap_or("")) {
+        Some((on, hour, minute, zone, auto, mode)) => {
+          self.schedule = on
+          self.hour = hour
+          self.minute = minute
+          self.zone = zone
+          self.auto_sources = auto
+          match mode {
+            Some(x) => self.member = x == "member"
+            None => ()
+          }
+          answer("PATCH", r.req.path, self.briefing())
+        }
+        None => if h.respond("PATCH", r.req.path, 400, "{\"error\":{\"code\":\"invalid_recommendation_settings\",\"message\":\"invalid recommendation settings\"}}") { moved[0] = true }
       }
-      if b.contains("autoEnableNewSources") {
-        self.auto_sources = b.contains("true")
-      }
-      if b.contains("\"enabled\"") && !b.contains("sources") {
-        self.schedule = b.contains("true")
-      }
-      answer("PATCH", r.req.path, self.briefing())
-    }
     None => ()
   }
   answer("GET", ws + "/recommendations", self.briefing())
-  // Voice: one line, a verified number and a key.
-  answer("GET", ws + "/integrations/voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}]}")
+  // Voice: one line, a verified number, presets, and a key.
+  answer("GET", ws + "/integrations/voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":null,\"custom_voice\":null,\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
+  answer("PUT", ws + "/integrations/voice/preferences", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"custom_voice\":null,\"router_calls\":false},\"voices\":[\"alloy\",\"nova\"]}")
+  answer("POST", ws + "/integrations/voice/custom-voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":{\"kind\":\"custom\"},\"custom_voice\":{\"name\":\"Warm\",\"description\":\"Calm warm voice\"},\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
+  answer("POST", ws + "/integrations/voice/preview", "{\"content_type\":\"audio/mpeg\",\"audio\":\"SUQz\"}")
+  answer("POST", ws + "/integrations/voice/numbers/verify-start", "{\"e164\":\"+14155550199\",\"status\":\"pending\"}")
+  answer("POST", ws + "/integrations/voice/numbers/verify-check", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"},{\"e164\":\"+14155550199\",\"verified_at\":1719900100,\"pin_set\":false,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":null,\"custom_voice\":null,\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
+  answer("PUT", ws + "/integrations/voice/pin", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":null,\"custom_voice\":null,\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
+  answer("POST", ws + "/voice-api-keys", "{\"key_id\":\"vk_new\",\"name\":\"Studio\",\"prefix\":\"cvk_new\",\"status\":\"active\",\"created_at\":1719900200,\"key\":\"cvk_new_secret_demo\",\"sessions_url\":\"https://api.comma.surf/v1/voice/sessions\",\"readiness_url\":\"https://api.comma.surf/v1/agent-groups/g_demo/voice\"}")
+  match h.find("PATCH", ws + "/voice-api-keys/") {
+    Some(r) => answer("PATCH", r.req.path, "{\"key_id\":\"vk_demo\",\"name\":\"Desk phone\",\"prefix\":\"cvk_demo\",\"status\":\"disabled\",\"created_at\":1719900000}")
+    None => ()
+  }
   match h.find("DELETE", ws + "/voice-api-keys/") {
     Some(r) => {
       self.keys_gone.push(id_after(r.req.path, "/voice-api-keys/"))
@@ -596,9 +818,31 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     answer("DELETE", ws + "/task-request-grants/", "{\"revoked\":true}")
   }
   answer("GET", ws + "/task-request-grants", self.grants())
+  answer("GET", ws + "/task-requests?status=all", "{\"data\":[{\"id\":\"rq-demo-1\",\"sender\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review deck\",\"content\":\"Please review the slides\",\"status\":\"pending\",\"task\":null,\"created_at\":1719900000}]}")
+  match h.find("POST", ws + "/task-requests/") {
+    Some(r) => answer("POST", r.req.path, "{\"id\":\"rq-demo-1\",\"sender\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\"},\"title\":\"Review deck\",\"content\":\"Please review the slides\",\"status\":\"accepted\",\"task\":{\"id\":\"t-demo\",\"group_id\":\"g_demo\"},\"created_at\":1719900000}")
+    None => ()
+  }
   answer("GET", "/v1/comma/task-request-targets?", "{\"data\":[{\"grant_id\":\"gt-mia\",\"workspace\":{\"id\":\"ws_mia\",\"name\":\"Mia's Workspace\",\"owner\":{\"id\":\"u_mia\",\"name\":\"Mia\",\"email\":\"mia@example.com\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}]}")
   answer("POST", "/v1/comma/task-request-targets/", "{\"id\":\"rq_demo\",\"workspace\":null,\"title\":\"\",\"content\":\"\",\"status\":\"pending\",\"decline_reason\":null}")
   moved[0]
+}
+
+// A briefing PATCH as the server reads it: the schedule's `enabled`, `hour` (0..23), `minute` (0..59) and `timezone`,
+// `autoEnableNewSources` and an optional `relevanceMode`; None where `normalize_settings` refuses it.
+fn demo_briefing_patch(body : String) -> Option[(Bool, Int, Int, String, Bool, Option[String])] {
+  let v = match comma_protocol::parse_body(body.to_bytes()) { Some(x) => x; None => return None }
+  let sch = match v.get("schedule") { Some(x) => x; None => return None }
+  let on = match comma_protocol::req_bool(sch, "enabled", "$") { Ok(x) => x; Err(_) => return None }
+  let hour = match comma_protocol::req_int(sch, "hour", "$") { Ok(x) => x; Err(_) => return None }
+  let minute = match comma_protocol::req_int(sch, "minute", "$") { Ok(x) => x; Err(_) => return None }
+  let zone = match comma_protocol::opt_str(sch, "timezone", "$") { Ok(Some(x)) => x; _ => return None }
+  let auto = match comma_protocol::req_bool(v, "autoEnableNewSources", "$") { Ok(x) => x; Err(_) => return None }
+  let mode = match comma_protocol::opt_str(v, "relevanceMode", "$") { Ok(x) => x; Err(_) => return None }
+  if hour < 0L || hour > 23L || minute < 0L || minute > 59L || zone.trim() == "" {
+    return None
+  }
+  Some((on, hour.to_int(), minute.to_int(), zone, auto, mode))
 }
 
 fn joined_by(xs : Array[String], sep : String) -> String {

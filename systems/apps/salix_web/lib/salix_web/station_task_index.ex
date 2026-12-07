@@ -14,8 +14,8 @@ defmodule SalixWeb.StationTaskIndex do
   answered `rate_limited`.
   """
 
-  alias SalixEnv.{StationConnection, StillfailDevices}
-  alias SalixStore.{StationTaskIndex, Stations}
+  alias SalixEnv.{Registry, StationConnection, StillfailDevices}
+  alias SalixStore.{StationMembers, StationTaskIndex, Stations}
 
   @pages_per_second 4
   @pg __MODULE__.PG
@@ -25,12 +25,20 @@ defmodule SalixWeb.StationTaskIndex do
   @doc """
   Sends `subscriber` `{:station_tasks_invalidated, group_id}` each time a
   Comma computer station of the Group changes the Task index Salix holds,
-  until it exits. Updates from `still.fail` stations do not notify member
-  streams because `list/1` excludes them.
+  until it exits. When `viewer_user_id` is given, also receives updates from
+  that viewer's own unenrolled desktop computers without waking other members.
+  Updates from `still.fail` stations do not notify member streams because
+  `list/2` excludes them.
   """
-  def subscribe(group_id, subscriber)
+  def subscribe(group_id, subscriber, viewer_user_id \\ nil)
       when is_binary(group_id) and is_pid(subscriber) do
     :pg.join(@pg, {:station_tasks, group_id}, subscriber)
+
+    if is_binary(viewer_user_id) and viewer_user_id != "" do
+      :pg.join(@pg, {:station_tasks, group_id, viewer_user_id}, subscriber)
+    end
+
+    :ok
   end
 
   @doc """
@@ -43,9 +51,11 @@ defmodule SalixWeb.StationTaskIndex do
 
   @doc """
   The Group's station-hosted Tasks its members' clients list
-  (`SalixStore.StationTaskIndex.list_for_members/1`).
+  (`SalixStore.StationTaskIndex.list_for_members/2`). Passing the caller's
+  `owned_device_ids` also includes Tasks hosted on their own desktop computers.
   """
-  def list(group_id), do: StationTaskIndex.list_for_members(group_id)
+  def list(group_id, owned_device_ids \\ []),
+    do: StationTaskIndex.list_for_members(group_id, owned_device_ids)
 
   @doc "The station id a relay registration proved, else nil."
   def station_id(%{endpoint: key}) when is_binary(key), do: Base.encode16(key, case: :lower)
@@ -73,10 +83,10 @@ defmodule SalixWeb.StationTaskIndex do
   registration proved `station_id`. The run and its Workload generation must
   still be current when the page is stored.
   """
-  def receive_page(station_id, view, params) do
+  def receive_page(station_id, view, params, device_cursor \\ %{"epoch" => nil, "through" => 0}) do
     case StationConnection.with_current(
            view,
-           fn _record -> apply_page(station_id, view, params) end,
+           fn _record -> apply_page(station_id, view, params, device_cursor) end,
            lock: true
          ) do
       {:ok, held, changed_group, scope} ->
@@ -88,7 +98,7 @@ defmodule SalixWeb.StationTaskIndex do
     end
   end
 
-  defp apply_page(nil, view, params) do
+  defp apply_page(nil, view, params, _device_cursor) do
     with {:ok, station} <- StillfailDevices.station(view) do
       case StationTaskIndex.apply_page(station, view.device_id, params) do
         {:error, :station_removed} ->
@@ -104,28 +114,71 @@ defmodule SalixWeb.StationTaskIndex do
     end
   end
 
-  defp apply_page(station_id, view, params) do
-    with true <- is_binary(station_id) || {:error, :not_this_group},
-         {:ok, station} <- Stations.active_station(station_id),
-         true <-
-           {station.tenant_id, station.group_id} == {view.tenant_id, view.group_id} ||
-             {:error, :not_this_group} do
-      case StationTaskIndex.apply_page(station, view.device_id, params) do
+  defp apply_page(station_id, view, params, device_cursor) do
+    with true <- is_binary(station_id) || {:error, :not_this_group} do
+      case Stations.active_station(station_id) do
+        {:ok, station} ->
+          if {station.tenant_id, station.group_id} == {view.tenant_id, view.group_id} do
+            case StationTaskIndex.apply_page(station, view.device_id, params) do
+              {:error, :station_removed} ->
+                {:error, :not_this_group}
+
+              {:ok, held} ->
+                changed_group = if held != StationTaskIndex.held(station), do: station.group_id
+                {:ok, held, changed_group, :member}
+
+              result ->
+                result
+            end
+          else
+            {:error, :not_this_group}
+          end
+
         {:error, :station_removed} ->
-          {:error, :not_this_group}
-
-        {:ok, held} ->
-          changed_group = if held != StationTaskIndex.held(station), do: station.group_id
-          {:ok, held, changed_group, :member}
-
-        result ->
-          result
+          apply_owned_device_page(station_id, view, params, device_cursor)
       end
-    else
-      {:error, :station_removed} -> {:error, :not_this_group}
-      {:error, _reason} = error -> error
     end
   end
+
+  defp apply_owned_device_page(station_id, view, params, device_cursor) do
+    with true <- is_binary(station_id) || {:error, :not_this_group},
+         true <- not Stations.enrolled_station?(station_id) || {:error, :not_this_group},
+         true <-
+           StationMembers.workspace_active?(view.tenant_id, view.group_id) ||
+             {:error, :not_this_group},
+         {:ok, owner_user_id} <- owned_desktop_device_owner(view),
+         scope = %{
+           station_id: station_id,
+           tenant_id: view.tenant_id,
+           group_id: view.group_id,
+           device_id: view.device_id
+         },
+         {:ok, held} <- StationTaskIndex.apply_device_page(scope, device_cursor, params) do
+      changed_group = if held != device_cursor, do: view.group_id
+      {:ok, held, changed_group, {:owner, owner_user_id}}
+    end
+  end
+
+  defp owned_desktop_device_owner(%{tenant_id: tenant, group_id: group, device_id: device_id})
+       when is_binary(tenant) and is_binary(group) and is_binary(device_id) and device_id != "" do
+    if String.starts_with?(device_id, "dev-sbx-") do
+      {:error, :not_this_group}
+    else
+      case Registry.get_device(tenant, group, device_id) do
+        {:ok, %{"device_kind" => "stillfail"}} ->
+          {:error, :not_this_group}
+
+        {:ok, %{"meta" => %{"owner_user_id" => owner}}}
+        when is_binary(owner) and owner != "" ->
+          {:ok, owner}
+
+        _ ->
+          {:error, :not_this_group}
+      end
+    end
+  end
+
+  defp owned_desktop_device_owner(_view), do: {:error, :not_this_group}
 
   @doc """
   Notifies global subscribers (`subscribe_all/1`) and the station task index
@@ -140,9 +193,11 @@ defmodule SalixWeb.StationTaskIndex do
 
   defp invalidated(group_id, scope) do
     member_pids =
-      if scope == :member,
-        do: :pg.get_members(@pg, {:station_tasks, group_id}),
-        else: []
+      case scope do
+        :member -> :pg.get_members(@pg, {:station_tasks, group_id})
+        {:owner, owner_user_id} -> :pg.get_members(@pg, {:station_tasks, group_id, owner_user_id})
+        _ -> []
+      end
 
     pids =
       (member_pids ++ :pg.get_members(@pg, :station_tasks_all))

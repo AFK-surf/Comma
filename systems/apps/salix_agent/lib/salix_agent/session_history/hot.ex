@@ -9,16 +9,28 @@ defmodule SalixAgent.SessionHistory.Hot do
 
   def state(agent, session) do
     case query(
-           "SELECT indexed_through,cold_through,target_seq,checked_at<=now() FROM #{@states} WHERE agent_id=$1 AND session_id=$2",
+           """
+           SELECT indexed_through,cold_through,target_seq,checked_at<=now(),
+             parked_cold_through IS NOT DISTINCT FROM cold_through
+           FROM #{@states} WHERE agent_id=$1 AND session_id=$2
+           """,
            [agent, session]
          ).rows do
-      [[indexed, cold, target, ready]] ->
-        %{indexed: indexed, cold: cold, target: target, transfer_ready: ready}
+      [[indexed, cold, target, ready, parked]] ->
+        %{indexed: indexed, cold: cold, target: target, transfer_ready: ready, parked: parked}
 
       [] ->
-        %{indexed: 0, cold: 0, target: 0, transfer_ready: false}
+        %{indexed: 0, cold: 0, target: 0, transfer_ready: false, parked: false}
     end
   end
+
+  # The WHERE clause is the predicate of the partial index
+  # agent_session_history_pending_work. A Session whose transfer is parked at
+  # its cold frontier leaves the index until new records arrive.
+  @pending """
+  (target_seq>indexed_through OR
+   (cold_through<GREATEST(indexed_through-256,0) AND cold_through IS DISTINCT FROM parked_cold_through))
+  """
 
   def due(cursor \\ nil) do
     condition = if cursor, do: "AND (agent_id,session_id)>($1,$2)", else: ""
@@ -26,24 +38,9 @@ defmodule SalixAgent.SessionHistory.Hot do
     candidates =
       query(
         """
-        WITH candidates AS MATERIALIZED (
-          SELECT agent_id,session_id,indexed_through,cold_through,target_seq,checked_at FROM #{@states}
-          WHERE (target_seq>indexed_through OR cold_through<GREATEST(indexed_through-256,0))
-            #{condition}
-          ORDER BY agent_id,session_id LIMIT 128
-        )
-        SELECT c.agent_id,c.session_id,
-          (c.target_seq>c.indexed_through OR (c.checked_at<=now() AND
-           (first.seq IS NULL OR first.seq>c.cold_through+1 OR
-           NOT EXISTS (SELECT 1 FROM #{@docs} d WHERE d.agent_id=c.agent_id AND d.session_id=c.session_id
-             AND d.seq=first.seq AND d.part>=128 LIMIT 1)))) AS eligible
-        FROM candidates c
-        LEFT JOIN LATERAL (
-          SELECT d.seq FROM #{@docs} d WHERE d.agent_id=c.agent_id AND d.session_id=c.session_id
-            AND d.seq>c.cold_through AND d.seq<=GREATEST(c.indexed_through-256,0)
-          ORDER BY d.seq,d.part LIMIT 1
-        ) first ON true
-        ORDER BY c.agent_id,c.session_id
+        SELECT agent_id,session_id,target_seq>indexed_through OR checked_at<=now()
+        FROM #{@states} WHERE #{@pending} #{condition}
+        ORDER BY agent_id,session_id LIMIT 128
         """,
         cursor || []
       ).rows
@@ -78,23 +75,25 @@ defmodule SalixAgent.SessionHistory.Hot do
     end)
   end
 
+  defp insert(_agent, _session, []), do: :ok
+
+  # One statement writes the whole batch. Labels travel as JSON text: a list
+  # inside a Postgrex array parameter would read as a nested array.
   defp insert(agent, session, documents) do
-    Enum.each(documents, fn doc ->
-      query(
-        "INSERT INTO #{@docs} (agent_id,session_id,seq,part,text,kind,tool_name,label) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
-        [
-          agent,
-          session,
-          doc["seq"],
-          doc["part"],
-          doc["text"],
-          doc["kind"],
-          doc["tool_name"],
-          doc["label"]
-        ]
-      )
-    end)
+    query(
+      """
+      INSERT INTO #{@docs} (agent_id,session_id,seq,part,text,kind,tool_name,label)
+      SELECT $1,$2,d.seq,d.part,d.text,d.kind,d.tool_name,d.label::jsonb
+      FROM unnest($3::bigint[],$4::integer[],$5::text[],$6::text[],$7::text[],$8::text[])
+        AS d(seq,part,text,kind,tool_name,label)
+      ON CONFLICT DO NOTHING
+      """,
+      [agent, session | Enum.map(~w(seq part text kind tool_name), &column(documents, &1))] ++
+        [Enum.map(documents, &Jason.encode!(&1["label"]))]
+    )
   end
+
+  defp column(documents, key), do: Enum.map(documents, & &1[key])
 
   # Returns {position, rows, resume}. A text search scans seq windows newest
   # first until it has `limit` rows or spends its time budget. resume is the
@@ -172,7 +171,9 @@ defmodule SalixAgent.SessionHistory.Hot do
   # The newest 256 indexed records stay hot. A position read without the row
   # lock can only make a visit skip work that the next discovery returns to.
   def transfer_due?(position),
-    do: position.transfer_ready and transfer_ceiling(position) > position.cold
+    do:
+      position.transfer_ready and not position.parked and
+        transfer_ceiling(position) > position.cold
 
   defp transfer_ceiling(position), do: max(position.cold, position.indexed - 256)
 
@@ -199,10 +200,22 @@ defmodule SalixAgent.SessionHistory.Hot do
         through =
           if length(rows) > 128, do: max(position.cold, hd(List.last(rows)) - 1), else: ceiling
 
+        # A record of more than 128 parts at the frontier never moves, and
+        # cold_through stays below it. Park the transfer at this frontier so
+        # discovery stops returning the Session.
+        if through == position.cold, do: park(agent, session, position.cold)
+
         {position.cold, through, rows |> Enum.filter(&(hd(&1) <= through)) |> decode()}
       end
     end)
   end
+
+  defp park(agent, session, cold),
+    do:
+      query(
+        "UPDATE #{@states} SET parked_cold_through=$3 WHERE agent_id=$1 AND session_id=$2",
+        [agent, session, cold]
+      )
 
   # A failed confirmation keeps the hot rows and shares its retry time across pods.
   # The captured frontier prevents an older failure from delaying newer progress.
@@ -235,6 +248,59 @@ defmodule SalixAgent.SessionHistory.Hot do
         through
       ])
     end)
+  end
+
+  @doc """
+  Deletes up to `limit` hot-history state rows for `agent_id` (cascading their
+  `agent_session_history_documents` rows) using the `(agent_id, session_id)`
+  primary key. Bounded by the module's short transaction timeouts so erasure
+  never blocks hot session reads/writes.
+  """
+  @spec delete_agent_batch(String.t(), keyword()) ::
+          {:ok, %{deleted: non_neg_integer(), remaining?: boolean()}} | {:error, term()}
+  def delete_agent_batch(agent_id, opts \\ [])
+
+  def delete_agent_batch(agent_id, opts)
+      when is_binary(agent_id) and agent_id != "" and is_list(opts) do
+    limit = Keyword.get(opts, :limit, 100) |> max(1) |> min(500)
+    repo = if SystemsRuntime.Proc.whereis(Repo), do: Repo, else: SalixStore.Repo
+
+    repo.transaction(
+      fn ->
+        Ecto.Adapters.SQL.query!(repo, "SET LOCAL statement_timeout='500ms'", [],
+          timeout: 2_000,
+          log: false
+        )
+
+        Ecto.Adapters.SQL.query!(repo, "SET LOCAL lock_timeout='100ms'", [],
+          timeout: 2_000,
+          log: false
+        )
+
+        %{num_rows: deleted} =
+          Ecto.Adapters.SQL.query!(
+            repo,
+            """
+            WITH doomed AS (
+              SELECT agent_id, session_id
+              FROM #{@states}
+              WHERE agent_id = $1
+              ORDER BY session_id
+              LIMIT $2
+            )
+            DELETE FROM #{@states} AS s
+            USING doomed
+            WHERE s.agent_id = doomed.agent_id AND s.session_id = doomed.session_id
+            """,
+            [agent_id, limit],
+            timeout: 2_000,
+            log: false
+          )
+
+        %{deleted: deleted, remaining?: deleted >= limit}
+      end,
+      timeout: 5_000
+    )
   end
 
   defp lock(agent, session),

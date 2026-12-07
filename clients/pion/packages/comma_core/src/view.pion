@@ -85,6 +85,16 @@ pub struct ChatView {
   pub history_known : Bool
   // The message the next send replies to.
   pub reply_to : Option[String]
+  // Latest canonical participant status (working / error with issue code / stopped).
+  pub participant_status : Option[comma_protocol::ParticipantStatus]
+}
+
+// Lightweight O(1) lookup for a conversation's title without allocating ChatView.rows.
+pub fn Core::chat_title(self : Core, conv : String) -> String {
+  match self.chats.get(conv) {
+    Some(c) => c.title
+    None => ""
+  }
 }
 
 pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
@@ -121,6 +131,7 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         error: c.error,
         history_known: c.history_known,
         reply_to: c.reply_to,
+        participant_status: c.participant_status,
       })
     }
   }

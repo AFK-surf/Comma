@@ -78,6 +78,7 @@ defmodule BridgeForTeams.InboundPrincipals do
 
   # `Salix.Control.Groups` refuses more.
   @max_keys 500
+  @max_department_keys 2_000
 
   @doc "The outbox op `sync/1` applies."
   @spec op() :: String.t()
@@ -232,7 +233,7 @@ defmodule BridgeForTeams.InboundPrincipals do
          connects = lark_suite_connects(overview),
          {:ok, lead_keys, lead_failed} <- keys(tenant_id, group_id, connects, inputs.leads),
          {:ok, attrs, failed} <-
-           attrs(project, tenant_id, group_id, connects, inputs, lead_keys, lead_failed),
+           attrs(project, tenant_id, group_id, connects, overview, inputs, lead_keys, lead_failed),
          {:ok, outcome} <-
            if(unchanged?(overview, attrs),
              do: {:ok, :unchanged},
@@ -257,7 +258,16 @@ defmodule BridgeForTeams.InboundPrincipals do
     end
   end
 
-  defp attrs(%Project{kind: "cxo"}, tenant_id, group_id, connects, inputs, leads, failed) do
+  defp attrs(
+         %Project{kind: "cxo"},
+         tenant_id,
+         group_id,
+         connects,
+         _overview,
+         inputs,
+         leads,
+         failed
+       ) do
     with {:ok, owner_keys, owner_failed} <- keys(tenant_id, group_id, connects, inputs.owners) do
       {:ok,
        %{
@@ -267,8 +277,84 @@ defmodule BridgeForTeams.InboundPrincipals do
     end
   end
 
-  defp attrs(_project, _tenant_id, _group_id, _connects, inputs, leads, failed),
-    do: {:ok, %{"lead_principals" => leads} |> put_strict(inputs), failed}
+  defp attrs(_project, tenant_id, group_id, connects, overview, inputs, leads, failed) do
+    rules = department_rules(overview)
+    existing_dept_keys = List.wrap(overview["department_principals"]) |> Enum.filter(&is_binary/1)
+
+    {dept_attrs, dept_failed} =
+      resolve_department_principals(tenant_id, group_id, connects, rules, existing_dept_keys)
+
+    attrs =
+      %{"lead_principals" => leads}
+      |> Map.merge(dept_attrs)
+      |> put_strict(inputs)
+
+    {:ok, attrs, failed ++ dept_failed}
+  end
+
+  defp department_rules(overview) do
+    case get_in(overview, ["inbound_whitelist", "departments"]) do
+      list when is_list(list) -> Enum.filter(list, &is_map/1)
+      _other -> []
+    end
+  end
+
+  # Expands configured Feishu/Lark department rules into `department_principals`.
+  # If a connect's directory fails transiently, its previous `department_principals`
+  # entries are preserved (never wiped out) while the outbox row retries.
+  defp resolve_department_principals(_tenant_id, _group_id, _connects, [], []), do: {%{}, []}
+
+  defp resolve_department_principals(_tenant_id, _group_id, _connects, [], _existing),
+    do: {%{"department_principals" => []}, []}
+
+  defp resolve_department_principals(tenant_id, group_id, connects, rules, existing) do
+    active = MapSet.new(connects)
+    existing_by_connect = group_keys_by_connect(existing)
+
+    {keys, failed} =
+      rules
+      |> Enum.filter(&MapSet.member?(active, &1["connect_id"]))
+      |> Enum.group_by(& &1["connect_id"])
+      |> Enum.reduce({[], []}, fn {connect_id, connect_rules}, {acc_keys, acc_failed} ->
+        case Client.call_optional(:data_policy_department_members, [
+               tenant_id,
+               group_id,
+               connect_id,
+               connect_rules
+             ]) do
+          {:ok, open_ids} when is_list(open_ids) ->
+            resolved =
+              for open_id <- open_ids,
+                  is_binary(open_id) and open_id != "" and not String.contains?(open_id, "|"),
+                  do: "provider_user|#{connect_id}|#{open_id}"
+
+            {resolved ++ acc_keys, acc_failed}
+
+          {:error, :not_implemented} ->
+            {Map.get(existing_by_connect, connect_id, []) ++ acc_keys, acc_failed}
+
+          {:error, reason} ->
+            Logger.warning("inbound_principals_department_sync_failed",
+              connect_id: connect_id,
+              reason: inspect(reason)
+            )
+
+            {Map.get(existing_by_connect, connect_id, []) ++ acc_keys, [connect_id | acc_failed]}
+        end
+      end)
+
+    compiled = keys |> Enum.uniq() |> Enum.sort() |> Enum.take(@max_department_keys)
+    {%{"department_principals" => compiled}, Enum.uniq(failed)}
+  end
+
+  defp group_keys_by_connect(keys) do
+    Enum.group_by(keys, fn key ->
+      case String.split(key, "|", parts: 3) do
+        ["provider_user", connect_id, _open_id] -> connect_id
+        _other -> nil
+      end
+    end)
+  end
 
   defp put_strict(attrs, %{strict: strict, lead_user_ids: ids}),
     do: Map.merge(attrs, %{"strict_governance" => strict, "lead_user_ids" => ids})
@@ -316,6 +402,9 @@ defmodule BridgeForTeams.InboundPrincipals do
     Enum.all?(attrs, fn
       {"lead_principals", keys} ->
         Enum.sort(overview["lead_principals"] || []) == keys
+
+      {"department_principals", keys} ->
+        Enum.sort(overview["department_principals"] || []) == keys
 
       {"lead_user_ids", ids} ->
         Enum.sort(overview["lead_user_ids"] || []) == ids

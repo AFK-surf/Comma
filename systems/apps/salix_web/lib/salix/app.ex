@@ -56,6 +56,7 @@ defmodule Salix.App do
     end)
 
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, Salix.Bindings.AgentOAuthStore)
+    SystemsRuntime.put_env(:salix_agent, :task_oauth_requester_mod, SalixIM.TaskExecution)
 
     SystemsRuntime.put_env(
       :salix_agent,

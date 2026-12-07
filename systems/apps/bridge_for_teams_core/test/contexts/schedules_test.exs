@@ -17,6 +17,18 @@ defmodule BridgeForTeams.SchedulesTest do
       SystemsRuntime.get_env(:bridge_for_teams_core, :test_schedules, {:ok, []})
     end
 
+    def data_policy_describe_people(_tenant, _group, connect, ids) do
+      SystemsRuntime.put_env(:bridge_for_teams_core, :test_described, {connect, ids})
+
+      {:ok,
+       for(
+         id <- ids,
+         id != "u_unknown",
+         into: %{},
+         do: {id, %{"name" => "Name #{id}", "email" => "#{id}@example.com"}}
+       )}
+    end
+
     def delete_schedule(id) do
       ids = SystemsRuntime.get_env(:bridge_for_teams_core, :test_deleted, [])
       SystemsRuntime.put_env(:bridge_for_teams_core, :test_deleted, [id | ids])
@@ -76,6 +88,7 @@ defmodule BridgeForTeams.SchedulesTest do
       SystemsRuntime.delete_env(:bridge_for_teams_core, :test_create_result)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :test_updates)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :test_update_result)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :test_described)
     end)
 
     {:ok, org} = Orgs.create_org(%{name: "Acme", slug: "acme"})
@@ -383,5 +396,95 @@ defmodule BridgeForTeams.SchedulesTest do
 
       assert sent_updates() == []
     end
+  end
+
+  describe "set_project_schedule_paused/4" do
+    setup %{project: project} do
+      {:ok, agent} =
+        BridgeForTeams.TestSupport.CanonicalAgentClient.create_provisioned_agent(project.id, %{
+          "name" => "router",
+          "role" => "router"
+        })
+
+      %{agent: agent}
+    end
+
+    test "pauses and resumes an agent schedule of the project", %{project: project, agent: agent} do
+      script({:ok, [schedule(agent, %{"id" => "s-mine"})]})
+
+      assert {:ok, paused} = Schedules.set_project_schedule_paused(project, "s-mine", true)
+      assert paused["status"] == "paused"
+      assert {:ok, _resumed} = Schedules.set_project_schedule_paused(project, "s-mine", false)
+
+      assert sent_updates() == [
+               {"s-mine", %{"status" => "active"}},
+               {"s-mine", %{"status" => "paused"}}
+             ]
+    end
+
+    test "leaves a schedule its archived agent paused", %{project: project, agent: agent} do
+      script(
+        {:ok,
+         [schedule(agent, %{"id" => "s-arch", "status" => "paused", "paused_by" => "archive"})]}
+      )
+
+      assert {:error, :agent_archived} =
+               Schedules.set_project_schedule_paused(project, "s-arch", false)
+
+      assert sent_updates() == []
+    end
+
+    test "refuses another swarm's schedule and Task schedules", %{project: project, agent: agent} do
+      script(
+        {:ok,
+         [
+           schedule(agent, %{"id" => "s-mine"}),
+           %{
+             "id" => "s-task",
+             "receiver" => "task",
+             "payload" => %{
+               "agent_group_id" => project.salix_group_id,
+               "conversation_id" => "cnv1_task"
+             },
+             "interval_minutes" => 60,
+             "created_at" => 1_700_000_000_000
+           }
+         ]}
+      )
+
+      assert {:error, :not_found} =
+               Schedules.set_project_schedule_paused(project, "s-foreign", true)
+
+      assert {:error, :not_found} = Schedules.set_project_schedule_paused(project, "s-task", true)
+      assert sent_updates() == []
+    end
+  end
+
+  describe "describe_creators/3" do
+    test "names chat creators through their connect's directory", %{project: project} do
+      principals = [
+        "provider_user|conn_slack|u_ana",
+        "provider_user|conn_slack|u_ana",
+        "provider_user|conn_slack|u_unknown",
+        nil
+      ]
+
+      assert BridgeForTeams.WorkVisibility.describe_creators(project, "tnt_1", principals) == %{
+               "provider_user|conn_slack|u_ana" => %{
+                 "name" => "Name u_ana",
+                 "email" => "u_ana@example.com"
+               }
+             }
+
+      assert SystemsRuntime.get_env(:bridge_for_teams_core, :test_described) ==
+               {"conn_slack", ["u_ana", "u_unknown"]}
+    end
+  end
+
+  test "source tells chat, Task, meeting and dashboard schedules apart" do
+    assert Schedules.source(%{"target_type" => "task"}) == "task"
+    assert Schedules.source(%{"meeting_preparation" => %{}, "session_id" => "s"}) == "meeting"
+    assert Schedules.source(%{"session_id" => "ses1_x"}) == "chat"
+    assert Schedules.source(%{"prompt" => "x"}) == "dashboard"
   end
 end

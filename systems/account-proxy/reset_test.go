@@ -45,7 +45,7 @@ func TestResetRejectsUnsupportedAndMalformedRequests(t *testing.T) {
 	for _, body := range []string{
 		`{"provider":"claude","credentials":{"access_token":"fake"},"redeem_request_id":"same-logical-request-123"}`,
 		`{"provider":"claude","client_version":"2.1.308","credentials":{"access_token":"fake"},"redeem_request_id":"same-logical-request-123","kind":"credit"}`,
-		`{"provider":"gemini","client_version":"2.1.308","credentials":{"access_token":"fake"},"redeem_request_id":"same-logical-request-123"}`,
+		`{"provider":"kimi-code","client_version":"2.1.308","credentials":{"access_token":"fake"},"redeem_request_id":"same-logical-request-123"}`,
 		`{"provider":"codex","credentials":{"access_token":"fake"},"redeem_request_id":""}`,
 	} {
 		if got := call("/quota/reset", body); got.Code != 400 {

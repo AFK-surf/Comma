@@ -122,6 +122,8 @@ defmodule SalixAnalytics.TypedEvent do
       "completion_tokens_reported" -> :completion_tokens_reported
       "cache_read_tokens_reported" -> :cache_read_tokens_reported
       "reasoning_tokens" -> :reasoning_tokens
+      "requester" -> :requester
+      "model_account_id" -> :model_account_id
       "first_token_ms" -> :first_token_ms
       "first_body_ms" -> :first_body_ms
       "last_body_ms" -> :last_body_ms

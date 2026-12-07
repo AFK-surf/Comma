@@ -14,7 +14,10 @@ import type {
 } from "@comma/ui/components/settings-panel";
 import { toast } from "@comma/ui/components/toast";
 import { useMeetingRecorder } from "../useMeetingRecorder";
-import { useRecordingFileActions } from "../useRecordingFileActions";
+import {
+  isLocalOnlyRecording,
+  useRecordingFileActions,
+} from "../useRecordingFileActions";
 
 /**
  * Settings › Meeting › Local recordings & recovery section on desktop.
@@ -98,6 +101,7 @@ export function useMeetingRecordingRecovery({
   ];
 
   for (const pending of state.pendingSyncs ?? []) {
+    const localOnly = isLocalOnlyRecording(pending.recording);
     const statusLabel =
       pending.status === "uploading" && pending.uploadProgress
         ? m.settings_meeting_recovery_status_uploading({
@@ -136,9 +140,12 @@ export function useMeetingRecordingRecovery({
             onPress: () => void handleRetryAll(),
           },
           {
-            id: "show-in-drive",
-            label: m.ui_meeting_recorder_show_in_drive(),
-            onPress: () => void reveal(pending.recording),
+            id: localOnly ? "open-folder" : "show-in-drive",
+            label: localOnly
+              ? m.settings_meeting_recovery_open_folder()
+              : m.ui_meeting_recorder_show_in_drive(),
+            onPress: () =>
+              void (localOnly ? handleOpenFolder() : reveal(pending.recording)),
           },
           {
             id: "discard",

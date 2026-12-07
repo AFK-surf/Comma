@@ -117,4 +117,49 @@ defmodule CommaWeb.MemberPortraitTest do
     assert {:ok, [entry]} = MemberPortrait.build(answer, input, today)
     assert entry["watch"] == ["#eng-ops"]
   end
+
+  test "build expires unconfirmed ongoing entries after 14 days while keeping duty for 60 days and permanent kinds" do
+    today = ~D[2026-12-07]
+
+    note = """
+    <!-- comma:portrait -->
+    - About you · ongoing: active sprint at day 14 · 2026-11-23
+    - About you · ongoing: finished rollout at day 15 · 2026-11-22
+    - About you · duty: owns gateway at day 30 · 2026-11-07
+    - About you · duty: old duty at day 61 · 2026-10-07
+    - About you · exclusion: payroll at day 90 · 2026-09-08
+    - About you · preference: concise updates at day 90 · 2026-09-08
+    - About you · interest: indie puzzle games at day 90 · 2026-09-08
+    <!-- /comma:portrait -->
+    """
+
+    input = MemberPortrait.input([], [], MemberPortrait.statements(note), "peng")
+    kept = fn kind, text -> %{"kind" => kind, "text" => text, "evidence" => ["previous"]} end
+
+    assert {:ok, entries} =
+             MemberPortrait.build(
+               %{
+                 "entries" => [
+                   kept.("ongoing", "active sprint at day 14"),
+                   kept.("ongoing", "finished rollout at day 15"),
+                   kept.("duty", "owns gateway at day 30"),
+                   kept.("duty", "old duty at day 61"),
+                   kept.("exclusion", "payroll at day 90"),
+                   kept.("preference", "concise updates at day 90"),
+                   kept.("interest", "indie puzzle games at day 90")
+                 ]
+               },
+               input,
+               today
+             )
+
+    texts = Enum.map(entries, & &1["text"])
+    assert "active sprint at day 14" in texts
+    refute "finished rollout at day 15" in texts
+    assert "owns gateway at day 30" in texts
+    refute "old duty at day 61" in texts
+    assert "payroll at day 90" in texts
+    assert "concise updates at day 90" in texts
+    assert "indie puzzle games at day 90" in texts
+  end
 end

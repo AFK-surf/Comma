@@ -18,16 +18,17 @@ defmodule Comma.OauthIdp.ResourceOwners do
 
   alias Boruta.Oauth.ResourceOwner
   alias Comma.Accounts
+  alias Comma.Accounts.{Repository, User}
 
   @impl Boruta.Oauth.ResourceOwners
-  def get_by(sub: sub), do: Accounts.get_user(sub) |> resolve()
+  def get_by(sub: sub), do: Repository.get_user(sub) |> resolve()
 
-  def get_by(username: email), do: Accounts.get_user_by_email(email) |> resolve()
+  def get_by(username: email), do: Repository.get_user_by_email(email) |> resolve()
 
-  defp resolve({:ok, %{"status" => "active"} = user}) do
-    if Comma.Auth.EmailRestriction.restricted?(user["email"]),
+  defp resolve({:ok, %User{status: "active", deletion_scheduled_at: nil} = user}) do
+    if Comma.Auth.EmailRestriction.restricted?(user.email),
       do: {:error, "User not found."},
-      else: {:ok, to_resource_owner(user)}
+      else: {:ok, to_resource_owner(Accounts.public_user(user))}
   end
 
   defp resolve(_lookup), do: {:error, "User not found."}

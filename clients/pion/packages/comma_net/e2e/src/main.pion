@@ -1,15 +1,49 @@
 // End to end over real loopback sockets: a scripted Comma API on 127.0.0.1, and the real core run by the real
 // native driver (its threads, Main's vault and gate, HTTP/1.1 framing, chunked SSE). The script signs in by email
 // code, waits for the workspace and Home, opens a chat, sends, watches the reply stream in, and signs out (the
-// credential revoked at the server). Prints each step and exits 0 only if every check held.
+// credential revoked at the server), after saving a 25 MB chat attachment to a downloads folder as it streams in (no
+// 10 MB bound; its SHA-256 the served body's). Prints each step and exits 0 only if every check held.
 
 import "comma_core"
 import "comma_net"
 import "comma_protocol"
 import "comma_store"
 import "comma_tls"
+import "crypto"
 
 let BEARER : String = "bearer-e2e-7f3a"
+
+// The attachment downloaded: 25 MB, its bytes a pattern no compression or truncation keeps.
+let BIG_SIZE : Int = 26214400
+let BIG_PATH : String = "/v1/comma/groups/g_1/conversations/cnv_1/messages/m3/attachments/0"
+
+fn big_body() -> String {
+  let sb = StringBuilder::with_capacity(BIG_SIZE)
+  for i in 0..<BIG_SIZE {
+    sb.write_byte(((i * 31 + i / 4093) % 251).to_byte())
+  }
+  sb.to_string()
+}
+
+fn said_download(d : Option[comma_core::MediaDownload]) -> String {
+  match d {
+    None => "none"
+    Some(comma_core::MediaDownload::Downloading) => "downloading"
+    Some(comma_core::MediaDownload::Downloaded(p, n)) => "downloaded " + p + " " + n.to_string()
+    Some(comma_core::MediaDownload::DownloadFailed(why)) => "failed " + why
+  }
+}
+
+fn hex_of(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_string(digits.slice(v / 16, v / 16 + 1))
+    sb.write_string(digits.slice(v % 16, v % 16 + 1))
+  }
+  sb.to_string()
+}
 
 struct Server {
   fd : Int
@@ -102,7 +136,9 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
   srv.log.with_lock(fn(l : Array[String]) -> Unit { l.push(line) })
   io_println("   [server] " + line)
   let product = target.starts_with("/v1/comma/") && !target.starts_with("/v1/comma/auth/")
-  if product && auth != "Bearer " + BEARER {
+  if target.starts_with("/v1/comma/auth/") && header_of(head, "x-comma-session-transport") != "bearer" {
+    respond(w, fd, "400 Bad Request", "{\"error\":\"invalid_session_transport\"}")
+  } else if product && auth != "Bearer " + BEARER {
     respond(w, fd, "401 Unauthorized", "{\"error\":\"unauthorized\"}")
   } else if target == "/v1/comma/auth/email/login" && (auth != "" || header_of(head, "cookie") != "") {
     respond(w, fd, "400 Bad Request", "{\"error\":\"unexpected_credentials\"}")
@@ -134,6 +170,16 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
     let crid = rest.slice(0, rest.index_of("\""))
     srv.sent.store(1)
     respond(w, fd, "200 OK", "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m2\",\"messages\":[" + msg("m2", 2, "user", "hello there", crid) + "]}")
+  } else if method == "GET" && target == BIG_PATH {
+    // (sent in 1 MB pieces with its length said: the client reads it as it comes)
+    let body = big_body()
+    let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: " + BIG_SIZE.to_string() + "\r\nconnection: close\r\n\r\n")
+    let mut at = 0
+    while at < BIG_SIZE {
+      let end = if at + 1048576 > BIG_SIZE { BIG_SIZE } else { at + 1048576 }
+      let _ = tcp_write(w, fd, body.slice(at, end))
+      at = end
+    }
   } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_2/messages?limit=") {
     respond(w, fd, "200 OK", "{\"data\":[" + msg("m9", 1, "user", "hold", "") + "]}")
   } else if target.starts_with("/v1/comma/groups/g_1/conversations/cnv_2/events") {
@@ -236,6 +282,10 @@ pub fn main(world : World) -> Int {
   let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
   let secrets = comma_net::MemorySecretStore::new()
   let driver = comma_net::NetDriver::new(comma_core::Core::new(info), secrets, store)
+  let tmp = env_get(world, "TMPDIR").unwrap_or("/tmp")
+  let downloads = (if tmp.ends_with("/") { tmp.slice(0, tmp.length() - 1) } else { tmp }) + "/comma-e2e-downloads-" + comma_net::os_random_i64().to_string()
+  driver.set_downloads(downloads)
+  let mut download : Option[comma_core::MediaDownload] = None
   let tx = driver.sender()
   let failures : Array[String] = []
   let started = clock_now_ms(world)
@@ -263,7 +313,7 @@ pub fn main(world : World) -> Int {
     // A direct exchange first: the transport alone against the mock.
     match comma_net::parse_origin(api) {
       Ok(o) =>
-      match comma_net::encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json"), ("Authorization", "Bearer fixture"), ("Cookie", "session=fixture")], None, Some("{}")) {
+      match comma_net::encode_request(o, "POST", "/v1/comma/auth/email/login", [("accept", "application/json"), (comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER), ("Authorization", "Bearer fixture"), ("Cookie", "session=fixture")], None, Some("{}")) {
         Ok(b) => {
           let got : Array[String] = []
           let r = comma_net::exchange(world, o, b.to_string(), comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
@@ -376,9 +426,19 @@ pub fn main(world : World) -> Int {
         let mut seen = false
         srv.hang_closed.with_lock(fn(l : Array[Int64]) -> Unit { seen = l.length() > 0 })
         if seen {
-          io_println("5b. the server saw the stream end; signing out")
-          stage = 5
-          let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignOut))
+          io_println("5b. the server saw the stream end; downloading a 25 MB attachment")
+          stage = 42
+          let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::DownloadMedia("big", comma_protocol::FileSource::Attachment("g_1", "cnv_1", "m3", 0), "big.bin"))))
+        }
+      } else if stage == 42 {
+        match core.media_download("big") {
+          Some(comma_core::MediaDownload::Downloading) | None => ()
+          Some(d) => {
+            download = Some(d)
+            io_println("5c. download ended: " + said_download(Some(d)) + "; signing out")
+            stage = 5
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignOut))
+          }
         }
       } else if stage == 5 && phase == "signed_out" && core.session().cleanup is comma_protocol::Cleanup::Idle {
         io_println("6. signed out, credential revoked; starting a Google sign-in to cancel")
@@ -458,6 +518,24 @@ pub fn main(world : World) -> Int {
     Ok(Some(doc)) => check(world, !doc.contains(BEARER), "the bearer left the secret store after revocation", failures)
     _ => check(world, false, "vault document present", failures)
   }
+  match download {
+    Some(comma_core::MediaDownload::Downloaded(path, size)) => {
+      let want = hex_of(crypto::sha256(big_body().to_bytes()))
+      let got = match fs_read_bytes(world, path) {
+        Ok(b) => hex_of(crypto::sha256(b))
+        Err(e) => "unreadable: " + e
+      }
+      io_println("download: " + path + " " + size.to_string() + " bytes, sha256 " + got + " (served " + want + ")")
+      check(world, size == BIG_SIZE.to_int64() && fs_size(world, path) == BIG_SIZE.to_int64(), "a 25 MB attachment was written whole to the downloads folder (" + size.to_string() + " bytes)", failures)
+      check(world, got == want, "its SHA-256 is the served body's", failures)
+      check(world, path.starts_with(downloads + "/") && path.ends_with("/big.bin"), "it went where downloads go, as its name", failures)
+      let _ = fs_remove(world, path)
+    }
+    other => check(world, false, "the 25 MB attachment downloaded (" + said_download(other) + ")", failures)
+  }
+  let leftover = fs_list_dir(world, downloads)
+  check(world, leftover.length() == 0, "no part file left behind", failures)
+  let _ = fs_remove(world, downloads)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")

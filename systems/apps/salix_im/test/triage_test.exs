@@ -89,17 +89,27 @@ defmodule SalixIM.TriageTest do
     %{server: server, authority: authority, namespace: namespace}
   end
 
-  test "Runtime defaults to 30s debounce_ms and 2m max_wait_ms while keeping :infinity supported" do
+  test "Runtime defaults to 30s debounce_ms, 2m max_wait_ms, and 8 concurrent evaluations" do
     namespace = "triage-defaults-#{SystemsRuntime.Proc.unique_integer([:positive])}"
     default_runtime = start_runtime(namespace, [])
     default_state = :sys.get_state(default_runtime)
     assert default_state.debounce_ms == 30_000
     assert default_state.max_wait_ms == 120_000
+    assert default_state.max_concurrent_evaluations == 8
 
-    unbounded_runtime = start_runtime(namespace <> "-inf", max_wait_ms: :infinity)
+    unbounded_runtime =
+      start_runtime(namespace <> "-inf",
+        max_wait_ms: :infinity,
+        max_concurrent_evaluations: :infinity
+      )
+
     unbounded_state = :sys.get_state(unbounded_runtime)
     assert unbounded_state.debounce_ms == 30_000
     assert unbounded_state.max_wait_ms == :infinity
+    assert unbounded_state.max_concurrent_evaluations == :infinity
+
+    assert {:stop, :invalid_triage_runtime_options} =
+             Runtime.init(namespace: namespace, mode: :review, max_concurrent_evaluations: 0)
   end
 
   test "batches a thread into one authoritative run and replays it offline", ctx do

@@ -23,7 +23,7 @@ let LOST_MINE : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"nam
 
 // The account's list read again (after a change that reads it: an invitation answered).
 fn reread(h : FakeHost, list : String) -> Unit {
-  h.cmd(CoreCmd::Team(TeamCmd::AcceptInvitation("b" + h.sent.length().to_string())))
+  h.cmd(CoreCmd::Team(TeamCmd::AcceptInvitation("b" + h.sent.length().to_string(), 1L)))
   let _ = h.respond("POST", "/v1/comma/me/team-workspace-invitations/", 200, "{\"workspace\":{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"X\"}}")
   debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces", 200, list), "the list read again")
 }

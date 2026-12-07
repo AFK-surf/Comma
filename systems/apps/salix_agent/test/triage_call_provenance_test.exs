@@ -149,6 +149,155 @@ defmodule SalixAgent.TriageCallProvenanceTest do
     end
   end
 
+  test "CMFT mixed-turn token overwrite keeps explicit triage_delegation_ref selectable while enforcing human source binding",
+       %{ctx: ctx, a: a, b: b} do
+    human_1 = %{
+      "source_actor_type" => "provider_user",
+      "source_message_id" => "human-1",
+      "agent_group_id" => ctx.group_id,
+      "provider" => "slack",
+      "provider_context" => %{"connect_id" => "sl_1", "channel_id" => "C1", "thread_ts" => "T1"}
+    }
+
+    human_2 = %{
+      "source_actor_type" => "provider_user",
+      "source_message_id" => "human-2",
+      "agent_group_id" => ctx.group_id,
+      "provider" => "slack",
+      "provider_context" => %{"connect_id" => "sl_1", "channel_id" => "C2", "thread_ts" => "T2"}
+    }
+
+    # Newer dispatch `human-2` overwrote the CMFT session token (`requester_source_message_ids`),
+    # while the delivered batch still holds `a`, `b`, `human-1`, `human-2`.
+    mixed =
+      ctx
+      |> activation([a, b, human_1, human_2])
+      |> SessionToolExecution.bind_requester(["human-2"], human_2)
+
+    assert {:ok, selected_a} = ToolCallProvenance.select(task_call("mixed-a", a), mixed)
+    assert SalixStore.ActingPerson.get(selected_a) == {:source, a, ref(a)}
+    assert selected_a.trusted_origins == [a]
+    assert selected_a.source_message_ids == [ref(a)]
+    refute Map.has_key?(selected_a, :reply_origin)
+
+    assert {:ok, selected_b} = ToolCallProvenance.select(task_call("mixed-b", b), mixed)
+    assert SalixStore.ActingPerson.get(selected_b) == {:source, b, ref(b)}
+
+    # Even when `_meta` names only `a` (so token intersection is empty), `a` remains selectable.
+    triage_only_meta =
+      ctx
+      |> activation([a])
+      |> SessionToolExecution.bind_requester([], nil)
+
+    assert {:ok, selected_empty_req} =
+             ToolCallProvenance.select(task_call("empty-req", a), triage_only_meta)
+
+    assert SalixStore.ActingPerson.get(selected_empty_req) == {:source, a, ref(a)}
+
+    # Human source binding is unchanged: `human-1` (not signed by the active token) stays rejected,
+    # while `human-2` (signed by the active token) succeeds.
+    human_call = fn id ->
+      %{id: "human", name: @task_create, args: Map.put(task_params(nil), "source_message_id", id)}
+    end
+
+    assert {:error, "task_source_invalid"} =
+             ToolCallProvenance.select(human_call.("human-1"), mixed)
+
+    assert {:ok, selected_h2} = ToolCallProvenance.select(human_call.("human-2"), mixed)
+    assert SalixStore.ActingPerson.get(selected_h2) == {:person, human_2, "human-2"}
+    refute Map.has_key?(selected_h2, :reply_origin)
+  end
+
+  test "own_work isolates non-Triage tasks in mixed turns without bypassing pure Triage or proactive handoffs",
+       %{ctx: ctx, a: a} do
+    own_work_call = %{
+      id: "own-work",
+      name: @task_create,
+      args: Map.put(task_params(nil), "own_work", true)
+    }
+
+    # Pure Triage activation: own_work cannot bypass DelegationAuthorization.
+    pure_triage = activation(ctx, [a])
+
+    assert {:error, "triage_delegation_ref_required"} =
+             ToolCallProvenance.select(own_work_call, pure_triage)
+
+    # Forged non-admitted id in source_message_ids (absent from admitted_source_message_ids)
+    # cannot unlock own_work in a pure Triage activation.
+    forged_meta =
+      pure_triage
+      |> Map.put(:source_message_ids, [ref(a), "schedule:forged:1"])
+      |> Map.put(:admitted_source_message_ids, [ref(a)])
+
+    assert {:error, "triage_delegation_ref_required"} =
+             ToolCallProvenance.select(own_work_call, forged_meta)
+
+    # Non-admitted Triage ref absent from admitted_source_message_ids is rejected.
+    unadmitted_triage =
+      pure_triage
+      |> Map.put(:source_message_ids, [ref(a), "human-2"])
+      |> Map.put(:admitted_source_message_ids, ["human-2"])
+
+    assert {:error, "triage_delegation_origin_invalid"} =
+             ToolCallProvenance.select(task_call("unadmitted", a), unadmitted_triage)
+
+    # Cloud passive `no_wake` context (such as a finished meeting notice riding with Triage)
+    # cannot unlock own_work in a Triage-only activation.
+    meeting_origin = %{
+      "provider" => "feishu",
+      "source_actor_type" => "provider_system",
+      "source_message_id" => "meeting-passive-1",
+      "agent_group_id" => ctx.group_id
+    }
+
+    cloud_passive =
+      ctx
+      |> activation([a, meeting_origin])
+      |> Map.put(:context_only_source_message_ids, ["meeting-passive-1"])
+      |> Map.put(:passive_source_message_ids, ["meeting-passive-1"])
+
+    assert {:error, "triage_delegation_ref_required"} =
+             ToolCallProvenance.select(own_work_call, cloud_passive)
+
+    # Conflict with explicit ref or source_message_id is rejected.
+    assert {:error, "task_source_conflict"} =
+             ToolCallProvenance.select(
+               put_in(own_work_call, [:args, "triage_delegation_ref"], ref(a)),
+               pure_triage
+             )
+
+    # Proactive handoff + Triage still blocks own_work.
+    handoff = %{
+      "provider" => "internal",
+      "source_actor_type" => "system",
+      "proactive_handoff" => true
+    }
+
+    assert {:error, "triage_delegation_ref_required"} =
+             ToolCallProvenance.select(own_work_call, activation(ctx, [handoff, a]))
+
+    # Mixed turn with a real admitted schedule input (even creator-less): own_work strips Triage provenance.
+    mixed_schedule =
+      pure_triage
+      |> Map.put(:source_message_ids, ["schedule:sch_1:1700", ref(a)])
+      |> Map.put(:admitted_source_message_ids, ["schedule:sch_1:1700", ref(a)])
+      |> SessionToolExecution.bind_requester([ref(a)], a)
+
+    assert {:ok, isolated} = ToolCallProvenance.select(own_work_call, mixed_schedule)
+    assert isolated.trusted_origins == []
+    assert isolated.source_message_ids == ["schedule:sch_1:1700"]
+    assert SalixStore.ActingPerson.get(isolated) == :none
+    refute Map.has_key?(isolated, :reply_origin)
+
+    # Truncated source_message_ids fail closed on mixed-turn own_work so a dropped
+    # proactive_handoff cannot be bypassed.
+    assert {:error, "triage_delegation_ref_required"} =
+             ToolCallProvenance.select(
+               own_work_call,
+               Map.put(mixed_schedule, :source_message_ids_truncated, true)
+             )
+  end
+
   test "missing, forged, duplicate and mismatched sources never reach a provider", %{
     ctx: ctx,
     a: a

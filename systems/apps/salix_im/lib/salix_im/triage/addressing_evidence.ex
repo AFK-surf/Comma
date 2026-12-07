@@ -56,10 +56,7 @@ defmodule SalixIM.Triage.AddressingEvidence do
 
   defp exact_event_keys?(_event), do: false
 
-  defp channel_debounce?(event) do
-    event["source_mode"] == "clickhouse_etl" and
-      get_in(event, ["bucket", "scope_kind"]) == "channel"
-  end
+  defp clickhouse_debounce?(event), do: event["source_mode"] == "clickhouse_etl"
 
   defp valid_combination?(event, connect_id) do
     case {event["addressing_kind"], event["event_type"], event["trigger_kind"]} do
@@ -73,7 +70,7 @@ defmodule SalixIM.Triage.AddressingEvidence do
           not mentions_evidence_bot?(event) and event["fast_path"] == true
 
       {"ambient", "message", "none"} ->
-        (channel_debounce?(event) or
+        (clickhouse_debounce?(event) or
            not (event["actor_kind"] == "human" and direct_question?(event["text"]))) and
           not mentions_evidence_bot?(event) and event["fast_path"] == false
 

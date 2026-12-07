@@ -176,6 +176,26 @@ defmodule SalixStore.ScheduleRuns do
     _ -> {:error, :unavailable}
   end
 
+  @doc """
+  The latest claim of each of `schedule_ids`, keyed by schedule id. One
+  query over the primary key; a schedule that never ran is absent.
+  """
+  @spec latest_for([String.t()]) :: {:ok, %{String.t() => map()}} | {:error, :unavailable}
+  def latest_for([]), do: {:ok, %{}}
+
+  def latest_for(schedule_ids) when is_list(schedule_ids) do
+    rows =
+      Row
+      |> where([r], r.schedule_id in ^schedule_ids)
+      |> distinct([r], r.schedule_id)
+      |> order_by([r], asc: r.schedule_id, desc: r.scheduled_for_ms)
+      |> Repo.all()
+
+    {:ok, Map.new(rows, &{&1.schedule_id, to_record(&1)})}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
   @doc "All claims for one schedule, as legacy-shaped string-keyed maps."
   @spec list_for(String.t()) :: {:ok, [map()]} | {:error, :unavailable}
   def list_for(schedule_id) when is_binary(schedule_id) do

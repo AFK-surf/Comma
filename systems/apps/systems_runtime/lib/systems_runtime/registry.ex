@@ -44,6 +44,12 @@ defmodule SystemsRuntime.Registry do
   @doc "As `Registry.dispatch/4`: `fun` gets the entries of `key`."
   def dispatch(registry, key, fun, opts \\ []), do: Registry.dispatch(registry, key, fun, opts)
 
+  @doc "As `Registry.meta/2`."
+  def meta(registry, key), do: Registry.meta(registry, key)
+
+  @doc "As `Registry.put_meta/3`."
+  def put_meta(registry, key, value), do: Registry.put_meta(registry, key, value)
+
   ## `:via` names
 
   @doc false

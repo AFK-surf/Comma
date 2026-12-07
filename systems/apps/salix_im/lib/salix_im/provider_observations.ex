@@ -7,6 +7,14 @@ defmodule SalixIM.ProviderObservations do
   # How many message ids a QQ chat remembers to recognize a redelivery.
   @qq_recent_message_ids 32
   @qq_message_refs 64
+  # Bounded expression-context caps per connect / chat.
+  @max_lark_suite_emojis 128
+  @max_emoji_name_bytes 64
+  @max_emoji_count 10_000
+  @max_telegram_available_reactions 128
+  @max_telegram_observed_reactions 64
+  @max_telegram_message_custom_emojis 32
+  @max_telegram_custom_emojis_per_message 16
   # A Feishu or Lark event names its sender by id only. Records written before
   # the sender's name was dropped hold the event's `sender_type` ("user") as
   # the name, so a listed user carries ids only.
@@ -68,6 +76,119 @@ defmodule SalixIM.ProviderObservations do
 
   def get_telegram_chat(connect_id, chat_id),
     do: CasRecord.get(Keys.ctl_im_telegram_chat(connect_id, trim(chat_id)))
+
+  @doc """
+  Records Telegram `getChat` (`ChatFullInfo`) metadata for a chat, including
+  admin-configured `available_reactions` and group sticker/custom-emoji pack
+  names, without discarding previously observed message fields.
+  """
+  def record_telegram_chat_info(connect, chat_id, chat_info)
+      when is_map(connect) and is_map(chat_info) do
+    connect_id = trim(connect["connect_id"])
+    chat_id = trim(chat_id)
+
+    if connect_id == "" or chat_id == "" do
+      :ok
+    else
+      now = now()
+
+      {mode, reactions} =
+        case chat_info["available_reactions"] do
+          list when is_list(list) -> {"explicit", normalize_telegram_reactions(list)}
+          _all -> {"all", []}
+        end
+
+      attrs =
+        %{
+          "connect_id" => connect_id,
+          "chat_id" => chat_id,
+          "available_reactions_mode" => mode,
+          "available_reactions" => reactions,
+          "sticker_set_name" => trim(chat_info["sticker_set_name"]),
+          "custom_emoji_sticker_set_name" => trim(chat_info["custom_emoji_sticker_set_name"]),
+          "chat_info_synced_at" => now
+        }
+        |> maybe_put_nonblank("chat_type", trim(chat_info["type"]))
+        |> maybe_put_nonblank("title", trim(chat_info["title"]))
+        |> maybe_put_nonblank("username", trim(chat_info["username"]))
+
+      upsert(Keys.ctl_im_telegram_chat(connect_id, chat_id), attrs)
+    end
+  end
+
+  def record_telegram_chat_info(_connect, _chat_id, _chat_info), do: :ok
+
+  @doc """
+  Records reactions observed on a Telegram message (`message_reaction` update):
+  tracks bounded reaction counts for the chat and remembers which
+  `custom_emoji_id`s are present on recent messages (Telegram lets bots react
+  with a custom emoji already present on that message).
+  """
+  def record_telegram_reaction(connect, chat_id, message_id, reaction_items)
+      when is_map(connect) and is_list(reaction_items) do
+    connect_id = trim(connect["connect_id"])
+    chat_id = trim(chat_id)
+    message_id = trim(message_id)
+    normalized = normalize_telegram_reactions(reaction_items)
+
+    if connect_id == "" or chat_id == "" or normalized == [] do
+      :ok
+    else
+      now = now()
+
+      custom_ids =
+        normalized
+        |> Enum.flat_map(fn
+          %{"type" => "custom_emoji", "custom_emoji_id" => id} -> [id]
+          _ -> []
+        end)
+        |> Enum.uniq()
+        |> Enum.take(@max_telegram_custom_emojis_per_message)
+
+      tokens =
+        Enum.flat_map(normalized, fn
+          %{"type" => "emoji", "emoji" => emoji} -> [emoji]
+          %{"type" => "custom_emoji", "custom_emoji_id" => id} -> ["custom_emoji:" <> id]
+          _ -> []
+        end)
+
+      CasRecord.update(Keys.ctl_im_telegram_chat(connect_id, chat_id), fn current ->
+        base =
+          current ||
+            %{
+              "connect_id" => connect_id,
+              "chat_id" => chat_id,
+              "created_at" => now
+            }
+
+        observed =
+          merge_emoji_counts(
+            base["observed_reactions"],
+            tokens,
+            now,
+            @max_telegram_observed_reactions
+          )
+
+        msg_customs =
+          update_telegram_message_custom_emojis(
+            base["message_custom_emojis"],
+            message_id,
+            custom_ids
+          )
+
+        base
+        |> Map.put("observed_reactions", observed)
+        |> Map.put("message_custom_emojis", msg_customs)
+        |> Map.put("updated_at", now)
+      end)
+      |> case do
+        {:ok, _chat} -> :ok
+        other -> other
+      end
+    end
+  end
+
+  def record_telegram_reaction(_connect, _chat_id, _message_id, _reaction_items), do: :ok
 
   @doc """
   Records the newest message a QQ chat sent to the bot. QQ accepts a reply to
@@ -474,6 +595,151 @@ defmodule SalixIM.ProviderObservations do
        |> Enum.take(clamp_limit(limit))}
     end
   end
+
+  @doc "Records one observed Feishu or Lark reaction `emoji_type` for `connect_id`."
+  def record_lark_suite_emoji(provider, connect_id, emoji_type, opts \\ [])
+      when provider in ["feishu", "lark"] do
+    record_lark_suite_emojis(provider, connect_id, [emoji_type], opts)
+  end
+
+  @doc """
+  Records observed Feishu or Lark reaction `emoji_type`s for `connect_id` in
+  one bounded CAS record. Pass `mark_sampled: true` when updating after a
+  history `list_reactions` sample so callers respect the sample TTL.
+  """
+  def record_lark_suite_emojis(provider, connect_id, emoji_types, opts \\ [])
+      when provider in ["feishu", "lark"] and is_list(emoji_types) do
+    connect_id = trim(connect_id)
+    mark_sampled? = Keyword.get(opts, :mark_sampled, false)
+    valid = Enum.filter(emoji_types, &valid_lark_emoji_type?/1) |> Enum.map(&String.trim/1)
+
+    if connect_id == "" or (valid == [] and not mark_sampled?) do
+      :ok
+    else
+      now = now()
+
+      CasRecord.update(lark_suite_emojis_key(provider, connect_id), fn current ->
+        base =
+          current ||
+            %{
+              "connect_id" => connect_id,
+              "provider" => provider,
+              "emojis" => %{},
+              "created_at" => now
+            }
+
+        emojis =
+          merge_emoji_counts(base["emojis"], valid, now, @max_lark_suite_emojis)
+
+        base
+        |> Map.put("emojis", emojis)
+        |> then(&if(mark_sampled?, do: Map.put(&1, "last_sampled_at", now), else: &1))
+        |> Map.put("updated_at", now)
+      end)
+      |> case do
+        {:ok, _record} -> :ok
+        other -> other
+      end
+    end
+  end
+
+  @doc "Reads the bounded observed emoji record for a Feishu or Lark connect."
+  def get_lark_suite_emojis(provider, connect_id) when provider in ["feishu", "lark"] do
+    connect_id = trim(connect_id)
+
+    if connect_id == "",
+      do: {:error, :not_found},
+      else: CasRecord.get(lark_suite_emojis_key(provider, connect_id))
+  end
+
+  defp lark_suite_emojis_key("feishu", connect_id), do: Keys.ctl_im_feishu_emojis(connect_id)
+  defp lark_suite_emojis_key("lark", connect_id), do: Keys.ctl_im_lark_emojis(connect_id)
+
+  defp valid_lark_emoji_type?(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    byte_size(trimmed) in 1..@max_emoji_name_bytes and String.valid?(trimmed) and
+      not Regex.match?(~r/[\x00-\x1F\x7F\s]/u, trimmed)
+  end
+
+  defp valid_lark_emoji_type?(_value), do: false
+
+  defp merge_emoji_counts(existing, tokens, now, max_entries) do
+    existing = if is_map(existing), do: existing, else: %{}
+
+    updated =
+      Enum.reduce(tokens, existing, fn token, acc ->
+        current = Map.get(acc, token)
+        prev_count = if is_map(current), do: num(current["count"]), else: 0
+        next_count = min(prev_count + 1, @max_emoji_count)
+        Map.put(acc, token, %{"count" => next_count, "last_seen_at" => now})
+      end)
+
+    if map_size(updated) <= max_entries do
+      updated
+    else
+      updated
+      |> Enum.sort_by(fn {token, meta} -> {-num(meta["last_seen_at"]), token} end)
+      |> Enum.take(max_entries)
+      |> Map.new()
+    end
+  end
+
+  defp normalize_telegram_reactions(items) do
+    items
+    |> Enum.flat_map(fn
+      %{"type" => "emoji", "emoji" => emoji} when is_binary(emoji) ->
+        case String.trim(emoji) do
+          "" -> []
+          trimmed -> [%{"type" => "emoji", "emoji" => trimmed}]
+        end
+
+      %{"type" => "custom_emoji", "custom_emoji_id" => id} when is_binary(id) ->
+        case String.trim(id) do
+          "" ->
+            []
+
+          trimmed ->
+            if byte_size(trimmed) <= @max_emoji_name_bytes,
+              do: [%{"type" => "custom_emoji", "custom_emoji_id" => trimmed}],
+              else: []
+        end
+
+      _other ->
+        []
+    end)
+    |> Enum.uniq()
+    |> Enum.take(@max_telegram_available_reactions)
+  end
+
+  defp update_telegram_message_custom_emojis(existing, "", _custom_ids),
+    do: List.wrap(existing)
+
+  defp update_telegram_message_custom_emojis(existing, _message_id, []),
+    do: List.wrap(existing)
+
+  defp update_telegram_message_custom_emojis(existing, message_id, custom_ids) do
+    existing = List.wrap(existing)
+
+    prev_ids =
+      Enum.find_value(existing, [], fn
+        %{"message_id" => ^message_id, "custom_emoji_ids" => ids} when is_list(ids) -> ids
+        _ -> nil
+      end)
+
+    merged_ids =
+      (prev_ids ++ custom_ids)
+      |> Enum.uniq()
+      |> Enum.take(@max_telegram_custom_emojis_per_message)
+
+    rest = Enum.reject(existing, &match?(%{"message_id" => ^message_id}, &1))
+
+    [%{"message_id" => message_id, "custom_emoji_ids" => merged_ids} | rest]
+    |> Enum.take(@max_telegram_message_custom_emojis)
+  end
+
+  defp maybe_put_nonblank(map, _key, ""), do: map
+  defp maybe_put_nonblank(map, key, value), do: Map.put(map, key, value)
 
   @doc false
   def coverage_seed_page(%{"provider" => provider, "connect_id" => connect_id}, cursor, limit)

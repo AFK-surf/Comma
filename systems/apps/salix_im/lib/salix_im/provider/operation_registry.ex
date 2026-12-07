@@ -841,7 +841,7 @@ defmodule SalixIM.Provider.OperationRegistry do
       "method" => "POST /im/v1/messages/:message_id/reply + PATCH /im/v1/messages/:message_id",
       "safety" => "write",
       "description" =>
-        "Publish one native Feishu Task card after im_api.internal.task.create. The card replies to the source message. The dedicated Conversation participant keeps the same card synchronized with authoritative Task status and public progress.",
+        "Publish one native Feishu Task card after im_api.internal.task.create. The card replies to the source message. The dedicated Conversation participant keeps the same card synchronized with authoritative Task status. The card shows no result: report the result to the source yourself.",
       "required_params" => ["conversation_id", "chat_id", "message_id"],
       "parameters" => %{
         "conversation_id" => "Task conversation_id returned by im_api.internal.task.create.",
@@ -901,7 +901,7 @@ defmodule SalixIM.Provider.OperationRegistry do
         "reply_to" =>
           "Optional message_id of a message of this chat to answer under. Not allowed with user_id.",
         "reply_in_thread" =>
-          "Optional boolean, with reply_to. A reply goes into the thread of the message (and opens one when it has none) unless the chat is private; false makes it a plain quoting reply in the chat.",
+          "Optional boolean, with reply_to. A reply goes into the thread of the message (and opens one when it has none); false makes it a plain quoting reply in the chat. In a private chat a reply never goes into a thread.",
         "mentions" =>
           "Optional list of {user_id, name} to mention, by open_id. Each shows at the start, unless the text places it with <at user_id=\"ID\">name</at>.",
         "mention_all" =>
@@ -1127,7 +1127,8 @@ defmodule SalixIM.Provider.OperationRegistry do
       "required_params" => ["message_id", "emoji_type"],
       "parameters" => %{
         "message_id" => "Target message ID.",
-        "emoji_type" => "Feishu emoji type such as SMILE."
+        "emoji_type" =>
+          "Feishu emoji type such as THUMBSUP, OK, DONE, SMILE, or an org custom emoji_type observed via feishu.list_reactions."
       }
     },
     %{
@@ -2102,6 +2103,7 @@ defmodule SalixIM.Provider.OperationRegistry do
     feishu.request_minute_access feishu.join_chat
     signal.react signal.delete_message signal.join_group signal.add_members
     signal.remove_members signal.leave_group
+    telegram.set_reaction
     qq.delete_message
     lark.add_reaction lark.remove_reaction lark.pin_message lark.unpin_message
     lark.delete_message

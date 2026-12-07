@@ -148,8 +148,11 @@ defmodule SalixIM.PhotonIMessage do
 
   def verify_webhook(_raw_body, _id, _timestamp, _signatures), do: {:error, :unauthorized}
 
-  @doc "The received Message a verified webhook body carries, or nil."
-  def webhook_message(raw_body) when is_binary(raw_body) do
+  @doc """
+  Parses a verified Photon webhook body into `{:received, message}`,
+  `{:failed, summary}`, or `:ignore`.
+  """
+  def webhook_event(raw_body) when is_binary(raw_body) do
     case Jason.decode(raw_body) do
       {:ok,
        %{
@@ -157,10 +160,36 @@ defmodule SalixIM.PhotonIMessage do
          "data" => %{"object" => %{"platform" => "imessage", "id" => id} = message}
        }}
       when is_binary(id) ->
-        message
+        {:received, message}
+
+      {:ok,
+       %{
+         "type" => "message.failed",
+         "data" => %{"object" => %{"platform" => "imessage", "id" => id} = message}
+       }}
+      when is_binary(id) ->
+        {:failed,
+         %{
+           message_id: id,
+           space_id: get_in(message, ["space", "id"]),
+           content_type: get_in(message, ["content", "type"]),
+           failure_code: get_in(message, ["failure", "code"]),
+           failure_message: get_in(message, ["failure", "message"]),
+           message_transport: message_transport(message)
+         }}
 
       _other ->
-        nil
+        :ignore
+    end
+  end
+
+  def webhook_event(_raw_body), do: :ignore
+
+  @doc "The received Message a verified webhook body carries, or nil."
+  def webhook_message(raw_body) when is_binary(raw_body) do
+    case webhook_event(raw_body) do
+      {:received, message} -> message
+      _other -> nil
     end
   end
 
@@ -399,21 +428,41 @@ defmodule SalixIM.PhotonIMessage do
          "event_id" => id,
          "type" => "message",
          "transport" => "photon",
-         "message" => %{
-           "message_id" => id,
-           "sender_handle" => normalize_handle(sent_by["handle"]) || "",
-           "chat_guid" => space["id"],
-           "agent_user_id" => agent_user_id,
-           "is_group" => group_space?(space, participants),
-           "text" => text,
-           "attachments" => attachments,
-           "reply_to_message_id" => msg["parentMessageId"]
-         }
+         "message" =>
+           %{
+             "message_id" => id,
+             "sender_handle" => normalize_handle(sent_by["handle"]) || "",
+             "chat_guid" => space["id"],
+             "agent_user_id" => agent_user_id,
+             "is_group" => group_space?(space, participants),
+             "text" => text,
+             "attachments" => attachments,
+             "reply_to_message_id" => msg["parentMessageId"]
+           }
+           |> put_message_transport(message_transport(msg))
        }}
     end
   end
 
   def to_event(_message), do: :ignore
+
+  defp message_transport(msg) do
+    case get_in(msg, ["metadata", "transport"]) do
+      value when is_binary(value) ->
+        case value |> String.trim() |> String.downcase() do
+          "" -> nil
+          normalized -> normalized
+        end
+
+      _other ->
+        nil
+    end
+  end
+
+  defp put_message_transport(map, transport) when is_binary(transport),
+    do: Map.put(map, "message_transport", transport)
+
+  defp put_message_transport(map, _transport), do: map
 
   # Photon iMessage group spaces can list only the agent and one sender in
   # `participantIds`, so `space["kind"]` is authoritative when present.

@@ -28,6 +28,20 @@ test("TestCurrentBuildInfoPublishesDiagnosticReleaseWithoutTargetRevision", () =
   assert.ok(!("target_revision" in info), "binary metadata kept target_revision");
 });
 
+// Pages and Agents read these values as facts about the install: a placeholder that looks like a release name is
+// read as one.
+test("a build that nothing stamped reports its provenance as unknown", () => {
+  const stamps = ["VERSION", "RELEASE_ID", "COMMIT", "BUILT_AT"].map((stamp) => `COMMA_STATION_${stamp}`);
+  const stamped = stamps.map((name) => [name, process.env[name]] as const);
+  for (const name of stamps) delete process.env[name];
+  try {
+    const { version, release_id, commit, built_at } = currentBuildInfo();
+    assert.deepEqual([version, release_id, commit, built_at], ["unknown", "unknown", "unknown", "unknown"]);
+  } finally {
+    for (const [name, value] of stamped) if (value !== undefined) process.env[name] = value;
+  }
+});
+
 test("TestManagedArchivePreservesExecutableLinksAndNativeFiles", { skip: process.platform === "win32" && "a Cloud VM's archive (Linux): executable scripts and links" }, async () => {
   const root = tempDir();
   put(join(root, "home/packages/cli/run"), "#!/bin/sh\nprintf restored", 0o700);

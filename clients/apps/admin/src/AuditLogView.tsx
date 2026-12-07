@@ -472,6 +472,8 @@ export const actionLabels: Record<string, () => string> = {
   enable_oauth_client: messages.admin_action_enable_oauth_client,
   grant_org_monthly_pool: messages.admin_action_grant_org_monthly_pool,
   release_org_always_on_sandbox: messages.admin_action_release_org_always_on_sandbox,
+  release_workspace_always_on_sandbox:
+    messages.admin_action_release_org_always_on_sandbox,
   update_free_router_models: messages.admin_action_update_free_router_models,
   issue_workspace_credits: messages.admin_action_issue_workspace_credits,
   revoke_all_user_sessions: messages.admin_action_revoke_all_user_sessions,
@@ -480,6 +482,7 @@ export const actionLabels: Record<string, () => string> = {
   set_admin_access: messages.admin_action_set_admin_access,
   set_org_always_on_limit: messages.admin_action_set_org_always_on_limit,
   set_org_max_sandboxes: messages.admin_action_set_org_max_sandboxes,
+  set_workspace_always_on_limit: messages.admin_action_set_org_always_on_limit,
   update_user: messages.admin_action_update_user,
   void_org_monthly_pool: messages.admin_action_void_org_monthly_pool,
 };
@@ -498,6 +501,7 @@ function targetTypeLabel(type: string): string {
     redeem_code: messages.admin_target_type_redeem_code,
     session: messages.admin_target_type_session,
     user: messages.admin_target_type_user,
+    user_workspace: messages.admin_target_type_workspace,
     workspace: messages.admin_target_type_workspace,
   };
   return labels[type]?.() ?? humanize(type);

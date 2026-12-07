@@ -177,7 +177,9 @@ export class AccountSources {
       if (!p.runtimes.includes(runtime)) return false;
       if (isMachine(p)) return this.localActive(runtime);
       const borrowedHost = isObject(p.share) && p.share.borrowed === true ? String(p.share.host ?? "") : "";
-      return !borrowedHost.startsWith(INSTANCE_HOST);
+      // `salix:device` is this enrolled station's own single-workspace connection (`cli.ts writeDeviceInstance`);
+      // desktop multi-workspace instances (`salix:<ws>`) stay excluded from unscoped hosts.
+      return !borrowedHost.startsWith(INSTANCE_HOST) || borrowedHost === `${INSTANCE_HOST}device`;
     });
   }
 }

@@ -264,7 +264,11 @@ defmodule SalixAgent.Loops do
         "config" => config,
         # The person this Loop acts for, recorded at creation because at run
         # time there is no activation to ask. The column keeps its stored name.
-        "ifc" => put_present(%{}, "creator", SalixAgent.Principal.creator(ctx))
+        "ifc" =>
+          %{}
+          |> put_present("creator", SalixAgent.Principal.creator(ctx))
+          # The chat it was asked in, for the CFT dashboard (`SalixAgent.OriginChat`).
+          |> put_present("origin_chat", SalixAgent.OriginChat.from_ctx(ctx))
       }
 
       # A replacement keeps the name and config the call leaves out.
@@ -470,6 +474,74 @@ defmodule SalixAgent.Loops do
   defp list_records(owner) do
     with {:ok, records} <- Store.list_by_agent(owner_agent(owner)),
          do: {:ok, Enum.filter(records, &in_scope?(&1, owner))}
+  end
+
+  @doc """
+  All Loops of one Swarm, for its admin dashboard: the Loops owned by any
+  of `agent_ids` or held by `group_id` (Task Loops, the Agents' own Loops
+  and proactive watches alike), via the owner indexes with no artificial
+  truncation cap so callers can page through every Loop.
+
+  Each view carries the Loop's identity, Task, trigger, limits, runs and
+  lifecycle, plus `kind` (`task`, `proactive` or `agent`), `creator` (the
+  encoded principal it acts for, or nil), `created_by`
+  (`%{"kind" => "person" | "agent" | "system", ...}`, or nil when the row
+  names nobody) and `origin_chat` (`SalixAgent.OriginChat`, or nil). Live
+  Loops come first, then ended ones. No program config, checkpoint or
+  secret leaves Salix.
+  """
+  @spec list_for_owners([String.t()], String.t() | nil) :: {:ok, [map()]} | {:error, term()}
+  def list_for_owners(agent_ids, group_id)
+      when is_list(agent_ids) and (is_binary(group_id) or is_nil(group_id)) do
+    with {:ok, rows} <- Store.list_for_owners(agent_ids, group_id),
+         do: {:ok, Enum.map(rows, &owner_view/1)}
+  end
+
+  defp owner_view(row) do
+    kind =
+      cond do
+        is_binary(row["task_conversation_id"]) -> "task"
+        row["proactive"] == true -> "proactive"
+        true -> "agent"
+      end
+
+    row
+    |> Map.drop(["proactive"])
+    |> Map.merge(%{
+      "loop_id" => row["id"],
+      "kind" => kind,
+      "run_count" => row["run_count"] || 0,
+      "created_by" => created_by(row["creator"])
+    })
+    |> Map.delete("id")
+  end
+
+  defp created_by(encoded) when is_binary(encoded) do
+    case SalixAgent.Principal.decode(encoded) do
+      {:ok, principal} ->
+        case SalixAgent.Principal.key(principal) do
+          {:agent, id} -> %{"kind" => "agent", "agent_id" => id}
+          :system -> %{"kind" => "system"}
+          _person -> %{"kind" => "person"}
+        end
+
+      :error ->
+        nil
+    end
+  end
+
+  defp created_by(_encoded), do: nil
+
+  @doc """
+  End the Loop `loop_id` of `owner` by hand: the Loop ends with reason
+  `cancelled`, keeps its row and runs no more. A Loop Task hears of the end
+  and is cancelled with it (`TaskOwner`). An ended Loop stays ended.
+  """
+  @spec end_owned(owner(), String.t()) :: {:ok, map()} | {:error, term()}
+  def end_owned(owner, loop_id) when is_binary(loop_id) do
+    with {:ok, _current} <- owned(loop_id, owner),
+         {:ok, record} <- end_loop(loop_id, "cancelled"),
+         do: {:ok, public(record)}
   end
 
   @doc """

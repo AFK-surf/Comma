@@ -59,6 +59,7 @@ defmodule SalixStore.OAuth.Adapters.Lark do
     docs:permission.member:retrieve
     docs:permission.member:apply
     docs:permission.setting:read
+    im:message:readonly
     im:message.group_msg:get_as_user
     im:message.send_as_user
     calendar:calendar
@@ -201,12 +202,23 @@ defmodule SalixStore.OAuth.Adapters.Lark do
   # documents. Only such a request fails when the app does not offer the
   # scope. Any other list replaces the defaults, for an app that offers
   # fewer scopes.
+  # Retired scopes that Feishu/Lark reject on the authorize screen: map each to
+  # its active replacement so callers naming the old scope do not break sign-in.
+  @retired_scope_replacements %{
+    "im:message.history:readonly" => "im:message:readonly"
+  }
+
   defp requested_scopes(scopes) when scopes in [nil, []], do: @default_scopes
 
   defp requested_scopes(scopes) do
-    if Enum.all?(scopes, &(&1 in @on_demand_scope_names)),
-      do: Enum.uniq(@default_scopes ++ scopes),
-      else: Enum.uniq(scopes ++ ["offline_access"])
+    normalized =
+      scopes
+      |> Enum.map(&Map.get(@retired_scope_replacements, &1, &1))
+      |> Enum.uniq()
+
+    if Enum.all?(normalized, &(&1 in @on_demand_scope_names)),
+      do: Enum.uniq(@default_scopes ++ normalized),
+      else: Enum.uniq(normalized ++ ["offline_access"])
   end
 
   @impl true

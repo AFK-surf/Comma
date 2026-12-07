@@ -377,7 +377,7 @@ defmodule BridgeForTeamsWeb.MCP.Tools do
           "type" => "object",
           "description" =>
             "Exactly one of: memory_writers {restricted, writers}, supervisors [..], " <>
-              "inbound_whitelist {restricted, members}."
+              "inbound_whitelist {restricted, members, deny_external?, departments?}."
         }
       },
       required: ["org", "swarm_id", "body"],

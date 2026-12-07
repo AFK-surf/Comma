@@ -36,6 +36,7 @@ import {
   type WorkspaceSections,
 } from "./UserWorkspaceBillingModel";
 import { WorkspaceSandboxLimitSection } from "./WorkspaceSandboxLimitSection";
+import { WorkspaceAlwaysOnSection } from "./WorkspaceAlwaysOnSection";
 import { WorkspaceSignalSection } from "./WorkspaceSignalSection";
 import { messages } from "@comma/i18n";
 
@@ -154,10 +155,13 @@ function WorkspaceBillingContent({
         <WorkspaceAgentModelsSection model={sections.agentModels} />
       ) : null}
 
-      {ready && (sections?.signal || sections?.sandboxLimit) ? (
+      {ready && (sections?.signal || sections?.sandboxLimit || sections?.alwaysOn) ? (
         <AdminSection title={messages.admin_runtime()}>
           {ready && sections?.sandboxLimit ? (
             <WorkspaceSandboxLimitSection model={sections.sandboxLimit} />
+          ) : null}
+          {ready && sections?.alwaysOn ? (
+            <WorkspaceAlwaysOnSection model={sections.alwaysOn} />
           ) : null}
           {ready && sections?.signal ? (
             <WorkspaceSignalSection model={sections.signal} />

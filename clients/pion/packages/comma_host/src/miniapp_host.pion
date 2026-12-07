@@ -31,6 +31,7 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "const post=(m)=>{if(window.mbuiHost)window.mbuiHost.post(JSON.stringify(m));};\n" +
 "class CommaError extends Error{constructor(code,message){super(message);this.name=\"CommaError\";Object.defineProperty(this,\"code\",{value:code,enumerable:true});}}\n" +
 "const bytes=(v)=>{if(v&&typeof v===\"object\"&&typeof v.$bytes===\"string\"){const s=atob(v.$bytes);const u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}return v;};\n" +
+"const enc=(v)=>{const u=v instanceof ArrayBuffer?new Uint8Array(v):ArrayBuffer.isView(v)?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null;if(!u)throw new CommaError(\"invalid\",\"data is text or bytes\");let s=\"\";for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return{$bytes:btoa(s)};};\n" +
 "Object.defineProperty(window,\"__commaAnswer\",{value:(id,a)=>{const p=pending.get(id);if(!p)return;pending.delete(id);if(a&&a.status===\"done\")p.ok(a.value);else p.no(new CommaError((a&&a.code)||\"failed\",(a&&a.message)||\"The call failed.\"));}});\n" +
 "const OPS={\"identity.basic\":[\"viewer\"],\"ai.chat\":[\"ai.chat\",\"ai.decide\"],\"web.search\":[\"web.search\"],\"chat.draft\":[\"chat.draft\"],\"tasks.create\":[\"tasks.propose\"],\"files.pick\":[\"files.pick\"],\"drive.app_folder\":[\"drive.list\",\"drive.read\",\"drive.write\",\"drive.delete\"],\"calendar.read\":[\"calendar.events\"],\"notifications\":[\"notify\"],\"clipboard.write\":[\"clipboard.write\"],\"links.open\":[\"links.open\"],\"clipboard.read\":[\"clipboard.read\"]};\n" +
 "const caps=new Set(Array.isArray(init.capabilities)?init.capabilities:[]);const scopes=new Set(Array.isArray(init.storage)?init.storage:[]);\n" +
@@ -39,7 +40,8 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "const text=(n,v)=>{if(typeof v!==\"string\")throw new CommaError(\"invalid\",n+\" must be a string.\");return v;};\n" +
 "const store=(s)=>Object.freeze({get:async(key)=>call(\"storage.\"+s+\".get\",{key:text(\"key\",key)}),put:async(key,value,o)=>call(\"storage.\"+s+\".put\",o&&o.ifVersion!==undefined?{key:text(\"key\",key),value,ifVersion:o.ifVersion}:{key:text(\"key\",key),value}),delete:async(key)=>{await call(\"storage.\"+s+\".delete\",{key:text(\"key\",key)});},list:async(o)=>{const a={};if(o&&o.prefix!==undefined)a.prefix=o.prefix;if(o&&o.after!==undefined)a.after=o.after;if(o&&o.limit!==undefined)a.limit=o.limit;return call(\"storage.\"+s+\".list\",a);}});\n" +
 "let theme=init.theme===\"dark\"?\"dark\":\"light\";const themed=new Set();\n" +
-"Object.defineProperty(window,\"__commaTheme\",{value:(t)=>{theme=t===\"dark\"?\"dark\":\"light\";document.documentElement.dataset.theme=theme;for(const l of themed){try{l({theme})}catch(e){queueMicrotask(()=>{throw e})}}}});\n" +
+"const paint=(t,k)=>{const r=document.documentElement;theme=t===\"dark\"?\"dark\":\"light\";r.dataset.theme=theme;r.style.colorScheme=theme;const ok={};if(k&&typeof k===\"object\")for(const n of Object.keys(k)){const v=k[n];if(/^--[a-zA-Z0-9-]{1,64}$/.test(n)&&typeof v===\"string\"&&v.length<300&&!/[;{}]|url\\(/i.test(v)){r.style.setProperty(n,v);ok[n]=v;}}return ok;};\n" +
+"Object.defineProperty(window,\"__commaTheme\",{value:(t,k)=>{const tokens=paint(t,k);for(const l of themed){try{l({theme,tokens:{...tokens}})}catch(e){queueMicrotask(()=>{throw e})}}}});\n" +
 "const comma={app:Object.freeze(init.app||{}),get theme(){return theme},locale:init.locale||\"en\",timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,supports,\n" +
 "viewer:()=>call(\"viewer\",{}),\n" +
 "ai:Object.freeze({chat:(messages)=>call(\"ai.chat\",{messages}),decide:(r)=>call(\"ai.decide\",r)}),\n" +
@@ -47,17 +49,17 @@ let SDK_JS : String = "(()=>{\"use strict\";\n" +
 "chat:Object.freeze({draft:async(t)=>{await call(\"chat.draft\",{text:t});}}),\n" +
 "tasks:Object.freeze({propose:(t)=>call(\"tasks.propose\",{text:t})}),\n" +
 "files:Object.freeze({pick:(o)=>call(\"files.pick\",o||{})}),\n" +
-"drive:Object.freeze({list:(path=\"\")=>call(\"drive.list\",{path}),read:async(path)=>{const v=await call(\"drive.read\",{path});return{data:bytes(v.data),mime:v.mime};},write:async(path,data)=>{if(typeof data!==\"string\")data=new TextDecoder().decode(data);await call(\"drive.write\",{path,data});},delete:async(path)=>{await call(\"drive.delete\",{path});}}),\n" +
+"drive:Object.freeze({list:(path=\"\")=>call(\"drive.list\",{path}),read:async(path)=>{const v=await call(\"drive.read\",{path});return{data:bytes(v.data),mime:v.mime};},write:async(path,data)=>{if(typeof data!==\"string\")data=enc(data);await call(\"drive.write\",{path,data});},delete:async(path)=>{await call(\"drive.delete\",{path});}}),\n" +
 "calendar:Object.freeze({events:(r)=>call(\"calendar.events\",{from:new Date(r.from).toISOString(),to:new Date(r.to).toISOString()})}),\n" +
 "notify:async(title,body)=>{await call(\"notify\",body===undefined?{title}:{title,body});},\n" +
 "clipboard:Object.freeze({write:async(t)=>{await call(\"clipboard.write\",{text:t});},read:async()=>(await call(\"clipboard.read\",{})).text}),\n" +
 "open:(url)=>call(\"links.open\",{url}),\n" +
 "storage:Object.freeze({app:store(\"app\"),user:store(\"user\"),device:store(\"device\")}),\n" +
-"backend:Object.freeze({fetch:async(path,i={})=>{const headers={};new Headers(i.headers).forEach((v,k)=>{headers[k]=v;});let body=i.body;if(body instanceof URLSearchParams){if(!headers[\"content-type\"])headers[\"content-type\"]=\"application/x-www-form-urlencoded;charset=UTF-8\";body=body.toString();}else if(body!==undefined&&body!==null&&typeof body!==\"string\"){throw new CommaError(\"invalid\",\"Use a string or URLSearchParams body.\");}const r=await call(\"backend.fetch\",{path,method:(i.method||\"GET\").toUpperCase(),headers,body});const empty=r.status===204||r.status===205||r.status===304;return new Response(empty?null:bytes(r.body),{status:r.status,headers:r.headers||{}});}}),\n" +
+"backend:Object.freeze({fetch:async(path,i={})=>{const headers={};new Headers(i.headers).forEach((v,k)=>{headers[k]=v;});let body=i.body;if(body instanceof URLSearchParams){if(!headers[\"content-type\"])headers[\"content-type\"]=\"application/x-www-form-urlencoded;charset=UTF-8\";body=body.toString();}else if(typeof Blob!==\"undefined\"&&body instanceof Blob){if(body.type&&!headers[\"content-type\"])headers[\"content-type\"]=body.type;body=enc(await body.arrayBuffer());}else if(body instanceof ArrayBuffer||ArrayBuffer.isView(body)){body=enc(body);}else if(body!==undefined&&body!==null&&typeof body!==\"string\"){throw new CommaError(\"invalid\",\"Use a string, ArrayBuffer, Blob or URLSearchParams body.\");}const r=await call(\"backend.fetch\",{path,method:(i.method||\"GET\").toUpperCase(),headers,body});const empty=r.status===204||r.status===205||r.status===304;return new Response(empty?null:bytes(r.body),{status:r.status,headers:r.headers||{}});}}),\n" +
 "asset:(p)=>\"/\"+String(p).replace(/^\\.?\\/+/,\"\"),\n" +
 "onTheme:(l)=>{themed.add(l);return()=>{themed.delete(l);};}};\n" +
 "Object.defineProperty(window,\"comma\",{value:Object.freeze(comma),enumerable:true});\n" +
-"document.documentElement.dataset.theme=theme;\n" +
+"paint(theme,init.tokens);\n" +
 "addEventListener(\"DOMContentLoaded\",()=>post({t:\"ready\"}));\n" +
 "})();\n"
 
@@ -318,6 +320,13 @@ pub fn with_sdk(html : String) -> String {
 }
 
 ///|
+/// What a page runs as the theme changes to `dark` or light: Comma's tokens for it set on its `<html>`, then its
+/// `onTheme` listeners told (MiniAppFrame's `theme` message).
+pub fn theme_script(dark : Bool) -> String {
+  "window.__commaTheme&&window.__commaTheme(" + (if dark { "'dark'" } else { "'light'" }) + "," + comma_protocol::encode(comma_bridge::mini_app_tokens()) + ")"
+}
+
+///|
 /// The SDK for a frame of `init` (its JSON).
 pub fn sdk_for(init : String) -> String {
   SDK_JS.replace("__INIT__", init)
@@ -480,7 +489,7 @@ fn MiniAppHost::pump(self : MiniAppHost) -> Unit {
     let dark = comma_ui::is_dark()
     if dark != p.dark {
       p.dark = dark
-      p.view.script("window.__commaTheme&&window.__commaTheme(" + (if dark { "'dark'" } else { "'light'" }) + ")")
+      p.view.script(theme_script(dark))
     }
     match self.bridge.mini_app_key(p.app) {
       Some(key) => {

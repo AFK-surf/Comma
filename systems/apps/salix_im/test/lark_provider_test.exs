@@ -1477,6 +1477,48 @@ defmodule SalixIM.LarkProviderTest do
                        %{"reply_in_thread" => false}, _params}
     end
 
+    # A CMFT machine's call carries no chat type, and the Router may ask for a
+    # thread: a private chat still gets none, so the answer stays in the chat
+    # after the progress card.
+    test "a reply in a private chat opens no thread without a chat type or when asked", ctx do
+      SystemsRuntime.put_env(:salix_im, :lark_test_chats, %{@private => %{"chat_mode" => "p2p"}})
+
+      assert {:ok, _sent} =
+               call(
+                 ctx,
+                 "lark.send_message",
+                 %{"text" => "Hi.", "reply_to" => "om_dm", "reply_in_thread" => true},
+                 origin(ctx, @private, "om_dm")
+               )
+
+      assert_received {:lark_api, "POST", ["im", "v1", "messages", "om_dm", "reply"],
+                       %{"reply_in_thread" => false}, _params}
+    end
+
+    # A CMFT machine's call names no reply origin, only its inputs, and the
+    # chat cannot be read: the input's own chat type keeps the reply out of a
+    # thread.
+    test "a CMFT reply in a private chat opens no thread from its input's chat type", ctx do
+      person = put_in(origin(ctx, @private, "om_dm"), ["provider_context", "chat_type"], "p2p")
+
+      source = Map.put(history_item("om_dm", @user, "how many cars?"), "chat_id", @private)
+      SystemsRuntime.put_env(:salix_im, :lark_test_history, %{@private => [source]})
+
+      assert {:ok, _sent} =
+               Provider.call_api(ctx.router_id, "lark", "lark.send_message", %{
+                 "connect_id" => ctx.connect["connect_id"],
+                 "params" => %{"chat_id" => @private, "text" => "Hi.", "reply_to" => "om_dm"},
+                 "tool_context" => %{
+                   "acting" => SalixStore.ActingPerson.encode({:person, person, nil}),
+                   "reply_origin" => nil,
+                   "trusted_origins" => [person]
+                 }
+               })
+
+      assert_received {:lark_api, "POST", ["im", "v1", "messages", "om_dm", "reply"],
+                       %{"reply_in_thread" => false}, _params}
+    end
+
     test "the bot's own message never prompts the Router", ctx do
       own =
         message_event("om_own", @private, "p2p", "done",

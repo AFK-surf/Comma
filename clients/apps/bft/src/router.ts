@@ -8,9 +8,9 @@ import type { BftSession, BftWizardStep } from "./api";
  * `/orgs/:org/fin` (Runners), `/orgs/:org/plugins`, the Settings pages,
  * the Meetings pages, `/orgs/:org/daily-brief`, the Slack triage pages, the
  * Feishu / Lark triage pages, `/orgs/:org/data-policy` (Data policy),
- * `/orgs/:org/projects`, every page of an Agent Swarm: Overview, Agents,
- * Devices, Plugins, Skills, Tasks, Connections and Settings
- * (`/orgs/:org/projects/:id[/agents|/devices|/plugins|/skills|/stillfail|/tasks|/connections|/settings]`,
+ * `/orgs/:org/usage`, `/orgs/:org/projects`, every page of an Agent Swarm: Overview, Agents,
+ * Devices, Plugins, Skills, Usage, Tasks, Connections and Settings
+ * (`/orgs/:org/projects/:id[/agents|/devices|/plugins|/skills|/stillfail|/usage|/tasks|/connections|/settings]`,
  * plus the retired Websites, Schedules, Integrations and Access addresses),
  * one agent at `/orgs/:org/projects/:id/agents/:agent`, one plugin at
  * `/orgs/:org/projects/:id/plugins/:plugin`, one task at
@@ -52,6 +52,8 @@ export type BftRoute =
   | { name: "root" }
   | { name: "org-overview"; org: string }
   | { name: "org-group-coverage"; org: string }
+  | { name: "org-usage"; org: string }
+  | { name: "org-schedules"; org: string }
   | { name: "org-health"; org: string; tab?: string }
   | { name: "org-members"; org: string }
   | { name: "org-runners"; org: string }
@@ -92,7 +94,11 @@ export type BftRoute =
       retired?: true;
     }
   | {
-      name: "project-devices" | "project-skills" | "project-stillfail";
+      name:
+        | "project-devices"
+        | "project-skills"
+        | "project-stillfail"
+        | "project-usage";
       org: string;
       project: string;
     }
@@ -131,6 +137,8 @@ const orgPages = {
   "data-policy": "org-data-policy",
   "daily-brief": "org-daily-brief",
   "group-coverage": "org-group-coverage",
+  usage: "org-usage",
+  schedules: "org-schedules",
 } as const;
 
 /** Agent Swarm pages by their last path segment, and whether the address is retired. */
@@ -175,7 +183,7 @@ export function matchRoute(pathname: string): BftRoute {
       };
     }
     const page =
-      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|data-policy|daily-brief|group-coverage)$/.exec(
+      /^\/orgs\/([^/]+)\/(members|fin|projects|plugins|data-policy|daily-brief|group-coverage|usage|schedules)$/.exec(
         path
       );
     if (page?.[1] && page[2]) {
@@ -263,7 +271,9 @@ export function matchRoute(pathname: string): BftRoute {
       };
     }
     const devices =
-      /^\/orgs\/([^/]+)\/projects\/([^/]+)\/(devices|skills|stillfail)$/.exec(path);
+      /^\/orgs\/([^/]+)\/projects\/([^/]+)\/(devices|skills|stillfail|usage)$/.exec(
+        path
+      );
     if (devices?.[1] && devices[2]) {
       return {
         name:
@@ -271,7 +281,9 @@ export function matchRoute(pathname: string): BftRoute {
             ? "project-skills"
             : devices[3] === "stillfail"
               ? "project-stillfail"
-              : "project-devices",
+              : devices[3] === "usage"
+                ? "project-usage"
+                : "project-devices",
         org: decodeURIComponent(devices[1]),
         project: decodeURIComponent(devices[2]),
       };

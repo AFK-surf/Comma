@@ -122,5 +122,7 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     refute tg_prompt == lark_prompt
     assert tg_prompt =~ "team_knowledge"
     assert tg_prompt =~ "context_candidates"
+    assert tg_prompt =~ "expression_context.allowed_emojis"
+    assert lark_prompt =~ "expression_context.allowed_emojis"
   end
 end

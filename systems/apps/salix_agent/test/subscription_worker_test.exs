@@ -89,33 +89,6 @@ defmodule SalixAgent.SubscriptionWorkerTest do
       )
     end
 
-    # Antigravity serves Gemini through Cloud Code SSE, also for blocking calls.
-    def call(%{request_path: "/v1internal:" <> _} = conn, owner) do
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      SystemsRuntime.Proc.send(owner, {:upstream, conn.request_path, Jason.decode!(body)})
-
-      event = %{
-        "response" => %{
-          "candidates" => [
-            %{
-              "content" => %{"role" => "model", "parts" => [%{"text" => "Hello"}]},
-              "finishReason" => "STOP"
-            }
-          ],
-          "usageMetadata" => %{
-            "promptTokenCount" => 3,
-            "candidatesTokenCount" => 1,
-            "totalTokenCount" => 4
-          },
-          "modelVersion" => "gemini-3-flash"
-        }
-      }
-
-      conn
-      |> Plug.Conn.put_resp_content_type("text/event-stream")
-      |> Plug.Conn.send_resp(200, "data: " <> Jason.encode!(event) <> "\n\n")
-    end
-
     def call(%{request_path: "/chat/completions"} = conn, owner) do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       data = Jason.decode!(body)
@@ -406,9 +379,6 @@ defmodule SalixAgent.SubscriptionWorkerTest do
             "expired" => DateTime.to_iso8601(DateTime.add(SystemsClock.utc_now(), 3600))
           },
           case provider do
-            "gemini" ->
-              %{"project_id" => "project-1"}
-
             "kimi-code" ->
               %{"device_id" => "device-1"}
 
@@ -424,7 +394,6 @@ defmodule SalixAgent.SubscriptionWorkerTest do
   @models %{
     "codex" => {"gpt-5.5", SalixLlm.OpenAIResponses},
     "claude" => {"claude-sonnet-4-6", SalixLlm.Anthropic},
-    "gemini" => {"gemini-3-flash", SalixLlm.OpenAIChat},
     "grok" => {"grok-build", SalixLlm.OpenAIResponses},
     "kimi-code" => {"kimi-for-coding", SalixLlm.Anthropic},
     "github-copilot" => {"gpt-4.1", SalixLlm.OpenAIChat}

@@ -5601,7 +5601,6 @@ defmodule CommaWeb.RouterTest do
 
     # Each plan serves a catalog model it lists, over its own wire protocol.
     for {provider, mode, model, protocol, op} <- [
-          {"gemini", nil, "gemini-3-flash", "chat_completions", "/v1/chat/completions"},
           {"grok", "device", "grok-4.3", "responses", "/v1/responses"},
           {"kimi-code", "device", "kimi-for-coding-highspeed", "anthropic", "/v1/messages"},
           {"github-copilot", "device", "gemini-3.5-flash", "chat_completions",

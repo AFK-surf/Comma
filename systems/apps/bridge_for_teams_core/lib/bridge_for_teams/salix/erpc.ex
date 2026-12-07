@@ -69,6 +69,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @oauth_bindings Salix.Control.OAuthBindings
   @oauth_flow SalixWeb.OAuthFlow
   @station_stats SalixStore.StationStats
+  @llm_usage SalixWeb.LLMUsageReport
   @stillfail_devices SalixEnv.StillfailDevices
   @conversations SalixIM.Conversations
   @conversation_attachments SalixIM.ConversationAttachments
@@ -120,6 +121,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @group_api_keys Salix.Control.GroupApiKeys
   @schedules SalixCluster.Schedules
   @task_schedules SalixCluster.TaskSchedules
+  @loops SalixAgent.Loops
 
   # ---- Control plane ----
   @impl true
@@ -960,6 +962,22 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def data_policy_departments(tenant_id, group_id, connect_id),
+    do:
+      call(@memory_writers, :departments, [tenant_id, group_id, connect_id],
+        hint: group_id,
+        timeout: 30_000
+      )
+
+  @impl true
+  def data_policy_department_members(tenant_id, group_id, connect_id, departments),
+    do:
+      call(@memory_writers, :department_members, [tenant_id, group_id, connect_id, departments],
+        hint: group_id,
+        timeout: 60_000
+      )
+
+  @impl true
   def slack_history_source_authority(request),
     do:
       call(@slack_history_reader, :source_authority, [request],
@@ -1631,6 +1649,14 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def llm_usage(tenant_id, group_ids, span),
+    do: call(@llm_usage, :report, [tenant_id, group_ids, span], hint: tenant_id, timeout: 30_000)
+
+  @impl true
+  def llm_usage_totals(tenant_id, group_id, from),
+    do: call(@llm_usage, :totals, [tenant_id, group_id, from], hint: group_id)
+
+  @impl true
   def stillfail_stations(group_id),
     do: call(@stillfail_devices, :list, [group_id], hint: group_id)
 
@@ -1794,6 +1820,23 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def delete_schedule(schedule_id),
     do: call(@schedules, :delete, [schedule_id], hint: schedule_id)
+
+  # ---- Background Loops ----
+  @impl true
+  def list_loops_for_owners(agent_ids, group_id) when is_list(agent_ids),
+    do: call(@loops, :list_for_owners, [agent_ids, group_id])
+
+  @impl true
+  def pause_loop(agent_id, loop_id),
+    do: call(@loops, :pause, [agent_id, loop_id], hint: agent_id)
+
+  @impl true
+  def resume_loop(agent_id, loop_id),
+    do: call(@loops, :resume, [agent_id, loop_id], hint: agent_id)
+
+  @impl true
+  def end_loop(agent_id, loop_id),
+    do: call(@loops, :end_owned, [agent_id, loop_id], hint: agent_id)
 
   @impl true
   def create_schedule(attrs) do

@@ -1081,7 +1081,7 @@ defmodule SalixIM.Triage.IdentityContract do
          true <- selector_sha256 == claim["request_selector_sha256"],
          true <-
            get_in(transport_result, ["receipt", "operation"]) ==
-             ChannelBatch.operation(raw_bundle["source_authority"]),
+             clickhouse_bundle_operation(raw_bundle),
          {:ok, observation_sha256} <- canonical_sha256(raw_bundle["source_observation"]),
          true <- observation_sha256 == claim["source_observation_sha256"],
          {:ok, profile} <- identity_profile_v2(raw_bundle, claim["source_origin_sha256"]),
@@ -1157,12 +1157,23 @@ defmodule SalixIM.Triage.IdentityContract do
     authority = raw_bundle["source_authority"]
     connect = raw_bundle["connect_identity"]
 
-    if raw_bundle["schema"] in @clickhouse_bundle_schemas do
-      ChannelBatch.selector(authority, connect, raw_bundle["sealed_events"])
-    else
-      slack_request_selector(raw_bundle, authority)
+    cond do
+      raw_bundle["schema"] == @private_bundle_v8_schema ->
+        ChannelBatch.channel_selector(authority, connect, raw_bundle["sealed_events"])
+
+      raw_bundle["schema"] in @clickhouse_bundle_schemas ->
+        ChannelBatch.thread_selector(authority, connect)
+
+      true ->
+        slack_request_selector(raw_bundle, authority)
     end
   end
+
+  defp clickhouse_bundle_operation(%{"schema" => @private_bundle_v8_schema}),
+    do: "clickhouse.channel_current"
+
+  defp clickhouse_bundle_operation(_raw_bundle),
+    do: "clickhouse.thread_current"
 
   defp slack_request_selector(raw_bundle, authority) do
     if request_operation(raw_bundle) == "conversations.history" do
@@ -1191,7 +1202,7 @@ defmodule SalixIM.Triage.IdentityContract do
       profile = %{
         "schema" => "comma.triage-identity-selector.v2",
         "provider" => connect["provider"],
-        "operation" => ChannelBatch.operation(raw_bundle["source_authority"]),
+        "operation" => clickhouse_bundle_operation(raw_bundle),
         "tenant_id" => connect["tenant_id"],
         "group_id" => connect["group_id"],
         "connect_id" => connect["connect_id"],

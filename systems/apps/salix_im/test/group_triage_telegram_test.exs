@@ -349,8 +349,8 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert_received {:handoff, ^group, content, metadata, source_id}
     assert source_id == "im_provider:telegram:#{connect["connect_id"]}:triage:#{batch_id}"
     assert content =~ "gpt-5 走中转站"
-    # The Router's Telegram tools set no reaction: it is not offered one.
-    refute content =~ "react"
+    # The Router now has `telegram.set_reaction`, so it may react too.
+    assert content =~ "react"
     assert %{"provider" => "telegram", "chat_id" => @chat, "message_id" => "60"} = metadata
     refute_received {:evaluated, _request}
     assert BotApi.requests() == []
@@ -568,5 +568,115 @@ defmodule SalixIM.GroupTriageTelegramTest do
     assert payload["knowledge_scope"] == "project"
     assert payload["scope_owner"] == %{"kind" => "project", "id" => project_id}
     assert payload["source_refs"] == ["telegram://#{connect["connect_id"]}/#{@chat}/60"]
+  end
+
+  test "supports expanded standard emojis, admin available_reactions, and custom emoji reactions",
+       %{connect: connect} do
+    # 1. Expanded standard Telegram emoji works directly.
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(80))
+    decide(%{"kind" => "reaction", "emoji_type" => "🔥"})
+
+    assert [{_batch, "applied"}] = run()
+    assert_received {:evaluated, request1}
+    assert "🔥" in request1["expression_context"]["allowed_emojis"]
+
+    assert [
+             {"setMessageReaction",
+              %{
+                "chat_id" => @chat,
+                "message_id" => 80,
+                "reaction" => [%{"type" => "emoji", "emoji" => "🔥"}]
+              }}
+           ] = BotApi.requests()
+
+    # 2. Admin-configured available_reactions restricts standard emojis and enables group custom_emoji_id.
+    :ok =
+      SalixIM.ProviderObservations.record_telegram_chat_info(connect, @chat, %{
+        "id" => -1001,
+        "type" => "supergroup",
+        "title" => "中转站用户群",
+        "sticker_set_name" => "team_stickers",
+        "custom_emoji_sticker_set_name" => "team_custom_emojis",
+        "available_reactions" => [
+          %{"type" => "emoji", "emoji" => "🎉"},
+          %{"type" => "custom_emoji", "custom_emoji_id" => "5368324170671202286"}
+        ]
+      })
+
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(81))
+    decide(%{"kind" => "reaction", "emoji_type" => "custom_emoji:5368324170671202286"})
+
+    assert [{_batch, "applied"}] = run()
+    assert_received {:evaluated, request2}
+    ctx2 = request2["expression_context"]
+    assert ctx2["standard_emojis"] == ["🎉"]
+    assert ctx2["custom_emojis"] == ["custom_emoji:5368324170671202286"]
+    assert ctx2["sticker_set_name"] == "team_stickers"
+    assert ctx2["custom_emoji_sticker_set_name"] == "team_custom_emojis"
+
+    assert {"setMessageReaction",
+            %{
+              "chat_id" => @chat,
+              "message_id" => 81,
+              "reaction" => [
+                %{"type" => "custom_emoji", "custom_emoji_id" => "5368324170671202286"}
+              ]
+            }} = List.last(BotApi.requests())
+
+    # Disallowed standard emoji when chat restricts available_reactions fails validation.
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(82))
+    decide(%{"kind" => "reaction", "emoji_type" => "👍"})
+    requests_before = length(BotApi.requests())
+    assert [{_batch, "failed"}] = run()
+    assert length(BotApi.requests()) == requests_before
+  end
+
+  test "inbound message_reaction update exposes custom emoji on that message without waking Router",
+       %{connect: connect} do
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(90))
+
+    # Human adds a custom emoji reaction to message 90.
+    assert {:ok, :observed} =
+             SalixIM.ProviderHTTP.handle_telegram_update(connect, %{
+               "update_id" => 9001,
+               "message_reaction" => %{
+                 "chat" => %{"id" => -1001, "type" => "supergroup"},
+                 "message_id" => 90,
+                 "user" => %{"id" => 42, "is_bot" => false},
+                 "new_reaction" => [
+                   %{"type" => "custom_emoji", "custom_emoji_id" => "999000111222"}
+                 ]
+               }
+             })
+
+    # Bot's own reaction is ignored.
+    assert {:ok, :observed} =
+             SalixIM.ProviderHTTP.handle_telegram_update(connect, %{
+               "update_id" => 9002,
+               "message_reaction" => %{
+                 "chat" => %{"id" => -1001, "type" => "supergroup"},
+                 "message_id" => 90,
+                 "user" => %{"id" => 900, "is_bot" => true},
+                 "new_reaction" => [
+                   %{"type" => "custom_emoji", "custom_emoji_id" => "888888888"}
+                 ]
+               }
+             })
+
+    decide(%{"kind" => "reaction", "emoji_type" => "custom_emoji:999000111222"})
+    assert [{_batch, "applied"}] = run()
+    assert_received {:evaluated, request}
+
+    assert "custom_emoji:999000111222" in request["expression_context"]["custom_emojis"]
+    refute "custom_emoji:888888888" in request["expression_context"]["custom_emojis"]
+
+    assert [
+             {"setMessageReaction",
+              %{
+                "chat_id" => @chat,
+                "message_id" => 90,
+                "reaction" => [%{"type" => "custom_emoji", "custom_emoji_id" => "999000111222"}]
+              }}
+           ] = BotApi.requests()
   end
 end

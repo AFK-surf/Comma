@@ -3,6 +3,7 @@ name: browser-use
 description: Do the task on websites in the Comma in-app browser on the user's computer. Use when the user tags /browser-use.
 metadata:
   displayName: Browser use
+workspace_capability: local_computers
 ---
 
 # Browser use

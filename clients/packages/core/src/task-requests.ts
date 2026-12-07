@@ -1162,15 +1162,19 @@ export class TaskRequests {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account) || this.#loadSeq.get(prefer) !== seq) return;
-      const known = this.#workspaces.list(account.value);
-      if (askWorkspaces && !known?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
+      const resolved = askWorkspaces
+        ? yield* this.#workspaces.resolveOrRefresh(
+            account.value,
+            prefer,
+            Priority.shown,
+            prefer ? { strict: true } : undefined
+          )
+        : (this.#workspaces.resolveForAccount(
+            account.value,
+            prefer,
+            prefer ? { strict: true } : undefined
+          ) ?? null);
       if (this.#loadSeq.get(prefer) !== seq) return;
-      const resolved = this.#workspaces.resolveForAccount(
-        account.value,
-        prefer,
-        prefer ? { strict: true } : undefined
-      );
       const workspace = resolved?.id ?? null;
       const swarmEnabled =
         workspace !== null &&
@@ -1307,61 +1311,58 @@ export class TaskRequests {
         was.sent
       );
       // Read again whole: what did not change stays as it was (keep.ts).
-      this.#shown.set(
-        prefer,
-        share(was, {
-          workspace,
-          incoming: shownIncoming,
-          received: shownReceived,
-          incomingNextCursor: Option.isSome(incoming)
-            ? (incoming.value.next_cursor ?? null)
-            : was.incomingNextCursor,
-          incomingPageCount: Option.isSome(incoming)
-            ? incoming.value.data.filter((row) => row.status === "pending").length
-            : was.incomingPageCount,
-          grants: shownGrants,
-          targets: shownTargets,
-          sent: shownSent,
-          ...(Option.isSome(swarmSent) ? { swarmSent: swarmSent.value } : {}),
-          ...(Option.isSome(swarmTargets)
-            ? { swarmTargets: swarmTargets.value.data }
-            : {}),
-          ...(Option.isSome(cftPersonalLinks)
-            ? { cftPersonalLinks: cftPersonalLinks.value.links }
-            : {}),
-          // Without a workspace there are no grants: its people are those it may send to.
-          people:
-            shownTargets && (shownGrants || !workspace)
-              ? contactsOf(
-                  workspace,
-                  shownGrants ?? [],
-                  shownTargets,
-                  shownReceived ?? [],
-                  shownSent ?? [],
-                  shownBlocked ?? []
-                )
-              : null,
-          // Only a Team Workspace has blocks: other pages' values stay as they were.
-          ...(shownBlocked === null ? {} : { blocked: shownBlocked }),
-          links: value(
-            Option.map(links, (p) => p.data as ProviderUserLink[]),
-            was.links
-          ),
-          own: value(
-            Option.map(own, (o) => o.mode),
-            was.own
-          ),
-          error:
-            // A workspace still being set up is not a failure: the page waits and reads again.
-            provisioningWait === null &&
-            // The own-request mode is not among them: a server without it leaves the switch out.
-            ((workspace !== null &&
-              (Option.isNone(incoming) || Option.isNone(grants))) ||
-              Option.isNone(targets) ||
-              Option.isNone(sent) ||
-              Option.isNone(links)),
-        })
-      );
+      const next = share(was, {
+        workspace,
+        incoming: shownIncoming,
+        received: shownReceived,
+        incomingNextCursor: Option.isSome(incoming)
+          ? (incoming.value.next_cursor ?? null)
+          : was.incomingNextCursor,
+        incomingPageCount: Option.isSome(incoming)
+          ? incoming.value.data.filter((row) => row.status === "pending").length
+          : was.incomingPageCount,
+        grants: shownGrants,
+        targets: shownTargets,
+        sent: shownSent,
+        ...(Option.isSome(swarmSent) ? { swarmSent: swarmSent.value } : {}),
+        ...(Option.isSome(swarmTargets)
+          ? { swarmTargets: swarmTargets.value.data }
+          : {}),
+        ...(Option.isSome(cftPersonalLinks)
+          ? { cftPersonalLinks: cftPersonalLinks.value.links }
+          : {}),
+        // Without a workspace there are no grants: its people are those it may send to.
+        people:
+          shownTargets && (shownGrants || !workspace)
+            ? contactsOf(
+                workspace,
+                shownGrants ?? [],
+                shownTargets,
+                shownReceived ?? [],
+                shownSent ?? [],
+                shownBlocked ?? []
+              )
+            : null,
+        // Only a Team Workspace has blocks: other pages' values stay as they were.
+        ...(shownBlocked === null ? {} : { blocked: shownBlocked }),
+        links: value(
+          Option.map(links, (p) => p.data as ProviderUserLink[]),
+          was.links
+        ),
+        own: value(
+          Option.map(own, (o) => o.mode),
+          was.own
+        ),
+        error:
+          // A workspace still being set up is not a failure: the page waits and reads again.
+          provisioningWait === null &&
+          // The own-request mode is not among them: a server without it leaves the switch out.
+          ((workspace !== null && (Option.isNone(incoming) || Option.isNone(grants))) ||
+            Option.isNone(targets) ||
+            Option.isNone(sent) ||
+            Option.isNone(links)),
+      });
+      this.#shown.set(prefer, next);
       ctx.kernel.store.invalidate(topic);
       let wait: number | null = provisioningWait;
       if (this.#shown.get(prefer)?.error) {

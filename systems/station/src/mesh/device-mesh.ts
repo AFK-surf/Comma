@@ -72,6 +72,8 @@ function workspaceOf(credential: string): string {
 export class DeviceMeshAdmissions {
   /// Each run's facts, by the connection that was told them.
   readonly #runs = new Map<object, DeviceMeshFacts>();
+  /// Each run's connector instance host (`salix:<id>`), when known.
+  readonly #hosts = new Map<object, string>();
   /// The runs that dropped, each with what ends its grace.
   readonly #dropped = new Map<object, () => void>();
   readonly #listeners = new Set<() => void>();
@@ -87,7 +89,7 @@ export class DeviceMeshAdmissions {
   }
 
   /// What the run `via` was told now; null: it admits no one (it ended, or Salix took its facts back).
-  set(via: object, facts: DeviceMeshFacts | null): void {
+  set(via: object, facts: DeviceMeshFacts | null, host?: string): void {
     this.#dropped.get(via)?.();
     this.#dropped.delete(via);
     this.#stale.get(via)?.();
@@ -95,15 +97,30 @@ export class DeviceMeshAdmissions {
     if (facts) {
       if (this.looks) this.#stale.set(via, wall.after(this.#staleMs, () => this.set(via, null)));
       this.#runs.set(via, facts);
+      if (host) this.#hosts.set(via, host);
+      else this.#hosts.delete(via);
       // The run that replaces one that dropped is the one that knows: what it says stands, a revocation above all.
       for (const [other, cancel] of this.#dropped) {
         if (this.#runs.get(other)?.workspace !== facts.workspace) continue;
         cancel();
         this.#dropped.delete(other);
         this.#runs.delete(other);
+        this.#hosts.delete(other);
       }
-    } else if (!this.#runs.delete(via)) return;
+    } else {
+      this.#hosts.delete(via);
+      if (!this.#runs.delete(via)) return;
+    }
     for (const listener of [...this.#listeners]) listener();
+  }
+
+  /// The connector instance host (`salix:<id>`) for the active run serving `workspace`; null when unknown.
+  hostOf(workspace: string): string | null {
+    if (!workspace) return null;
+    for (const [via, facts] of this.#runs) {
+      if (workspaceIds(facts).includes(workspace)) return this.#hosts.get(via) ?? null;
+    }
+    return null;
   }
 
   /// The connection to Salix that told `via` went, and may come back.

@@ -102,4 +102,85 @@ defmodule SalixStore.LoopsStoreTest do
     assert {:ok, current} = Loops.get("l1")
     assert current["pending_events"] == %{}
   end
+
+  test "list_for_owners reads one Swarm's Loops, newest first, without program state" do
+    {:ok, _} = Loops.create(rec("own_old", %{"created_at" => 1_000}))
+
+    {:ok, _} =
+      Loops.create(
+        rec("task_in_group", %{
+          "agent_id" => "worker_x",
+          "task_conversation_id" => "cnv1_t",
+          "created_at" => 2_000
+        })
+      )
+
+    {:ok, _} =
+      Loops.create(
+        rec("watch", %{
+          "config" => %{"comma_proactive" => %{"matter" => "m"}},
+          "webhook_secret" => String.duplicate("s", 43),
+          "created_at" => 3_000
+        })
+      )
+
+    {:ok, _} =
+      Loops.create(rec("foreign", %{"group_id" => "grp_b", "agent_id" => "agent_b"}))
+
+    assert {:ok, rows} = Loops.list_for_owners(["agent_a"], "grp_a", 10)
+    assert Enum.map(rows, & &1["id"]) == ["watch", "task_in_group", "own_old"]
+
+    watch = hd(rows)
+    assert watch["proactive"] == true and watch["creator"] == "comma_user|u1"
+
+    refute Enum.any?(
+             ~w(config checkpoint pending_events webhook_secret ifc im_read),
+             &Map.has_key?(watch, &1)
+           )
+
+    assert {:ok, [%{"id" => "watch"}]} = Loops.list_for_owners(["agent_a"], "grp_a", 1)
+    assert {:ok, rows} = Loops.list_for_owners(["agent_a"], nil, 10)
+    assert Enum.map(rows, & &1["id"]) == ["watch", "own_old"]
+  end
+
+  test "list_for_owners keeps a live Loop ahead of newer ended ones" do
+    {:ok, _} = Loops.create(rec("live_old", %{"created_at" => 1_000}))
+
+    for {id, at} <- [{"ended_1", 2_000}, {"ended_2", 3_000}] do
+      {:ok, _} =
+        Loops.create(rec(id, %{"created_at" => at, "status" => "ended", "ended_at" => at}))
+    end
+
+    assert {:ok, [%{"id" => "live_old"}]} = Loops.list_for_owners(["agent_a"], "grp_a", 1)
+
+    assert {:ok, rows} = Loops.list_for_owners(["agent_a"], "grp_a", 3)
+    assert Enum.map(rows, & &1["id"]) == ["live_old", "ended_2", "ended_1"]
+  end
+
+  test "list_for_owners has an index path for both owner branches" do
+    # Seq scans are only priced out: a plan without an index path still shows one.
+    plan =
+      Repo.checkout(fn ->
+        Repo.query!("SET enable_seqscan = off")
+
+        try do
+          Loops.explain_list_for_owners(["agent_a", "agent_b"], "grp_a", 201)
+        after
+          Repo.query!("RESET enable_seqscan")
+        end
+      end)
+
+    refute plan =~ "Seq Scan"
+  end
+
+  test "list_for_owners returns all Loops past 201 without truncation" do
+    for n <- 1..205 do
+      {:ok, _} = Loops.create(rec("loop_#{n}", %{"created_at" => 1_000 + n}))
+    end
+
+    assert {:ok, rows} = Loops.list_for_owners(["agent_a"], "grp_a")
+    assert length(rows) == 205
+    assert hd(rows)["id"] == "loop_205"
+    assert List.last(rows)["id"] == "loop_1"
+  end
 end

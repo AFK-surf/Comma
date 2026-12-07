@@ -126,6 +126,43 @@ defmodule SalixStore.CxoConversationSearchTest do
     assert {:ok, []} = ConversationSearch.search_cxo_targets(tenant_id, "price before")
   end
 
+  test "a visible_from inside a millisecond hides that whole millisecond", %{
+    tenant_id: tenant_id
+  } do
+    swarm = group(tenant_id, 1)
+
+    assert :ok =
+             CxoReadTargets.replace(tenant_id, [
+               %{
+                 group_id: swarm,
+                 target_kind: "standard_swarm",
+                 visible_from: DateTime.add(@visible_from, 500, :microsecond)
+               }
+             ])
+
+    # Created in the millisecond visible_from falls in: before it.
+    project(swarm, "task-edge", "Ledger edge", @visible_ms, [
+      message("edge-1", 1, @visible_ms, "ledger entry early"),
+      message("edge-2", 2, @visible_ms + 1, "ledger entry late")
+    ])
+
+    project(swarm, "task-next", "Ledger next", @visible_ms + 1, [])
+
+    hits = search(tenant_id, "ledger")
+    edge = Enum.find(hits, &(&1["conversation_id"] == "task-edge"))
+    next = Enum.find(hits, &(&1["conversation_id"] == "task-next"))
+    assert length(hits) == 2
+    assert %{"matched_field" => "content", "message_id" => "edge-2", "title" => ""} = edge
+    assert %{"matched_field" => "title", "title" => "Ledger next"} = next
+    assert search(tenant_id, "entry early") == []
+
+    assert {:ok, %{entries: [entry], next: nil}} =
+             ConversationSearch.cxo_window(tenant_id, @visible_ms - 10, @visible_ms + 10)
+
+    assert %{"conversation_id" => "task-edge", "title" => "", "message_count" => 1} = entry
+    assert entry["first_message_at_ms"] == @visible_ms + 1
+  end
+
   test "the window lists visible Tasks by time, one bounded page at a time", %{
     tenant_id: tenant_id
   } do

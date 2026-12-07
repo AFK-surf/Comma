@@ -31,10 +31,7 @@ defmodule BridgeForTeams.DashboardProjection.ReconcilerTest do
       []
     end
 
-    def billing_history(agent_id, tenant_id, _opts) do
-      notify({:billing_history, agent_id, tenant_id})
-      {:ok, []}
-    end
+    def llm_usage_totals(_tenant_id, _group_id, _from), do: {:ok, %{}}
 
     defp notify(message) do
       if pid =

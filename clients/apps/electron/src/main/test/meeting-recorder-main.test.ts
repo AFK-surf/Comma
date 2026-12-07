@@ -67,7 +67,10 @@ const meeting = {
 };
 
 /** `clock`: the capture's clock, when a test sets the times its recordings start and stop. */
-async function setup({ clock }: { clock?: MainClock } = {}) {
+async function setup({
+  clock,
+  driveAvailable = true,
+}: { clock?: MainClock; driveAvailable?: boolean } = {}) {
   const directory = await realpath(
     await mkdtemp(join(tmpdir(), "comma-meeting-main-"))
   );
@@ -100,18 +103,23 @@ async function setup({ clock }: { clock?: MainClock } = {}) {
   const drive = new DriveRecordingStore(
     {
       state: async () =>
-        ({
-          status: "ready",
-          defaultSpace: "drive",
-          spaces: [{ id: "drive", sourcePath: localRoot }],
-        }) as never,
+        (driveAvailable
+          ? {
+              status: "ready",
+              defaultSpace: "drive",
+              spaces: [{ id: "drive", sourcePath: localRoot }],
+            }
+          : { status: "unavailable", spaces: [] }) as never,
       importFile: async ({ path, sourcePath }) => {
         const destination = join(localRoot, path);
         await mkdir(dirname(destination), { recursive: true });
         await copyFile(sourcePath, destination);
         return { status: "done" };
       },
-      write: async () => ({ status: "done" }),
+      write: async (input) => {
+        written.push(input);
+        return { status: "done" };
+      },
       list: async ({ prefix = "" }) => {
         const folder = dirname(prefix);
         const names = await readdir(join(localRoot, folder)).catch(() => []);
@@ -132,7 +140,8 @@ async function setup({ clock }: { clock?: MainClock } = {}) {
         };
       },
     },
-    async () => ""
+    async () => "",
+    recordingsDir
   );
   const capture = new AudioCaptureService({
     ...(clock ? { clock } : {}),
@@ -179,10 +188,7 @@ async function setup({ clock }: { clock?: MainClock } = {}) {
         return null;
       },
     }),
-    write: async (input) => {
-      written.push(input);
-      return { status: "done" };
-    },
+    write: (input) => drive.writeOutput(input),
     preferences: () => ({
       meetingStartRecording: defaultCommaClientSettings.meetingStartRecording,
       meetingHideRecorder: true,
@@ -379,6 +385,74 @@ describe("Main's meeting recorder commands", () => {
         { kind: "clientVisible", visible: true },
         { kind: "presence", state },
       ]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("isolates Team Workspace recordings and outputs in local storage even when personal Drive is unavailable", async () => {
+    const h = await setup({ driveAvailable: false });
+    try {
+      const started = ok<{ status: string }>(
+        await h.main.command({
+          op: "start",
+          input: {
+            lease: h.lease,
+            meeting,
+            localStorageWorkspaceId: "ws-team-1",
+          },
+        })
+      );
+      expect(started.status).toBe("recording");
+      h.frames();
+      const scratchRemoved = removal(/comma-recording-.*\.m4a$/);
+      const stopped = ok<{
+        status: "ready";
+        sourcePath: string;
+        recording: { driveFile: { space: string; path: string } };
+      }>(await h.main.command({ op: "stop", input: { lease: h.lease } }));
+      expect(stopped.status).toBe("ready");
+      expect(stopped.recording.driveFile.space).toBe("local:ws-team-1");
+      expect(stopped.sourcePath).toBe(
+        join(
+          h.recordingsDir,
+          "workspaces",
+          "ws-team-1",
+          stopped.recording.driveFile.path
+        )
+      );
+      await scratchRemoved;
+
+      const snapshot = ok<{ localFileRef: string; size: number }>(
+        await h.main.command({
+          op: "snapshot",
+          input: { lease: h.lease, sourcePath: stopped.sourcePath },
+        })
+      );
+      expect(snapshot.size).toBe((await readFile(stopped.sourcePath)).length);
+
+      const summaryPath = stopped.recording.driveFile.path.replace(
+        /\.m4a$/,
+        ".summary.md"
+      );
+      ok(
+        await h.main.command({
+          op: "write",
+          input: {
+            lease: h.lease,
+            space: "local:ws-team-1",
+            path: summaryPath,
+            content: Buffer.from("# Team Notes\n").toString("base64"),
+          },
+        })
+      );
+      expect(h.written).toEqual([]);
+      expect(
+        await readFile(
+          join(h.recordingsDir, "workspaces", "ws-team-1", summaryPath),
+          "utf8"
+        )
+      ).toBe("# Team Notes\n");
     } finally {
       await h.close();
     }

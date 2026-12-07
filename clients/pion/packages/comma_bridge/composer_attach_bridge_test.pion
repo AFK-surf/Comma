@@ -1,0 +1,136 @@
+// The composer's files through the bridge (Wave E-5 H): one whose upload failed is sent again from the bytes the bridge
+// kept, pasted or picked alike, and goes with the message (P1-091); the pictures among them reach the model while a
+// composer holds them and no longer (P1-004); an Agent command sent at Home is the Router chat's message as it stands
+// (P1-200).
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+let attach_route : String = "/v1/comma/groups/g_demo/files"
+
+// The demo app signed in, its uploads left for the test to answer; what was sent to Home.
+fn attach_run() -> (Run, Array[String]) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let home : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::UploadGroupFile(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        comma_core::CoreCmd::SendHomeMessage(w) => {
+          home.push(w)
+          app.dispatch(c)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (Run::{ app, b, cmds, opened }, home)
+}
+
+fn attach_answer(r : Run, status : Int, body : String) -> Unit {
+  debug_assert(r.app.host.respond("POST", attach_route, status, body), "an upload waits")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+}
+
+fn attach_do(r : Run, c : comma_app_state::MoreCmd) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+test "bridge attachments: a failed upload, pasted or picked, is sent again with its bytes and goes with the message" {
+  let (r, home) = attach_run()
+  let m = r.b.model
+  let pasted = fn() { signals::untracked(fn() { m.pasted_for("home") }).items[0].status }
+  attach_do(r, comma_app_state::MoreCmd::Attach("home", [("paste-1", "x.png", "PNG-BYTES".to_bytes())], true))
+  debug_assert(sent(r, "UploadGroupFile") == 1 && pasted() == comma_app_state::AttachmentStatus::Uploading, "on its way")
+  // (under way: pressed again, nothing more is sent)
+  attach_do(r, comma_app_state::MoreCmd::RetryAttachment("paste-1"))
+  debug_assert(sent(r, "UploadGroupFile") == 1, "one at a time")
+  attach_answer(r, 500, "{\"error\":\"boom\"}")
+  debug_assert(pasted() is comma_app_state::AttachmentStatus::AttachFailed(_), "failed")
+  attach_do(r, comma_app_state::MoreCmd::RetryAttachment("paste-1"))
+  debug_assert(sent(r, "UploadGroupFile") == 2 && pasted() == comma_app_state::AttachmentStatus::Uploading, "uploading again, asked again")
+  debug_assert(r.app.host.find("POST", attach_route) is Some(q) && q.req.body is Some(body) && body.contains("PNG-BYTES") && body.contains("filename=\"x.png\""), "with its own bytes and name")
+  attach_answer(r, 201, "{\"path\":\"/uploads/x.png\",\"name\":\"x.png\",\"size\":9}")
+  debug_assert(pasted() == comma_app_state::AttachmentStatus::Uploaded("/uploads/x.png"), "there")
+  attach_do(r, comma_app_state::MoreCmd::RemoveAttachment("paste-1"))
+  // (two picked at once, of one name and size: the failed one's own bytes go again)
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("a.txt", "first".to_bytes()), ("a.txt", "other".to_bytes())])
+  debug_assert(sent(r, "UploadGroupFile") == 4, "both on their way")
+  let ids : Array[Int] = []
+  for a in signals::untracked(fn() { m.ui.attachments.get() }) {
+    ids.push(a.id)
+  }
+  let stage = fn(i : Int) { signals::untracked(fn() { m.ui.attachments.get() })[i].stage }
+  attach_answer(r, 201, "{\"path\":\"/uploads/first.txt\",\"name\":\"a.txt\",\"size\":5}")
+  attach_answer(r, 503, "{\"error\":\"busy\"}")
+  debug_assert(stage(0) == comma_app_state::AttachStage::Attached("/uploads/first.txt") && stage(1) is comma_app_state::AttachStage::AttachRefused(_), "one there, one refused")
+  attach_do(r, comma_app_state::MoreCmd::RetryAttachment(comma_app_state::picked_key(ids[0])))
+  debug_assert(sent(r, "UploadGroupFile") == 4, "one that is there is not sent again")
+  attach_do(r, comma_app_state::MoreCmd::RetryAttachment(comma_app_state::picked_key(ids[1])))
+  debug_assert(sent(r, "UploadGroupFile") == 5 && stage(1) == comma_app_state::AttachStage::Attaching, "uploading again")
+  debug_assert(r.app.host.find("POST", attach_route) is Some(q) && q.req.body is Some(body) && body.contains("other") && !body.contains("first"), "the refused one's own bytes")
+  attach_answer(r, 201, "{\"path\":\"/uploads/other.txt\",\"name\":\"a.txt\",\"size\":5}")
+  r.b.act(comma_app_state::AppAction::Send("Read these"))
+  debug_assert(home.length() == 1 && home[0].contains("/uploads/first.txt") && home[0].contains("/uploads/other.txt"), "both go with the message: " + home.join("|"))
+  debug_assert(r.b.more.kept.length() == 0, "sent: their bytes let go")
+}
+
+test "bridge attachments: the pictures a composer holds reach the model, and leave it as they leave the composer" {
+  let (r, _) = attach_run()
+  let m = r.b.model
+  let here = fn(k : String) { signals::untracked(fn() { m.attach_picture(k) }) is Some(_) }
+  attach_do(r, comma_app_state::MoreCmd::Attach("home", [("paste-1", "x.png", "PNG".to_bytes()), ("drop-1", "notes.txt", "text".to_bytes())], true))
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("y.jpg", "JPG".to_bytes())])
+  let y = comma_app_state::picked_key(signals::untracked(fn() { m.ui.attachments.get() })[0].id)
+  debug_assert(here("paste-1") && here(y) && !here("drop-1"), "both pictures while they upload, not the text")
+  attach_do(r, comma_app_state::MoreCmd::RemoveAttachment("paste-1"))
+  debug_assert(!here("paste-1") && here(y), "taken off: let go")
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", ""))
+  debug_assert(!here(y) && r.b.more.kept.length() == 0, "another workspace: none of them")
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("z.png", "PNG".to_bytes())])
+  r.b.sign_out()
+  r.app.settle()
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.attach_pictures.get() }).length() == 0 && r.b.more.kept.length() == 0, "signed out: none")
+}
+
+test "bridge commands: `/compact` as the composer writes it is the Router chat's message as it stands, shown /compact" {
+  let (r, home) = attach_run()
+  let command = "<salix-command>compact</salix-command>"
+  r.b.act(comma_app_state::AppAction::Send(command))
+  debug_assert(home == [command], "SendHomeMessage's words: " + home.join("|"))
+  let mut shown = false
+  for msg_ in signals::untracked(fn() { r.b.model.chat.get() }) {
+    for p in msg_.parts {
+      match p {
+        comma_app_state::Part::Said(w) => {
+          debug_assert(!w.contains("salix-command"), "never its markup: " + w)
+          if w == "/compact" {
+            shown = true
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(shown, "its bubble says /compact")
+}

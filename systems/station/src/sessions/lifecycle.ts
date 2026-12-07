@@ -147,6 +147,7 @@ export function newSession(hub: Hub, options: NewChat, lang: Lang = stationLang(
     token: newToken(),
     createdAt: now,
     lastActiveAt: now,
+    host: options.host ?? null,
   });
   log.info("hub", "session created", { session: key, connect: INTERNAL_CONNECT, runtime, profile: profile.id, model });
   return [key, open ? open(key) : openChat(hub, key, options.createdBy, title)];
@@ -228,6 +229,7 @@ export function newSessionAtomic(
     token: newToken(),
     createdAt: now,
     lastActiveAt: now,
+    host: options.host ?? null,
   };
   let thread: ThreadRow;
   try {
@@ -469,6 +471,7 @@ export function continueMachineSession(hub: Hub, roots: Roots, found: MachineSes
     token: newToken(),
     createdAt: now,
     lastActiveAt: now,
+    host: null,
   });
   log.info("hub", "session continued from the machine's own", { session: key, runtime, profile: profile.id, from: found.id, cwd: found.cwd });
   const thread = openChat(hub, key, createdBy, title);

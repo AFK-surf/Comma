@@ -7,6 +7,9 @@ import "comma_core"
 import "comma_net"
 import "comma_protocol"
 
+extern "C" fn comma_os_languages(len : Ptr) -> Ptr
+extern "C" fn comma_os_free(p : Ptr) -> Unit
+
 pub enum DesktopOs {
   MacOS
   Windows
@@ -56,4 +59,40 @@ pub fn host_info(channel : comma_protocol::CommaChannel, seed : Int64, version~ 
     google: true,
     timezone: None,
   }
+}
+
+///|
+/// The system's preferred languages, first first: its own list (macOS's Language & Region, Windows' UI languages and
+/// locale: native/locale_*.c) and then the environment's (`LANGUAGE`'s list, `LC_ALL`, `LC_MESSAGES`, `LANG`), the
+/// only one Linux has. What "Follow system" speaks (`comma_app::system_locale_of`).
+pub fn system_languages(w : World) -> Array[String] {
+  let out : Array[String] = []
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  let p = comma_os_languages(lb)
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if !ptr_is_null(p) {
+    if n > 0L {
+      for line in bytes_from_ptr(p, n.to_int()).to_string().split("\n") {
+        if line != "" {
+          out.push(line)
+        }
+      }
+    }
+    comma_os_free(p)
+  }
+  for name in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+    match env_get(w, name) {
+      Some(v) => {
+        for part in v.split(":") {
+          if part != "" {
+            out.push(part)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  out
 }

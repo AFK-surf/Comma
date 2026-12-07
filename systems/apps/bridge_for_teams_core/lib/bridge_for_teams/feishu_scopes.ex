@@ -23,6 +23,9 @@ defmodule BridgeForTeams.FeishuScopes do
   (`SalixStore.OAuth.Adapters.Feishu`): with them the bot works as the person
   who signed in: meetings, notes, recordings, documents, group chats, the
   directory and calendars.
+  It also names every user scope a Team Workspace member's own sign-in with
+  the organization's app asks for (`SalixStore.OAuth.LarkDevice.member_scopes/1`):
+  the sign-in page refuses a request that names a scope the app does not offer.
 
   The bot import also includes the cloud-document and Minutes permissions that
   Routers and Workers use as the bot (`SalixIM.Provider.Feishu.Docs` and
@@ -300,7 +303,9 @@ defmodule BridgeForTeams.FeishuScopes do
         "user" =>
           Enum.uniq(
             @sso_user_scopes ++
-              @default_user_scopes ++ sign_in_user_scopes() ++ on_demand_user_scopes()
+              @default_user_scopes ++
+              sign_in_user_scopes() ++
+              on_demand_user_scopes() ++ SalixStore.OAuth.LarkDevice.member_scopes("feishu")
           )
       }
     }

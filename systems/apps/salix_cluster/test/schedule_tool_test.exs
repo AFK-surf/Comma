@@ -194,6 +194,75 @@ defmodule SalixCluster.ScheduleToolTest do
       assert updated["ifc_creator"] == creator
     end
 
+    test "records whether it was asked for in a private chat, and keeps it", %{ctx: ctx} do
+      acting = fn context ->
+        Map.put(
+          ctx,
+          :acting,
+          {:person,
+           %{
+             "provider" => "slack",
+             "provider_context" => context,
+             "principal_ref" => %{"connect_id" => "cnx1", "subject_id" => "U_A"}
+           }, nil}
+        )
+      end
+
+      stored = fn call_ctx ->
+        out =
+          Tool.create_schedule(%{"run_at" => "2031-01-01T09:00:00Z", "prompt" => "x"}, call_ctx)
+
+        {:ok, stored} = Schedules.get(Jason.decode!(out)["id"])
+        stored
+      end
+
+      dm = stored.(acting.(%{"connect_id" => "cnx1", "channel_id" => "D0DM"}))
+
+      assert dm["origin_chat"] == %{
+               "provider" => "slack",
+               "connect_id" => "cnx1",
+               "chat_id" => "D0DM",
+               "private" => true
+             }
+
+      channel = stored.(acting.(%{"connect_id" => "cnx1", "channel_id" => "C0TEAM"}))
+      assert channel["origin_chat"]["private"] == false
+
+      # Asked in a private chat, posting to a group the agent names.
+      out =
+        Tool.create_schedule(
+          %{
+            "cron" => "0 10 * * *",
+            "timezone" => "Asia/Shanghai",
+            "prompt" => "post the numbers to the ops group",
+            "deliver_to" => %{
+              "provider" => "slack",
+              "chat_id" => "C0OPS",
+              "chat_name" => "ops",
+              "private" => false
+            }
+          },
+          acting.(%{"connect_id" => "cnx1", "channel_id" => "D0DM"})
+        )
+
+      {:ok, ops} = Schedules.get(Jason.decode!(out)["id"])
+      assert ops["origin_chat"]["chat_id"] == "D0DM"
+
+      assert ops["deliver_to"] == %{
+               "provider" => "slack",
+               "chat_id" => "C0OPS",
+               "chat_name" => "ops",
+               "private" => false
+             }
+
+      refute Map.has_key?(dm, "deliver_to")
+
+      assert {:ok, updated} =
+               Schedules.update(dm["id"], %{"origin_chat" => %{"private" => false}})
+
+      assert updated["origin_chat"]["private"] == true
+    end
+
     test "a schedule nobody asked for carries no authority", %{ctx: ctx} do
       # No person behind the activation (a fire of a schedule that itself has
       # no creator, or a proactive turn): the schedule delivers unsealed.

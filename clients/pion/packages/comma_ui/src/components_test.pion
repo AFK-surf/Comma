@@ -6,7 +6,6 @@
 // no React test of ModelPicker: its rules as ModelPicker.tsx says them)
 
 import "comma_tokens"
-import "mbt_compat"
 import "player"
 import "signals"
 import "ui"
@@ -379,9 +378,9 @@ test "player: a press at the timeline's middle seeks to the middle of its length
   for v in t.views() {
     if v.starts_with("control") && v.contains(" 3 ") {
       let parts = v.split(" ")
-      match mbt_compat::str_try_parse_double(parts[parts.length() - 1].to_string()) {
-        Ok(x0) => sought = x0
-        Err(_) => ()
+      match parts[parts.length() - 1].to_string().to_double() {
+        Some(x0) => sought = x0
+        None => ()
       }
     }
   }

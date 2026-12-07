@@ -1,5 +1,5 @@
 import type { useCommaMessages } from "@comma/i18n/react";
-import { billingFailureReason } from "../billing/billingError";
+import { billingFailureReason, teamExhaustionCopy } from "../billing/billingError";
 
 /** Why people were not added to a Task together, in words: never a server's code. */
 export function addMembersFailure(
@@ -39,7 +39,7 @@ export function startFailure(
   if (billing) {
     switch (billing) {
       case "insufficient_credits":
-        return m.people_start_failed_credits();
+        return teamExhaustionCopy(failure, m) ?? m.people_start_failed_credits();
       case "account_inactive":
         return m.people_start_failed_account_inactive();
       case "missing_account":

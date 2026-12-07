@@ -81,7 +81,33 @@ export class Tailnet {
     const { kernel } = ctx;
     kernel.source("tailnet", {
       start: (topic) => {
-        this.#shown.set(String(topic.prefer ?? ""), empty());
+        const prefer = String(topic.prefer ?? "");
+        const account = ctx.session.current();
+        let initial = empty();
+        if (account) {
+          const ws = this.#workspaces.resolveForAccount(
+            account,
+            prefer,
+            prefer ? { strict: true } : undefined
+          )?.id;
+          const cached = ws
+            ? account.doc<{
+                workspace: string;
+                status: TailnetStatus;
+                peers: TailnetValue["peers"];
+              }>(`tailnet:${ws}`)?.value
+            : undefined;
+          if (ws && cached && cached.workspace === ws) {
+            initial = {
+              workspace: ws,
+              status: { ...cached.status, login_url: null },
+              peers: cached.peers,
+              error: false,
+              busy: false,
+            };
+          }
+        }
+        this.#shown.set(prefer, initial);
         this.#live.run(topic, this.#keep(topic, true));
       },
       stop: (topic) => {
@@ -162,6 +188,21 @@ export class Tailnet {
 
   /** Every shown page of `workspace` takes the change. */
   #set(workspace: string, next: Partial<Pick<TailnetValue, "status" | "peers">>): void {
+    this.#ctx.session.current()?.updateDoc<{
+      workspace: string;
+      status: TailnetStatus;
+      peers: TailnetValue["peers"];
+    }>(
+      `tailnet:${workspace}`,
+      (prev) => ({
+        workspace,
+        status: next.status
+          ? { ...next.status, login_url: null }
+          : { ...prev.status, login_url: null },
+        peers: "peers" in next ? (next.peers ?? null) : prev.peers,
+      }),
+      this.#ctx.now()
+    );
     for (const [prefer, shown] of this.#shown)
       if (shown.workspace === workspace) this.#publish(prefer, { ...shown, ...next });
   }
@@ -173,14 +214,13 @@ export class Tailnet {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      if (!this.#workspaces.list(account.value)?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       const workspace =
-        this.#workspaces.resolveForAccount(
+        (yield* this.#workspaces.resolveOrRefresh(
           account.value,
           prefer,
+          Priority.shown,
           prefer ? { strict: true } : undefined
-        )?.id ?? null;
+        ))?.id ?? null;
       const was = this.#shown.get(prefer) ?? empty();
       if (!workspace) {
         this.#publish(prefer, { ...was, workspace: null });
@@ -193,6 +233,12 @@ export class Tailnet {
         status.state === "running"
           ? (yield* this.#get(peersPath(workspace), tailnetPeersSchema)).peers
           : null;
+      // Never write a waiting node's login link to the device (kept in memory only).
+      account.value.putDoc(
+        `tailnet:${workspace}`,
+        { workspace, status: { ...status, login_url: null }, peers },
+        ctx.now()
+      );
       this.#publish(prefer, {
         ...(this.#shown.get(prefer) ?? was),
         workspace,

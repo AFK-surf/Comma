@@ -50,7 +50,7 @@ defmodule SalixIM.ProviderAttachments do
       attachment = prepared["attachment"] || %{}
       ref = prepared["ref"] || %{}
 
-      case AgentWorkspace.put_ref(agent_id, attachment["path"], ref) do
+      case AgentWorkspace.put_ref(agent_id, attachment["path"], ref, preserve_error: true) do
         # The staged file keeps its immutable body, so Home can show an image
         # without reading the Agent's workspace again.
         {:ok, _} ->
@@ -100,6 +100,25 @@ defmodule SalixIM.ProviderAttachments do
     |> Map.drop(["to_blob"])
     |> Map.put("stage_error", attachment_error_class(reason))
   end
+
+  # `decision` is a `BillingCore.FeeControl.Decision` struct in production
+  # (no Access) or a map in tests: read it with `Map.get`.
+  defp attachment_error_class({:billing_unavailable, reason})
+       when reason in ["insufficient_credits", "account_inactive", "missing_account"],
+       do: reason
+
+  defp attachment_error_class({:billing_unavailable, decision}) when is_map(decision) do
+    case Map.get(decision, :reason) || Map.get(decision, "reason") do
+      reason when reason in ["insufficient_credits", "account_inactive", "missing_account"] ->
+        reason
+
+      _ ->
+        "billing_unavailable"
+    end
+  end
+
+  defp attachment_error_class({:billing_unavailable, _reason}), do: "billing_unavailable"
+  defp attachment_error_class(:billing_unavailable), do: "billing_unavailable"
 
   defp attachment_error_class(reason) do
     normalized = reason |> inspect() |> String.downcase()

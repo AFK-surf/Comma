@@ -82,7 +82,20 @@ export class Voice {
     this.#live = new Live(ctx.runner);
     const { kernel } = ctx;
     kernel.source("voice", {
-      start: (topic) => this.#live.run(topic, this.#load(topic)),
+      start: (topic) => {
+        const prefer = String(topic.prefer ?? "");
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#workspaces.resolveForAccount(
+            account,
+            prefer,
+            prefer ? { strict: true } : undefined
+          )?.id;
+          const cached = ws ? account.doc<VoiceValue>(`voice:${ws}`)?.value : undefined;
+          if (ws && cached && cached.workspace === ws) this.#shown.set(prefer, cached);
+        }
+        this.#live.run(topic, this.#load(topic));
+      },
       stop: (topic) => {
         this.#live.stop(topic);
         this.#shown.delete(String(topic.prefer ?? ""));
@@ -197,6 +210,11 @@ export class Voice {
                   expires_at: DateTime.formatIso(DateTime.makeUnsafe(expiresAt * 1000)),
                 }),
           }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                this.#ctx.session.current()?.deleteDoc(`voice:${workspace}`)
+              )
+            ),
             Effect.tap(() => this.#reread()),
             Effect.map((created): VoiceKeyCreated => created)
           );
@@ -220,6 +238,11 @@ export class Voice {
               ...(status ? { status } : {}),
             }
           ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                this.#ctx.session.current()?.deleteDoc(`voice:${workspace}`)
+              )
+            ),
             Effect.tap(() => this.#reread()),
             Effect.as(null)
           );
@@ -288,6 +311,11 @@ export class Voice {
             `${keysPath(workspace)}/${encodeURIComponent(key)}`,
             z.object({ deleted: z.boolean() })
           ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() =>
+                this.#ctx.session.current()?.deleteDoc(`voice:${workspace}`)
+              )
+            ),
             Effect.tap(() => this.#reread()),
             Effect.as(null)
           );
@@ -324,9 +352,21 @@ export class Voice {
   }
 
   #setIntegration(workspace: string, integration: VoiceIntegration): void {
+    this.#ctx.session
+      .current()
+      ?.updateDoc<VoiceValue>(
+        `voice:${workspace}`,
+        (prev) => ({ ...prev, integration, integrationError: false }),
+        this.#ctx.now()
+      );
     for (const [prefer, shown] of this.#shown)
-      if (shown.workspace === workspace)
-        this.#publish(prefer, { ...shown, integration, integrationError: false });
+      if (shown.workspace === workspace) {
+        const next = { ...shown, integration, integrationError: false };
+        this.#ctx.session
+          .current()
+          ?.putDoc(`voice:${workspace}`, next, this.#ctx.now());
+        this.#publish(prefer, next);
+      }
   }
 
   /** After a key change: every shown page reads again; a failed read shows on the page. */
@@ -340,14 +380,13 @@ export class Voice {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      if (!this.#workspaces.list(account.value)?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       const workspace =
-        this.#workspaces.resolveForAccount(
+        (yield* this.#workspaces.resolveOrRefresh(
           account.value,
           prefer,
+          Priority.shown,
           prefer ? { strict: true } : undefined
-        )?.id ?? null;
+        ))?.id ?? null;
       const was = this.#shown.get(prefer) ?? empty();
       if (!workspace) {
         this.#publish(prefer, { ...was, integrationError: true, keysError: true });
@@ -365,13 +404,16 @@ export class Voice {
         ],
         { concurrency: "unbounded" }
       );
-      this.#publish(prefer, {
+      const next: VoiceValue = {
         workspace,
         integration: Option.isSome(integration) ? integration.value : was.integration,
         keys: Option.isSome(keys) ? keys.value : was.keys,
         integrationError: Option.isNone(integration),
         keysError: Option.isNone(keys),
-      });
+      };
+      if (!next.integrationError && !next.keysError)
+        account.value.putDoc(`voice:${workspace}`, next, ctx.now());
+      this.#publish(prefer, next);
     });
   }
 }

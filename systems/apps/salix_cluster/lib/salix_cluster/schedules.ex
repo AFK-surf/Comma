@@ -146,6 +146,10 @@ defmodule SalixCluster.Schedules do
           # Who this schedule acts for. Recorded once, at creation, because a
           # fire has no one to ask.
           "ifc_creator",
+          # Which chat asked for it and whether that chat is private.
+          "origin_chat",
+          # Where it posts, as the agent stated it.
+          "deliver_to",
           "meeting_preparation"
         ])
         |> Map.put_new("receiver", "agent")
@@ -247,10 +251,77 @@ defmodule SalixCluster.Schedules do
   @doc """
   Owner-filtered listing across both receiver shapes: agent-owned definitions
   plus Task definitions bound to `group_id`.
+
+  Each definition carries `"next_fire_at"`: when it fires next as unix ms
+  (`upcoming_fire_ms/2`), or `nil` while it is paused; and `"last_outcome"`,
+  what became of its latest claimed run (`last_outcome/2`), or `nil` when it
+  never ran. The outcomes are one primary-key read for all the definitions.
   """
   @spec list_for_owners([String.t()], String.t() | nil) :: {:ok, [schedule()]} | {:error, term()}
-  def list_for_owners(agent_ids, group_id) when is_list(agent_ids),
-    do: store().list_for_owners(agent_ids, group_id)
+  def list_for_owners(agent_ids, group_id) when is_list(agent_ids) do
+    with {:ok, schedules} <- store().list_for_owners(agent_ids, group_id) do
+      now = SystemsClock.system_time(:millisecond)
+
+      runs =
+        case SalixStore.ScheduleRuns.latest_for(Enum.map(schedules, & &1["id"])) do
+          {:ok, runs} -> runs
+          {:error, _} -> %{}
+        end
+
+      {:ok,
+       Enum.map(schedules, fn schedule ->
+         schedule
+         |> Map.put("next_fire_at", upcoming_fire_ms(schedule, now))
+         |> Map.put("last_outcome", last_outcome(schedule, runs[schedule["id"]]))
+       end)}
+    end
+  end
+
+  @doc """
+  What became of a definition's latest claimed run: `"delivered"` (handed
+  to its agent or Task), `"skipped"` (a stale cron occurrence, not sent
+  late), `"failed"` (its target could not take it), `"retrying"` (claimed,
+  not yet delivered), or `nil` for no run.
+  """
+  @spec last_outcome(schedule(), map() | nil) :: String.t() | nil
+  def last_outcome(_schedule, nil), do: nil
+  def last_outcome(_schedule, %{"disposition" => "skipped_stale"}), do: "skipped"
+  def last_outcome(_schedule, %{"disposition" => "undeliverable"}), do: "failed"
+
+  def last_outcome(schedule, %{"scheduled_for_ms" => at}) when is_integer(at) do
+    if is_integer(schedule["last_run"]) and schedule["last_run"] >= at,
+      do: "delivered",
+      else: "retrying"
+  end
+
+  def last_outcome(_schedule, _run), do: nil
+
+  @doc """
+  When a definition fires next as seen at `now_ms`, for people to read: `nil`
+  while it is paused, `now_ms` when it is due (the next sweep fires it), and
+  for a cron whose due occurrence is stale, the first occurrence after
+  `now_ms` (the sweep skips stale cron occurrences).
+  """
+  @spec upcoming_fire_ms(schedule(), integer()) :: integer() | nil
+  def upcoming_fire_ms(%{"status" => "paused"}, _now_ms), do: nil
+
+  def upcoming_fire_ms(schedule, now_ms) do
+    next = next_fire_ms(schedule)
+
+    cond do
+      next > now_ms ->
+        next
+
+      is_binary(schedule["cron"]) and stale?(schedule, next, now_ms, @stale_grace_ms) ->
+        case Cron.next_after_ms(schedule["cron"], now_ms, schedule["timezone"] || "UTC") do
+          {:ok, ms} -> ms
+          {:error, _} -> nil
+        end
+
+      true ->
+        now_ms
+    end
+  end
 
   # ---- due math ----
 
@@ -803,6 +874,7 @@ defmodule SalixCluster.Schedules do
         "receiver",
         "payload",
         "ifc_creator",
+        "origin_chat",
         "meeting_preparation"
       ])
 

@@ -367,9 +367,59 @@ defmodule SalixAgent.SessionHistoryTest do
   end
 
   test "one maintenance visit indexes a backlog larger than one source page", %{agent: agent} do
-    save(state(agent, 100))
-    Worker.index(agent, @session)
-    assert Hot.state(agent, @session).indexed == 100
+    save(state(agent, 300))
+    id = {__MODULE__, make_ref()}
+    owner = self()
+
+    # The setup starts the history repo with the main repo's configuration.
+    events =
+      [
+        SalixStore.SessionHistoryRepo.config()[:telemetry_prefix],
+        Repo.config()[:telemetry_prefix]
+      ]
+      |> Enum.uniq()
+      |> Enum.map(&(&1 ++ [:query]))
+
+    :ok =
+      :telemetry.attach_many(
+        id,
+        events,
+        fn _, _, %{query: query, result: result}, _ ->
+          cond do
+            query =~ "INSERT INTO agent_session_history_documents" ->
+              {:ok, %{num_rows: rows}} = result
+              send(owner, {:history_insert, rows})
+
+            query =~ "SET indexed_through" ->
+              send(owner, :history_append)
+
+            true ->
+              :ok
+          end
+        end,
+        nil
+      )
+
+    try do
+      Worker.index(agent, @session)
+    after
+      :telemetry.detach(id)
+    end
+
+    assert Hot.state(agent, @session).indexed == 300
+    inserts = drain_messages(:history_insert)
+    # Each append writes its whole batch with one statement.
+    assert length(inserts) == length(drain_messages(:history_append))
+    assert Enum.sum(inserts) == 300
+  end
+
+  defp drain_messages(tag, acc \\ []) do
+    receive do
+      {^tag, value} -> drain_messages(tag, [value | acc])
+      ^tag -> drain_messages(tag, [tag | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 
   # The first hot window holds no hit, one hit stays hot and the rest are cold.
@@ -411,7 +461,8 @@ defmodule SalixAgent.SessionHistoryTest do
   end
 
   test "an oversized cold prefix parks transfer without blocking new canonical indexing", %{
-    agent: agent
+    agent: agent,
+    ctx: ctx
   } do
     source = state(agent, 300)
     large = %{hd(source.messages) | content: String.duplicate("x", 8192 * 128)}
@@ -422,9 +473,15 @@ defmodule SalixAgent.SessionHistoryTest do
 
     save(%{source | messages: [large | tl(source.messages)]})
     Worker.index(agent, @session)
-    assert %{indexed: 300, cold: 0} = Hot.state(agent, @session)
+    assert %{indexed: 300, cold: 0, parked: true} = Hot.state(agent, @session)
+    # Discovery no longer reads the parked Session at all.
+    assert pending_rows(agent) == 0
     due = pending_addresses()
     refute [agent, @session] in due
+
+    # The parked record and the records after it stay readable from PG.
+    assert [%{"seq" => 1} | _] = search(ctx, %{"query" => "xxxxxxxx"})["results"]
+    assert [%{"seq" => 300}] = search(ctx, %{"query" => "needle 300"})["results"]
 
     assert {:ok, version} = PG.read(agent, @session)
 
@@ -436,9 +493,24 @@ defmodule SalixAgent.SessionHistoryTest do
     due = pending_addresses()
     assert [agent, @session] in due
     Worker.index(agent, @session)
-    assert %{indexed: 301, cold: 0} = Hot.state(agent, @session)
+    assert %{indexed: 301, cold: 0, parked: true} = Hot.state(agent, @session)
+    assert pending_rows(agent) == 0
     due = pending_addresses()
     refute [agent, @session] in due
+  end
+
+  defp pending_rows(agent) do
+    [[count]] =
+      Repo.query!(
+        """
+        SELECT count(*) FROM agent_session_history_states
+        WHERE agent_id=$1 AND (target_seq>indexed_through OR
+          (cold_through<GREATEST(indexed_through-256,0) AND cold_through IS DISTINCT FROM parked_cold_through))
+        """,
+        [agent]
+      ).rows
+
+    count
   end
 
   test "cold failure defers handoff across hints while new indexing and archive work continue", %{

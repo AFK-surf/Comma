@@ -419,6 +419,28 @@ class TestFlightCommands(unittest.TestCase):
         self.assertEqual(distribution[distribution.index("--group") + 1], GROUP["id"])
         self.assertFalse(any(request[:2] == ["builds", "upload"] for request in self.requests()))
 
+    def test_failed_apple_upload_stops_immediately_with_error_details(self):
+        self.resolved_context(upload_started=True, upload_attempt=1)
+        self.environment["GITHUB_RUN_ATTEMPT"] = "2"
+        self.environment["IOS_DISCOVERY_TIMEOUT_SECONDS"] = "1200"
+        self.scenario(
+            self.route("builds list", {"data": []}),
+            self.route("builds uploads list", {"data": [{
+                "id": "upload-failed-1",
+                "attributes": {
+                    "state": {
+                        "state": "FAILED",
+                        "errors": [{"code": "90683", "description": "Missing Purpose String in Info.plist"}],
+                    }
+                },
+            }]}),
+        )
+        result = self.run_command("publish", success=False)
+        self.assertIn("90683", result.stderr)
+        self.assertIn("Missing Purpose String in Info.plist", result.stderr)
+        self.assertIn("Apple upload failed", self.context()["status"])
+        self.assertEqual(sum(request[:2] == ["builds", "list"] for request in self.requests()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

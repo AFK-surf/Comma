@@ -61,7 +61,7 @@ A bounded dependency error is a valid terminal outcome; unbounded silent retry i
 
 Accepted pending input must survive owner restart and handover.
 Model calls and capacity backoff permit bounded input admission. Storage recovery still blocks it.
-Slot release notifies one eligible owner. Watches use the global dependency limit, one per owner. Timers cover missed wakes and full watch sets.
+Slot release admits waiting tool calls, then notifies one eligible owner. Watches: global dependency limit, one per owner. Timers cover missed wakes and full watch sets.
 Every unacked queue item joins the current activation at the next round boundary, in queue order, from anyone. No input waits for another activation ([Activation sources](#activation-sources)).
 A late provider request or handover must not drop fresh input.
 Keep durable input identity separate from model context.

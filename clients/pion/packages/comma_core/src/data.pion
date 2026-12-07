@@ -98,6 +98,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.bootstrap = BootstrapStatus::Preparing(false)
   self.chats.clear()
   self.tasks.items = []
+  self.tasks.participants.clear()
   self.tasks.error = None
   self.tasks.next_cursor = None
   self.tasks.loading_more = false
@@ -311,6 +312,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   if !same {
     self.forget_team_files()
     self.tasks.items = []
+    self.tasks.participants.clear()
     self.tasks.next_cursor = None
     self.tasks.loading_more = false
     self.tasks.facets = comma_protocol::no_task_facets()
@@ -422,6 +424,7 @@ fn Core::ensure_tasks_stream(self : Core, group : String) -> Unit {
   }
   self.tasks.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(group))
   self.tasks.stream_group = group
+  self.tasks.participants.clear()
   self.tasks.stream_reader = comma_protocol::SseReader::new()
 }
 
@@ -430,6 +433,18 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
   let r = self.tasks.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_id : String) { () })
   for e in events {
     if e.event == Some("task_participant_statuses") {
+      match comma_protocol::decode_task_participant_statuses(e.value, "$") {
+        Ok((conv, ps)) => {
+          if ps.length() == 0 {
+            self.tasks.participants.remove(conv)
+          } else {
+            self.tasks.participants.set(conv, ps)
+          }
+          self.ver_tasks = self.ver_tasks + 1
+          self.bump_chatx()
+        }
+        Err(_) => ()
+      }
       continue
     }
     match comma_protocol::decode_list_event(e.value, "$") {

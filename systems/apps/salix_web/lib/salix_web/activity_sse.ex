@@ -50,22 +50,25 @@ defmodule SalixWeb.ActivitySSE do
   defp start(conn, scope, routes) do
     Enum.each(topics(routes), &Phoenix.PubSub.subscribe(SalixWeb.PubSub, &1))
 
-    conn =
-      conn
-      |> put_resp_header("content-type", "text/event-stream")
-      |> put_resp_header("cache-control", "no-cache")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> send_chunked(200)
+    conn = put_resp_header(conn, "cache-control", "no-cache")
 
-    case emit_all(conn, snapshot_events(scope, routes)) do
-      {:ok, conn} -> loop(conn, scope, routes, 0)
-      {:error, _} -> conn
-    end
+    SalixWeb.EventStream.open(conn, SalixWeb.EventStreams, fn conn ->
+      case emit_all(conn, snapshot_events(scope, routes)) do
+        {:ok, conn} -> loop(conn, scope, routes, 0)
+        {:error, _} -> conn
+      end
+    end)
   end
 
   # `routes` tracks the agents whose PubSub topics belong to this stream.
   defp loop(conn, scope, routes, quiet_polls) do
     SystemsClock.vreceive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:salix_agent_event, agent_id, {:activity, activity}} ->
         case emit_all(conn, [{"activity", enrich(activity, agent_id, routes)}]) do
           {:ok, conn} -> loop(conn, scope, routes, 0)

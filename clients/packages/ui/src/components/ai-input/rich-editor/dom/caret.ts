@@ -2,6 +2,168 @@ import type { AiInputRichTokenSegment } from "../../richText";
 import { readRichValue } from "./readEditor";
 import { TRAILING_LINE_BREAK_SELECTOR } from "./writeEditor";
 
+function isTokenElement(node: Node | null): node is HTMLElement {
+  return node instanceof HTMLElement && Boolean(node.dataset.aiInputToken);
+}
+
+function isTokenSpacer(node: Node | null): node is HTMLElement {
+  return node instanceof HTMLElement && node.dataset.aiInputTokenSpacer !== undefined;
+}
+
+function isEmptyTextNode(node: Node | null): boolean {
+  return node?.nodeType === Node.TEXT_NODE && (node.textContent ?? "") === "";
+}
+
+function previousNonEmptySibling(node: Node | null): Node | null {
+  let current = node?.previousSibling ?? null;
+  while (isEmptyTextNode(current)) {
+    current = current?.previousSibling ?? null;
+  }
+  return current;
+}
+
+function nextNonEmptySibling(node: Node | null): Node | null {
+  let current = node?.nextSibling ?? null;
+  while (isEmptyTextNode(current)) {
+    current = current?.nextSibling ?? null;
+  }
+  return current;
+}
+
+export function trailingTokenSpacer(tokenElement: HTMLElement): HTMLElement | null {
+  const next = nextNonEmptySibling(tokenElement);
+  return isTokenSpacer(next) ? next : null;
+}
+
+function collapsedCaretSiblings(editor: HTMLElement): {
+  insideSpacer: HTMLElement | null;
+  next: Node | null;
+  prev: Node | null;
+} | null {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return null;
+  const { anchorNode, anchorOffset } = selection;
+  if (!anchorNode || !editor.contains(anchorNode)) return null;
+
+  const anchorElement =
+    anchorNode instanceof Element ? anchorNode : anchorNode.parentElement;
+  const insideSpacer = anchorElement?.closest<HTMLElement>(
+    "[data-ai-input-token-spacer]"
+  );
+  if (insideSpacer && editor.contains(insideSpacer)) {
+    return {
+      insideSpacer,
+      prev: previousNonEmptySibling(insideSpacer),
+      next: nextNonEmptySibling(insideSpacer),
+    };
+  }
+
+  if (anchorNode.nodeType === Node.TEXT_NODE) {
+    const length = (anchorNode.textContent ?? "").length;
+    if (length === 0) {
+      return {
+        insideSpacer: null,
+        prev: previousNonEmptySibling(anchorNode),
+        next: nextNonEmptySibling(anchorNode),
+      };
+    }
+    if (anchorOffset === 0) {
+      return {
+        insideSpacer: null,
+        prev: previousNonEmptySibling(anchorNode),
+        next: anchorNode,
+      };
+    }
+    if (anchorOffset === length) {
+      return {
+        insideSpacer: null,
+        prev: anchorNode,
+        next: nextNonEmptySibling(anchorNode),
+      };
+    }
+    return null;
+  }
+
+  if (!(anchorNode instanceof Element)) return null;
+  let prev: Node | null =
+    anchorOffset > 0 ? (anchorNode.childNodes[anchorOffset - 1] ?? null) : null;
+  while (isEmptyTextNode(prev)) {
+    prev = prev?.previousSibling ?? null;
+  }
+  let next: Node | null = anchorNode.childNodes[anchorOffset] ?? null;
+  while (isEmptyTextNode(next)) {
+    next = next?.nextSibling ?? null;
+  }
+  return { insideSpacer: null, prev, next };
+}
+
+/**
+ * Keeps a collapsed caret from sitting between a token pill and its 0-width
+ * trailing spacer, where typing would insert text before the spacer and push
+ * the mention's space to the end of the draft.
+ */
+export function snapCaretPastTrailingTokenSpacer(editor: HTMLElement): boolean {
+  const boundary = collapsedCaretSiblings(editor);
+  if (!boundary) return false;
+  if (boundary.insideSpacer && isTokenElement(boundary.prev)) {
+    placeCaretAfter(boundary.insideSpacer);
+    return true;
+  }
+  if (isTokenElement(boundary.prev) && isTokenSpacer(boundary.next)) {
+    placeCaretAfter(boundary.next);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Steps plain ArrowLeft / ArrowRight cleanly across a token and its 0-width
+ * trailing spacer so keyboard navigation never lands between them.
+ */
+export function stepArrowAcrossTokenSpacer(
+  editor: HTMLElement,
+  key: "ArrowLeft" | "ArrowRight"
+): boolean {
+  const boundary = collapsedCaretSiblings(editor);
+  if (!boundary) return false;
+
+  if (key === "ArrowRight") {
+    if (boundary.insideSpacer && isTokenElement(boundary.prev)) {
+      placeCaretAfter(boundary.insideSpacer);
+      return true;
+    }
+    if (isTokenElement(boundary.prev) && isTokenSpacer(boundary.next)) {
+      placeCaretAfter(boundary.next);
+      return true;
+    }
+    if (isTokenElement(boundary.next)) {
+      const spacer = trailingTokenSpacer(boundary.next);
+      if (spacer) {
+        placeCaretAfter(spacer);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (boundary.insideSpacer && isTokenElement(boundary.prev)) {
+    placeCaretBefore(boundary.prev);
+    return true;
+  }
+  if (isTokenElement(boundary.prev) && isTokenSpacer(boundary.next)) {
+    placeCaretBefore(boundary.prev);
+    return true;
+  }
+  if (isTokenSpacer(boundary.prev)) {
+    const beforeSpacer = previousNonEmptySibling(boundary.prev);
+    if (isTokenElement(beforeSpacer)) {
+      placeCaretBefore(beforeSpacer);
+      return true;
+    }
+  }
+  return false;
+}
+
 export function selectAllEditorContents(editor: HTMLElement) {
   const selection = window.getSelection();
   if (!selection) return;
@@ -62,7 +224,7 @@ export function placeSelectionAtPoint(editor: HTMLElement, x: number, y: number)
     const bounds = token.getBoundingClientRect();
     const tokenBoundary = document.createRange();
     if (x < bounds.left + bounds.width / 2) tokenBoundary.setStartBefore(token);
-    else tokenBoundary.setStartAfter(token);
+    else tokenBoundary.setStartAfter(trailingTokenSpacer(token) ?? token);
     tokenBoundary.collapse(true);
     range = tokenBoundary;
   }
@@ -71,6 +233,7 @@ export function placeSelectionAtPoint(editor: HTMLElement, x: number, y: number)
   if (!selection) return;
   selection.removeAllRanges();
   selection.addRange(range);
+  snapCaretPastTrailingTokenSpacer(editor);
 }
 
 export function placeCaretBefore(node: Node) {
@@ -94,12 +257,7 @@ export function placeCaretAfter(node: Node) {
 }
 
 export function placeCaretAfterToken(tokenElement: HTMLElement) {
-  const trailingSpacer =
-    tokenElement.nextSibling instanceof HTMLElement &&
-    tokenElement.nextSibling.dataset.aiInputTokenSpacer !== undefined
-      ? tokenElement.nextSibling
-      : null;
-  placeCaretAfter(trailingSpacer ?? tokenElement);
+  placeCaretAfter(trailingTokenSpacer(tokenElement) ?? tokenElement);
 }
 
 export function isSelectionAtToken(
@@ -115,16 +273,21 @@ export function isSelectionAtToken(
   if (!anchorNode || !editor.contains(anchorNode)) return false;
 
   const boundary = editor.ownerDocument.createRange();
-  const trailingSpacer =
-    tokenElement.nextSibling instanceof HTMLElement &&
-    tokenElement.nextSibling.dataset.aiInputTokenSpacer !== undefined
-      ? tokenElement.nextSibling
-      : null;
-  boundary.setStartAfter(trailingSpacer ?? tokenElement);
+  boundary.setStartAfter(trailingTokenSpacer(tokenElement) ?? tokenElement);
   boundary.collapse(true);
   return (
     boundary.startContainer === anchorNode && boundary.startOffset === anchorOffset
   );
+}
+
+export function placeCaretAtStart(node: Node) {
+  const selection = node.ownerDocument?.getSelection() ?? window.getSelection();
+  if (!selection) return;
+  const range = (node.ownerDocument ?? document).createRange();
+  range.setStart(node, 0);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
 }
 
 export function placeCaretAtEnd(editor: HTMLElement) {
@@ -387,7 +550,7 @@ export function placeRichCaretAtPlainOffset(
         return;
       }
       if (remaining <= length) {
-        setAfter(node);
+        setAfter(trailingTokenSpacer(node) ?? node);
         return;
       }
       remaining -= length;

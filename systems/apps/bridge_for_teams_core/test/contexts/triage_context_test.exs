@@ -1417,6 +1417,24 @@ defmodule BridgeForTeams.TriageContextTest do
              fact["source_ref"] == "meeting://#{meeting_id}/action-item/0" and
                fact["owner"] == "Lin"
            end)
+
+    assert {:ok, serial_product} =
+             ProductSource.load_product(connect,
+               knowledge_query: "login",
+               recheck_context_refs: [],
+               trajectory_target: authority,
+               parallel_reads: false
+             )
+
+    assert {:ok, parallel_product} =
+             ProductSource.load_product(connect,
+               knowledge_query: "login",
+               recheck_context_refs: [],
+               trajectory_target: authority,
+               parallel_reads: true
+             )
+
+    assert parallel_product == serial_product
   end
 
   defp seed_trajectory_round!(project, agent, target, run_id) do

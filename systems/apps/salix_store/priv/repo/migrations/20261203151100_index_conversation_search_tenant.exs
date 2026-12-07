@@ -1,13 +1,16 @@
 defmodule SalixStore.Repo.Migrations.IndexConversationSearchTenant do
   use Ecto.Migration
 
-  # Expand only. Tenant-leading indexes on the Task-search documents for the
-  # CXO global read (`SalixStore.ConversationSearch.search_cxo_targets/3` and
-  # `cxo_window/4`): one index scan per query for the whole tenant, whatever
-  # its number of target Groups. The tenant is the expression
-  # `split_part(agent_group_id, '_', 2)`, the tenant body every canonical
-  # Group id carries (`SalixStore.Ids`), so every existing row is covered
-  # without a new column or a backfill.
+  # Expand only. The tenant-leading index on the Task-search documents for the
+  # CXO time-window listing (`SalixStore.ConversationSearch.cxo_window/4`): one
+  # index scan for the whole tenant, whatever its number of target Groups. The
+  # tenant is the expression `split_part(agent_group_id, '_', 2)`, the tenant
+  # body every canonical Group id carries (`SalixStore.Ids`), so every existing
+  # row is covered without a new column or a backfill.
+  #
+  # An earlier form of this step also built a tenant-leading GIN index on
+  # `short_grams`. The search does not use it (migration 20261208120000). This
+  # step only removes an invalid one that an interrupted build left.
 
   @disable_ddl_transaction true
   @disable_migration_lock true
@@ -20,20 +23,12 @@ defmodule SalixStore.Repo.Migrations.IndexConversationSearchTenant do
     drop_invalid_index(@window_index)
 
     sql!("""
-    CREATE INDEX CONCURRENTLY IF NOT EXISTS #{@grams_index}
-      ON conversation_search_documents USING gin
-        (writer_generation, (split_part(agent_group_id, '_', 2)), short_grams)
-    """)
-
-    sql!("""
     CREATE INDEX CONCURRENTLY IF NOT EXISTS #{@window_index}
       ON conversation_search_documents
         (writer_generation, (split_part(agent_group_id, '_', 2)), source_created_at,
          agent_group_id, conversation_id)
       WHERE document_type = 'message'
     """)
-
-    assert_index_contract!(@grams_index, ["gin", "writer_generation", "split_part", "short_grams"])
 
     assert_index_contract!(@window_index, [
       "writer_generation",
@@ -45,7 +40,6 @@ defmodule SalixStore.Repo.Migrations.IndexConversationSearchTenant do
 
   def down do
     sql!("DROP INDEX CONCURRENTLY IF EXISTS #{@window_index}")
-    sql!("DROP INDEX CONCURRENTLY IF EXISTS #{@grams_index}")
   end
 
   defp drop_invalid_index(name) do

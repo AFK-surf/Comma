@@ -13,7 +13,6 @@ import (
 var executorIDs = map[string]string{
 	"codex":          "codex",
 	"claude":         "claude",
-	"gemini":         "antigravity",
 	"grok":           "xai",
 	"kimi-code":      "kimi",
 	"github-copilot": "github-copilot",
@@ -27,19 +26,13 @@ var inferenceProviders = map[string][]string{
 	"/v1/responses":          {"codex", "grok"},
 	"/v1/responses/compact":  {"codex"},
 	"/v1/messages":           {"claude", "kimi-code"},
-	"/v1/chat/completions":   {"gemini", "github-copilot"},
+	"/v1/chat/completions":   {"github-copilot"},
 	"/v1/images/generations": {"codex"},
 	"/v1/images/edits":       {"codex"},
 }
 
-// Refresh this long before the stored expiry. Antigravity refreshes on its own
-// inside a five-minute window, but inference credentials carry no refresh token.
-func refreshLead(provider string) time.Duration {
-	if provider == "gemini" {
-		return 6 * time.Minute
-	}
-	return 30 * time.Second
-}
+// Refresh this long before the stored expiry.
+const refreshLead = 30 * time.Second
 
 func newAuth(provider string, metadata map[string]any) *auth.Auth {
 	a := &auth.Auth{Provider: executorIDs[provider], Metadata: metadata}
@@ -73,7 +66,6 @@ var legacyCredentialKeys = []string{"account_id", "account_uuid", "organization_
 var credentialKeys = map[string][]string{
 	"codex":          legacyCredentialKeys,
 	"claude":         legacyCredentialKeys,
-	"gemini":         {"project_id"},
 	"grok":           {"sub"},
 	"kimi-code":      {"device_id"},
 	"github-copilot": {},

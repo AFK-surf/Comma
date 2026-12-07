@@ -4,49 +4,49 @@
 
 ## Comma iMessage
 
-Comma iMessage has two transports per binding. The Willow Mac relay shares one iMessage account via BlueBubbles. [Photon shared lines](#photon-shared-lines) give each person a pooled line.
-Comma owns Workspace bindings. Salix owns provider connections and Router delivery.
-Private text/images use either transport. Files and typing need Photon. No groups, SMS, or other destinations. The relay has no Settings entry. Settings › Channels shows iMessage only with Photon configured.
-For the relay, the API makes a ten-minute claim command binding its sender and chat to the user's default Workspace. Authenticated calls cancel attempts and disconnect bindings.
+Comma iMessage has two transports: Willow Mac relay (BlueBubbles) and [Photon shared lines](#photon-shared-lines).
+Comma owns Workspace bindings; Salix owns connects and Router delivery.
+Private text/images use either; files and typing need Photon. No groups. Photon phone lines allow carrier SMS fallback (no typing; Router guides short plain-ASCII replies). Settings › Channels shows iMessage only with Photon configured.
+For the relay, the API makes a ten-minute claim command binding sender and chat to the default Workspace; authenticated calls cancel or disconnect.
 
 Only the configured origin gets the bearer (no redirects). Sends need the binding's exact sender and chat.
 
 Malformed values and groups get no private-chat authority.
-Limits: 1 MiB per event, ten attachments per message (relay images 20 MiB), 1,000 expired claims pruned and a 120 s checkout per pass, bounded HTTP waits.
-Three failed passes without a success pause a process; restore the dependency and restart to resume from the saved cursor. Lock contention prevents a fixed total time bound.
+Limits: 1 MiB/event, 10 attachments/message (relay images 20 MiB), 1,000 expired claims pruned, 120 s checkout/pass, bounded HTTP waits.
+Three consecutive failed passes pause a process; restore and restart to resume from the saved cursor. Lock contention prevents a fixed time bound.
 
-The relay sends once. No acknowledgement returns `imessage_delivery_unknown`, `retryable=false`. The Agent ends the turn, then answers the next message. An acknowledgement is not Apple delivery. No cross-call deduplication.
+The relay sends once. No ack returns `imessage_delivery_unknown`, `retryable=false`. The Agent ends the turn, then answers the next message. Ack is not Apple delivery; no cross-call dedupe.
 
-Accept with a separate relay origin and database, after confirming the shared Apple identity and stopping any old consumer; keep old configuration and data. Check binding, chat, text and image replies, disconnect and rebind with a test contact. Rollback disables the receiver and keeps binding tables.
+Accept with a separate relay origin and DB after confirming the shared Apple identity and stopping old consumers; keep old config and data. Verify binding, chat, text/image replies, disconnect and rebind. Rollback disables the receiver and keeps binding tables.
 
 ### Photon shared lines
 
-[PhotonIMessage](../systems/apps/salix_im/lib/salix_im/photon_imessage.ex) calls the Photon REST API. Photon has no Elixir SDK.
-Create a project (ID `pho_prj_…`) in the [Photon v2 Beta dashboard](https://app.beta.photon.codes).
-Free/Pro pooled lines send only to project Users with active assignments who messaged the line first.
+[PhotonIMessage](../systems/apps/salix_im/lib/salix_im/photon_imessage.ex) calls the Photon REST API (no Elixir SDK).
+Create a project (`pho_prj_…`) in [Photon v2 Beta](https://app.beta.photon.codes).
+Free/Pro pooled lines send only to project Users with active assignments who messaged first.
 
-1. A dedicated project takes `transport=photon` at connect: its ten-minute attempt uses an active line, no handle. A shared project returns `imessage_handle_required`; it needs a phone number or Apple Account email as `handle`, registers a User, and assigns a pooled line.
-2. The person sends the code, or `bridgebot connect <code>`, to that line. A named handle must send it; otherwise the first sender binds.
+1. Dedicated projects take `transport=photon` (10 min attempt, active line, no handle). Shared projects return `imessage_handle_required`; they take a phone/email `handle`, register a User, and assign a pooled line.
+2. The person sends the code or `bridgebot connect <code>` to that line (named handle must match; else first sender binds).
 3. Only then is the binding active. A welcome says what they can send; a contact card names the line Comma.
 
-Replies go only to the bound Space. Unbound senders get a daily guide (link replays the last 5), or [IM guest preview](architecture/DOMAIN_CONCEPTS.md#guest-mode) on dedicated lines when `im_enabled`. Bad codes get a reply.
-Settings shows line, code, `sms:` link, QR code and time left, read every 3 s.
-The [receiver](../systems/apps/comma_web/lib/comma_web/imessage_photon_runtime.ex) lists received Messages from the Photon API, oldest first, at most five pages of 100 per pass.
-A verified webhook's Message starts a pass at once. A 60-second timer recovers missed webhooks.
-Photon lists are eventually consistent: each pass rereads a two-minute overlap; the text cursor keeps its handled IDs. A Message visible only after the overlap is not received.
+Replies go only to the bound Space. Unbound senders get a daily guide (link replays last 5), or [IM guest preview](architecture/DOMAIN_CONCEPTS.md#guest-mode) on dedicated lines when `im_enabled`. Bad codes get a reply.
+Settings shows line, code, `sms:` link, QR code and time left, polled every 3 s.
+The [receiver](../systems/apps/comma_web/lib/comma_web/imessage_photon_runtime.ex) lists received Messages oldest first, up to 5 pages of 100/pass.
+A verified webhook starts a pass at once; a 60 s timer recovers missed webhooks.
+Photon lists are eventually consistent: each pass rereads a 2 min overlap; the cursor keeps handled IDs. Messages visible after the overlap are not received.
 
-`POST /v1/comma/integrations/imessage/photon/webhook` verifies [Standard Webhooks](https://www.standardwebhooks.com/): each `v1,<base64>` in `webhook-signature` is HMAC-SHA256 of `<id>.<timestamp>.<raw body>` under the decoded `whsec_` secret; the timestamp is within five minutes.
-It verifies raw bytes locally (the Elixir library re-encodes JSON). A failed check returns 401 and starts no pass. The body grants nothing: the receiver reads Messages from the API.
+`POST /v1/comma/integrations/imessage/photon/webhook` verifies [Standard Webhooks](https://www.standardwebhooks.com/): `v1,<base64>` HMAC-SHA256 of `<id>.<timestamp>.<raw body>` under decoded `whsec_`, timestamp within 5 min.
+Raw bytes are verified locally; failures return 401 and start no pass. The body grants nothing: the receiver reads from the API. Verified `message.failed` webhooks log `imessage_photon_message_failed` (warning for content, info for typing/profile share) without starting a pass.
 
-A send with no answer, 408, 502, 503, 504 or key in progress repeats under its idempotency key: three requests, 20 s. A 4xx returns `imessage_send_rejected`, `delivery_status=not_sent`, with diagnostics; else no Message ID returns `imessage_delivery_unknown`. Unknown text returns `resend_token`: for 24 h a resend sends only if Photon lists no such text.
-An image or file is an upload and one attachment send; an upload failure sends nothing.
-`imessage.send_file` streams up to 100 MiB, else `imessage_file_too_large` before a request (stage error `size_limit`). The relay refuses files.
-Agent discovery exposes text, image, and file sends with `reply_to_message_id`. Existing callers can call `imessage.react`. Targets must belong to the bound Space.
+A send with no answer, 408, 502, 503, 504 or key in progress repeats under its idempotency key: 3 requests, 20 s. A 4xx returns `imessage_send_rejected`, `delivery_status=not_sent`; else no Message ID returns `imessage_delivery_unknown`. Unknown text returns `resend_token`: for 24 h a resend sends only if Photon lists no such text.
+An image or file is an upload plus attachment send; upload failure sends nothing.
+`imessage.send_file` streams up to 100 MiB, else `imessage_file_too_large` before any request (`size_limit`). The relay refuses files.
+Discovery exposes text, image, and file sends with `reply_to_message_id`. Existing callers can call `imessage.react`. Targets must belong to the bound Space.
 Untargeted Photon sends answering an inbound message with a parent ID reply inline to it, except `resend_token` retries.
 Only 409 `SPACE_NOT_SENDABLE` (`Replies are not supported for this Space`) permits one plain resend under a new key (`reply_fallback=ordinary_message`).
 For reactions, that refusal or 422 `UNSUPPORTED_CONTENT` returns `imessage_reaction_unsupported`; removals return it with no request. Nothing else falls back.
 An inbound parent ID adds `[Replying to message <id> by …]` (≤500 chars); missing originals stay explicit. Without one, input marks it unavailable and the Agent asks for quoted text.
-While the Agent works, Comma repeats the typing indicator every 10 s per chat, within Photon's five requests per second.
+While the Agent works, Comma repeats typing every 10 s per iMessage chat (skipped when `metadata.transport` is `sms`), within Photon's 5 req/s.
 
 A bound person's Messages within 2 s of each other (media and its text) form one Router input, sent 2 s after the last is seen, at most 10 s. A waiting burst is not checkpointed; a crash replays it.
 Its source ID names all its Messages. A Message that appears late makes a new input, never a lost one.

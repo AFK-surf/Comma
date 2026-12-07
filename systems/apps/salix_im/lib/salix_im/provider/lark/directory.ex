@@ -32,6 +32,14 @@ defmodule SalixIM.Provider.Lark.Directory do
   @region SalixIM.Provider.LarkSuite.Region.lark()
 
   @doc """
+  Finds the unique `open_id` in the app's Contacts data range whose `email`
+  or `enterprise_email` equals `email` (case-insensitive).
+  """
+  @spec find_open_id_by_email(map(), String.t()) :: {:ok, String.t()} | :none
+  def find_open_id_by_email(connect, email),
+    do: Directory.find_open_id_by_email(connect, email, @region)
+
+  @doc """
   The answer of `lark.lookup_users`: the people the bot has seen that match
   `query` (`observed`), then the matches from the directory: from its stored
   copy when anyone there matches, else from a walk of the directory. A blank
@@ -57,4 +65,13 @@ defmodule SalixIM.Provider.Lark.Directory do
   """
   @spec restart?(term()) :: boolean()
   def restart?(arg1), do: Directory.restart?(arg1, @region)
+
+  @doc "Departments visible in the connect's Contacts data range."
+  @spec list_departments(map()) :: {:ok, map()} | {:error, String.t()}
+  def list_departments(connect), do: Directory.list_departments(connect, @region)
+
+  @doc "Deduplicated sorted open_ids of members in the given department rules."
+  @spec department_member_open_ids(map(), [map()]) :: {:ok, [String.t()]} | {:error, String.t()}
+  def department_member_open_ids(connect, rules),
+    do: Directory.department_member_open_ids(connect, rules, @region)
 end

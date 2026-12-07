@@ -26,11 +26,13 @@ export const resolveShortcut = (action: DialogAction): DialogShortcut | undefine
   return undefined;
 };
 
-/** Brand-filled buttons carry the white keycap; everything else the gray one. */
-const resolveShortcutTone = (action: DialogAction): DialogShortcutTone =>
-  action.hierarchy === "primary" || action.hierarchy === "destructive"
+/** Brand-filled buttons carry the white keycap; disabled primary buttons switch to the muted tone. */
+const resolveShortcutTone = (action: DialogAction): DialogShortcutTone => {
+  if (action.disabled && action.hierarchy === "primary") return "disabled";
+  return action.hierarchy === "primary" || action.hierarchy === "destructive"
     ? "onPrimary"
     : "default";
+};
 
 const DialogActionButton = ({ action }: { action: DialogAction }) => {
   const overlayState = useContext(OverlayTriggerStateContext);

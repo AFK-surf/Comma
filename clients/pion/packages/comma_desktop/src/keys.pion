@@ -70,6 +70,9 @@ pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, pr
 
 // (comma_bridge render.pion `handle_window_key`'s steps)
 fn bridge_key(root : view::View, b : comma_bridge::Bridge, code : Int, mods : Int) -> Bool {
+  if comma_bridge::escape_left_to_settings(b.model, code, mods) {
+    return false
+  }
   match comma_bridge::key_press_of(code, mods) {
     None => false
     Some(k) => {

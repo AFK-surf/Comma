@@ -69,7 +69,26 @@ export class TaskShares {
     const { kernel } = ctx;
     kernel.source("taskShares", {
       start: (topic) => {
-        this.#lists.set(listKey(topic), TaskShares.#empty());
+        const key = listKey(topic);
+        const shown = TaskShares.#empty();
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#tasks.workspace(account, key);
+          const cached = ws
+            ? account.doc<{
+                workspace: TaskWorkspace;
+                shares: SharedTask[];
+                cursor: string | null;
+              }>(`taskShares:${ws.group_id}`)?.value
+            : undefined;
+          if (ws && cached && cached.workspace.id === ws.id) {
+            shown.workspace = cached.workspace;
+            shown.shares = cached.shares;
+            shown.cursor = cached.cursor;
+            shown.loading = false;
+          }
+        }
+        this.#lists.set(key, shown);
         this.#live.run(topic, this.#readList(topic, false));
       },
       stop: (topic) => {
@@ -154,7 +173,19 @@ export class TaskShares {
                   status: "ready",
                   share: null,
                 });
-                // Its link is gone from every page.
+                // Its link is gone from every page and persisted list.
+                this.#ctx.session.current()?.updateDoc<{
+                  workspace: TaskWorkspace;
+                  shares: SharedTask[];
+                  cursor: string | null;
+                }>(
+                  `taskShares:${group}`,
+                  (prev) => ({
+                    ...prev,
+                    shares: prev.shares.filter((s) => s.id !== conversation),
+                  }),
+                  this.#ctx.now()
+                );
                 for (const [key, shown] of this.#lists) {
                   if (!shown.shares.some((s) => s.id === conversation)) continue;
                   shown.shares = shown.shares.filter((s) => s.id !== conversation);
@@ -211,9 +242,10 @@ export class TaskShares {
       taskShareSchema
     ).pipe(
       Effect.tap((share) =>
-        Effect.sync(() =>
-          this.#setLink(linkKey(group, conversation), { status: "ready", share })
-        )
+        Effect.sync(() => {
+          this.#ctx.session.current()?.deleteDoc(`taskShares:${group}`);
+          this.#setLink(linkKey(group, conversation), { status: "ready", share });
+        })
       )
     );
   }
@@ -292,9 +324,14 @@ export class TaskShares {
       const cursor = more ? shown.cursor : null;
       if (more && !cursor) return;
       const read = ++shown.reads;
-      shown.loading = true;
-      shown.error = null;
-      this.#listChanged(key);
+      const hydrated = !more && shown.workspace !== null && !shown.loading;
+      if (!hydrated) {
+        shown.loading = true;
+        shown.error = null;
+        this.#listChanged(key);
+      } else {
+        shown.error = null;
+      }
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
       const workspace = yield* this.#workspaceOf(account.value, key);
@@ -339,6 +376,12 @@ export class TaskShares {
         (row, i, all) => all.findIndex((other) => other.id === row.id) === i
       );
       shown.cursor = page.success.has_more ? page.success.next_cursor : null;
+      if (!cursor)
+        account.value.putDoc(
+          `taskShares:${workspace.group_id}`,
+          { workspace, shares: shown.shares, cursor: shown.cursor },
+          ctx.now()
+        );
       this.#listChanged(key);
     });
   }

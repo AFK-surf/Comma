@@ -592,7 +592,7 @@ defmodule BridgeForTeams.TriageEngineLiveHarness do
     assert run["input_snapshot"]["schema"] == "comma.triage-model-input.v3"
 
     scope = Bucketing.scope_key(hd(receipts))
-    assert scope == Fixture.scope(authority, "__channel__")
+    assert scope == Fixture.scope(authority, hd(receipts)["triage_event"]["bucket"]["thread_ts"])
     fence = load_fence!(namespace, scope, run["generation"])
     assert RunFence.valid_terminal?(fence["terminal"])
     assert fence["terminal"]["status"] == run["status"]

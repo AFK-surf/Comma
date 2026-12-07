@@ -125,6 +125,7 @@ export function ProjectOverviewPage({
           <div className="bft-overview-main">
             <Metrics
               data={data}
+              usageHref={href("/usage")}
               coverageHref={
                 data?.project.role === "admin" && data.project.status !== "archived"
                   ? orgHref(
@@ -161,9 +162,11 @@ export function ProjectOverviewPage({
 function Metrics({
   data,
   coverageHref,
+  usageHref,
 }: {
   data: BftProjectOverview | undefined;
   coverageHref: string | undefined;
+  usageHref: string;
 }) {
   const agents = data?.agents;
   return (
@@ -181,6 +184,8 @@ function Metrics({
             label: t.metricTokens,
             value: formatCompact(data.usage.token_total),
             title: formatInteger(data.usage.token_total),
+            detail: t.metricTokensDetail,
+            href: usageHref,
           },
           agents.status === "ok"
             ? {

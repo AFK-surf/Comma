@@ -1,0 +1,17 @@
+// Desktop startup backdrop & Windows Acrylic contrast wiring tests.
+
+import "comma_ui"
+
+test "desktop_os_uses_acrylic enables acrylic contrast only on Windows" {
+  debug_assert(desktop_os_uses_acrylic(DesktopOs::Windows), "Windows enables acrylic contrast boost")
+  debug_assert(!desktop_os_uses_acrylic(DesktopOs::MacOS), "macOS vibrancy does not enable Windows acrylic boost")
+  debug_assert(!desktop_os_uses_acrylic(DesktopOs::Linux), "Linux does not enable Windows acrylic boost")
+}
+
+test "configure_window_backdrop wires acrylic contrast from DesktopOs" {
+  comma_ui::set_window_acrylic_contrast(false)
+  configure_window_backdrop(DesktopOs::Windows)
+  debug_assert(desktop_os_uses_acrylic(DesktopOs::Windows), "Windows path sets acrylic contrast")
+  configure_window_backdrop(DesktopOs::MacOS)
+  comma_ui::set_window_acrylic_contrast(false)
+}

@@ -48,7 +48,19 @@ export class RouterKeys {
     this.#live = new Live(ctx.runner);
     const { kernel } = ctx;
     kernel.source("routerKeys", {
-      start: (topic) => this.#live.run(topic, this.#load(topic)),
+      start: (topic) => {
+        const prefer = String(topic.prefer ?? "");
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#workspaces.resolveForAccount(account, prefer)?.id;
+          const cached = ws
+            ? account.doc<RouterKey[]>(`routerKeys:${ws}`)?.value
+            : undefined;
+          if (ws && cached)
+            this.#shown.set(prefer, { workspace: ws, keys: cached, error: false });
+        }
+        this.#live.run(topic, this.#load(topic));
+      },
       stop: (topic) => {
         this.#live.stop(topic);
         this.#shown.delete(String(topic.prefer ?? ""));
@@ -160,20 +172,24 @@ export class RouterKeys {
   }
 
   #request<S extends z.ZodType>(
-    _workspace: string,
+    workspace: string,
     method: "POST" | "PATCH" | "DELETE",
     path: string,
     schema: S,
     body?: unknown
   ) {
     const ctx = this.#ctx;
-    return ctx.session
-      .account()
-      .pipe(
-        Effect.flatMap((account) =>
-          ctx.api.request(account, method, path, schema, body)
+    return ctx.session.account().pipe(
+      Effect.flatMap((account) =>
+        ctx.api.request(account, method, path, schema, body).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              account.deleteDoc(`routerKeys:${workspace}`);
+            })
+          )
         )
-      );
+      )
+    );
   }
 
   /** After a change: every shown page reads again; a failed read shows on the page. */
@@ -190,11 +206,12 @@ export class RouterKeys {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      const known = this.#workspaces.list(account.value);
-      if (!known?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       const workspace =
-        this.#workspaces.resolveForAccount(account.value, prefer)?.id ?? null;
+        (yield* this.#workspaces.resolveOrRefresh(
+          account.value,
+          prefer,
+          Priority.shown
+        ))?.id ?? null;
       const keys = workspace
         ? yield* ctx.api
             .request(
@@ -205,6 +222,8 @@ export class RouterKeys {
             )
             .pipe(Effect.option)
         : Option.none();
+      if (workspace && Option.isSome(keys))
+        account.value.putDoc(`routerKeys:${workspace}`, keys.value, ctx.now());
       const was = this.#shown.get(prefer);
       this.#shown.set(prefer, {
         workspace,

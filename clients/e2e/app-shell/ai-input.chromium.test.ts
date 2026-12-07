@@ -630,6 +630,156 @@ test("AI Input clears active rich UI and makes tokens inert when disabled", asyn
   await expect(menu).toBeHidden();
 });
 
+test("AI Input keeps focus, caret, and clean DOM when backspacing mention tokens", async ({
+  page,
+}) => {
+  await page.goto(fixtureUrl);
+  await page.waitForFunction(() => Boolean(window.aiInputFixture));
+
+  const editor = page.getByRole("textbox", { name: "Rich AI prompt" });
+  const readEditorState = () =>
+    editor.evaluate((element) => {
+      const selection = window.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      return {
+        active: document.activeElement === element,
+        breaks: element.querySelectorAll("br").length,
+        caretInside:
+          selection?.isCollapsed === true &&
+          range !== null &&
+          element.contains(range.startContainer),
+        spacers: element.querySelectorAll("[data-ai-input-token-spacer]").length,
+        tokens: element.querySelectorAll("[data-ai-input-token]").length,
+      };
+    });
+
+  // 1. Sole mention token -> Backspace -> immediately type text.
+  await editor.click();
+  await page.keyboard.type("@Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  await expect(editor.locator("[data-ai-input-token]")).toHaveCount(1);
+
+  await editor.press("Backspace");
+  expect(await readEditorState()).toEqual({
+    active: true,
+    breaks: 0,
+    caretInside: true,
+    spacers: 0,
+    tokens: 0,
+  });
+  await page.keyboard.type("hello");
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("hello");
+
+  // 2. Mention token -> type text -> Backspace text -> Backspace mention (empty text node after spacer).
+  await editor.press("ControlOrMeta+A");
+  await editor.press("Backspace");
+  await page.keyboard.type("@Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  await page.keyboard.type("a");
+  await editor.press("Backspace");
+  await editor.press("Backspace");
+
+  expect(await readEditorState()).toEqual({
+    active: true,
+    breaks: 0,
+    caretInside: true,
+    spacers: 0,
+    tokens: 0,
+  });
+  await page.keyboard.type("ok");
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("ok");
+
+  // 3. Preceding text + mention token -> Backspace removes leading spacer and keeps caret at end of "Ask ".
+  await editor.press("ControlOrMeta+A");
+  await editor.press("Backspace");
+  await page.keyboard.type("Ask @Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  await expect(editor.locator("[data-ai-input-token]")).toHaveCount(1);
+
+  await editor.press("Backspace");
+  expect(await readEditorState()).toEqual({
+    active: true,
+    breaks: 0,
+    caretInside: true,
+    spacers: 0,
+    tokens: 0,
+  });
+  await page.keyboard.type("Bob");
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("Ask Bob");
+
+  // 4. Token button focused directly -> Backspace keeps caret at end of "Hi " rather than offset 0.
+  await editor.press("ControlOrMeta+A");
+  await editor.press("Backspace");
+  await page.keyboard.type("Hi @Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  const token = editor.locator("[data-ai-input-token]");
+  await token.focus();
+  await page.keyboard.press("Backspace");
+
+  expect(await readEditorState()).toEqual({
+    active: true,
+    breaks: 0,
+    caretInside: true,
+    spacers: 0,
+    tokens: 0,
+  });
+  await page.keyboard.type("there");
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("Hi there");
+});
+
+test("AI Input preserves trailing space after a mention when clicking right of the pill or navigating with arrows", async ({
+  page,
+}) => {
+  await page.goto(fixtureUrl);
+  await page.waitForFunction(() => Boolean(window.aiInputFixture));
+
+  const editor = page.getByRole("textbox", { name: "Rich AI prompt" });
+  await editor.click();
+  await page.keyboard.type("@Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  const token = editor.locator("[data-ai-input-token]");
+  await expect(token).toHaveCount(1);
+
+  // Blur the editor (as when switching away to capture/paste a screenshot),
+  // then click the empty space to the right of the mention pill and type Han prose.
+  await editor.evaluate((el) => el.blur());
+  const box = (await token.boundingBox())!;
+  await page.mouse.click(box.x + box.width + 40, box.y + box.height / 2);
+  await page.keyboard.insertText("这里得看看");
+
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("[Fix login flow](comma:task/cnv1_e2e) 这里得看看");
+
+  // ArrowLeft from the start of the text after the mention jumps cleanly before the
+  // token, and ArrowRight jumps back past the trailing spacer (never between them).
+  await editor.press("ControlOrMeta+A");
+  await editor.press("Backspace");
+  await page.keyboard.type("@Fix");
+  await expect(page.getByRole("listbox", { name: "Mentions" })).toBeVisible();
+  await editor.press("Enter");
+  await editor.press("ArrowLeft");
+  await editor.press("ArrowRight");
+  await page.keyboard.insertText("这里");
+
+  await expect
+    .poll(() => page.evaluate(() => window.aiInputFixture?.getRichSnapshot().plainText))
+    .toBe("[Fix login flow](comma:task/cnv1_e2e) 这里");
+});
+
 async function getAiInputSnapshot(page: Page) {
   return page.evaluate(() => {
     const snapshot = window.aiInputFixture?.getSnapshot();

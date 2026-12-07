@@ -86,7 +86,7 @@ defmodule SalixIM.Triage.ProductObligation do
            ),
          {:ok, cited_slack_refs} <- cited_slack_refs(decision, sources),
          {:ok, source_messages, source_authority} <-
-           source_evidence(authorization.raw_bundle, cited_slack_refs) do
+           source_evidence(authorization.raw_bundle, cited_slack_refs, target) do
       base = %{
         "schema" => @schema,
         "namespace" => namespace,
@@ -313,9 +313,13 @@ defmodule SalixIM.Triage.ProductObligation do
   defp valid_context_sources?(_), do: false
 
   defp put_source_window(obligation, raw_bundle) do
-    if ChannelBatch.channel?(raw_bundle["source_authority"]),
-      do: Map.put(obligation, "source_window", ChannelBatch.window(raw_bundle["sealed_events"])),
-      else: obligation
+    if ChannelBatch.bundle_mode(raw_bundle) == :legacy_channel do
+      authority = raw_bundle["source_authority"]
+      events = raw_bundle["sealed_events"]
+      Map.put(obligation, "source_window", ChannelBatch.window(authority, events))
+    else
+      obligation
+    end
   end
 
   defp valid_source_window?(%{"source_window" => window} = obligation) when is_map(window) do
@@ -323,19 +327,25 @@ defmodule SalixIM.Triage.ProductObligation do
     oldest = window["oldest_ts_us"]
     latest = window["latest_ts_us"]
     timestamps = get_in(obligation, ["target_cutoff", "event_message_timestamps"])
+    valid_cutoff? = valid_cutoff?(obligation["target_cutoff"])
 
     exact_keys?(window, ~w(oldest_ts_us latest_ts_us thread_roots)) and
       is_integer(oldest) and oldest >= 0 and is_integer(latest) and latest >= oldest and
       is_list(roots) and length(roots) in 1..200 and roots == Enum.sort(Enum.uniq(roots)) and
       Enum.all?(roots, &(is_binary(&1) and Regex.match?(~r/\A[0-9]{1,12}\.[0-9]{1,6}\z/, &1))) and
       get_in(obligation, ["target", "thread_ts"]) in roots and
-      valid_cutoff?(obligation["target_cutoff"]) and
-      oldest == timestamps |> Enum.map(&ChannelBatch.micros/1) |> Enum.min() and
-      latest == timestamps |> Enum.map(&ChannelBatch.micros/1) |> Enum.max()
+      valid_cutoff? and valid_source_window_bounds?(oldest, latest, timestamps)
   end
 
   defp valid_source_window?(%{"source_window" => _invalid}), do: false
   defp valid_source_window?(_obligation), do: true
+
+  defp valid_source_window_bounds?(oldest, latest, timestamps) do
+    min_ts = timestamps |> Enum.map(&ChannelBatch.micros/1) |> Enum.min()
+    max_ts = timestamps |> Enum.map(&ChannelBatch.micros/1) |> Enum.max()
+
+    oldest == min_ts and latest == max_ts
+  end
 
   defp put_recheck_events(obligation, raw_bundle) do
     event_ids =
@@ -368,10 +378,9 @@ defmodule SalixIM.Triage.ProductObligation do
 
   defp delegations_anchored?(delegations, raw_bundle, target) when is_list(delegations) do
     messages = List.wrap(get_in(raw_bundle, ["raw_context", "slack_context", "messages"]))
-    authority = raw_bundle["source_authority"]
 
     slack_anchors =
-      if ChannelBatch.channel?(authority) do
+      if ChannelBatch.bundle_channel_context?(raw_bundle) do
         for %{"source_ref" => ref} = message <- messages,
             is_binary(ref) and ref != "" and
               (message["root_thread_ts"] || message["message_ts"]) == target["thread_ts"],
@@ -512,8 +521,11 @@ defmodule SalixIM.Triage.ProductObligation do
     end
   end
 
-  defp source_evidence(raw_bundle, cited_slack_refs) do
+  defp source_evidence(raw_bundle, cited_slack_refs, target) do
     messages = get_in(raw_bundle, ["raw_context", "slack_context", "messages"])
+
+    thread_scoped_channel_context? =
+      ChannelBatch.bundle_mode(raw_bundle) == :thread_with_channel_context
 
     if is_list(messages) and is_list(cited_slack_refs) do
       messages
@@ -536,11 +548,15 @@ defmodule SalixIM.Triage.ProductObligation do
             "excerpt" => source_excerpt(text)
           }
 
+          in_target_thread? =
+            not thread_scoped_channel_context? or
+              (message["root_thread_ts"] || message_ts) == target["thread_ts"]
+
           with {:ok, source_message} <-
                  source_state(source_message, Map.get(raw_bundle, "raw_context", %{}), message_ts),
                {:ok, source_message} <-
                  source_file_attachments(source_message, message["file_attachments"]) do
-            {:cont, {:ok, [{source_ref, source_message} | source_messages]}}
+            {:cont, {:ok, [{source_ref, in_target_thread?, source_message} | source_messages]}}
           else
             :error -> {:halt, {:error, :invalid_triage_product_obligation}}
           end
@@ -599,25 +615,41 @@ defmodule SalixIM.Triage.ProductObligation do
 
         selected_cited =
           messages
-          |> Enum.filter(fn {source_ref, _message} -> MapSet.member?(cited, source_ref) end)
+          |> Enum.filter(fn {source_ref, _in_target?, _message} ->
+            MapSet.member?(cited, source_ref)
+          end)
           |> Enum.take(-@source_message_limit)
 
         selected_cited_refs = MapSet.new(selected_cited, &elem(&1, 0))
         remaining = @source_message_limit - length(selected_cited)
 
-        fillers =
-          messages
-          |> Enum.reject(fn {source_ref, _message} ->
+        unselected =
+          Enum.reject(messages, fn {source_ref, _in_target?, _message} ->
             MapSet.member?(selected_cited_refs, source_ref)
           end)
-          |> Enum.take(-remaining)
-          |> MapSet.new(&elem(&1, 0))
 
+        target_fillers =
+          unselected
+          |> Enum.filter(&elem(&1, 1))
+          |> Enum.take(-remaining)
+
+        bg_remaining = remaining - length(target_fillers)
+
+        bg_fillers =
+          if bg_remaining > 0 do
+            unselected
+            |> Enum.reject(&elem(&1, 1))
+            |> Enum.take(-bg_remaining)
+          else
+            []
+          end
+
+        fillers = MapSet.new(target_fillers ++ bg_fillers, &elem(&1, 0))
         selected = MapSet.union(selected_cited_refs, fillers)
 
         {:ok,
          for(
-           {source_ref, message} <- messages,
+           {source_ref, _in_target?, message} <- messages,
            MapSet.member?(selected, source_ref),
            do: message
          )}
@@ -625,17 +657,20 @@ defmodule SalixIM.Triage.ProductObligation do
   end
 
   defp select_source_authority(messages, cited_refs) do
-    by_ref = Map.new(messages)
+    by_ref = Map.new(messages, fn {source_ref, _in_target?, message} -> {source_ref, message} end)
+    cited = MapSet.new(cited_refs)
 
     if length(messages) <= @source_authority_limit and
          length(cited_refs) <= @source_authority_limit and
          Enum.all?(cited_refs, &Map.has_key?(by_ref, &1)) do
-      # Freshness compares the complete frozen input, not the model's citations
-      # or the three-message display summary. Uncited evidence was also read.
+      # Freshness checks the target thread and any explicitly cited evidence.
+      # For per-thread ambient runs with adjacent channel context, uncited
+      # sibling-thread background messages must not invalidate the target run.
       {:ok,
-       Enum.map(messages, fn {_source_ref, message} ->
+       for {source_ref, in_target?, message} <- messages,
+           in_target? or MapSet.member?(cited, source_ref) do
          Map.take(message, ~w(message_ts message_ts_us observed_version))
-       end)}
+       end}
     else
       {:error, :invalid_triage_product_obligation}
     end

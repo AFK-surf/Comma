@@ -283,6 +283,87 @@ describe("a member's other changes to a Task", () => {
     await pinned;
     expect(shown()).toEqual({ status: "ready", ids: ["t1"] });
   });
+
+  it("updates persisted archivedTasks on unarchive so an offline restart never resurrects it", async () => {
+    const t = setup();
+    t.api.on("POST", unarchive, task("t1", { updated_at: 2 }));
+    const shown = t.watch<ArchivedTasksValue>({ topic: "archivedTasks" });
+    await t.time.pass(100);
+    expect(shown()?.tasks.map((item) => item.id)).toEqual(["t1"]);
+
+    await t.client.call("tasks.archive", {
+      group: "g",
+      conversation: "t1",
+      action: "unarchive",
+      version: 1,
+    });
+    await t.time.pass(50);
+    expect(shown()?.tasks.map((item) => item.id)).toEqual([]);
+
+    // Restart core on the same persisted SQLite database while archived GET is offline.
+    t.client.close();
+    await t.core.close();
+    t.api.on("GET", list, offline());
+    const restarted = startTestCore(t.host);
+    const client2 = new CoreClient(inProcessOpener(restarted, t.host), {
+      schedule: () => undefined,
+    });
+    let afterRestart: ArchivedTasksValue | undefined;
+    client2.subscribe(
+      { topic: "archivedTasks" },
+      (v) => (afterRestart = v as ArchivedTasksValue),
+      () => undefined
+    );
+    restarted.observeSession(signedIn());
+    await t.time.pass(100);
+    expect(afterRestart?.tasks.map((item) => item.id)).toEqual([]);
+    client2.close();
+    await restarted.close();
+  });
+
+  it("updates persisted archivedTasks even when unarchive runs with no live archivedTasks subscriber", async () => {
+    const t = setup();
+    t.api.on("POST", unarchive, task("t1", { updated_at: 2 }));
+    let firstSeen: ArchivedTasksValue | undefined;
+    const stop = t.client.subscribe(
+      { topic: "archivedTasks" },
+      (v) => (firstSeen = v as ArchivedTasksValue),
+      () => undefined
+    );
+    await t.time.pass(100);
+    expect(firstSeen?.tasks.map((item) => item.id)).toEqual(["t1"]);
+
+    // Unsubscribe archivedTasks completely before unarchiving.
+    stop();
+    await t.time.pass(65_000);
+    await t.client.call("tasks.archive", {
+      group: "g",
+      conversation: "t1",
+      action: "unarchive",
+      version: 1,
+    });
+    await t.time.pass(50);
+
+    // Offline restart must still see the empty archived list (never resurrect t1).
+    t.client.close();
+    await t.core.close();
+    t.api.on("GET", list, offline());
+    const restarted = startTestCore(t.host);
+    const client2 = new CoreClient(inProcessOpener(restarted, t.host), {
+      schedule: () => undefined,
+    });
+    let afterRestart: ArchivedTasksValue | undefined;
+    client2.subscribe(
+      { topic: "archivedTasks" },
+      (v) => (afterRestart = v as ArchivedTasksValue),
+      () => undefined
+    );
+    restarted.observeSession(signedIn());
+    await t.time.pass(100);
+    expect(afterRestart?.tasks.map((item) => item.id)).toEqual([]);
+    client2.close();
+    await restarted.close();
+  });
 });
 
 describe("Archived tasks, recorded", () => {

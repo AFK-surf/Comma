@@ -1,0 +1,273 @@
+// End-to-end Tester verification for desktop chat/UI polish:
+// 1. Selectable chat text (drag selection + Ctrl+C copies text)
+// 2. Desktop mouse drag does not scroll chat (touch only), while wheel scrolls
+// 3. Chat rendering & attachment downloads (quotes, attached text, links, file card size + Download button,
+//    right-sidebar chat file preview + enabled Download, Home To Decide card empty-report guard)
+// 4. Font & font-size parity (1.10 large scale, non-Inter static weight 400, 13/19 Home card titles)
+// 5. Native mouse cursors (Arrow/Hand per pointerCursors, IBeam on inputs/selectable text, Hand on links, NotAllowed on disabled)
+// 6. Reply preview pills & vector reply connector lines in the gutter
+// 7. Plugins brand SVG artwork resolution (Linear, Slack, Monoid/stillfail, Outlook, monogram fallback)
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn polish_page(m : comma_app_state::AppModel) -> ui::Tester {
+  page(m)
+}
+
+fn cursor_name(c : view::Cursor) -> String {
+  match c {
+    view::Cursor::Arrow => "Arrow"
+    view::Cursor::Hand => "Hand"
+    view::Cursor::IBeam => "IBeam"
+    view::Cursor::NotAllowed => "NotAllowed"
+    view::Cursor::ResizeX => "ResizeX"
+    view::Cursor::ResizeY => "ResizeY"
+    view::Cursor::Grab => "Grab"
+    view::Cursor::Grabbing => "Grabbing"
+    _ => "Other"
+  }
+}
+
+fn rect_of_words(t : ui::Tester, needle : String) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 {
+      return Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  None
+}
+
+test "desktop polish: chat text is mouse-drag selectable and Ctrl+C copies selected text" {
+  let msgs = [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Can you check the release notes?")] },
+    comma_app_state::Message::{ id: "a1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Build 0.1.106 passed all verification checks cleanly.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  let r = match rect_of_words(t, "Build 0.1.106") {
+    Some(x) => x
+    None => {
+      debug_assert(false, "agent message drawn: \{joined(drawn_words(t))}")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  // Hovering selectable message text shows IBeam cursor.
+  t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::IBeam, "selectable chat words show IBeam cursor, got \{cursor_name(t.cursor())}")
+  // Drag across the text and copy with Cmd+C (platform=0 macOS).
+  t.drag(r.0 + 2.0, r.1 + r.3 * 0.5, r.0 + r.2 - 2.0, r.1 + r.3 * 0.5)
+  t.run_shown(50.0)
+  t.key(ui::key_code_copy, mods=ui::mod_cmd)
+  t.run_shown(50.0)
+  debug_assert(t.clipboard().contains("Build 0.1.106"), "copied selected chat text: clip=[\{t.clipboard()}] sel=[\{t.ctx().selected_text()}] rect=(\{r.0},\{r.1},\{r.2},\{r.3})")
+  t.dispose()
+}
+
+test "desktop polish: mouse drag on desktop chat does not scroll, while wheel still scrolls" {
+  let msgs : Array[comma_app_state::Message] = []
+  let mut i = 0
+  while i < 24 {
+    msgs.push(comma_app_state::Message::{ id: "m-\{i}", from: "Worker", at_ms: comma_app_state::fixture_now_ms + i.to_int64() * 1000L, parts: [comma_app_state::Part::Markdown("Paragraph \{i}: detailed verification report line for desktop scroll behavior check.")] })
+    i += 1
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  // (a long task's conversation opens at its newest message: its last paragraph in sight)
+  let before = match rect_of_words(t, "Paragraph 23:") {
+    Some(r) => r.1
+    None => -1.0
+  }
+  debug_assert(before > 0.0, "last paragraph visible")
+  let sa = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = sa.rect.0 + sa.rect.2 * 0.5
+  let cy = sa.rect.1 + sa.rect.3 * 0.5
+  // Vertical mouse drag must NOT pan the chat scroll area on desktop.
+  t.drag(cx, cy - 120.0, cx, cy + 120.0)
+  t.run_shown(200.0)
+  let after_drag = match rect_of_words(t, "Paragraph 23:") {
+    Some(r) => r.1
+    None => -1.0
+  }
+  debug_assert((after_drag - before).abs() < 1.0, "mouse drag must not scroll chat on desktop: before=\{before}, after=\{after_drag}")
+  // Wheel scroll must still scroll smoothly (up, toward the earlier paragraphs).
+  t.wheel(cx, cy, -240.0)
+  t.run_shown(250.0)
+  let after_wheel = match rect_of_words(t, "Paragraph 23:") {
+    Some(r) => r.1
+    None => 9999.0
+  }
+  debug_assert(after_wheel > before + 10.0, "wheel scrolls chat: before=\{before}, after=\{after_wheel}")
+  t.dispose()
+}
+
+test "desktop polish: quotes, attached text, file card size + direct Download, sidebar chat preview, and Home empty report" {
+  let msgs = [
+    comma_app_state::Message::{
+      id: "u1",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::Quote("Quoted context line"),
+        comma_app_state::Part::AttachedText("Slack", "Attached snippet body"),
+        comma_app_state::Part::Said("Check https://example.com/spec please"),
+      ],
+    },
+    comma_app_state::Message::{
+      id: "a1",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms + 1000L,
+      parts: [comma_app_state::Part::Markdown("See [Release Guide](https://example.com/guide) and attached files.")],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let fx = effects_of(m)
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Quoted context line"), "user quote rendered")
+  debug_assert(shows(t, "Attached snippet body"), "attached text rendered")
+  // Feed a workspace chat file with size + a local file.
+  ui::sizes_across_known([("", 8)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "a1", index: -1, name: "summary.md", mime: "text/markdown", kind: "file", path: "/uploads/summary.md", size: 2048L, local: false },
+    comma_app_state::ChatFile::{ message: "u1", index: -2, name: "local.txt", mime: "text/plain", kind: "file", path: "C:\\Users\\lin\\local.txt", size: 0L, local: true },
+  ]))))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "summary.md") && shows(t, "MD · 2.0 KB"), "file card displays type + formatted size: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "local.txt"), "local file card rendered")
+  // Click Download button on chat file card -> dispatches DownloadChatFile.
+  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "summary.md")]))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadChatFile("file:/uploads/summary.md", "summary.md"))), "direct Download button dispatches DownloadChatFile")
+  // Open in sidebar -> requests LoadMedia and previews markdown cleanly (not file_preview_failed).
+  t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "summary.md")]))
+  t.run_shown(250.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia("file:/uploads/summary.md"))), "sidebar preview loads chat file media")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/summary.md", comma_app_state::MediaState::MediaHere("# Summary\n\nAll checks passed.".to_bytes(), "text/markdown")))))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "All checks passed.") && !shows(t, msg("file_preview_failed")), "sidebar renders chat markdown preview cleanly")
+  t.dispose()
+
+  // Home To Decide card: empty report hides Show more and leaves no blank section.
+  let empty_task = comma_app_state::TaskItem::{ id: "t-empty", title: "Empty review task", state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=[empty_task])
+  let t2 = polish_page(m2)
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, "Empty review task") && !shows(t2, msg("home_review_show_more")), "empty report hides Show more")
+  t2.dispose()
+}
+
+test "desktop polish: native cursors (pointerCursors, IBeam, Hand on links, NotAllowed)" {
+  let msgs = [
+    comma_app_state::Message::{ id: "a1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Read [Documentation](https://example.com/docs) now.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  // Default pointerCursors = false: rail/button uses Arrow; composer uses IBeam; markdown link uses Hand.
+  let rail_btn = t.get(view::Role::Button, label=msg("nav_home"))
+  t.move_to(rail_btn.rect.0 + rail_btn.rect.2 * 0.5, rail_btn.rect.1 + rail_btn.rect.3 * 0.5)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::Arrow, "default pointerCursors=false uses Arrow on buttons: \{cursor_name(t.cursor())}")
+
+  let comp = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.move_to(comp.rect.0 + comp.rect.2 * 0.5, comp.rect.1 + comp.rect.3 * 0.5)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::IBeam, "composer shows IBeam cursor: \{cursor_name(t.cursor())}")
+
+  // Disabled Forward button in window bar shows NotAllowed.
+  let fwd = t.get(view::Role::Button, label="Forward")
+  t.move_to(fwd.rect.0 + fwd.rect.2 * 0.5, fwd.rect.1 + fwd.rect.3 * 0.5)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::NotAllowed, "disabled button shows NotAllowed cursor: \{cursor_name(t.cursor())}")
+
+  // Enable pointerCursors -> buttons switch to Hand.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("pointerCursors", "true"))))
+  t.run_shown(100.0)
+  t.move_to(rail_btn.rect.0 + rail_btn.rect.2 * 0.5, rail_btn.rect.1 + rail_btn.rect.3 * 0.5)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::Hand, "pointerCursors=true uses Hand on buttons: \{cursor_name(t.cursor())}")
+
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("pointerCursors", "false"))))
+  t.dispose()
+}
+
+test "desktop polish: reply presentation is mutually exclusive (line vs preview) and preview reveals target without changing reply_target" {
+  let msgs = [
+    comma_app_state::Message::{ id: "m1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("First question about staging release")] },
+    comma_app_state::Message::{ id: "m2", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown("Staging 0.1.106 is ready for verification.")] },
+    comma_app_state::Message::{ id: "m3", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said("Great, ship it!")] },
+    comma_app_state::Message::{ id: "m4", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("Following up on the original staging question.")] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "m2", reply_to: "m1", thread_root: "m1" },
+    comma_app_state::ReplyLink::{ message: "m3", reply_to: "m2", thread_root: "m1" },
+    comma_app_state::ReplyLink::{ message: "m4", reply_to: "m1", thread_root: "m1" },
+  ]))))
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  // m2 -> m1 and m3 -> m2 are unobstructed lines (NO preview pill for m2 or user m3);
+  // m4 -> m1 crosses the occupied interval and falls back to a clickable preview pill.
+  let m4_preview_label = msg("chat_reply_view", args=[("message", "First question about staging release")])
+  let m3_preview_label = msg("chat_reply_view", args=[("message", "Staging 0.1.106 is ready for verification.")])
+  debug_assert(t.query(view::Role::Button, label=m4_preview_label) is Some(_), "obstructed assistant reply shows preview pill")
+  debug_assert(t.query(view::Role::Button, label=m3_preview_label) is None, "member reply never renders preview pill")
+  t.click(view::Role::Button, label=m4_preview_label)
+  t.run_shown(150.0)
+  debug_assert(m.reply_target.get() is None, "clicking reply preview reveals target without mutating composer reply_target")
+  t.dispose()
+}
+
+test "desktop polish: user message with TaskMention stays right-aligned as user message and preserves Retry on failed send" {
+  let msgs = [
+    comma_app_state::Message::{
+      id: "u-tm",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [comma_app_state::Part::TaskMention("Please check ", "t-smoke", " soon")],
+    },
+    comma_app_state::Message::{
+      id: "a-tm",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms + 1000L,
+      parts: [comma_app_state::Part::Markdown("On it.")],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("send:u-tm", "failed:network"))))
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  let ur = match rect_of_words(t, "Please check") { Some(r) => r; None => (-1.0, 0.0, 0.0, 0.0) }
+  let ar = match rect_of_words(t, "On it.") { Some(r) => r; None => (-1.0, 0.0, 0.0, 0.0) }
+  debug_assert(ur.0 > ar.0 + 100.0, "user TaskMention bubble stays right-aligned: user_x=\{ur.0}, agent_x=\{ar.0}")
+  debug_assert(shows(t, "冒烟任务"), "user TaskMention displays resolved task title")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "failed user TaskMention keeps Retry button")
+  t.dispose()
+}
+
+test "desktop polish: Plugins resolve full-color brand SVG logos instead of PuzzleIcon" {
+  let ps = [
+    comma_app_state::Plugin::{ id: "p-lin", name: "Linear", summary: "Issues", description: "Issue tracker", icon: "brand:linear", kind: comma_app_state::PluginKind::Mcp, category: "Productivity", status: comma_app_state::PluginStatus::Connected, tools: ["list_issues"], skills: [], stations: false, tool_groups: false, locked: false },
+    comma_app_state::Plugin::{ id: "p-mon", name: "Monoid", summary: "Stations", description: "Station control", icon: "monoid", kind: comma_app_state::PluginKind::Mcp, category: "Developer", status: comma_app_state::PluginStatus::NeedsSetup, tools: [], skills: [], stations: true, tool_groups: false, locked: false },
+    comma_app_state::Plugin::{ id: "p-out", name: "Outlook", summary: "Mail", description: "Mail", icon: "microsoftoutlook", kind: comma_app_state::PluginKind::Account, category: "Communication", status: comma_app_state::PluginStatus::Available, tools: [], skills: [], stations: false, tool_groups: false, locked: false },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=ps)
+  let t = polish_page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Linear") && shows(t, "Monoid") && shows(t, "Outlook"), "all plugins rendered")
+  // None of Linear, Monoid (stillfail alias), or Outlook (microsoftoutlook alias) should fall back to single-letter monogram text.
+  let words = drawn_words(t)
+  debug_assert(!words.contains("L") && !words.contains("M") && !words.contains("O"), "brand SVGs resolved without monogram fallback: \{joined(words)}")
+  // Detail header displays status badge for NeedsSetup.
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("p-mon")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("plugins_personal_source_needs_authorization")), "detail header shows NeedsSetup status badge")
+  t.dispose()
+}

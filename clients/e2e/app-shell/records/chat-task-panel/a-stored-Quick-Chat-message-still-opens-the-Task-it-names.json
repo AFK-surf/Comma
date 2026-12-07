@@ -534,11 +534,7 @@
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "due"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 4,
@@ -563,7 +559,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 17,
@@ -574,7 +570,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 18,
@@ -585,7 +581,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 19,
@@ -596,7 +592,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 20,
@@ -607,7 +603,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 21,
@@ -619,7 +615,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 22,
@@ -630,7 +626,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 5,
@@ -671,28 +667,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 7,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 6,
@@ -713,7 +688,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -739,7 +714,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 23,
@@ -750,7 +725,64 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 18,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 19,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 22,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 7,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 12,
@@ -777,7 +809,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 24,
@@ -789,7 +821,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 25,
@@ -800,7 +832,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 26,
@@ -811,7 +843,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 27,
@@ -823,7 +855,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 28,
@@ -834,7 +866,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 29,
@@ -847,7 +879,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 30,
@@ -860,7 +892,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 31,
@@ -874,7 +906,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 32,
@@ -885,7 +917,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 33,
@@ -896,51 +928,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 18,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 19,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 22,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 33,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 17,
@@ -961,7 +949,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -980,7 +968,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 21,
@@ -988,7 +976,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -1004,7 +992,58 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 23,
+    "ok": {
+     "avatar_id": null,
+     "email": "smoke@comma.local",
+     "id": "e2e-user:smoke@comma.local",
+     "name": null,
+     "locale": "en"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 33,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 20,
+    "delta": [
+     {
+      "path": [
+       "error"
+      ],
+      "set": true
+     },
+     {
+      "path": [
+       "workspace"
+      ],
+      "set": "ws-smoke"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 24,
@@ -1025,7 +1064,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 25,
@@ -1033,7 +1072,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1041,7 +1080,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1055,7 +1094,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1065,7 +1104,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1077,7 +1116,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1091,7 +1130,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1131,7 +1170,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 32,
@@ -1142,7 +1181,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 4,
@@ -1157,50 +1196,11 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 23,
-    "ok": {
-     "avatar_id": null,
-     "email": "smoke@comma.local",
-     "id": "e2e-user:smoke@comma.local",
-     "name": null,
-     "locale": "en"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 20,
-    "delta": [
-     {
-      "path": [
-       "error"
-      ],
-      "set": true
-     },
-     {
-      "path": [
-       "workspace"
-      ],
-      "set": "ws-smoke"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1208,7 +1208,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1238,7 +1238,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1272,7 +1272,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1293,7 +1293,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1323,68 +1323,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "delta": [
-     {
-      "path": [
-       "skills"
-      ],
-      "key": [
-       "skill_id"
-      ],
-      "put": {
-       "skill_id": "weekly-reminder",
-       "name": "周会提醒",
-       "description": "提醒周会议程",
-       "location": "salix://skills/weekly-reminder",
-       "activation": "per-message"
-      },
-      "before": null
-     },
-     {
-      "path": [
-       "skills"
-      ],
-      "key": [
-       "skill_id"
-      ],
-      "put": {
-       "skill_id": "code-review",
-       "name": "代码审查",
-       "description": "检查实现风险和测试缺口",
-       "location": "salix://skills/code-review"
-      },
-      "before": "weekly-reminder"
-     },
-     {
-      "path": [
-       "skills"
-      ],
-      "key": [
-       "skill_id"
-      ],
-      "put": {
-       "skill_id": "weekly-summary",
-       "name": "周会总结",
-       "description": "整理会议要点和后续事项",
-       "location": "salix://skills/weekly-summary"
-      },
-      "before": "code-review"
-     },
-     {
-      "path": [
-       "status"
-      ],
-      "set": "ready"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1516,7 +1455,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 34,
@@ -1528,7 +1467,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 35,
@@ -1540,7 +1479,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 36,
@@ -1553,7 +1492,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 37,
@@ -1565,73 +1504,72 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
-    "id": 34,
-    "value": {
-     "summaries": [],
-     "pending": true
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 35,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 29,
+    "id": 32,
     "delta": [
      {
       "path": [
-       "loading"
+       "skills"
       ],
-      "set": true
+      "key": [
+       "skill_id"
+      ],
+      "put": {
+       "skill_id": "weekly-reminder",
+       "name": "周会提醒",
+       "description": "提醒周会议程",
+       "location": "salix://skills/weekly-reminder",
+       "activation": "per-message"
+      },
+      "before": null
+     },
+     {
+      "path": [
+       "skills"
+      ],
+      "key": [
+       "skill_id"
+      ],
+      "put": {
+       "skill_id": "code-review",
+       "name": "代码审查",
+       "description": "检查实现风险和测试缺口",
+       "location": "salix://skills/code-review"
+      },
+      "before": "weekly-reminder"
+     },
+     {
+      "path": [
+       "skills"
+      ],
+      "key": [
+       "skill_id"
+      ],
+      "put": {
+       "skill_id": "weekly-summary",
+       "name": "周会总结",
+       "description": "整理会议要点和后续事项",
+       "location": "salix://skills/weekly-summary"
+      },
+      "before": "code-review"
+     },
+     {
+      "path": [
+       "status"
+      ],
+      "set": "ready"
      }
     ]
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 36,
-    "value": {
-     "catalog": null,
-     "error": true,
-     "loading": true
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 37,
-    "value": {}
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1666,7 +1604,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 38,
@@ -1679,7 +1617,69 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 34,
+    "value": {
+     "summaries": [],
+     "pending": true
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 35,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 29,
+    "delta": [
+     {
+      "path": [
+       "loading"
+      ],
+      "set": true
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 36,
+    "value": {
+     "catalog": null,
+     "error": true,
+     "loading": true
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 37,
+    "value": {}
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 35,
@@ -1700,7 +1700,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1715,7 +1715,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 36,
@@ -1730,7 +1730,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 37,
@@ -1745,7 +1745,15 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 38,
+    "value": null
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 34,
@@ -1783,27 +1791,11 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 38,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 150,
-   "dir": "due"
-  },
-  {
-   "at": 150,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 38,
@@ -1813,11 +1805,15 @@
    }
   },
   {
-   "at": 150,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 160,
+   "at": 100,
+   "dir": "due"
+  },
+  {
+   "at": 112,
    "dir": "out",
    "data": {
     "id": 39,
@@ -1830,7 +1826,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "out",
    "data": {
     "id": 40,
@@ -1844,11 +1840,11 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "rest"
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 39,
@@ -1873,7 +1869,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1888,7 +1884,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 40,
@@ -1928,11 +1924,11 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "rest"
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1947,7 +1943,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 40,
@@ -1992,7 +1988,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "out",
    "data": {
     "id": 41,
@@ -2004,7 +2000,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "out",
    "data": {
     "id": 42,
@@ -2016,39 +2012,11 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "rest"
   },
   {
-   "at": 160,
-   "dir": "in",
-   "data": {
-    "id": 42,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 160,
-   "dir": "rest"
-  },
-  {
-   "at": 160,
-   "dir": "in",
-   "data": {
-    "id": 41,
-    "ok": {
-     "status": "ready",
-     "files": [],
-     "nextCursor": null
-    }
-   }
-  },
-  {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2063,7 +2031,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2078,7 +2046,65 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
+   "dir": "in",
+   "data": {
+    "id": 42,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 112,
+   "dir": "rest"
+  },
+  {
+   "at": 112,
+   "dir": "in",
+   "data": {
+    "id": 41,
+    "ok": {
+     "status": "ready",
+     "files": [],
+     "nextCursor": null
+    }
+   }
+  },
+  {
+   "at": 112,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 13
+     }
+    ]
+   }
+  },
+  {
+   "at": 112,
+   "dir": "in",
+   "data": {
+    "id": 40,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 13
+     }
+    ]
+   }
+  },
+  {
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 42,
@@ -2099,45 +2125,11 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "rest"
   },
   {
-   "at": 160,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 13
-     }
-    ]
-   }
-  },
-  {
-   "at": 160,
-   "dir": "in",
-   "data": {
-    "id": 40,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 13
-     }
-    ]
-   }
-  },
-  {
-   "at": 160,
-   "dir": "rest"
-  },
-  {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 31,
@@ -2152,7 +2144,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2174,7 +2166,7 @@
    }
   },
   {
-   "at": 160,
+   "at": 112,
    "dir": "rest"
   }
  ]

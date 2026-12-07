@@ -102,7 +102,7 @@ defmodule BridgeForTeams.TriageContext do
            identity_base(input, connect, product, identity_revision_status),
          :ok <- validate_identity_product_allowlist(product, identity_base, opts),
          {:ok, identity_profile} <-
-           identity_profile(authority, connect, product, identity_base, opts),
+           identity_profile(authority, connect, product, identity_base, input, opts),
          :ok <- validate_derived_identity_profile(identity_profile, opts),
          {:ok, thread} <- read_thread(authority, connect, identity_profile, input, opts),
          {:ok, full_slack_context} <- slack_context(thread, authority),
@@ -261,12 +261,22 @@ defmodule BridgeForTeams.TriageContext do
     with %{status: "active"} = project <- product.project,
          {:ok, router} <- Agents.current_router(project),
          true <- router.salix_agent_id == connect["inbound_agent_id"],
-         {:ok, task_agent} <- task_agent(project) do
+         {:ok, task_agent} <- existing_or_ensure_task_agent(product, project) do
       {:ok, Map.put(product, :investigation_workers, [task_agent])}
     else
       _ -> {:error, :triage_worker_unavailable}
     end
   end
+
+  defp existing_or_ensure_task_agent(
+         %{investigation_workers: [%{"agent_id" => agent_id} = task_agent | _]},
+         _project
+       )
+       when is_binary(agent_id) and agent_id != "" do
+    {:ok, task_agent}
+  end
+
+  defp existing_or_ensure_task_agent(_product, project), do: task_agent(project)
 
   @doc """
   The swarm's Task agent as the one investigation Worker of a Triage
@@ -364,23 +374,23 @@ defmodule BridgeForTeams.TriageContext do
          source_observation_sha256: source_observation_sha256
        ]
        |> then(fn reader_opts ->
-         if ChannelBatch.channel?(authority),
+         if ChannelBatch.channel_context?(authority, input["events"]),
            do: Keyword.put(reader_opts, :source_window, selector["source_window"]),
            else: reader_opts
        end), source_observation}
     end
   end
 
-  defp identity_profile(authority, connect, product, identity_base, opts) do
+  defp identity_profile(authority, connect, product, identity_base, input, opts) do
     if identity_mode?(opts) do
-      build_identity_profile(authority, connect, product, identity_base)
+      build_identity_profile(authority, connect, product, identity_base, input)
     else
       {:ok, nil}
     end
   end
 
-  defp build_identity_profile(authority, connect, product, identity_base) do
-    operation = ChannelBatch.operation(authority)
+  defp build_identity_profile(authority, connect, product, identity_base, input) do
+    operation = ChannelBatch.operation(authority, input["events"])
 
     with {:ok, endpoint_revision} <- IdentityContract.endpoint_revision_sha256(connect),
          {:ok, source_origin_sha256} <- source_origin_sha256() do
@@ -1753,7 +1763,7 @@ defmodule BridgeForTeams.TriageContext do
 
     raw_bundle = %{
       "schema" =>
-        if(ChannelBatch.channel?(authority),
+        if(ChannelBatch.channel_context?(authority, input["events"]),
           do: "comma.triage-private-source-bundle.v8",
           else: "comma.triage-private-source-bundle.v7"
         ),
@@ -2531,14 +2541,14 @@ defmodule BridgeForTeams.TriageContext do
         # authority. Keep the bounded Meeting API fail-closed and preserve its
         # finite availability class internally, but do not let an unready
         # projection discard otherwise valid Slack/project/member context.
-        {meetings, meeting_source_status} = load_optional_meetings(project)
-        retained_context = load_retained_context(project, agent, opts)
+        {{meetings, meeting_source_status}, retained_context, investigation_workers, trajectory} =
+          load_product_enrichment(project, agent, opts)
 
         {:ok,
          %{
            project: project,
            agent: agent,
-           investigation_workers: load_investigation_workers(project),
+           investigation_workers: investigation_workers,
            members: members,
            member_roster: %{
              completeness: completeness,
@@ -2548,12 +2558,63 @@ defmodule BridgeForTeams.TriageContext do
            },
            meetings: meetings,
            retained_context: retained_context,
-           trajectory: load_trajectory(project, agent, opts),
+           trajectory: trajectory,
            meeting_source_status: meeting_source_status
          }}
       else
         {:error, _reason} = error -> error
         _invalid -> {:error, :triage_project_member_source_invalid}
+      end
+    end
+
+    defp load_product_enrichment(project, agent, opts) do
+      if parallel_reads?(opts) do
+        obs_ctx = SystemsObservability.Context.capture()
+
+        tasks = [
+          run_isolated_task(obs_ctx, fn -> load_optional_meetings(project) end),
+          run_isolated_task(obs_ctx, fn -> load_retained_context(project, agent, opts) end),
+          run_isolated_task(obs_ctx, fn -> load_investigation_workers(project) end),
+          run_isolated_task(obs_ctx, fn -> load_trajectory(project, agent, opts) end)
+        ]
+
+        results = Enum.map(tasks, &SystemsRuntime.Task.await(&1, :infinity))
+        [meetings, retained, workers, trajectory] = Enum.map(results, &unwrap_task_result!/1)
+        {meetings, retained, workers, trajectory}
+      else
+        {
+          load_optional_meetings(project),
+          load_retained_context(project, agent, opts),
+          load_investigation_workers(project),
+          load_trajectory(project, agent, opts)
+        }
+      end
+    end
+
+    defp run_isolated_task(obs_ctx, fun) do
+      SystemsRuntime.Task.async(fn ->
+        SystemsObservability.Context.run(obs_ctx, fn ->
+          try do
+            {:ok, fun.()}
+          rescue
+            exception -> {:raise, exception, __STACKTRACE__}
+          catch
+            kind, reason -> {:catch, kind, reason, __STACKTRACE__}
+          end
+        end)
+      end)
+    end
+
+    defp unwrap_task_result!({:ok, value}), do: value
+    defp unwrap_task_result!({:raise, exception, stacktrace}), do: reraise(exception, stacktrace)
+
+    defp unwrap_task_result!({:catch, kind, reason, stacktrace}),
+      do: :erlang.raise(kind, reason, stacktrace)
+
+    defp parallel_reads?(opts) do
+      case Keyword.fetch(opts, :parallel_reads) do
+        {:ok, value} when is_boolean(value) -> value
+        _default -> Client.impl() == BridgeForTeams.Salix.Erpc
       end
     end
 

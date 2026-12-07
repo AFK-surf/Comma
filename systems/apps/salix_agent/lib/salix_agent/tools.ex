@@ -626,9 +626,10 @@ defmodule SalixAgent.Tools do
         {:inline, run_tool_dependency(call, ctx, observability_context)}
 
       SystemsRuntime.Proc.is_ref(admission_context) ->
-        # A script host call is a leaf of the already-admitted outer script.run
-        # dependency. Reusing that admission avoids self-saturation at a
-        # per-tenant limit of one while retaining the outer actor-owned deadline.
+        # A script or Loop host call is a leaf of an already-admitted outer
+        # dependency (`admitted_dependency/1`). Reusing that admission avoids
+        # self-saturation at a per-tenant limit of one while retaining the
+        # outer actor-owned deadline.
         {:inline, run_tool_dependency(call, ctx, observability_context)}
 
       true ->
@@ -636,27 +637,47 @@ defmodule SalixAgent.Tools do
     end
   end
 
+  @doc """
+  Marks `ctx` as running inside a dependency job that already holds a Tenant
+  slot. Its tool calls then run inline under that job's admission and
+  deadline: a call that waited for a second slot while holding the first
+  would wait on itself at a per-Tenant limit of one (`Loops.Host`).
+  """
+  @spec admitted_dependency(map()) :: map()
+  def admitted_dependency(ctx) when is_map(ctx),
+    do: Map.put(ctx, @dependency_admission_context_key, SystemsRuntime.Proc.make_ref())
+
   defp runtime_ownership_check(%{agent_id: agent_id}) when is_binary(agent_id),
     do: SalixAgent.OwnershipCell.check(agent_id)
 
   defp runtime_ownership_check(_ctx), do: :ok
 
   defp start_new_tool_dependency(call, ctx, observability_context) do
-    admission_context = SystemsRuntime.Proc.make_ref()
-    admitted_ctx = Map.put(ctx, @dependency_admission_context_key, admission_context)
+    name = call[:name] || call["name"]
+    tool_timeout = tool_timeout_ms(name, call[:args] || call["args"] || %{}, ctx)
+    timeout_ms = tool_timeout + 1_000
+
+    # The deadline runs from here, not from admission: time spent waiting for
+    # a slot comes out of the tool's own timeout, so the tool times out
+    # cleanly before the job's timer kills it.
+    admitted_ctx =
+      ctx
+      |> admitted_dependency()
+      |> Map.put(:tool_deadline_ms, SystemsClock.monotonic_time(:millisecond) + tool_timeout)
 
     dependency = fn ->
       run_tool_dependency(call, admitted_ctx, observability_context)
     end
 
-    name = call[:name] || call["name"]
-    timeout_ms = tool_timeout_ms(name, call[:args] || call["args"] || %{}, ctx) + 1_000
-
+    # A call the round already chose waits for a Tenant slot within its own
+    # deadline: a round that fans out past the limit, such as one direct
+    # message per person, would otherwise lose the calls past it.
     case DependencyJob.start(
            dependency_kind(name),
            dependency_tenant_id(ctx),
            dependency,
-           timeout_ms: timeout_ms
+           timeout_ms: timeout_ms,
+           wait: true
          ) do
       {:ok, job} ->
         {:ok, job}
@@ -1138,7 +1159,12 @@ defmodule SalixAgent.Tools do
 
   defp run_one_with_timeout(call, ctx) do
     name = call[:name] || call["name"]
-    timeout = tool_timeout_ms(name, call[:args] || call["args"] || %{}, ctx)
+
+    timeout =
+      name
+      |> tool_timeout_ms(call[:args] || call["args"] || %{}, ctx)
+      |> within_deadline(ctx[:tool_deadline_ms])
+
     started_at = SystemsClock.system_time(:millisecond)
 
     CommaLog.log("tool_start", %{
@@ -1252,6 +1278,11 @@ defmodule SalixAgent.Tools do
     |> Enum.filter(fn {_key, value} -> is_binary(value) end)
     |> Map.new(fn {key, value} -> {key, String.slice(value, 0, 320)} end)
   end
+
+  defp within_deadline(timeout, deadline) when is_integer(deadline),
+    do: max(min(timeout, deadline - SystemsClock.monotonic_time(:millisecond)), 0)
+
+  defp within_deadline(timeout, _deadline), do: timeout
 
   # Keep the tool linked to the dependency owner so cancelling the outer job
   # cannot orphan user-controlled work. Trap only this child's exit long enough

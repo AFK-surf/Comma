@@ -108,9 +108,11 @@ pub enum SettingsTab {
   Channels
   Browser
   Labels
+  CondensedWorkspace
   Models
   Voice
   Permissions
+  About
   ArchivedTasks
   SharedTasks
   // Shared: the requests people send each other's Comma, and the Mini Apps added and given access.
@@ -136,18 +138,48 @@ pub enum SettingsTab {
 /// workspace: Preferences, Work, System, Archived, Shared, Advanced. A Team Workspace (`team`): the account's own
 /// (Account & General), the organization's (`settings_group_team_workspace`, named after it), then the workspace's
 /// own (Your workspace: what the workspace's grants offer a member).
-pub fn settings_groups(team~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   if team {
+    // Matches React workspace-capabilities.ts + useTeamWorkspaceSettings.tsx + AppSettingsRoute.tsx: Team Workspaces
+    // lack `localComputers`, `personalLlmAccounts`, `personalBilling`, `voice`, `personalRecommendations`, `publicShares`.
+    // About is desktop-only in Account & General; Condensed Workspace is workspace-scoped when its debug switch is on.
+    let acct : Array[SettingsTab] = [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts]
+    if !web {
+      acct.push(SettingsTab::About)
+    }
+    acct.push(SettingsTab::Debug)
+    let ws_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
+    if condensed {
+      ws_tabs.push(SettingsTab::CondensedWorkspace)
+    }
+    ws_tabs.push(SettingsTab::ArchivedTasks)
+    ws_tabs.push(SettingsTab::TaskRequests)
+    ws_tabs.push(SettingsTab::MiniApps)
+    ws_tabs.push(SettingsTab::InboundApi)
     return [
-      ("settings_group_account_general", [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts, SettingsTab::Debug]),
+      ("settings_group_account_general", acct),
       ("settings_group_team_workspace", [SettingsTab::TeamGeneral, SettingsTab::TeamMembers, SettingsTab::TeamPermissions, SettingsTab::TeamSecurity, SettingsTab::TeamPlugins, SettingsTab::TeamMcp, SettingsTab::TeamUsage]),
-      ("settings_group_your_workspace", [SettingsTab::Meeting, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels, SettingsTab::ArchivedTasks, SettingsTab::TaskRequests, SettingsTab::MiniApps, SettingsTab::InboundApi, SettingsTab::Devices, SettingsTab::Tailscale]),
+      ("settings_group_your_workspace", ws_tabs),
     ]
+  }
+  let work_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
+  if condensed {
+    work_tabs.push(SettingsTab::CondensedWorkspace)
+  }
+  work_tabs.push(SettingsTab::Models)
+  // Permissions is macOS-only on desktop, and also shown on Web to offer the Mac app (AppSettingsRoute.tsx:2699).
+  // About is desktop-only (useAboutSettingsCategory.ts:67).
+  let sys_tabs : Array[SettingsTab] = [SettingsTab::Voice]
+  if platform == Platform::MacOS || web {
+    sys_tabs.push(SettingsTab::Permissions)
+  }
+  if !web {
+    sys_tabs.push(SettingsTab::About)
   }
   [
     ("settings_group_preferences", [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts, SettingsTab::UsageBilling]),
-    ("settings_group_work", [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels, SettingsTab::Models]),
-    ("settings_group_system", [SettingsTab::Voice, SettingsTab::Permissions]),
+    ("settings_group_work", work_tabs),
+    ("settings_group_system", sys_tabs),
     ("settings_group_archived", [SettingsTab::ArchivedTasks]),
     ("settings_group_shared", [SettingsTab::SharedTasks, SettingsTab::TaskRequests, SettingsTab::MiniApps]),
     ("settings_group_advanced", [SettingsTab::InboundApi, SettingsTab::Devices, SettingsTab::Tailscale, SettingsTab::Debug]),
@@ -155,11 +187,25 @@ pub fn settings_groups(team~ : Bool = false) -> Array[(String, Array[SettingsTab
 }
 
 ///|
+/// The Team Workspace replacement tab when a personal-only Settings category is requested in a Team Workspace
+/// (`useTeamWorkspaceSettings.tsx` `unavailableWorkspaceSetting`).
+pub fn team_unavailable_redirect(t : SettingsTab) -> Option[SettingsTab] {
+  match t {
+    SettingsTab::Devices | SettingsTab::Tailscale | SettingsTab::Permissions => Some(SettingsTab::TeamSecurity)
+    SettingsTab::Models => Some(SettingsTab::TeamPermissions)
+    SettingsTab::UsageBilling => Some(SettingsTab::TeamUsage)
+    SettingsTab::Voice => Some(SettingsTab::TeamGeneral)
+    SettingsTab::Briefing | SettingsTab::SharedTasks => Some(SettingsTab::General)
+    _ => None
+  }
+}
+
+///|
 /// Every Settings category, each once (both sidebars' together).
 pub fn settings_all_tabs() -> Array[SettingsTab] {
   let out : Array[SettingsTab] = []
   for team in [false, true] {
-    for g in settings_groups(team~) {
+    for g in settings_groups(team~, condensed=true) {
       for t in g.1 {
         if !out.contains(t) {
           out.push(t)
@@ -195,9 +241,11 @@ pub fn SettingsTab::id(self : SettingsTab) -> String {
     SettingsTab::Channels => "channels"
     SettingsTab::Browser => "browser"
     SettingsTab::Labels => "labels"
+    SettingsTab::CondensedWorkspace => "condensed-workspace"
     SettingsTab::Models => "models"
     SettingsTab::Voice => "voice"
     SettingsTab::Permissions => "permissions"
+    SettingsTab::About => "about"
     SettingsTab::ArchivedTasks => "archived"
     SettingsTab::SharedTasks => "shared"
     SettingsTab::TaskRequests => "task-requests"
@@ -219,6 +267,13 @@ pub fn SettingsTab::id(self : SettingsTab) -> String {
 ///|
 /// The category `/settings?category=<id>` opens (General for an id it does not know: AppSettingsRoute's fallback).
 pub fn settings_tab_of(id : String) -> SettingsTab {
+  match id {
+    "usage-billing" => return SettingsTab::UsageBilling
+    "archived-tasks" => return SettingsTab::ArchivedTasks
+    "shared-tasks" => return SettingsTab::SharedTasks
+    "recommendations" => return SettingsTab::Briefing
+    _ => ()
+  }
   for t in settings_all_tabs() {
     if t.id() == id {
       return t

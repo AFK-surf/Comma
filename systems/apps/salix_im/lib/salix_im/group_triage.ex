@@ -47,7 +47,6 @@ defmodule SalixIM.GroupTriage do
   alias SalixStore.GroupTriage, as: Store
 
   @silence_reasons ~w(already_handled no_useful_addition insufficient_evidence ambient_chatter)
-  @emoji ~w(THUMBSUP OK DONE SMILE)
   @max_reply_bytes 4_000
   @max_title_bytes 200
   @max_prompt_bytes 8_000
@@ -103,12 +102,21 @@ defmodule SalixIM.GroupTriage do
          {:ok, :triage} <- voice(batch, opts),
          batch = adapter.sender_names(batch, connect, opts),
          recent_context = adapter.recent_context(batch, connect, opts),
+         expression_context = adapter.expression_context(batch, connect, recent_context, opts),
          team_context = team_context(batch),
          scope = Knowledge.resolve_scope(batch, opts),
          team_knowledge = Knowledge.read_for_batch(scope, batch, opts),
          {:ok, decision} <-
-           evaluate(adapter, batch, recent_context, team_context, team_knowledge, opts),
-         {:ok, decision} <- validate(decision, batch) do
+           evaluate(
+             adapter,
+             batch,
+             recent_context,
+             expression_context,
+             team_context,
+             team_knowledge,
+             opts
+           ),
+         {:ok, decision} <- validate(decision, batch, adapter, expression_context) do
       outcome = apply_decision(adapter, batch, connect, decision, opts)
 
       outcome
@@ -293,7 +301,15 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp evaluate(adapter, batch, recent_context, team_context, team_knowledge, opts) do
+  defp evaluate(
+         adapter,
+         batch,
+         recent_context,
+         expression_context,
+         team_context,
+         team_knowledge,
+         opts
+       ) do
     evaluator =
       Keyword.get_lazy(opts, :evaluator, fn ->
         SystemsRuntime.get_env(:salix_im, :group_triage_evaluator, __MODULE__.Unconfigured)
@@ -314,7 +330,8 @@ defmodule SalixIM.GroupTriage do
         "target_message_id" => batch.target_message_id,
         "recent_context" => recent_context,
         "messages" => Enum.map(batch.messages_json, &evaluator_message/1),
-        "allowed_emoji" => @emoji,
+        "allowed_emoji" => List.wrap(expression_context["allowed_emojis"]),
+        "expression_context" => expression_context,
         "silence_reasons" => @silence_reasons
       }
       |> then(&if(is_map(team_context), do: Map.put(&1, "team_context", team_context), else: &1))
@@ -354,10 +371,13 @@ defmodule SalixIM.GroupTriage do
     }
 
   @doc false
-  def validate(decision), do: validate(decision, nil)
+  def validate(decision), do: validate(decision, nil, nil, nil)
 
   @doc false
-  def validate(%{"kind" => "silence"} = decision, batch) do
+  def validate(decision, batch), do: validate(decision, batch, nil, nil)
+
+  @doc false
+  def validate(%{"kind" => "silence"} = decision, batch, _adapter, _expression_context) do
     reason = text(decision["reason_code"])
 
     if reason in @silence_reasons do
@@ -372,22 +392,30 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  def validate(%{"kind" => "reaction"} = decision, batch) do
-    emoji = decision["emoji_type"] |> text() |> String.upcase()
+  def validate(%{"kind" => "reaction"} = decision, batch, adapter, expression_context) do
+    resolved =
+      if is_atom(adapter) and not is_nil(adapter) and is_map(expression_context) do
+        adapter.resolve_emoji(expression_context, decision["emoji_type"])
+      else
+        default_ctx = %{"allowed_emojis" => SalixIM.GroupTriage.LarkSuite.standard_emojis()}
+        SalixIM.GroupTriage.LarkSuite.resolve_emoji(default_ctx, decision["emoji_type"])
+      end
 
-    if emoji in @emoji do
-      {:ok,
-       %{
-         kind: "reaction",
-         emoji_type: emoji,
-         context_candidates: validated_candidates(decision, batch)
-       }}
-    else
-      {:error, "invalid_decision"}
+    case resolved do
+      {:ok, emoji} ->
+        {:ok,
+         %{
+           kind: "reaction",
+           emoji_type: emoji,
+           context_candidates: validated_candidates(decision, batch)
+         }}
+
+      :error ->
+        {:error, "invalid_decision"}
     end
   end
 
-  def validate(%{"kind" => "reply"} = decision, batch) do
+  def validate(%{"kind" => "reply"} = decision, batch, _adapter, _expression_context) do
     reply = text(decision["text"])
 
     if reply != "" and byte_size(reply) <= @max_reply_bytes do
@@ -402,7 +430,7 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  def validate(%{"kind" => "delegate"} = decision, batch) do
+  def validate(%{"kind" => "delegate"} = decision, batch, _adapter, _expression_context) do
     title = text(decision["task_title"])
     prompt = text(decision["task_prompt"])
 
@@ -420,7 +448,7 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  def validate(_decision, _batch), do: {:error, "invalid_decision"}
+  def validate(_decision, _batch, _adapter, _expression_context), do: {:error, "invalid_decision"}
 
   defp validated_candidates(decision, batch), do: Knowledge.validate_candidates(decision, batch)
 

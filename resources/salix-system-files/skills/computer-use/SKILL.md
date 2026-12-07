@@ -3,6 +3,7 @@ name: computer-use
 description: Do the task in apps on the user's computer with env.computer_use in background mode. Use when the user tags /computer-use.
 metadata:
   displayName: Computer use
+workspace_capability: local_computers
 ---
 
 # Computer use

@@ -2,6 +2,7 @@
 name: home-gateway
 description: "Find and operate devices on the user's home or office network (lights, smart plugs, air conditioners, cameras, printers, Home Assistant, ESPHome or Shelly devices) through a gateway device with device.lan_discover, device.lan_request and device.lan_script. Use when the user asks what is on their network, or asks to read or change a local device that has no cloud account, including when they do not name its brand."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Home Gateway

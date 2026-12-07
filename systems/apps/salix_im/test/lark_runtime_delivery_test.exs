@@ -565,17 +565,6 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
                  }
                )
 
-      # The Worker's progress is written to the same card.
-      assert eventually(fn ->
-               case List.last(API.requests(:patch_card)) do
-                 %{message_id: "om_reply_om_source"} = patch ->
-                   List.last(card_text(card(patch))) == "Drafted **the data** section."
-
-                 _none ->
-                   false
-               end
-             end)
-
       assert {:ok, %{"status" => "ready_for_review"}} =
                ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
                  "status" => "ready_for_review"
@@ -585,7 +574,8 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
                case List.last(API.requests(:patch_card)) do
                  %{} = patch ->
                    card_status(card(patch)) == "Ready for review" and
-                     get_in(card(patch), ["header", "template"]) == "green"
+                     get_in(card(patch), ["header", "template"]) == "green" and
+                     card_text(card(patch)) == ["Model: Comma"]
 
                  _none ->
                    false
@@ -756,10 +746,14 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
                  %{"content" => "Progress after the repeat.", "client_request_id" => "repeated"}
                )
 
+      assert {:ok, %{"status" => "ready_for_review"}} =
+               ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+                 "status" => "ready_for_review"
+               })
+
       assert eventually(fn ->
                Enum.any?(API.requests(:patch_card), fn patch ->
-                 patch.message_id == "om_card" and
-                   List.last(card_text(card(patch))) == "Progress after the repeat."
+                 patch.message_id == "om_card" and card_status(card(patch)) == "Ready for review"
                end)
              end)
 

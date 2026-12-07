@@ -582,10 +582,26 @@ defmodule SalixIM.CollaborationWakeGate do
   end
 
   defp participant_display_name(msg) do
-    get_in(msg, ["metadata", "sender_name"]) ||
-      get_in(msg, ["metadata", "author_name"]) ||
-      msg["sender_name"] ||
-      "participant"
+    Enum.find_value(
+      [
+        get_in(msg, ["metadata", "sender_name"]),
+        get_in(msg, ["metadata", "author_name"]),
+        msg["sender_name"],
+        msg["user_name"],
+        msg["display_name"]
+      ],
+      "participant",
+      fn
+        value when is_binary(value) ->
+          case String.trim(value) do
+            "" -> nil
+            trimmed -> trimmed
+          end
+
+        _ ->
+          nil
+      end
+    )
   end
 
   defp sender_key(conversation, msg, id_map) do

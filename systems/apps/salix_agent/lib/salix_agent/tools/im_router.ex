@@ -1217,11 +1217,12 @@ defmodule SalixAgent.Tools.ImRouter do
 
   defp provider_tool_context(ctx) when is_map(ctx) do
     activation_source_ids = correlated_source_message_ids(ctx)
-    source_message_id = current_source_message_id(ctx, activation_source_ids)
+    scoped_source_ids = scoped_source_message_ids(ctx)
+    source_message_id = current_source_message_id(ctx, scoped_source_ids)
     trusted_origin = SalixStore.ActingPerson.origin(ctx)
 
     {source_message_ids, trusted_origins} =
-      operation_provenance(ctx, source_message_id, activation_source_ids, trusted_origin)
+      operation_provenance(ctx, source_message_id, scoped_source_ids, trusted_origin)
 
     %{
       "agent_id" => ctx[:agent_id] || ctx["agent_id"],
@@ -1294,6 +1295,18 @@ defmodule SalixAgent.Tools.ImRouter do
     source_message_ids =
       case ctx[:activation_source_message_ids] || ctx[:source_message_ids] ||
              ctx["source_message_ids"] do
+        message_ids when is_list(message_ids) and message_ids != [] -> message_ids
+        _missing -> [SalixStore.ActingPerson.source_message_id(ctx)]
+      end
+
+    Enum.filter(source_message_ids, &(is_binary(&1) and &1 != ""))
+  end
+
+  # Authorization uses the call's narrowed `source_message_ids`, never the full
+  # `activation_source_message_ids` retained for reply-latency correlation.
+  defp scoped_source_message_ids(ctx) do
+    source_message_ids =
+      case ctx[:source_message_ids] || ctx["source_message_ids"] do
         message_ids when is_list(message_ids) and message_ids != [] -> message_ids
         _missing -> [SalixStore.ActingPerson.source_message_id(ctx)]
       end

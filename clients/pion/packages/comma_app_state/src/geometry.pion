@@ -121,6 +121,25 @@ pub fn resolve_rail_folds(
 }
 
 ///|
+/// HomeFirstPrinciples.tsx DECK_NARROW_MAX_WIDTH: at or below this desk width the deck folds away and Router Chat
+/// takes the desk.
+pub let home_desk_narrow_max_width : Double = 820.0
+
+///|
+/// The desk's folds for a route `route_width` wide (HomeFirstPrinciples.tsx `useDeskNarrow` and its `folds`): the deck
+/// (Home's Tasks rail) folds at or below 820 and is back at 821, with no hysteresis; Greeting folds as
+/// `resolve_rail_folds` says for a desk that has none of its own. `previous` comes back itself when nothing changed.
+pub fn resolve_desk_folds(previous : RailFolds, route_width : Double, tasks_first~ : Bool = false) -> RailFolds {
+  let base = resolve_rail_folds(previous, route_width, greet_collapsed=true, tasks_first~)
+  let tasks = route_width <= home_desk_narrow_max_width
+  if base.greet == previous.greet && tasks == previous.tasks {
+    previous
+  } else {
+    RailFolds::{ greet: base.greet, tasks }
+  }
+}
+
+///|
 /// commaHomeGreetMaxWidth: the widest Greeting a drag may reach, the chat keeping its 393 beside Tasks as it rests.
 pub fn greet_max_width(route_width : Double, greet_width : Double, tasks_shut : Bool, tasks_width : Double, tasks_clearance : Double) -> Double {
   let spare = route_width - home_content_min_width - home_layout_gutter

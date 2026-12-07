@@ -83,11 +83,7 @@ Active release state is schema V4 only.
 V1 through V3, missing or unknown schemas, unknown fields, and retired phases fail closed before mutation.
 The plan and manifest stay V2. Bundles and environment specs stay V1. These versions are independent.
 
-A V3-to-V4 transition requires a terminal `succeeded` or `recovered` state, no active runner, and the exact recorded positive deployed Helm revision.
-An approved one-time operation changes only `schemaVersion` under a `resourceVersion` fence.
-Record the preconditions. Verify the exact new body, V4 status, and V3 rejection before further mutation.
-After any V4 release mutation starts, do not restore V3 or run a V3 binary.
-Fresh environments create V4 directly. Normal commands never convert old state.
+Normal commands never convert old state.
 
 The manifest is `systems/apps/comma/priv/release/migration-manifest-v2.json`.
 `stepDefaults` expands before validation, digest, planning, or execution.
@@ -100,7 +96,7 @@ Provider work stays outside the manifest.
 
 Every PostgreSQL or ClickHouse migration enters the manifest in the same change.
 Choose `expand`, `contract`, `exclusive`, or `local_seed`.
-Declare owner, exact source, version and checksum, compatibility, idempotency, transactionality, Postgres per-statement timeout (exceeding it fails the step), lock budget, destructiveness, backup need, rollback, postconditions, and repair.
+Declare owner, exact source, version and checksum, compatibility, idempotency, transactionality, timeout, lock budget, destructiveness, backup need, rollback, postconditions, and repair.
 Nontransactional steps need idempotent repair and explicit schema postconditions.
 `destructive` records data removal. `backupRequired` records whether the owner requires preservation of durable facts.
 Durable facts require backups. Owner-approved disposable projections do not.
@@ -119,9 +115,18 @@ Only the dedicated legacy operation can select its three frozen Salix IDs. New m
 That path keeps maintenance, writer absence, cutover fence, exact execution, and candidate verification.
 It does not authorize unrelated migration IDs or rollback after the fence.
 
+### Long-running concurrent index steps
+
+A step runs with `application_name` `comma-release:<step id>`, `statement_timeout` = `timeoutSeconds` (at most 1800 s), and, if transactional, `lock_timeout` = `lockBudgetSeconds`.
+It stops soon after the release Pod disconnects. A failed concurrent build leaves an invalid index.
+
+1. Find the backend pid in `pg_stat_activity` by `application_name`. See `pg_stat_progress_create_index`.
+2. Run `SELECT pg_cancel_backend(<pid>)`.
+3. Run `DROP INDEX CONCURRENTLY IF EXISTS <index>` for each invalid index of the step.
+4. Fix the migration or its budget, then run the named manifest repair.
+
 ## Data safety and recovery
 
-Keep durable product facts. Do not add dual writes or compatibility state to keep old writers serving.
 Resolve the exact destructive target with a bounded read, and resolve disposal through the owning contract.
 The [Cloud VM data policy](compute-devices.md#cloud-vm-data-policy) permits local Group disk loss.
 Database deletion and deployment-wide shutdown keep their separate approvals.
@@ -214,7 +219,7 @@ For `applying` or its `forward_only` state, dispatch `Comma Forward Repair` from
 
 ## Hard budgets
 
-Comma budgets follow. CF retirement has no drain gate or image job. See [Cloud VM cutover](agent-runtime.md#cloud-vm-cutover).
+CF retirement has no drain gate or image job. See [Cloud VM cutover](agent-runtime.md#cloud-vm-cutover).
 Contract step `bridge-20261105120001` drops `projects.vm_enabled`, the Agent Swarm's Cloud VM switch. It needs exact selection and a recorded backup, after no old BFT Pod remains.
 
 | Operation | Staging | Production | Approval/response |

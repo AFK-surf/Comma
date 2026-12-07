@@ -4,6 +4,7 @@ description: Look at and act on a screen the user shared from Comma's screen pan
 metadata:
   displayName: Shared screen
 prompt_summary: "Inspect or act on a screen the user shared (comma:screen link or one opened earlier), or reproduce what a shared screen shows."
+workspace_capability: local_computers
 ---
 
 # A shared screen

@@ -1297,6 +1297,24 @@ defmodule SalixAgent.Tools.Schemas do
           "description" =>
             "IANA timezone name (e.g. 'America/New_York') the cron expression is evaluated in. " <>
               "Optional, defaults to 'UTC' for cron schedules."
+        },
+        "deliver_to" => %{
+          "type" => "object",
+          "description" =>
+            "The chat the fired message is posted to, shown to the organization's admins. " <>
+              "Give it whenever the reminder posts to a chat, this one included: " <>
+              "the provider, connect_id and chat_id the prompt sends to, and the chat's name.",
+          "properties" => %{
+            "provider" => %{"type" => "string"},
+            "connect_id" => %{"type" => "string"},
+            "chat_id" => %{"type" => "string"},
+            "chat_name" => %{"type" => "string"},
+            "private" => %{
+              "type" => "boolean",
+              "description" => "true for a chat with one person, false for a group or channel."
+            }
+          },
+          "required" => ["provider", "chat_id"]
         }
       },
       "required" => ["prompt"],

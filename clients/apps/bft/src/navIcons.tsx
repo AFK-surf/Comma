@@ -1,6 +1,8 @@
 import {
   CalendarIcon,
+  CalendarRepeatIcon,
   ChatBubbleIcon,
+  CoinsIcon,
   DevicesIcon,
   GaugeIcon,
   HomeIcon,
@@ -19,6 +21,8 @@ export const navIcons: Record<NavIconName, ComponentType<{ className?: string }>
   overview: HomeIcon,
   swarms: SquareGridCircleIcon,
   groupCoverage: ChatBubbleIcon,
+  usage: CoinsIcon,
+  schedules: CalendarRepeatIcon,
   meetings: CalendarIcon,
   dailyBrief: SunIcon,
   triage: Filter2Icon,

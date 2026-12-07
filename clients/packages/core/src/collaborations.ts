@@ -18,7 +18,7 @@ import {
   type CollaborationsValue,
   type TaskDocImportAccess,
 } from "./contract.ts";
-import { type Ctx, Live } from "./ctx.ts";
+import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { TaskRef } from "./task-ref.ts";
 import type { Workspaces } from "./workspaces.ts";
 
@@ -123,13 +123,22 @@ export function isTaskTogether(ctx: Ctx, task: TaskRef): boolean {
 
 /** Each core's reader of its account's memberships, for the chat API to wait on before it names a Task's route. */
 const readers = new WeakMap<Ctx, (force?: boolean) => Effect.Effect<void>>();
+/** Each core's workspace registry, so own-workspace group requests skip waiting on collaborations. */
+const workspaceRegistries = new WeakMap<Ctx, Workspaces>();
 
 /**
  * Settles once the account's memberships for the active workspace were read at least once, so a Task opened first
  * (a deep link, a reload, or after switching workspaces) goes to the right route. A failed read settles too: the
  * Group's route then answers as it would.
+ * When `groupId` is already one of the account's own workspace groups, it can never be a member collaboration group,
+ * so no network wait is needed.
  */
-export function membershipsKnown(ctx: Ctx): Effect.Effect<void> {
+export function membershipsKnown(ctx: Ctx, groupId?: string): Effect.Effect<void> {
+  if (groupId) {
+    const account = ctx.session.current();
+    const ownGroups = account ? workspaceRegistries.get(ctx)?.list(account) : null;
+    if (ownGroups?.some((w) => w.group_id === groupId)) return Effect.void;
+  }
   return readers.get(ctx)?.(false) ?? Effect.void;
 }
 
@@ -184,6 +193,7 @@ export class Collaborations {
     this.#workspaces = workspaces;
     this.#live = new Live(ctx.runner);
     readers.set(ctx, (force = false) => this.#readForRoutes(force));
+    workspaceRegistries.set(ctx, workspaces);
     // The host's Group routes of a Task the account joined are the host's: the panels a Task view opens (its files,
     // labels, suggestions, the Group's change feed) are refused here, not asked of a server that refuses them.
     ctx.api.refuse((path) => {
@@ -533,28 +543,43 @@ export class Collaborations {
         this.#awaitingWorkspace = true;
         return;
       }
-      const read = yield* ctx.api
-        .request(
-          account.value,
-          "GET",
-          route`/v1/comma/collaborations?workspace_id=${workspace}`,
-          z.object({ data: z.array(collaborationSchema) }).strip()
+      const ok = yield* ctx.scheduler
+        .ask(
+          API_LANE,
+          `${account.value.dbName}:collaborations:${workspace}`,
+          Priority.shown,
+          ctx.api
+            .request(
+              account.value,
+              "GET",
+              route`/v1/comma/collaborations?workspace_id=${workspace}`,
+              z.object({ data: z.array(collaborationSchema) }).strip()
+            )
+            .pipe(
+              Effect.tap((page) =>
+                Effect.sync(() => {
+                  // Another account signed in while the list was read: it is not this one's.
+                  if (ctx.session.accountKey() !== accountKey) return;
+                  const was = this.#shown.get(workspace) ?? empty;
+                  // Read again whole: what did not change stays as it was (keep.ts).
+                  this.#shown.set(
+                    workspace,
+                    share(was, { items: page.data as Collaboration[], error: false })
+                  );
+                  this.#noteMemberships();
+                  this.#invalidate();
+                })
+              ),
+              Effect.asVoid
+            )
         )
-        .pipe(Effect.option);
-      // Another account signed in while the list was read: it is not this one's.
-      if (ctx.session.accountKey() !== accountKey) return;
+        .pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false)
+        );
+      if (ok || ctx.session.accountKey() !== accountKey) return;
       const was = this.#shown.get(workspace) ?? empty;
-      // Read again whole: what did not change stays as it was (keep.ts).
-      this.#shown.set(
-        workspace,
-        share(
-          was,
-          Option.isSome(read)
-            ? { items: read.value.data as Collaboration[], error: false }
-            : { items: was.items, error: true }
-        )
-      );
-      if (Option.isSome(read)) this.#noteMemberships();
+      this.#shown.set(workspace, share(was, { items: was.items, error: true }));
       this.#invalidate();
     });
   }
@@ -580,18 +605,31 @@ export class Collaborations {
       }
       if (!force && this.#unscopedKnown) return;
       const accountKey = ctx.session.accountKey();
-      const read = yield* ctx.api
-        .request(
-          account.value,
-          "GET",
-          "/v1/comma/collaborations",
-          z.object({ data: z.array(collaborationSchema) }).strip()
+      yield* ctx.scheduler
+        .ask(
+          API_LANE,
+          `${account.value.dbName}:collaborations:unscoped`,
+          Priority.shown,
+          ctx.api
+            .request(
+              account.value,
+              "GET",
+              "/v1/comma/collaborations",
+              z.object({ data: z.array(collaborationSchema) }).strip()
+            )
+            .pipe(
+              Effect.tap((page) =>
+                Effect.sync(() => {
+                  if (ctx.session.accountKey() !== accountKey) return;
+                  this.#unscoped = page.data as Collaboration[];
+                  this.#unscopedKnown = true;
+                  this.#noteMemberships();
+                })
+              ),
+              Effect.asVoid
+            )
         )
-        .pipe(Effect.option);
-      if (Option.isNone(read) || ctx.session.accountKey() !== accountKey) return;
-      this.#unscoped = read.value.data as Collaboration[];
-      this.#unscopedKnown = true;
-      this.#noteMemberships();
+        .pipe(Effect.ignore);
     });
   }
 

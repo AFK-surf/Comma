@@ -28,7 +28,7 @@ func main() {
 	if err := json.Unmarshal(data, &inputs); err != nil || inputs.SchemaVersion != 1 {
 		fatalf("decode runtime inputs: invalid schema")
 	}
-	reused, err := runtimereuse.Copy(inputs, approvedDir, outputDir)
+	reused, err := runtimereuse.CopyWithDownload(inputs, approvedDir, outputDir, os.Getenv("RUNTIME_REUSE_ARCHIVE_BASE_URL"))
 	if err != nil {
 		fatalf("reuse approved runtime bundle: %v", err)
 	}

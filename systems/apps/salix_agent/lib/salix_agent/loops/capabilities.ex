@@ -452,7 +452,9 @@ defmodule SalixAgent.Loops.Capabilities do
       args: arguments
     }
 
-    ctx = tool_ctx(loop, tool_name)
+    # `Loops.Host` runs this call inside the Loop's own `:tool` dependency
+    # job, which already holds a Tenant slot: the tool runs under it.
+    ctx = loop |> tool_ctx(tool_name) |> SalixAgent.Tools.admitted_dependency()
 
     case SessionToolDispatch.execute([call], ctx) do
       [result] ->

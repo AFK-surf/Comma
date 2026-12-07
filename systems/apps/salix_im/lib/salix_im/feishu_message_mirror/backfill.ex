@@ -178,7 +178,8 @@ defmodule SalixIM.FeishuMessageMirror.Backfill do
             walk(connect, scope, rest, ledger, opts, {failed?, unfinished?})
 
           missing = API.missing_scope(reason) ->
-            Logger.warning("feishu mirror backfill: the app lacks the scope #{missing}",
+            Logger.warning(
+              "feishu mirror backfill: the app lacks the scope #{missing} (#{reason})",
               connect_id: connect["connect_id"]
             )
 

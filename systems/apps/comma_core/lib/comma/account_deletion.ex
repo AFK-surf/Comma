@@ -16,19 +16,28 @@ defmodule Comma.AccountDeletion do
   (`Comma.Workers.AccountDeletionSweep`, `delete_due/1`) deletes the account
   in one transaction, which cannot be undone:
 
-    * revokes every Auth Session and the account's station credentials;
-    * marks the owned Workspaces `deleted` and deletes their Mini Apps;
-    * removes the account's identities, links, shares and per-user state;
+    * collects and writes station revocations, then hard-deletes Auth Sessions
+      (cascading notification/live-status targets), personal Workspace
+      memberships, Boruta OAuth tokens, and authorize requests;
+    * marks owned personal Workspaces `deleted` with mutable PII scrubbed,
+      deletes their Mini Apps and personal Workspace child tables, and marks
+      active and pending avatars for cleanup;
+    * removes the account's identities, links, shares and per-user state while
+      preserving company-domain (`team`) Workspaces and swarm task requests;
+    * scrubs raw email/name snapshots from `comma_admin_audit_events` and
+      `billing_provider_customers` (preserving `provider_customer_id` and
+      statutory financial ledgers);
     * keeps the User row without personal data: a placeholder email, no name,
       avatar or locale, status `deleted`, and a keyed hash of the old email
       (`deleted_email_hash`) so a new account with it gets no registration
       credits;
     * queues an `account_deletion` operation
       (`Comma.Workers.AccountDeletion`) that stops the Workspaces' outside
-      effects in Salix and cleans up the avatar objects.
-
-  Salix Conversation and file content of the Workspaces stays in their Tenant,
-  where no one can reach it any more.
+      effects in Salix (API keys, Voice, Agents, Meetings, IM connections,
+      Linear OAuth, Cloud VM, coding sandboxes, Colab), enqueues bounded
+      full-storage Salix tenant erasure (`Comma.Workers.SalixTenantErasure`),
+      scrubs billing customer PII idempotently, optionally deletes the PostHog
+      person, and cleans up the avatar objects.
   """
 
   import Ecto.Query
@@ -47,6 +56,7 @@ defmodule Comma.AccountDeletion do
   }
 
   alias Comma.{AuthChallenges, Collaborations, Operations, Repo, TaskRequests, TeamWorkspaces}
+  alias Comma.OauthIdp.{AuthorizeRequests, HashedAccessTokens}
   alias Comma.Ports.CftBridge
   alias Ecto.Multi
 
@@ -57,12 +67,11 @@ defmodule Comma.AccountDeletion do
   @grace_seconds 7 * 24 * 60 * 60
   @sweep_batch 100
 
-  # Rows that exist only for the account, by table and the column naming it.
-  # Auth Sessions and Workspace memberships stay: revoked sessions fence old
-  # credentials, and memberships name the Groups that station revocations reach.
-  # Personal-domain rows deleted on account deletion. Company-domain rows
-  # (`kind == "team"` workspaces, org-scoped grants/requests/collaborations)
-  # are preserved and suspended separately in `delete_locked/3`.
+  # Personal-domain rows owned directly by the account (deleted by table and
+  # column on account deletion). Auth Sessions and personal Workspace memberships
+  # are hard-deleted in `delete_locked/4` after station revocations are collected;
+  # company-domain rows (`kind == "team"` workspaces, org-scoped grants/requests/
+  # collaborations) are preserved and suspended separately.
   @owned_rows [
     {"comma_user_identities", :user_id},
     {"comma_telegram_dm_links", :owner_user_id},
@@ -113,9 +122,10 @@ defmodule Comma.AccountDeletion do
       scheduled_at = DateTime.add(SystemsClock.timestamp(:utc_datetime_usec), @grace_seconds)
 
       case Repo.transaction(fn -> schedule_locked(user_id, scheduled_at) end) do
-        {:ok, {scheduled_at, revocations}} ->
+        {:ok, {scheduled_at, revocations, revoked_oauth_tokens}} ->
           Comma.Stations.Revocations.publish(revocations)
           Comma.Stations.Revocations.publish_since(user_id, since)
+          HashedAccessTokens.invalidate_tokens(revoked_oauth_tokens)
           {:ok, scheduled_at}
 
         {:error, reason} ->
@@ -149,7 +159,7 @@ defmodule Comma.AccountDeletion do
     |> Repo.all()
     |> Enum.each(fn user_id ->
       case delete(user_id, now) do
-        :ok ->
+        {:ok, _result} ->
           :ok
 
         {:error, reason} ->
@@ -158,25 +168,71 @@ defmodule Comma.AccountDeletion do
     end)
   end
 
+  @doc """
+  Immediately deletes a registered active account without waiting for the
+  7-day grace window (for audited operator execution). Enforces the same
+  renewing-subscription and sole-CFT-owner safety checks as self-service.
+  """
+  def delete_now(user_id, now \\ SystemsClock.timestamp(:utc_datetime_usec))
+      when is_binary(user_id) do
+    with {:ok, _user} <- deletable_user(user_id),
+         :ok <- no_renewing_subscription(user_id),
+         :ok <- no_sole_owned_org(user_id),
+         {:ok, hash} <- email_hash_for(user_id) do
+      case Repo.transaction(fn -> delete_locked(user_id, hash, now, immediate?: true) end) do
+        {:ok, effects} ->
+          run_post_commit(user_id, effects)
+          {:ok, %{operation_id: effects.operation_id}}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc false
+  def delete_now_in_tx(user_id, now \\ SystemsClock.timestamp(:utc_datetime_usec))
+      when is_binary(user_id) do
+    with {:ok, _user} <- deletable_user(user_id),
+         :ok <- no_renewing_subscription(user_id),
+         :ok <- no_sole_owned_org(user_id),
+         {:ok, hash} <- email_hash_for(user_id) do
+      # Runs inside `execute_comma_audited`'s transaction; any `Repo.rollback/1`
+      # inside `delete_locked/4` returns `{:error, reason}` to the outer handler
+      # so audit failure recording stays intact.
+      Repo.transaction(fn -> delete_locked(user_id, hash, now, immediate?: true) end)
+    end
+  end
+
+  @doc false
+  def run_post_commit(user_id, effects) when is_binary(user_id) and is_map(effects) do
+    Comma.Stations.Revocations.publish(effects.station_revocations)
+    HashedAccessTokens.invalidate_tokens(effects.revoked_oauth_tokens)
+    Enum.each(effects.guest_collaborator_ids, &Comma.CollaborationGuests.broadcast_revoked/1)
+    Enum.each(effects.notices.org_ids, &TeamWorkspaces.colleagues_changed/1)
+    Enum.each(effects.notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
+
+    Enum.each(effects.notices.sent_notices, fn {uid, org_id} ->
+      TaskRequests.broadcast_sent_changed(uid, org_id)
+    end)
+
+    Enum.each(effects.notices.collab_user_ids, &Collaborations.broadcast_changed/1)
+    Enum.each(effects.avatar_ids, &enqueue_avatar_cleanup/1)
+    _ = BillingCore.Accounts.scrub_provider_customer_pii(effects.billing_account_ids)
+
+    unless Comma.Analytics.person_deletion_configured?() do
+      Comma.Analytics.identify(user_id)
+    end
+
+    :ok
+  end
+
   defp delete(user_id, now) do
     with {:ok, hash} <- email_hash_for(user_id) do
-      since = SystemsClock.system_time(:second)
-
       case Repo.transaction(fn -> delete_locked(user_id, hash, now) end) do
-        {:ok, {avatar_ids, guest_collaborator_ids, notices}} ->
-          Comma.Stations.Revocations.publish_since(user_id, since)
-          Enum.each(guest_collaborator_ids, &Comma.CollaborationGuests.broadcast_revoked/1)
-          Enum.each(notices.org_ids, &TeamWorkspaces.colleagues_changed/1)
-          Enum.each(notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
-
-          Enum.each(notices.sent_notices, fn {uid, org_id} ->
-            TaskRequests.broadcast_sent_changed(uid, org_id)
-          end)
-
-          Enum.each(notices.collab_user_ids, &Collaborations.broadcast_changed/1)
-          Enum.each(avatar_ids, &enqueue_avatar_cleanup/1)
-          Comma.Analytics.identify(user_id)
-          :ok
+        {:ok, effects} ->
+          run_post_commit(user_id, effects)
+          {:ok, %{operation_id: effects.operation_id}}
 
         {:error, reason} ->
           {:error, reason}
@@ -291,6 +347,27 @@ defmodule Comma.AccountDeletion do
     # sorted order before revoking sessions/user state and advancing SalixStore
     # revocation watermarks so concurrent credential issuance blocks until this
     # outer Comma.Repo transaction commits and cannot escape revocation.
+    groups = lock_member_groups_for_revocation!(user_id)
+
+    {:ok, _count} =
+      Sessions.revoke_all(user_id, repo: Repo, reason: "user_deletion_scheduled")
+
+    revoked_oauth_tokens = HashedAccessTokens.revoke_all_for_user(user_id, repo: Repo)
+    :ok = AuthorizeRequests.delete_for_user(user_id, repo: Repo)
+
+    user
+    |> Ecto.Changeset.change(
+      deletion_scheduled_at: scheduled_at,
+      auth_epoch: user.auth_epoch + 1
+    )
+    |> Repo.update!()
+
+    revocations = revoke_member_groups_monotonic!(groups, user_id)
+
+    {scheduled_at, revocations, revoked_oauth_tokens}
+  end
+
+  defp lock_member_groups_for_revocation!(user_id) do
     groups =
       Repo.all(
         from(m in WorkspaceMembership,
@@ -307,61 +384,75 @@ defmodule Comma.AccountDeletion do
       Comma.Stations.Members.lock_group_cred_lifecycle!(group_id)
     end)
 
-    {:ok, _count} =
-      Sessions.revoke_all(user_id, repo: Repo, reason: "user_deletion_scheduled")
+    groups
+  end
 
-    user
-    |> Ecto.Changeset.change(
-      deletion_scheduled_at: scheduled_at,
-      auth_epoch: user.auth_epoch + 1
-    )
-    |> Repo.update!()
-
+  defp revoke_member_groups_monotonic!(groups, user_id) do
     revocation_now = SystemsClock.system_time(:second)
 
-    revocations =
-      Enum.flat_map(groups, fn {tenant_id, group_id} ->
-        if is_binary(tenant_id) and is_binary(group_id) do
-          {_rev_at, revs} =
-            SalixStore.Stations.Revocations.revoke_member_monotonic!(
-              tenant_id,
-              group_id,
-              user_id,
-              revocation_now
-            )
+    Enum.flat_map(groups, fn {tenant_id, group_id} ->
+      if is_binary(tenant_id) and is_binary(group_id) do
+        {_rev_at, revs} =
+          SalixStore.Stations.Revocations.revoke_member_monotonic!(
+            tenant_id,
+            group_id,
+            user_id,
+            revocation_now
+          )
 
-          revs
-        else
-          []
-        end
-      end)
-
-    {scheduled_at, revocations}
+        revs
+      else
+        []
+      end
+    end)
   end
 
   # A sign-in that took the deletion back holds the same row lock, so the
   # schedule is read again under it.
-  defp delete_locked(user_id, hash, now) do
+  defp delete_locked(user_id, hash, now, opts \\ []) do
+    immediate? = Keyword.get(opts, :immediate?, false)
     user = Repo.one(from(u in User, where: u.id == ^user_id, lock: "FOR UPDATE"))
 
-    due? =
+    eligible? =
       match?(%User{kind: "registered", status: "active"}, user) and
-        not is_nil(user.deletion_scheduled_at) and
-        DateTime.compare(user.deletion_scheduled_at, now) != :gt
+        (immediate? or
+           (not is_nil(user.deletion_scheduled_at) and
+              DateTime.compare(user.deletion_scheduled_at, now) != :gt))
 
-    unless due?, do: Repo.rollback(:not_due)
+    unless eligible?, do: Repo.rollback(if(immediate?, do: :forbidden, else: :not_due))
 
-    :ok = Comma.Billing.SignupCredits.reserve_gmail_history(user.email)
+    old_email = user.email
 
-    case Comma.Auth.Abuse.retire_email(user.email) do
+    :ok = Comma.Billing.SignupCredits.reserve_gmail_history(old_email)
+
+    case Comma.Auth.Abuse.retire_email(old_email) do
       :ok -> :ok
       {:error, reason} -> Repo.rollback(reason)
     end
 
-    # Revocations reach the Groups of the account's Workspaces, so they run
-    # while the memberships still name them.
-    {:ok, _count} = Sessions.revoke_all(user_id, repo: Repo, reason: "user_deleted")
-    _ = Comma.Stations.Revocations.user_revoked(Repo, user_id)
+    # When bypassing the 7-day grace window, acquire the same per-group station
+    # credential lifecycle locks as `schedule_locked/2` and advance monotonic
+    # revocation watermarks so concurrent station credential issuance cannot
+    # escape revocation.
+    immediate_groups =
+      if immediate?, do: lock_member_groups_for_revocation!(user_id), else: []
+
+    # Collect station revocations while sessions and memberships still exist so
+    # post-commit publish does not need to re-query deleted rows.
+    {_count, session_revocations} =
+      Sessions.revoke_all_collecting(user_id, repo: Repo, reason: "user_deleted", now: now)
+
+    user_revocations =
+      if immediate? do
+        revoke_member_groups_monotonic!(immediate_groups, user_id)
+      else
+        Comma.Stations.Revocations.user_revoked(Repo, user_id)
+      end
+
+    station_revocations = user_revocations ++ session_revocations
+
+    revoked_oauth_tokens = HashedAccessTokens.delete_all_for_user(user_id, repo: Repo)
+    :ok = AuthorizeRequests.delete_for_user(user_id, repo: Repo)
 
     # Acquire `(org_id, bft_user_id)` advisory locks in deterministic sorted
     # order BEFORE locking `comma_workspaces FOR UPDATE`, matching
@@ -399,12 +490,32 @@ defmodule Comma.AccountDeletion do
 
     workspace_ids = Enum.map(personal_workspaces, & &1.id)
 
+    billing_account_ids =
+      personal_workspaces
+      |> Enum.filter(&(&1.kind == "standard"))
+      |> Enum.map(& &1.billing_owner_id)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
     active_team_workspaces =
       Enum.filter(team_workspaces, &(&1.status not in ["suspended", "deleted"]))
 
     if workspace_ids != [] do
+      # Keep the Workspace row as a scrubbed `deleted` shell while MiniAppCleanup
+      # (`ON DELETE RESTRICT`) and async Salix retirement finish.
       from(w in Workspace, where: w.id in ^workspace_ids)
-      |> Repo.update_all(set: [status: "deleted", updated_at: now])
+      |> Repo.update_all(
+        set: [
+          status: "deleted",
+          name: nil,
+          vm: nil,
+          vm_recreate_generation: nil,
+          wechat_connect_id: nil,
+          wechat_pending_connect_id: nil,
+          router_notification_state: %{},
+          updated_at: now
+        ]
+      )
 
       for workspace_id <- workspace_ids do
         {:ok, _count} = Comma.MiniApps.delete_workspace_apps(workspace_id)
@@ -434,13 +545,23 @@ defmodule Comma.AccountDeletion do
     avatar_ids =
       Repo.all(
         from(a in UserAvatar,
-          where: a.user_id == ^user_id and a.status == "active",
+          where: a.user_id == ^user_id and a.status in ["active", "pending"],
           select: a.id
         )
       )
 
-    from(a in UserAvatar, where: a.id in ^avatar_ids)
-    |> Repo.update_all(set: [status: "cleanup", updated_at: now])
+    if avatar_ids != [] do
+      from(a in UserAvatar, where: a.id in ^avatar_ids)
+      |> Repo.update_all(
+        set: [
+          status: "cleanup",
+          upload_token: nil,
+          upload_deadline_at: nil,
+          upload_session_url: nil,
+          updated_at: now
+        ]
+      )
+    end
 
     collaboration_groups =
       Repo.all(
@@ -467,6 +588,19 @@ defmodule Comma.AccountDeletion do
     guest_collaborator_ids =
       Enum.uniq(personal_guest_collaborator_ids ++ team_guest_collaborator_ids)
 
+    linear_connection_ids =
+      if workspace_ids != [] do
+        Repo.all(
+          from(i in "comma_linear_installations",
+            where: i.workspace_id in ^workspace_ids and not is_nil(i.connection_id),
+            select: i.connection_id
+          )
+        )
+        |> Enum.uniq()
+      else
+        []
+      end
+
     personal_notices = delete_personal_domain_rows!(user_id, workspace_ids, now)
 
     notices = %{
@@ -488,16 +622,32 @@ defmodule Comma.AccountDeletion do
         |> Enum.uniq()
     }
 
-    # Revoked auth sessions remain to fence old tokens; clear their
-    # `login_identity_id` before deleting `comma_user_identities` (`ON DELETE RESTRICT`).
+    # Delete personal memberships (keeping team memberships with status "removed").
+    if workspace_ids != [] do
+      from(m in WorkspaceMembership,
+        where: m.user_id == ^user_id and m.workspace_id in ^workspace_ids
+      )
+      |> Repo.delete_all()
+    end
+
+    # Delete Auth Sessions in two passes: paired child sessions first
+    # (`parent_session_id` is a non-deferrable self-FK `ON DELETE RESTRICT`),
+    # then remaining sessions. Cascades `comma_notification_targets` and
+    # `comma_live_status_targets`, and removes `login_identity_id` references
+    # before deleting `comma_user_identities`.
     from(s in "comma_auth_sessions",
-      where: s.user_id == ^user_id and not is_nil(s.login_identity_id)
+      where: s.user_id == ^user_id and not is_nil(s.parent_session_id)
     )
-    |> Repo.update_all(set: [login_identity_id: nil])
+    |> Repo.delete_all()
+
+    from(s in "comma_auth_sessions", where: s.user_id == ^user_id)
+    |> Repo.delete_all()
 
     for {table, column} <- @owned_rows do
       from(r in table, where: field(r, ^column) == ^user_id) |> Repo.delete_all()
     end
+
+    scrub_admin_audit_email!(user_id, old_email, now)
 
     user
     |> Ecto.Changeset.change(
@@ -515,6 +665,10 @@ defmodule Comma.AccountDeletion do
     )
     |> Repo.update!()
 
+    # Clear the unmapped legacy JSONB `profile` column as well.
+    from(u in "comma_users", where: u.id == ^user_id)
+    |> Repo.update_all(set: [profile: %{}])
+
     operation_id = "op_account_deletion_" <> user_id
 
     Multi.new()
@@ -530,15 +684,27 @@ defmodule Comma.AccountDeletion do
         external_idempotency_key: "account_deletion:" <> user_id,
         metadata: %{
           "workspace_ids" => workspace_ids,
-          "collaboration_groups" => collaboration_groups
+          "collaboration_groups" => collaboration_groups,
+          "linear_connection_ids" => linear_connection_ids
         }
       },
       Comma.Workers.AccountDeletion.new(%{"operation_id" => operation_id})
     )
     |> Repo.transaction()
     |> case do
-      {:ok, _changes} -> {avatar_ids, guest_collaborator_ids, notices}
-      {:error, _step, reason, _changes} -> Repo.rollback(reason)
+      {:ok, _changes} ->
+        %{
+          operation_id: operation_id,
+          avatar_ids: avatar_ids,
+          guest_collaborator_ids: guest_collaborator_ids,
+          notices: notices,
+          revoked_oauth_tokens: revoked_oauth_tokens,
+          station_revocations: station_revocations,
+          billing_account_ids: billing_account_ids
+        }
+
+      {:error, _step, reason, _changes} ->
+        Repo.rollback(reason)
     end
   end
 
@@ -729,7 +895,10 @@ defmodule Comma.AccountDeletion do
   end
 
   defp delete_personal_domain_rows!(user_id, personal_workspace_ids, now) do
-    from(r in Comma.SwarmTaskRequests.Request, where: r.requester_user_id == ^user_id)
+    # Preserve company-domain (`source_kind == "team_binding"`) swarm task requests.
+    from(r in Comma.SwarmTaskRequests.Request,
+      where: r.requester_user_id == ^user_id and r.source_kind == "personal_link"
+    )
     |> Repo.delete_all()
 
     incoming_ws_ids =
@@ -805,14 +974,67 @@ defmodule Comma.AccountDeletion do
     team_ws_subquery = from(w in Workspace, where: w.kind == "team", select: w.id)
 
     from(s in "comma_task_shares",
-      where: s.created_by == ^user_id and s.workspace_id not in subquery(team_ws_subquery)
+      where:
+        (s.created_by == ^user_id or s.workspace_id in ^personal_workspace_ids) and
+          s.workspace_id not in subquery(team_ws_subquery)
     )
     |> Repo.delete_all()
 
     from(s in "comma_document_shares",
-      where: s.created_by == ^user_id and s.workspace_id not in subquery(team_ws_subquery)
+      where:
+        (s.created_by == ^user_id or s.workspace_id in ^personal_workspace_ids) and
+          s.workspace_id not in subquery(team_ws_subquery)
     )
     |> Repo.delete_all()
+
+    from(a in "comma_plugin_install_attempts",
+      where:
+        (a.initiator_user_id == ^user_id or a.workspace_id in ^personal_workspace_ids) and
+          a.workspace_id not in subquery(team_ws_subquery)
+    )
+    |> Repo.delete_all()
+
+    from(o in "comma_device_setup_offers",
+      where:
+        (o.reporter_user_id == ^user_id or o.workspace_id in ^personal_workspace_ids) and
+          o.workspace_id not in subquery(team_ws_subquery)
+    )
+    |> Repo.delete_all()
+
+    legacy_session_ids =
+      Repo.all(
+        from(s in "comma_sessions",
+          where: s.user_id == ^user_id or s.workspace_id in ^personal_workspace_ids,
+          select: s.id
+        )
+      )
+
+    if legacy_session_ids != [] do
+      from(b in "comma_session_budget_consumptions", where: b.session_id in ^legacy_session_ids)
+      |> Repo.delete_all()
+
+      from(s in "comma_sessions", where: s.id in ^legacy_session_ids)
+      |> Repo.delete_all()
+    end
+
+    if personal_workspace_ids != [] do
+      for table <- [
+            "comma_live_statuses",
+            "comma_router_notification_messages",
+            "comma_stations",
+            "comma_station_revocations",
+            "comma_plugin_installations",
+            "comma_linear_agent_sessions",
+            "comma_linear_installations",
+            "comma_workspace_conversation_items",
+            "comma_salix_conversation_projections",
+            "comma_conversation_adoption_attempts",
+            "comma_conversation_adoption_suppressions",
+            "comma_conversation_bindings"
+          ] do
+        from(r in table, where: r.workspace_id in ^personal_workspace_ids) |> Repo.delete_all()
+      end
+    end
 
     sent_user_ids =
       (revoked_grantees ++ declined_incoming_senders)
@@ -825,6 +1047,75 @@ defmodule Comma.AccountDeletion do
       collab_user_ids: collab_user_ids
     }
   end
+
+  # Scrubs raw email PII from Admin audit records whose target_id,
+  # idempotency_key, or reason captured the user's pre-deletion email (e.g.
+  # `create_user` or operator notes), replacing it with the opaque `user_id`
+  # while preserving audit integrity and table constraints.
+  defp scrub_admin_audit_email!(user_id, old_email, now)
+       when is_binary(old_email) and old_email != "" do
+    normalized = String.downcase(old_email)
+    email_re = Regex.compile!(Regex.escape(normalized), "i")
+
+    from(e in Comma.Admin.AuditEvent,
+      where: e.target_type == "user" and e.target_id == ^normalized
+    )
+    |> Repo.update_all(set: [target_id: user_id, updated_at: now])
+
+    Repo.all(
+      from(e in Comma.Admin.AuditEvent,
+        where: e.target_type == "user" and e.target_id == ^user_id,
+        select: {e.id, e.actor_key, e.action, e.idempotency_key, e.reason}
+      )
+    )
+    |> Enum.each(fn {event_id, actor_key, action, key, reason} ->
+      updates =
+        []
+        |> maybe_scrub_audit_key(event_id, actor_key, action, key, normalized, email_re, user_id)
+        |> maybe_scrub_audit_reason(reason, normalized, email_re, user_id)
+
+      if updates != [] do
+        from(e in Comma.Admin.AuditEvent, where: e.id == ^event_id)
+        |> Repo.update_all(set: [{:updated_at, now} | updates])
+      end
+    end)
+  end
+
+  defp scrub_admin_audit_email!(_user_id, _old_email, _now), do: :ok
+
+  defp maybe_scrub_audit_key(updates, event_id, actor_key, action, key, normalized, email_re, uid)
+       when is_binary(key) do
+    if String.contains?(String.downcase(key), normalized) do
+      scrubbed = Regex.replace(email_re, key, uid) |> String.slice(0, 200)
+
+      conflict? =
+        Repo.exists?(
+          from(e in Comma.Admin.AuditEvent,
+            where:
+              e.id != ^event_id and e.actor_key == ^actor_key and e.action == ^action and
+                e.idempotency_key == ^scrubbed
+          )
+        )
+
+      if conflict?, do: updates, else: [{:idempotency_key, scrubbed} | updates]
+    else
+      updates
+    end
+  end
+
+  defp maybe_scrub_audit_key(updates, _, _, _, _, _, _, _), do: updates
+
+  defp maybe_scrub_audit_reason(updates, reason, normalized, email_re, uid)
+       when is_binary(reason) do
+    if String.contains?(String.downcase(reason), normalized) do
+      scrubbed = Regex.replace(email_re, reason, uid) |> String.slice(0, 500)
+      [{:reason, scrubbed} | updates]
+    else
+      updates
+    end
+  end
+
+  defp maybe_scrub_audit_reason(updates, _, _, _, _), do: updates
 
   defp placeholder_email do
     "d-" <>

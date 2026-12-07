@@ -90,7 +90,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
              (params["root_already_preloaded"] == true or presence(str(params["cursor"]))),
            do: str(params["ts"])
 
-      base_url = Permalink.cached_workspace_url(connect) || "https://slack.com"
+      base_url = Permalink.resolve_for_read(connect)
 
       projected =
         ThreadHistory.result(envelope,
@@ -521,7 +521,7 @@ defmodule SalixIM.Provider.Slack.MessageRead do
   end
 
   defp annotate_search(connect, parsed, query, page, after_us, sort_dir) do
-    base_url = Permalink.cached_workspace_url(connect) || "https://slack.com"
+    base_url = Permalink.resolve_for_read(connect)
     patterns = term_patterns(parsed.clauses)
 
     summaries =

@@ -1,4 +1,5 @@
 import { defaultCommaClientSettings } from "@comma/native-bridge";
+import { detectAppKeybindingPlatform } from "@comma/ui/components/settings-shortcut";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { act, cleanup, render, screen, within } from "@comma/test-utils/render";
@@ -14,6 +15,10 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CommaWebClientSettingsProvider } from "../../../commaClientSettings";
+import {
+  CommaSettingsOverlayProvider,
+  useCommaSettingsOverlay,
+} from "../../../settingsOverlay";
 
 /** A user whose waits run on the fake clock. */
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -3098,4 +3103,254 @@ it("filters GitHub repositories by search query and organization (defaulting to 
       model: { provider: "codex" },
     },
   ]);
+});
+
+it("lists connected connector-only computers under Your devices with an install prompt that opens Devices settings", async () => {
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "stations")
+        return { workspace: "w1", loading: false, stations: [] };
+      if (topic.topic === "devices")
+        return {
+          workspace: "w1",
+          cloud: null,
+          hasMore: false,
+          loading: false,
+          failed: false,
+          checks: {},
+          devices: [
+            {
+              device_id: "dev_conn_1",
+              name: "Lin's MacBook",
+              status: "connected",
+              allows_operations: true,
+              tasks_readiness: "device_needs_station",
+              device_runtimes: [],
+            },
+            {
+              device_id: "dev_offline_1",
+              name: "Offline Mac",
+              status: "disconnected",
+              allows_operations: true,
+              tasks_readiness: "offline",
+              device_runtimes: [],
+            },
+          ],
+        };
+      return undefined;
+    },
+  });
+  const onClose = vi.fn();
+  let overlayState: { open: boolean; category: string | undefined } = {
+    open: false,
+    category: undefined,
+  };
+  function OverlaySpy() {
+    const overlay = useCommaSettingsOverlay();
+    overlayState = { open: overlay.open, category: overlay.category };
+    return null;
+  }
+  const rootRoute = createRootRoute({
+    component: () =>
+      core.wrap(
+        <CommaSettingsOverlayProvider>
+          <OverlaySpy />
+          <NewStationTaskDialog onClose={onClose} workspace="w1" />
+        </CommaSettingsOverlayProvider>
+      ),
+  });
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(<RouterProvider router={router} />);
+  await flush();
+
+  // Does not auto-select the connector-only computer as an execution station.
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Cloud computer"
+  );
+
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  const devices = within(screen.getByRole("group", { name: "Your devices" }));
+  const item = devices.getByRole("menuitemradio", { name: "Lin's MacBook" });
+  expect(item).toHaveTextContent("Station not installed · Install");
+  expect(devices.queryByRole("menuitemradio", { name: "Offline Mac" })).toBeNull();
+
+  // Choosing it closes the dialog and opens Settings > Devices.
+  await user().click(item);
+  await flush();
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(overlayState).toEqual({ open: true, category: "devices" });
+});
+
+it("shows the mod+enter shortcut indicator on the Create task button and submits from focused chips, not open menus", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? { workspace: "w1", loading: false, stations: [] }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => (name === "chat.startTask" ? cloudTask : null),
+  });
+  renderDialog(core);
+  await flush();
+
+  const createButton = screen.getByRole("button", { name: "Create task" });
+  const shortcut = createButton.querySelector('[data-slot="dialog-shortcut"]');
+  expect(shortcut).toBeInTheDocument();
+  expect(shortcut).toHaveAttribute("aria-hidden", "true");
+  const keycaps = shortcut!.querySelectorAll("kbd");
+  expect(keycaps).toHaveLength(2);
+  const expectedModifier = detectAppKeybindingPlatform() === "macos" ? "⌘" : "Ctrl";
+  expect(keycaps[0]).toHaveTextContent(expectedModifier);
+  expect(keycaps[1]?.querySelector("svg")).toHaveAttribute("data-comma-icon");
+  // Empty message keeps the primary button disabled with the muted keycap tone.
+  expect(createButton).toBeDisabled();
+  expect(keycaps[0]).toHaveClass("text-disabled");
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "ship shortcut hint"
+  );
+  expect(createButton).toBeEnabled();
+  expect(keycaps[0]).toHaveClass("bg-dialog-shortcut-on-primary-bg");
+
+  // While a chip menu popover is open, ⌘↵ does not submit the dialog.
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  expect(screen.getByRole("menu")).toBeVisible();
+  await user().keyboard("{Meta>}{Enter}{/Meta}");
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([]);
+
+  // Closing the menu leaves focus on the chip; ⌘↵ submits from there.
+  await user().keyboard("{Escape}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  act(() => {
+    screen.getByRole("button", { name: "Machine" }).focus();
+  });
+  await user().keyboard("{Meta>}{Enter}{/Meta}");
+  await flush();
+  expect(core.sentTo("chat.startTask")).toEqual([
+    {
+      workspaceId: "w1",
+      key: expect.any(String),
+      model: { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      text: "ship shortcut hint",
+    },
+  ]);
+});
+
+it("auto-selects an online own computer with no enrolled stations and creates a Task on it", async () => {
+  const sent: [string, unknown][] = [];
+  const ownId = "ab".repeat(32);
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [],
+            ownComputers: [
+              {
+                id: ownId,
+                name: "Lin's MacBook",
+                deviceId: "dev_own",
+                link: { state: "online", via: "direct" },
+              },
+            ],
+          }
+        : undefined,
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "stations.profiles")
+        return [
+          {
+            id: "work",
+            name: "Work",
+            runtimes: ["claude"],
+            model: "claude-fable-5-2",
+            models: ["claude-fable-5-2"],
+          },
+        ];
+      if (name === "stations.newTask")
+        return {
+          session: "s_claude_1",
+          thread: 1,
+          groupId: "g1",
+          conversationId: `station:${ownId}:1`,
+        };
+      return null;
+    },
+  });
+  renderDialog(core);
+  await flush();
+
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Lin's MacBook"
+  );
+  expect(sent).toContainEqual([
+    "stations.profiles",
+    { station: ownId, workspace: "w1" },
+  ]);
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "run local tests"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(sent.find(([name]) => name === "stations.newTask")?.[1]).toMatchObject({
+    station: ownId,
+    workspace: "w1",
+    runtime: "claude",
+    profile: "work",
+    model: "claude-fable-5-2",
+    text: "run local tests",
+  });
+});
+
+it("surfaces the station's 4xx error message when creating a Task fails", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_mac", "Lin's Mac", "online")],
+          }
+        : undefined,
+    calls: (name) => {
+      if (name === "stations.profiles")
+        return [
+          {
+            id: "cloud",
+            name: "Workspace Cloud",
+            runtimes: ["claude"],
+            model: "claude-fable-5-2",
+            models: ["claude-fable-5-2"],
+          },
+        ];
+      if (name === "stations.newTask") {
+        const err = new Error("no claude profile configured") as Error & {
+          code?: string;
+        };
+        err.code = "http_400";
+        return Promise.reject(err);
+      }
+      return null;
+    },
+  });
+  renderDialog(core);
+  await flush();
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "check why this failed"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(screen.getByRole("alert")).toHaveTextContent("no claude profile configured");
 });

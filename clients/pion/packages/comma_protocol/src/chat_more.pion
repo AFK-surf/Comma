@@ -301,6 +301,17 @@ pub fn whole_of(status : Int, headers : Array[(String, String)], body : Bytes) -
   }
 }
 
+// Why a download was refused, as the core reads it: `unauthorized` (401) and `session_changed` (a session 409) for the
+// session, else the server's error code, else `http_<status>`.
+pub fn download_refusal(status : Int, body : Bytes) -> String {
+  let parsed = parse_body(body)
+  match session_refusal(status, parsed) {
+    SessionRefusal::Unauthorized => "unauthorized"
+    SessionRefusal::SessionChanged => "session_changed"
+    SessionRefusal::NotSession => api_refusal("GET", "", status, parsed).code
+  }
+}
+
 // `files.link`: the media URL of a message's attachment or of an upload, signed for a while.
 pub fn media_link_path(src : FileSource, member : Bool) -> Option[String] {
   match src {
@@ -367,6 +378,139 @@ pub fn decode_search_hits(v : json::Json, path : String) -> Result[Array[String]
   Ok(out)
 }
 
+// --- The command palette's search (`search.ts` `search.tasks`, `search.taskFiles`) ------------------------------------
+
+// `DEBOUNCE_MS`, `LIMIT` (search.ts:23): a query is asked once it has stayed typed 180 ms, 20 results at most.
+pub let PALETTE_SEARCH_DEBOUNCE_MS : Int64 = 180L
+pub let PALETTE_SEARCH_LIMIT : Int = 20
+
+// `searchParams` (search.ts:216): the words trimmed, at most 128 code points (`MAX_CODEPOINTS`).
+pub fn bounded_search_query(q : String) -> String {
+  let t = q.trim(" ").to_string()
+  let mut n = 0
+  for i in 0..<t.length() {
+    let b = t.code_unit_at(i)
+    // (a UTF-8 byte that begins a code point)
+    if b < 0x80 || b >= 0xC0 {
+      if n == SEARCH_MAX_CODEPOINTS {
+        return t.view(0, i).to_string()
+      }
+      n = n + 1
+    }
+  }
+  t
+}
+
+// (the length of `s` in UTF-16 code units, as the server counts a span: a code point past U+FFFF two)
+fn utf16_length(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      n = n + (if b >= 0xF0 { 2 } else { 1 })
+    }
+  }
+  n
+}
+
+// GET (search.ts:194): a Group's Tasks matching by title or a Message's words.
+pub fn task_search_path(group : String, query : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/search?limit=" + PALETTE_SEARCH_LIMIT.to_string() + "&q=" + enc(query)
+}
+
+// GET (task-files.ts:37, `listTaskFiles` with `query` and `limit`): the files Agents attached whose name holds it.
+pub fn task_file_search_path(group : String, query : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/task-files?limit=" + PALETTE_SEARCH_LIMIT.to_string() + "&q=" + enc(query)
+}
+
+// A matched span, in UTF-16 code units of what it marks (`taskSearchHighlightSchema`).
+pub struct SearchMark {
+  pub start : Int
+  pub end : Int
+}
+
+// A Message's words that matched (`taskSearchContentMatchSchema`): its excerpt, the span, the Message ("" unnamed).
+pub struct ContentMatch {
+  pub snippet : String
+  pub highlights : Array[SearchMark]
+  pub message_id : String
+}
+
+// One Task found (`taskSearchResultSchema`, comma/schemas.ts:1666; Elixir `public_search_result`).
+pub struct TaskSearchHit {
+  pub conversation_id : String
+  pub title : String
+  pub snippet : String
+  // title | content
+  pub matched_field : String
+  pub highlights : Array[SearchMark]
+  pub message_id : String
+  pub updated_at : Option[Int64]
+  pub content_match : Option[ContentMatch]
+}
+
+fn decode_marks(v : json::Json, snippet : String, path : String) -> Result[Array[SearchMark], DecodeError] {
+  let out : Array[SearchMark] = []
+  for i, h in req_array(v, "highlights", path)? {
+    let p = path + ".highlights[" + i.to_string() + "]"
+    let _ = obj_of(h, p)?
+    let start = req_int(h, "start", p)?.to_int()
+    let end = req_int(h, "end", p)?.to_int()
+    // (validateTaskSearchHighlights: inside the snippet, never empty)
+    if start < 0 || start >= end || end > utf16_length(snippet) {
+      return Err(DecodeError::new(p, "highlight outside the snippet"))
+    }
+    out.push(SearchMark::{ start, end })
+  }
+  Ok(out)
+}
+
+fn opt_message_id(v : json::Json, path : String) -> Result[String, DecodeError] {
+  match opt_str(v, "message_id", path)? {
+    Some(id) =>
+      if id.length() < 1 || id.length() > 256 {
+        Err(DecodeError::new(path + ".message_id", "expected 1 to 256 characters"))
+      } else {
+        Ok(id)
+      }
+    None => Ok("")
+  }
+}
+
+pub fn decode_task_search_hits(v : json::Json, path : String) -> Result[Array[TaskSearchHit], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[TaskSearchHit] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let title = req_str(r, "title", p)?
+    let snippet = req_str(r, "snippet", p)?
+    let matched_field = req_enum(r, "matched_field", p, ["title", "content"])?
+    if matched_field == "title" && snippet != title {
+      return Err(DecodeError::new(p + ".snippet", "a title match keeps the whole title"))
+    }
+    let content_match = match opt_obj(r, "content_match", p)? {
+      Some(c) => {
+        let cp = p + ".content_match"
+        let cs = req_str(c, "snippet", cp)?
+        Some(ContentMatch::{ snippet: cs, highlights: decode_marks(c, cs, cp)?, message_id: opt_message_id(c, cp)? })
+      }
+      None => None
+    }
+    out.push(TaskSearchHit::{
+      conversation_id: req_str_bounded(r, "conversation_id", p, 1, 1000000)?,
+      title,
+      snippet,
+      matched_field,
+      highlights: decode_marks(r, snippet, p)?,
+      message_id: opt_message_id(r, p)?,
+      updated_at: opt_int(r, "updated_at", p)?,
+      content_match,
+    })
+  }
+  Ok(out)
+}
+
 // --- Skills and the `/` menu --------------------------------------------------------------------------------------------
 
 pub fn skills_path(workspace : String) -> String {
@@ -382,6 +526,8 @@ pub struct Skill {
   pub description : Option[String]
   pub location : String
   pub source : Option[String]
+  // `per-message`: activated by the server on each message, never offered in the `/` menu (Composer.tsx:797).
+  pub activation : Option[String]
 }
 
 pub fn decode_skill(v : json::Json, path : String) -> Result[Skill, DecodeError] {
@@ -392,6 +538,7 @@ pub fn decode_skill(v : json::Json, path : String) -> Result[Skill, DecodeError]
     description: opt_str(v, "description", path)?,
     location: req_str(v, "location", path)?,
     source: opt_str(v, "source", path)?,
+    activation: opt_str(v, "activation", path)?,
   })
 }
 
@@ -889,4 +1036,441 @@ pub fn forward_body(
     }
   }
   Ok(jobj(pairs))
+}
+
+// --- IM Guest Claim (`clients/packages/core/src/im-guest.ts`) -----------------------------------------------------------
+
+pub let IM_CLAIM_PREVIEW_TIMEOUT_MS : Int64 = 15000L
+
+pub let IM_CLAIM_REDEEM_PATH : String = "/v1/comma/integrations/im-guest/claim"
+
+pub fn im_claim_preview_path(token : String) -> String {
+  "/v1/comma/public/im-guest/claims/" + enc(token)
+}
+
+#derive(Eq, Debug)
+pub struct ImClaimPreview {
+  pub provider : String
+  pub peer_hint : String
+  pub expires_at : Int64
+}
+
+pub fn decode_im_claim_preview(v : json::Json, path : String) -> Result[ImClaimPreview, DecodeError] {
+  let _ = obj_of(v, path)?
+  let provider = req_enum(v, "provider", path, ["imessage", "telegram"])?
+  let peer_hint = req_str_bounded(v, "peer_hint", path, 1, 256)?
+  let expires_at = req_int(v, "expires_at", path)?
+  if expires_at <= 0L {
+    return Err(DecodeError::new(path + ".expires_at", "expected positive"))
+  }
+  Ok(ImClaimPreview::{ provider, peer_hint, expires_at })
+}
+
+pub fn im_claim_redeem_body(token : String, workspace_id : Option[String], replace_existing : Bool) -> Result[json::Json, String] {
+  let t = token.trim(" ").to_string()
+  if t == "" || t.length() > 256 {
+    return Err("token is required")
+  }
+  let pairs : Array[(String, json::Json)] = [("token", jstr(t))]
+  match workspace_id {
+    Some(w) => {
+      let wt = w.trim(" ").to_string()
+      if wt != "" && wt.length() <= 256 {
+        pairs.push(("workspace_id", jstr(wt)))
+      }
+    }
+    None => ()
+  }
+  if replace_existing {
+    pairs.push(("replace_existing", json::Json::Bool(true)))
+  }
+  Ok(jobj(pairs))
+}
+
+fn sanitize_im_return_url(provider : String, raw : Option[String]) -> Option[String] {
+  match raw {
+    None => None
+    Some(s) => {
+      let t = s.trim(" ").to_string()
+      if t == "" || t.length() > 256 {
+        return None
+      }
+      if provider == "imessage" {
+        // Matches `IMESSAGE_RETURN_URL = /^sms:(?:\+[1-9]\d{6,14}|[^\s@]+@[^\s@]+\.[a-z]{2,})$/i`
+        if !ascii_lower(t).starts_with("sms:") || t.length() <= 4 {
+          return None
+        }
+        let body = t.slice(4, t.length())
+        if body.starts_with("+") {
+          let digits = body.slice(1, body.length())
+          if digits.length() < 7 || digits.length() > 15 {
+            return None
+          }
+          let d0 = digits.code_unit_at(0)
+          if d0 < 0x31 || d0 > 0x39 {
+            return None
+          }
+          for i in 1..<digits.length() {
+            let c = digits.code_unit_at(i)
+            if c < 0x30 || c > 0x39 {
+              return None
+            }
+          }
+          Some(t)
+        } else {
+          // Email handle: `[^\s@]+@[^\s@]+\.[a-z]{2,}` (case-insensitive)
+          let at = body.index_of("@")
+          if at <= 0 || at + 1 >= body.length() {
+            return None
+          }
+          for i in 0..<body.length() {
+            let c = body.code_unit_at(i)
+            if is_space(c) || (c == 0x40 && i != at) {
+              return None
+            }
+          }
+          let domain = body.slice(at + 1, body.length())
+          let mut dot = -1
+          for i in 0..<domain.length() {
+            if domain.code_unit_at(i) == 0x2E {
+              dot = i
+            }
+          }
+          if dot <= 0 || domain.length() - dot - 1 < 2 {
+            return None
+          }
+          for i in (dot + 1)..<domain.length() {
+            let c = domain.code_unit_at(i)
+            let is_alpha = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+            if !is_alpha {
+              return None
+            }
+          }
+          Some(t)
+        }
+      } else if t.starts_with("https://t.me/") {
+        let user = t.slice(13, t.length())
+        if user.length() >= 4 && user.length() <= 32 {
+          let mut ok = true
+          for i in 0..<user.length() {
+            let c = user.code_unit_at(i)
+            let is_alpha = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+            let is_digit = c >= 0x30 && c <= 0x39
+            if (i == 0 && !is_alpha) || (i > 0 && !is_alpha && !is_digit && c != 0x5F) {
+              ok = false
+            }
+          }
+          if ok { Some(t) } else { None }
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+#derive(Eq, Debug)
+pub struct ImClaimRedeem {
+  pub provider : String
+  pub workspace_id : Option[String]
+  pub already_redeemed : Bool
+  pub return_url : Option[String]
+  pub import_status : Option[String]
+}
+
+pub fn decode_im_claim_redeem(v : json::Json, path : String) -> Result[ImClaimRedeem, DecodeError] {
+  let _ = obj_of(v, path)?
+  let provider = req_enum(v, "provider", path, ["imessage", "telegram"])?
+  let workspace_id = nullish_str(v, "workspace_id", path)?
+  let already_redeemed = opt_bool(v, "already_redeemed", path)?.unwrap_or(false)
+  let raw_return = nullish_str(v, "return_url", path)?
+  let import_status = match v.get("import") {
+    Some(imp) =>
+      match imp {
+        json::Json::Object(_) => imp.get_str("status")
+        _ => None
+      }
+    None => None
+  }
+  Ok(ImClaimRedeem::{
+    provider,
+    workspace_id,
+    already_redeemed,
+    return_url: sanitize_im_return_url(provider, raw_return),
+    import_status,
+  })
+}
+
+// --- Worker Session History (`clients/packages/core/src/history.ts`, `schemas.ts:2294-2352`) ----------------------------
+
+pub fn session_history_path(group : String, conversation : String, participant : String, before : Option[String], limit : Int) -> String {
+  let lim = if limit <= 0 { 50 } else if limit > 50 { 50 } else { limit }
+  let base = conversation_path(group, conversation) + "/participants/" + enc(participant) + "/history?limit=" + lim.to_string()
+  match before {
+    Some(b) if b != "" => base + "&before=" + enc(b)
+    _ => base
+  }
+}
+
+#derive(Eq, Debug)
+pub struct HistoryRecord {
+  pub id : String
+  pub kind : String
+  pub summary : String
+  pub input_text : Option[String]
+  pub timestamp_ms : Int64
+  pub lane : Option[String]
+  pub duration_ms : Option[Int64]
+  pub live : Bool
+}
+
+#derive(Eq, Debug)
+pub struct HistoryPage {
+  pub conversation_id : String
+  pub participant_id : String
+  pub records : Array[HistoryRecord]
+  pub has_more : Bool
+  pub next_before : Option[String]
+}
+
+fn history_content_summary(v : json::Json) -> String {
+  match v {
+    json::Json::Str(s) => s
+    json::Json::Object(_) => {
+      match v.get_str("text") {
+        Some(t) if t != "" => return t
+        _ => ()
+      }
+      match v.get_str("summary") {
+        Some(t) if t != "" => return t
+        _ => ()
+      }
+      match v.get_str("tool_name") {
+        Some(t) if t != "" => return t
+        _ => ()
+      }
+      match v.get_str("name") {
+        Some(t) if t != "" => return t
+        _ => ()
+      }
+      let raw = encode(v)
+      if raw.length() > 240 { raw.slice(0, 240) + "…" } else { raw }
+    }
+    json::Json::Null => ""
+    _ => {
+      let raw = encode(v)
+      if raw.length() > 240 { raw.slice(0, 240) + "…" } else { raw }
+    }
+  }
+}
+
+pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRecord, DecodeError] {
+  let _ = obj_of(v, path)?
+  let id = req_str_bounded(v, "id", path, 1, 256)?
+  let kind = req_str(v, "kind", path)?
+  let summary = match v.get("content") {
+    Some(c) => history_content_summary(c)
+    None => ""
+  }
+  let input_text = opt_str(v, "input_text", path)?
+  let ts_ms = match nullish_num(v, "timestamp_ms", path)? {
+    Some(ms) => epoch_ms(Some(ms))
+    None =>
+      match v.get("created_at") {
+        Some(json::Json::Int(n)) => epoch_ms(Some(n.to_double()))
+        Some(json::Json::Float(n)) => epoch_ms(Some(n))
+        _ => 0L
+      }
+  }
+  let (lane, duration_ms, live) = match v.get("execution") {
+    Some(ex) =>
+      match ex {
+        json::Json::Object(_) => {
+          let ep = path + ".execution"
+          let l = opt_enum(ex, "lane", ep, ["model", "tool"])?
+          let d = opt_int(ex, "duration_ms", ep)?
+          let lv = opt_bool(ex, "live", ep)?.unwrap_or(false)
+          (l, d, lv)
+        }
+        _ => (None, None, false)
+      }
+    None => (None, None, false)
+  }
+  Ok(HistoryRecord::{ id, kind, summary, input_text, timestamp_ms: ts_ms, lane, duration_ms, live })
+}
+
+pub fn decode_history_page(v : json::Json, path : String) -> Result[HistoryPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let conversation_id = req_str(v, "conversation_id", path)?
+  let participant_id = req_str(v, "participant_id", path)?
+  let raw_rows = req_array(v, "records", path)?
+  if raw_rows.length() > 50 {
+    return Err(DecodeError::new(path + ".records", "at most 50 records"))
+  }
+  let records : Array[HistoryRecord] = []
+  for i, r in raw_rows {
+    records.push(decode_history_record(r, path + ".records[" + i.to_string() + "]")?)
+  }
+  let has_more = req_bool(v, "has_more", path)?
+  let next_before = nullish_str(v, "next_before", path)?
+  Ok(HistoryPage::{ conversation_id, participant_id, records, has_more, next_before })
+}
+
+// --- Public Task / Document Share (`clients/packages/app/src/components/share/publicShareApi.ts`) -----------------------
+
+pub fn public_share_summary_path(token : String) -> String {
+  "/v1/comma/public/shares/" + enc(token)
+}
+
+pub fn public_share_document_path(token : String) -> String {
+  "/v1/comma/public/shares/" + enc(token) + "/document"
+}
+
+pub fn public_share_attachment_path(token : String, seq : Int64, index : Int) -> String {
+  "/v1/comma/public/shares/" + enc(token) + "/attachments/" + seq.to_string() + "/" + index.to_string()
+}
+
+pub fn public_share_messages_path(token : String, after_seq : Int64) -> String {
+  let seq = if after_seq < 0L { 0L } else { after_seq }
+  "/v1/comma/public/shares/" + enc(token) + "/messages?after_seq=" + seq.to_string() + "&limit=100"
+}
+
+#derive(Eq, Debug)
+pub struct PublicShareArtifact {
+  pub ty : String
+  pub seq : Int64
+  pub index : Int
+  pub file_name : String
+  pub mime_type : String
+  pub size : Int64
+}
+
+#derive(Eq, Debug)
+pub struct PublicShareMessage {
+  pub seq : Int64
+  pub role : String
+  pub created_ms : Int64
+  pub text : String
+  pub has_task_ref : Bool
+  // (index, file_name, mime_type, size)
+  pub attachments : Array[(Int, String, String, Int64)]
+}
+
+#derive(Eq, Debug)
+pub enum PublicShareSummary {
+  TaskSummary(String, Int64, Int, Array[PublicShareArtifact], Bool)
+  DocumentSummary(String, Int64, Int64)
+}
+
+#derive(Eq, Debug)
+pub struct PublicSharePage {
+  pub messages : Array[PublicShareMessage]
+  pub next_after_seq : Option[Int64]
+}
+
+pub fn decode_public_share_summary(v : json::Json, path : String) -> Result[PublicShareSummary, DecodeError] {
+  let _ = obj_of(v, path)?
+  if v.get_str("kind") == Some("document") {
+    let file_name = req_str_bounded(v, "file_name", path, 1, 1024)?
+    let size = nullish_int(v, "size", path)?.unwrap_or(0L)
+    let shared_ms = epoch_ms(nullish_num(v, "shared_at", path)?)
+    return Ok(PublicShareSummary::DocumentSummary(file_name, size, shared_ms))
+  }
+  let title = req_str(v, "title", path)?
+  let shared_ms = epoch_ms(nullish_num(v, "shared_at", path)?)
+  let count = req_int(v, "message_count", path)?
+  let artifacts : Array[PublicShareArtifact] = []
+  for i, a in req_array(v, "artifacts", path)? {
+    let ap = path + ".artifacts[" + i.to_string() + "]"
+    let _ = obj_of(a, ap)?
+    artifacts.push(PublicShareArtifact::{
+      ty: req_enum(a, "type", ap, ["file", "image"])?,
+      seq: req_int(a, "seq", ap)?,
+      index: req_int(a, "index", ap)?.to_int(),
+      file_name: req_str(a, "file_name", ap)?,
+      mime_type: req_str(a, "mime_type", ap)?,
+      size: req_int(a, "size", ap)?,
+    })
+  }
+  let truncated = req_bool(v, "artifacts_truncated", path)?
+  Ok(PublicShareSummary::TaskSummary(title, shared_ms, count.to_int(), artifacts, truncated))
+}
+
+pub fn decode_public_share_page(v : json::Json, path : String) -> Result[PublicSharePage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let messages : Array[PublicShareMessage] = []
+  for i, m in req_array(v, "messages", path)? {
+    let mp = path + ".messages[" + i.to_string() + "]"
+    let _ = obj_of(m, mp)?
+    let seq = req_int(m, "seq", mp)?
+    let role = req_enum(m, "role", mp, ["user", "assistant"])?
+    let created_ms = epoch_ms(opt_num(m, "created_at", mp)?)
+    let mut text = ""
+    let mut has_task_ref = false
+    let attachments : Array[(Int, String, String, Int64)] = []
+    for b in req_array(m, "content", mp)? {
+      match b.get_str("type") {
+        Some("text") =>
+          match b.get_str("text") {
+            Some(t) => text = if text == "" { t } else { text + "\n" + t }
+            None => ()
+          }
+        Some("task_ref") => has_task_ref = true
+        Some("file") | Some("image") =>
+          match b.get_str("file_name") {
+            Some(n) if n != "" => {
+              let idx = b.get_i64("index").unwrap_or(0L).to_int()
+              let mime = b.get_str("mime_type").unwrap_or("")
+              let sz = b.get_i64("size").unwrap_or(0L)
+              attachments.push((idx, n, mime, sz))
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+    messages.push(PublicShareMessage::{ seq, role, created_ms, text, has_task_ref, attachments })
+  }
+  let next_after_seq = nullish_int(v, "next_after_seq", path)?
+  Ok(PublicSharePage::{ messages, next_after_seq })
+}
+
+// --- Task Participant Statuses SSE (`api-schemas.ts:533-572`) -----------------------------------------------------------
+
+#derive(Eq, Debug)
+pub struct TaskParticipantEntry {
+  pub conversation_id : String
+  pub participant_id : String
+  pub name : String
+  pub actor_role : String
+  pub state : String
+}
+
+pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result[(String, Array[TaskParticipantEntry]), DecodeError] {
+  let _ = obj_of(v, path)?
+  let _ = req_enum(v, "type", path, ["task_participant_statuses"])?
+  let conv = req_str_bounded(v, "conversation_id", path, 1, 256)?
+  let raw_ps = req_array(v, "participants", path)?
+  if raw_ps.length() > 2 {
+    return Err(DecodeError::new(path + ".participants", "at most 2 participants"))
+  }
+  let out : Array[TaskParticipantEntry] = []
+  let seen : Array[String] = []
+  for i, p in raw_ps {
+    let pp = path + ".participants[" + i.to_string() + "]"
+    let _ = obj_of(p, pp)?
+    let pc = req_str_bounded(p, "conversation_id", pp, 1, 256)?
+    let pid = req_str_bounded(p, "participant_id", pp, 1, 256)?
+    if pc != conv || seen.contains(pid) {
+      return Err(DecodeError::new(pp, "conversation mismatch or duplicate participant"))
+    }
+    seen.push(pid)
+    let name = req_str(p, "name", pp)?
+    let actor_role = opt_enum(p, "actor_role", pp, ["router", "worker"])?.unwrap_or("")
+    let state = req_enum(p, "state", pp, ["active", "error", "stopped"])?
+    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state })
+  }
+  Ok((conv, out))
 }

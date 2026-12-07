@@ -85,12 +85,14 @@ struct MessageBubbles: View {
 /// Agent avatar: the Comma mark for the Router and a sparkle on the worker colour for Workers.
 struct AgentAvatar: View {
     let role: ChatActorRole
-    var size: CGFloat = 16
+    var size: CGFloat = 24
+    /// `CommaMark.svg` draws its circle at 40.56pt inside a 48pt artboard; scale so the mark fills `size`.
+    private static let commaMarkOpticalScale: CGFloat = 48.0 / 40.56
     var body: some View {
         Group {
             switch role {
             case .router:
-                CommaMark(size: size).foregroundStyle(CommaTheme.textPrimary)
+                CommaMark(size: size * Self.commaMarkOpticalScale).foregroundStyle(CommaTheme.textPrimary)
             case .worker:
                 CentralIcon("central-sparkles-two", size: size * 0.7)
                     .foregroundStyle(.white)

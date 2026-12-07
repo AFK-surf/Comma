@@ -321,10 +321,6 @@
    "name": "Claude",
    "kind": "subscription"
   },
-  "gemini": {
-   "name": "Google AI",
-   "kind": "subscription"
-  },
   "grok": {
    "name": "SuperGrok",
    "kind": "subscription"
@@ -4559,10 +4555,6 @@
     "opencode": {
      "model": "gemini-3-flash",
      "protocol": "chat_completions"
-    },
-    "gemini": {
-     "model": "gemini-3-flash",
-     "protocol": "chat_completions"
     }
    },
    "price": {
@@ -4666,10 +4658,6 @@
     "vercel-ai-gateway": {
      "model": "google/gemini-3.1-flash-lite",
      "protocol": "anthropic"
-    },
-    "gemini": {
-     "model": "gemini-3.1-flash-lite",
-     "protocol": "chat_completions"
     },
     "cloudflare-ai-gateway": {
      "model": "google-ai-studio/gemini-3.1-flash-lite",
@@ -4889,10 +4877,6 @@
      "model": "gemini-3.5-flash-lite",
      "protocol": "chat_completions"
     },
-    "gemini": {
-     "model": "gemini-3.5-flash-lite",
-     "protocol": "chat_completions"
-    },
     "cloudflare-ai-gateway": {
      "model": "google-ai-studio/gemini-3.5-flash-lite",
      "protocol": "chat_completions"
@@ -5041,22 +5025,6 @@
    }
   },
   {
-   "id": "gemini-3.8-flash-high",
-   "name": "Gemini 3.8 Flash (High)",
-   "family": "Gemini Flash",
-   "vendor": "google",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 1048576,
-   "max_tokens": 65536,
-   "routes": {
-    "gemini": {
-     "model": "gemini-3.8-flash-high",
-     "protocol": "chat_completions"
-    }
-   }
-  },
-  {
    "id": "gemini-4-argon",
    "name": "Gemini 4 Argon",
    "family": "Gemini Argon",
@@ -5103,22 +5071,6 @@
     "input": 2,
     "output": 10,
     "cache_read": 0.1
-   }
-  },
-  {
-   "id": "gemini-4-argon-high",
-   "name": "Gemini 4 Argon (High)",
-   "family": "Gemini Argon",
-   "vendor": "google",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 1048576,
-   "max_tokens": 1048576,
-   "routes": {
-    "gemini": {
-     "model": "gemini-4-argon-high",
-     "protocol": "chat_completions"
-    }
    }
   },
   {
@@ -5189,22 +5141,6 @@
     "input": 2,
     "output": 10,
     "cache_read": 0.1
-   }
-  },
-  {
-   "id": "gemini-4-carbon-high",
-   "name": "Gemini 4 Carbon (High)",
-   "family": "Gemini Carbon",
-   "vendor": "google",
-   "efforts": [],
-   "images": true,
-   "context_tokens": 1048576,
-   "max_tokens": 1048576,
-   "routes": {
-    "gemini": {
-     "model": "gemini-4-carbon-high",
-     "protocol": "chat_completions"
-    }
    }
   },
   {

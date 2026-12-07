@@ -190,12 +190,15 @@ pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
 
 // --- Where a new Task runs (`chat.startTask`'s `stillfail`, `coding.start`'s `repo`) ---------------------------------
 
-// Comma's cloud (the Workspace's Task model); a still.fail device's station (`runs_on {kind: station, device_id,
-// station?}`, #6533: "" is the workspace's own station); or a coding sandbox with a repository checked out
-// (`coding.start`: `{owner, name, base_ref?}`, "" no base: the default branch).
+// Comma's cloud (the Workspace's Task model); Comma's cloud on a model the window chose (a catalog model's id:
+// `model: {id}`; "": Comma's built-in one named, `model: {kind: platform}`, window_tasks.ex `model/3`); a still.fail
+// device's station (`runs_on {kind: station, device_id, station?}`, #6533: "" is the workspace's own station); or a
+// coding sandbox with a repository checked out (`coding.start`: `{owner, name, base_ref?}`, "" no base: the default
+// branch).
 #derive(Eq, Debug)
 pub enum TaskPlace {
   CloudPlace
+  CloudModelPlace(String)
   StationPlace(String, String)
   RepoPlace(String, String, String)
 }
@@ -209,6 +212,10 @@ pub fn start_task_body_at(key : String, text : String, place : TaskPlace) -> jso
         runs_on.push(("station", jstr(station)))
       }
       jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("runs_on", jobj(runs_on))])
+    }
+    TaskPlace::CloudModelPlace(id) => {
+      let model = if id == "" { jobj([("kind", jstr("platform"))]) } else { jobj([("id", jstr(id))]) }
+      jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("model", model)])
     }
     _ => start_task_body(key, text)
   }
@@ -231,6 +238,7 @@ pub fn coding_start_body(key : String, text : String, owner : String, name : Str
 pub fn task_place_problem(place : TaskPlace) -> Option[String] {
   match place {
     TaskPlace::CloudPlace => None
+    TaskPlace::CloudModelPlace(id) => if id.length() > 256 { Some("invalid") } else { None }
     TaskPlace::StationPlace(device, station) =>
     if device == "" || device.length() > 256 || station.length() > 256 { Some("invalid") } else { None }
     TaskPlace::RepoPlace(owner, name, base) =>
@@ -242,6 +250,10 @@ pub fn task_place_problem(place : TaskPlace) -> Option[String] {
 
 pub fn plugin_stations_path(workspace : String, plugin : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/plugins/" + enc(plugin) + "/stillfail-stations"
+}
+
+pub fn plugin_station_disconnect_path(workspace : String, plugin : String, station : String) -> String {
+  plugin_stations_path(workspace, plugin) + "/" + enc(station)
 }
 
 // One station of a still.fail workspace (#6533).
@@ -257,9 +269,12 @@ pub struct TaskDevice {
   pub id : String
   pub name : Option[String]
   pub connected : Bool
+  pub connected_at : Option[String]
   pub workspace_name : Option[String]
+  pub workspace_emoji : Option[String]
   // The workspace's own station ("" not said).
   pub own_station : String
+  pub station_count : Option[Int]
   pub stations : Array[WorkspaceStation]
 }
 
@@ -269,8 +284,28 @@ pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDe
   for i, r in req_array(v, "stations", path)? {
     let rp = path + ".stations[" + i.to_string() + "]"
     let _ = obj_of(r, rp)?
-    let (workspace_name, own_station, stations) = match r.get("workspace") {
-      None | Some(json::Json::Null) => (None, "", [])
+    let name = nullish_str(r, "name", rp)?
+    let connected_at = match r.get_str("connected_at") {
+      Some(s) => if s == "" { None } else { Some(s) }
+      None =>
+        match r.get_i64("connected_at") {
+          Some(n) => Some(n.to_string())
+          None => None
+        }
+    }
+    let (workspace_name, workspace_emoji, own_station, station_count, stations) = match r.get("workspace") {
+      None | Some(json::Json::Null) =>
+        match name {
+          Some(nm) => {
+            let sep = nm.index_of(" · ")
+            if sep >= 0 {
+              (Some(nm.slice(0, sep)), None, nm.slice(sep + 4, nm.length()), None, [])
+            } else {
+              (None, None, "", None, [])
+            }
+          }
+          None => (None, None, "", None, [])
+        }
       Some(w) => {
         let wp = rp + ".workspace"
         let _ = obj_of(w, wp)?
@@ -280,17 +315,70 @@ pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDe
           let _ = obj_of(s, sp)?
           list.push(WorkspaceStation::{ id: req_str(s, "id", sp)?, name: req_str(s, "name", sp)? })
         }
-        (Some(req_str(w, "name", wp)?), nullish_str(w, "station", wp)?.unwrap_or(""), list)
+        let sc = match w.get_i64("station_count") {
+          Some(n) => Some(n.to_int())
+          None => None
+        }
+        (Some(req_str(w, "name", wp)?), nullish_str(w, "emoji", wp)?, nullish_str(w, "station", wp)?.unwrap_or(""), sc, list)
       }
     }
     out.push(TaskDevice::{
       id: req_str(r, "id", rp)?,
-      name: nullish_str(r, "name", rp)?,
+      name,
       connected: req_bool(r, "connected", rp)?,
+      connected_at,
       workspace_name,
+      workspace_emoji,
       own_station,
+      station_count,
       stations,
     })
+  }
+  Ok(out)
+}
+
+// --- Per-group Task board order (`taskOrderSchema`, `clients/packages/core/src/task-order.ts`) ------------------------
+
+pub fn task_order_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/task-order"
+}
+
+pub fn task_order_bucket_path(group : String, bucket : String) -> String {
+  task_order_path(group) + "/" + enc(bucket)
+}
+
+pub fn task_order_body(ids : Array[String]) -> json::Json {
+  let arr : Array[json::Json] = []
+  for id in ids {
+    arr.push(jstr(id))
+  }
+  jobj([("ids", json::Json::Array(arr))])
+}
+
+// Decodes `{ "orders": { "<bucket>": ["id1", ...] } }` (`taskOrderSchema`).
+pub fn decode_task_order(v : json::Json, path : String) -> Result[Array[(String, Array[String])], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[(String, Array[String])] = []
+  match v.get("orders") {
+    Some(json::Json::Object(entries)) => {
+      for pair in entries.entries() {
+        let (bucket, raw) = pair
+        match raw {
+          json::Json::Array(items) => {
+            let ids : Array[String] = []
+            for item in items {
+              match item {
+                json::Json::Str(s) => if s != "" { ids.push(s) }
+                _ => ()
+              }
+            }
+            out.push((bucket, ids))
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
   }
   Ok(out)
 }

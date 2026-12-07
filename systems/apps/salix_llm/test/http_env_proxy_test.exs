@@ -28,7 +28,9 @@ defmodule SalixLlm.HttpEnvProxyTest do
   # refuses it. Closing the returned listener reports :proxy_idle instead when
   # nothing connected.
   defp recording_proxy do
-    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :line, active: false, reuseaddr: true])
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, packet: :line, active: false, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listen)
     test = SystemsRuntime.Proc.self()
 
@@ -58,13 +60,49 @@ defmodule SalixLlm.HttpEnvProxyTest do
     {port, listen} = recording_proxy()
     System.put_env("HTTPS_PROXY", "http://user:p%40ss@127.0.0.1:#{port}")
     Http.post(%{}, url, body: "{}", retry: false)
-    # The proxy reports before it answers, so a connection made by the call has
-    # already been reported by the time the call returns.
+    recorded_head(listen)
+  end
+
+  defp recorded_head(listen) do
     :ok = :gen_tcp.close(listen)
 
     SystemsRuntime.Proc.receive do
       {:proxy_request, head} -> head
       :proxy_idle -> :direct
+    end
+  end
+
+  test "provider HTTP calls only use the original proxy in live-only runs" do
+    script = """
+    {:ok, _} = SystemsRuntime.NetworkGuard.start_link([])
+    {:ok, _} = Application.ensure_all_started(:req)
+    {:error, _} =
+      SalixLlm.Http.post(%{}, #{inspect(@target)},
+        body: "{}", retry: false, receive_timeout: 1_000, connect_options: [timeout: 1_000]
+      )
+    """
+
+    paths = Enum.flat_map(:code.get_path(), &["-pa", to_string(&1)])
+    args = ["--erl", "+S 2:2"] ++ paths ++ ["-e", script, "--"]
+    expected = "CONNECT provider.example.invalid:443 HTTP/1.1"
+
+    for {filters, proxied?} <- [
+          {["--include", "live_llm", "--only", "live_llm"], true},
+          {[], false},
+          {["--include", "live_llm"], false},
+          {["--only", "live_llm", "--include=test"], false}
+        ] do
+      {port, listen} = recording_proxy()
+      env = [{"HTTPS_PROXY", "http://127.0.0.1:#{port}"}, {"NO_PROXY", ""}]
+      {output, status} = System.cmd("elixir", args ++ filters, env: env, stderr_to_stdout: true)
+      assert status == 0, output
+      head = recorded_head(listen)
+
+      if proxied? do
+        assert [^expected | _] = head
+      else
+        assert head == :direct
+      end
     end
   end
 

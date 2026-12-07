@@ -30,8 +30,11 @@ Neither returns replies, search, or timelines.
 
 ## Video
 
-Run `yt-dlp -o "%(id)s.%(ext)s" <tweet url>` with `env.exec` on the user's
-device. Add `--cookies-from-browser chrome` for protected or sensitive media.
+Public tweet videos can be fetched in the cloud or with
+`yt-dlp -o "%(id)s.%(ext)s" <tweet url>`. Run `yt-dlp` with `env.exec` on the
+user's device (adding `--cookies-from-browser chrome` when needed) for protected
+or sensitive media, or when the user asks to save directly to their computer.
+Follow the download delivery rule in `service-access/SKILL.md`.
 
 ## Replies, threads, search, and posting
 

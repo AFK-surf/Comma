@@ -62,6 +62,57 @@ defmodule BillingCore.Accounts do
     end
   end
 
+  @doc """
+  Clears email and display-name snapshots on `billing_provider_customers` for
+  the given `billing_account_ids` while preserving `provider_customer_id` and
+  all financial ledger rows for statutory accounting retention. Idempotent.
+  """
+  @spec scrub_provider_customer_pii([String.t()], keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def scrub_provider_customer_pii(billing_account_ids, opts \\ [])
+
+  def scrub_provider_customer_pii([], _opts), do: {:ok, 0}
+
+  def scrub_provider_customer_pii(billing_account_ids, opts)
+      when is_list(billing_account_ids) and is_list(opts) do
+    ids =
+      billing_account_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    repo = opts[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
+    sql = opts[:sql_runner] || Ecto.Adapters.SQL
+
+    cond do
+      ids == [] ->
+        {:ok, 0}
+
+      repo_started?(repo) or opts[:repo] ->
+        now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+
+        %{num_rows: count} =
+          sql.query!(
+            repo,
+            """
+            UPDATE billing_provider_customers
+            SET billing_email_snapshot = NULL,
+                display_name_snapshot = NULL,
+                updated_at = $2
+            WHERE billing_account_id = ANY($1)
+              AND (billing_email_snapshot IS NOT NULL OR display_name_snapshot IS NOT NULL)
+            """,
+            [ids, now]
+          )
+
+        {:ok, count}
+
+      true ->
+        {:error, :billing_repo_not_started}
+    end
+  rescue
+    exception -> {:error, {:billing_scrub_failed, exception.__struct__}}
+  end
+
   defp ensure_account(repo, sql, attrs) do
     account_id = attrs[:billing_account_id] || attrs["billing_account_id"]
 

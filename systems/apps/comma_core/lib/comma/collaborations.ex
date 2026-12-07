@@ -89,6 +89,18 @@ defmodule Comma.Collaborations do
              "collaboration" => %{"host_user_id" => user["id"], "members" => people}
            }
            |> then(fn map ->
+             case user["name"] do
+               name when is_binary(name) ->
+                 case String.trim(name) do
+                   "" -> map
+                   trimmed -> Map.put(map, "owner_user_name", trimmed)
+                 end
+
+               _ ->
+                 map
+             end
+           end)
+           |> then(fn map ->
              if attrs["carry_uploads"] == true, do: Map.put(map, "carry_uploads", true), else: map
            end) do
       case create_and_seat_started(

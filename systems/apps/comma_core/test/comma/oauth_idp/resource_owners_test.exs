@@ -34,6 +34,17 @@ defmodule Comma.OauthIdp.ResourceOwnersTest do
     assert {:error, _} = ResourceOwners.get_by(username: "idp-ro@example.com")
   end
 
+  test "a user scheduled for deletion fails closed during the grace window", %{user: user} do
+    scheduled_at = DateTime.add(SystemsClock.timestamp(:utc_datetime_usec), 86_400, :second)
+
+    Comma.Repo.get!(Comma.Accounts.User, user["id"])
+    |> Ecto.Changeset.change(deletion_scheduled_at: scheduled_at)
+    |> Comma.Repo.update!()
+
+    assert {:error, _} = ResourceOwners.get_by(sub: user["id"])
+    assert {:error, _} = ResourceOwners.get_by(username: "idp-ro@example.com")
+  end
+
   test "a restricted email resolves on neither lookup" do
     Comma.TestSupport.MxRecords.put(%{"catchall.test" => ["route1.mx.cloudflare.net"]})
 

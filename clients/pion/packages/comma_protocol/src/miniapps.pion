@@ -453,6 +453,62 @@ pub fn mini_app_bytes_json(b : Bytes) -> json::Json {
   jobj([("$bytes", jstr(base64::encode(b)))])
 }
 
+///|
+/// Bytes a frame sent as `{"$bytes": base64}` (an ArrayBuffer or a typed array: native-host.ts `toBytes`); None for
+/// anything else.
+pub fn mini_app_bytes_of(v : json::Json) -> Option[Bytes] {
+  match v.get("$bytes") {
+    Some(json::Json::Str(s)) =>
+    match base64::decode(s) {
+      Ok(b) => Some(b)
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
+// (`[A-Za-z0-9_-]{1,128}`)
+fn id_chars(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 128 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// What an app's image URL names (miniapps.ts ICON_PATH, COVER_PATH: `/v1/comma/apps/<id>/icon?v=<n>`, `…/cover?v=<n>`):
+/// "icon" or "cover"; None for any other URL, which is never read.
+pub fn mini_app_image_kind(url : String) -> Option[String] {
+  let head = "/v1/comma/apps/"
+  if !url.starts_with(head) {
+    return None
+  }
+  let rest = url.slice(head.length(), url.length())
+  let slash = rest.index_of("/")
+  if slash < 0 || !id_chars(rest.slice(0, slash)) {
+    return None
+  }
+  let tail = rest.slice(slash + 1, rest.length())
+  let kind = if tail.starts_with("icon?v=") { "icon" } else if tail.starts_with("cover?v=") { "cover" } else { return None }
+  let n = tail.slice(kind.length() + 3, tail.length())
+  if n.length() == 0 || n.length() > 10 || n.code_unit_at(0) == 48 {
+    return None
+  }
+  for i in 0..<n.length() {
+    let c = n.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+  }
+  Some(kind)
+}
+
 // --- Argument checks (`#checkArgs`, miniapps.ts:1581) ----------------------------------------------------------
 
 fn text_arg(args : json::Json, name : String, max : Int) -> Bool {

@@ -54,15 +54,15 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   settle_do(r, comma_app_state::SettingsCmd::SetBriefing("member", "false"))
   debug_assert(!m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).member, "member mode off")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
-  let v = m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ lines: [], numbers: [], keys: [("?", "?", "?")] })
+  let v = m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [("?", "?", "?", false)] })
   debug_assert(v.lines.length() == 1 && v.numbers.length() == 1 && v.keys.length() == 1, "voice")
   settle_do(r, comma_app_state::SettingsCmd::DeleteVoiceKey("vk_demo"))
-  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ lines: [], numbers: [], keys: [("?", "?", "?")] }).keys.length() == 0, "key deleted")
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [("?", "?", "?", false)] }).keys.length() == 0, "key deleted")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "?", profiles: [] }).reply_style == "default" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "default" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
   settle_do(r, comma_app_state::SettingsCmd::SetReplyStyle("concise"))
   settle_do(r, comma_app_state::SettingsCmd::SaveInstructions("Answer briefly."))
-  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ router: ("", ""), task: ("", ""), place: "", sandboxes: false, reply_style: "?", profiles: [] }).reply_style == "concise" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "concise" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
 }
 
 test "bridge settings: the language is the core's and the profile's; a preference is kept by the core" {
@@ -113,4 +113,92 @@ test "bridge people: People reads grants and targets; the menu's mode and a requ
   }
   settle_do(r, comma_app_state::SettingsCmd::SendRequest("gt-mia", "k-1", "Review the deck"))
   debug_assert(asked(r, "POST", "/v1/comma/task-request-targets/gt-mia/requests") == 1, "the request sent")
+}
+
+test "bridge settings: Labels task counts recompute when tasks arrive or change labels after labels loaded, and unused labels report 0" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  let ls0 = m.settings_feed.get().labels.unwrap_or([])
+  debug_assert(ls0.length() == 3, "three demo labels")
+  // Unused labels report Some(0) rather than None.
+  let mut bug_count0 : Option[Int] = None
+  for l in ls0 {
+    if l.id == "lb-bug" {
+      bug_count0 = l.task_count
+    }
+  }
+  debug_assert(bug_count0 == Some(0), "unused label reports 0 tasks, got \{bug_count0.unwrap_or(-1)}")
+  // Now push a task update with label lb-bug AFTER labels were already loaded (even though inbox_from_core clears tasks_moved first).
+  let task_json = "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-labeled-1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix crash\",\"labels\":[\"lb-bug\"],\"updated_at\":1719991000}]}"
+  r.app.host.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations?archive=include", 200, task_json), "tasks response matched")
+  r.b.sync()
+  let ls1 = m.settings_feed.get().labels.unwrap_or([])
+  let mut bug_count1 : Option[Int] = None
+  for l in ls1 {
+    if l.id == "lb-bug" {
+      bug_count1 = l.task_count
+    }
+  }
+  debug_assert(bug_count1 == Some(1), "label count updates live after tasks arrive: \{bug_count1.unwrap_or(-1)}")
+  // Update task labels without changing updated_at -> same_tasks still detects label change and updates count.
+  let task_json2 = "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-labeled-1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix crash\",\"labels\":[],\"updated_at\":1719991000}]}"
+  r.app.host.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations?archive=include", 200, task_json2), "tasks response 2 matched")
+  r.b.sync()
+  let ls2 = m.settings_feed.get().labels.unwrap_or([])
+  let mut bug_count2 : Option[Int] = None
+  for l in ls2 {
+    if l.id == "lb-bug" {
+      bug_count2 = l.task_count
+    }
+  }
+  debug_assert(bug_count2 == Some(0), "label count drops back to 0 when label removed: \{bug_count2.unwrap_or(-1)}")
+}
+
+test "bridge task requests: opening Inbox loads incoming requests without extra People GETs and wires Accept/Decline" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-requests?status=all") >= 1, "Inbox opens incoming_requests area")
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-request-grants") == 0, "Inbox does not fetch People grants")
+  let reqs = m.settings_feed.get().incoming_requests.unwrap_or([])
+  debug_assert(reqs.length() == 1 && reqs[0].id == "rq-demo-1" && reqs[0].sender == "Kai", "incoming request fed to model")
+  settle_do(r, comma_app_state::SettingsCmd::AcceptTaskRequest("rq-demo-1"))
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/accept") == 1, "accept reached server")
+  settle_do(r, comma_app_state::SettingsCmd::DeclineTaskRequest("rq-demo-1", "later"))
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/decline") == 1, "decline reached server")
+}
+
+test "bridge voice: preferences, custom voice, preview, 2-step verification, PIN and key creation wire through to server" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  let v0 = m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty)
+  debug_assert(v0.ready && v0.voices == ["alloy", "nova"] && v0.router_calls, "full voice integration loaded")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceSetPreferences(Some(("preset", "nova")), Some(false)))
+  debug_assert(asked(r, "PUT", "/v1/comma/workspaces/ws_demo/integrations/voice/preferences") == 1, "prefs sent")
+  let v1 = m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty)
+  debug_assert(v1.voice_kind == "preset" && v1.voice_name == "nova" && !v1.router_calls, "prefs reflected")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceCreateCustom("Calm warm voice", "Warm"))
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/integrations/voice/custom-voice") == 1, "custom voice sent")
+  settle_do(r, comma_app_state::SettingsCmd::VoicePreview("preset", "nova", "en"))
+  debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/integrations/voice/preview") == 1 && m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).preview_ready, "preview ready")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceVerifyStart("+14155550199", "+1 415 555 0100"))
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).verify_sent_e164 == "+14155550199", "verify started")
+  settle_do(r, comma_app_state::SettingsCmd::ClearVoiceVerify)
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).verify_sent_e164 == "", "verify cleared")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceVerifyStart("+14155550199", "+1 415 555 0100"))
+  settle_do(r, comma_app_state::SettingsCmd::VoiceVerifyCheck("+14155550199", "654321", "+1 415 555 0100"))
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).numbers.length() == 2, "number verified")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceSetPin("+86 138 0000 0000", "4321"))
+  debug_assert(asked(r, "PUT", "/v1/comma/workspaces/ws_demo/integrations/voice/pin") == 1, "pin updated")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceCreateKey("Studio"))
+  let v_created = m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty)
+  debug_assert(v_created.created_key_secret == "cvk_new_secret_demo" && v_created.created_key_readiness_url == "https://api.comma.surf/v1/agent-groups/g_demo/voice", "one-time secret & readiness_url exposed")
+  settle_do(r, comma_app_state::SettingsCmd::ClearVoiceCreatedKey)
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).created_key_secret == "", "secret cleared")
+  settle_do(r, comma_app_state::SettingsCmd::VoiceSetKeyActive("vk_demo", false))
+  debug_assert(asked(r, "PATCH", "/v1/comma/workspaces/ws_demo/voice-api-keys/vk_demo") == 1, "key status patched")
 }

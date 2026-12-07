@@ -58,6 +58,7 @@ fn choice_row_look(r : view::View, o : ChoiceOption, index : Int, picked : () ->
   .gap(view::Live::Is(comma_tokens::space_lg))
   .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
   .alpha(view::Live::By(fn() { if off() { 0.6 } else { 1.0 } }))
+  .cursor(view::Live::By(fn() { interactive_cursor(disabled=off) }))
   .radius(view::Live::Is(comma_tokens::radius_lg))
   .ring(view::Live::By(fn() { if r.focus_shown() { (focus_ring_width(), 0.0, focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
   face(r, fn() { comma_tokens::radius_lg }, fn() {

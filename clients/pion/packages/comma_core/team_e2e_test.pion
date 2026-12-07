@@ -101,10 +101,15 @@ test "team workspace: invitations read, accepted (the workspaces read again) and
   debug_assert(h.respond("GET", "/v1/comma/me/team-workspace-invitations", 200, "{\"invitations\":[{\"binding_id\":\"b1\",\"binding_version\":2,\"org_id\":\"o1\",\"org_name\":\"Acme\",\"comma_email\":\"lin@example.com\",\"invited_by_name\":\"Kai\"},{\"binding_id\":\"b2\",\"binding_version\":1,\"org_id\":\"o2\",\"org_name\":\"Beta\",\"comma_email\":\"lin@example.com\"}],\"degraded\":false}"), "read")
   debug_assert(omo(h.core.team_invitations().0, 0, fn(l : Array[comma_protocol::TeamInvitation]) { l.length() }) == 2, "two")
   let n = wx_count(h, "GET", "/v1/comma/workspaces")
-  h.cmd(tx(TeamCmd::AcceptInvitation("b1")))
+  h.cmd(tx(TeamCmd::AcceptInvitation("b1", 0L)))
+  debug_assert(h.core.team_change("invitation:b1") == Some(SendState::SendFailed("invalid_binding_version")) && !h.has_request("POST", "/v1/comma/me/team-workspace-invitations/b1/accept"), "non-positive binding_version refused locally")
+  h.cmd(tx(TeamCmd::AcceptInvitation("b1", 2L)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/team-workspace-invitations/b1/accept") == "{\"binding_version\":2}", "accept sends binding_version")
   debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/b1/accept", 200, "{\"workspace\":{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Acme\"}}"), "accepted")
+  debug_assert(h.core.accepted_invitation_workspace("b1") == Some("ws_a"), "accepted workspace id recorded")
   debug_assert(wx_count(h, "GET", "/v1/comma/workspaces") == n + 1, "the workspaces read again")
-  h.cmd(tx(TeamCmd::DeclineInvitation("b2")))
+  h.cmd(tx(TeamCmd::DeclineInvitation("b2", 1L)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/me/team-workspace-invitations/b2/decline") == "{\"binding_version\":1}", "decline sends binding_version")
   debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/b2/decline", 200, "{\"status\":\"declined\"}"), "declined")
   debug_assert(omo(h.core.team_invitations().0, 9, fn(l : Array[comma_protocol::TeamInvitation]) { l.length() }) == 0, "none left")
 }
@@ -183,31 +188,289 @@ test "sandbox: a Task's eligibility and seats read; kept on for 1..30 days; ende
   debug_assert(omo(h.core.task_keepalive("ws_1", "t1"), true, fn(k : comma_protocol::TaskKeepalive) { k.active }) == false, "off")
 }
 
-test "system files: listed, read, written under the hash read (a change made meanwhile refused), and deleted" {
-  let h = wx_host()
+// --- System Files against the server's own rules ---------------------------------------------------------------------
+
+// The System Files server as `Comma.SystemFiles` and its routes answer (system_files.ex; router.ex:6812-:6886; the
+// skills, router.ex:5119/:5143): only its roots are listed, `/` refused 400; a page of `page` files after the cursor; a
+// read 404 where no file is; a write or delete refused 409 when `expected_hash` is not the file's hash; only memory files
+// written. `fail_root` is a root answered 500.
+struct SfServer {
+  files : Map[String, String]
+  mut instructions : String
+  mut fail_root : String
+  page : Int
+  // (every list request's `path`, as the server got it)
+  listed : Array[String]
+}
+
+fn sf_server(page : Int) -> SfServer {
+  SfServer::{ files: Map::new(), instructions: "Be brief", fail_root: "", page, listed: [] }
+}
+
+fn sf_hash(content : String) -> String {
+  "h" + content.length().to_string() + ":" + content
+}
+
+fn sf_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else { 0 }
+}
+
+// (a query parameter of `path`, percent-decoded; "" none)
+fn sf_param(path : String, name : String) -> String {
+  let mut at = path.index_of("?" + name + "=")
+  if at < 0 {
+    at = path.index_of("&" + name + "=")
+  }
+  if at < 0 {
+    return ""
+  }
+  let rest = path.slice(at + name.length() + 2, path.length())
+  let amp = rest.index_of("&")
+  let v = if amp < 0 { rest } else { rest.slice(0, amp) }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < v.length() {
+    let c = v.code_unit_at(i)
+    if c == 0x25 && i + 2 < v.length() {
+      sb.write_byte((sf_hex(v.code_unit_at(i + 1)) * 16 + sf_hex(v.code_unit_at(i + 2))).to_byte())
+      i = i + 3
+    } else {
+      sb.write_byte(c.to_byte())
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn sf_error(code : String) -> String {
+  "{\"error\":{\"code\":\"" + code + "\",\"message\":\"" + code + "\"}}"
+}
+
+fn sf_answer(h : FakeHost, id : Int, status : Int, body : String) -> Unit {
+  h.answer_id(id, status, [], body.to_bytes())
+}
+
+// Answers every waiting System Files and skills request (and what the answers lead to); how many were answered.
+fn SfServer::serve(self : SfServer, h : FakeHost) -> Int {
   let base = "/v1/comma/groups/g_1/system-files"
-  h.cmd(tx(TeamCmd::ListSystemFiles("/memory", "")))
-  debug_assert(h.respond("GET", base + "?path=%2Fmemory", 200, "{\"files\":[{\"path\":\"/memory/a.md\",\"size\":3,\"hash\":\"h1\"},{\"path\":\"/memory/b.md\",\"size\":4}],\"next_cursor\":\"c2\"}"), "page 1")
-  h.cmd(tx(TeamCmd::ListSystemFiles("/memory", "c2")))
-  debug_assert(h.respond("GET", base + "?path=%2Fmemory&cursor=c2", 200, "{\"files\":[{\"path\":\"/memory/c.md\",\"size\":1}],\"next_cursor\":null}"), "page 2")
-  let (dir, files, more) = h.core.system_files()
-  debug_assert(dir == "/memory" && omo(files, 0, fn(f : Array[comma_protocol::SystemFile]) { f.length() }) == 3 && !more, "both pages")
-  h.cmd(tx(TeamCmd::ReadSystemFile("/memory/a.md")))
-  debug_assert(h.respond("GET", base + "/content?path=%2Fmemory%2Fa.md", 200, "{\"path\":\"/memory/a.md\",\"content\":\"abc\",\"size\":3,\"hash\":\"h1\"}"), "read")
-  debug_assert(h.core.system_file("/memory/a.md") == Some(("abc", Some("h1"))), "its text and hash")
-  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/a.md", "abcd", "h1")))
-  debug_assert(wx_body(h, "PUT", base + "/content") == "{\"path\":\"/memory/a.md\",\"content\":\"abcd\",\"expected_hash\":\"h1\"}", "under the hash read")
-  debug_assert(h.respond("PUT", base + "/content", 409, "{\"error\":{\"code\":\"hash_mismatch\",\"message\":\"changed\"}}"), "changed meanwhile")
-  debug_assert(h.core.team_change("system-file:/memory/a.md") == Some(SendState::SendFailed("hash_mismatch")), "refused")
-  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/a.md", "abcd", "h1")))
-  debug_assert(h.respond("PUT", base + "/content", 200, "{\"path\":\"/memory/a.md\",\"size\":4,\"hash\":\"h2\"}"), "written")
-  debug_assert(h.core.system_file("/memory/a.md") == Some(("abcd", Some("h2"))), "the text written, under its new hash")
-  let listed = omo(h.core.system_files().1, [], fn(f : Array[comma_protocol::SystemFile]) { f })
-  debug_assert(listed[0].path == "/memory/a.md" && listed[0].size == 4.0 && listed[0].hash == Some("h2"), "the listing's row too")
-  h.cmd(tx(TeamCmd::DeleteSystemFile("/memory/a.md", "h2")))
-  debug_assert(h.has_request("DELETE", base + "/content?path=%2Fmemory%2Fa.md&expected_hash=h2"), "delete under the hash")
-  debug_assert(h.respond("DELETE", base + "/content", 200, "{\"path\":\"/memory/a.md\",\"deleted\":true}"), "deleted")
-  debug_assert(omo(h.core.system_files().1, 9, fn(f : Array[comma_protocol::SystemFile]) { f.length() }) == 2 && h.core.system_file("/memory/a.md").is_none(), "gone from the list")
+  let skills = "/v1/comma/workspaces/ws_1/skills"
+  let mut n = 0
+  let mut moved = true
+  while moved {
+    moved = false
+    for r in h.waiting() {
+      let path = r.req.path
+      let body = match json::parse(r.req.body.unwrap_or("{}")) { Ok(j) => j; Err(_) => json::Json::Null }
+      if r.req.method == "GET" && path.starts_with(base + "?") {
+        let dir = sf_param(path, "path")
+        self.listed.push(dir)
+        let cursor = sf_param(path, "cursor")
+        if !(dir.starts_with("/memory/") || dir.starts_with("/imports/") || dir.starts_with("/Comma/")) {
+          sf_answer(h, r.id, 400, "{\"error\":\"path must be a clean absolute path\"}")
+        } else if dir == self.fail_root {
+          sf_answer(h, r.id, 500, sf_error("internal_error"))
+        } else {
+          let under : Array[String] = []
+          for k in self.files.keys() {
+            if k.starts_with(dir) && (cursor == "" || k > cursor) {
+              under.push(k)
+            }
+          }
+          // (in path order)
+          let mut i = 1
+          while i < under.length() {
+            let mut j = i
+            while j > 0 && under[j - 1] > under[j] {
+              under.swap(j - 1, j)
+              j = j - 1
+            }
+            i = i + 1
+          }
+          let rows : Array[json::Json] = []
+          let mut k = 0
+          while k < under.length() && k < self.page {
+            let c = self.files.get(under[k]).unwrap_or("")
+            rows.push(comma_protocol::jobj([("path", comma_protocol::jstr(under[k])), ("size", comma_protocol::jint(c.length().to_int64())), ("hash", comma_protocol::jstr(sf_hash(c)))]))
+            k = k + 1
+          }
+          let next = if under.length() > self.page { comma_protocol::jstr(under[self.page - 1]) } else { json::Json::Null }
+          sf_answer(h, r.id, 200, comma_protocol::encode(comma_protocol::jobj([("files", json::Json::Array(rows)), ("next_cursor", next)])))
+        }
+      } else if path.starts_with(base + "/content") {
+        let file = if r.req.method == "PUT" { body.get_str("path").unwrap_or("") } else { sf_param(path, "path") }
+        let expected = if r.req.method == "PUT" { body.get_str("expected_hash").unwrap_or("") } else { sf_param(path, "expected_hash") }
+        let now = self.files.get(file)
+        if r.req.method == "GET" {
+          match now {
+            Some(c) => sf_answer(h, r.id, 200, comma_protocol::encode(comma_protocol::jobj([("path", comma_protocol::jstr(file)), ("content", comma_protocol::jstr(c)), ("size", comma_protocol::jint(c.length().to_int64())), ("hash", comma_protocol::jstr(sf_hash(c)))])))
+            None => sf_answer(h, r.id, 404, sf_error("not_found"))
+          }
+        } else if !file.starts_with("/memory/") {
+          sf_answer(h, r.id, 403, "{\"error\":\"this file is read-only\"}")
+        } else if expected != "" && (match now { Some(c) => sf_hash(c) != expected; None => true }) {
+          sf_answer(h, r.id, 409, sf_error("conflict"))
+        } else if r.req.method == "PUT" {
+          let c = body.get_str("content").unwrap_or("")
+          self.files.set(file, c)
+          sf_answer(h, r.id, 200, comma_protocol::encode(comma_protocol::jobj([("path", comma_protocol::jstr(file)), ("size", comma_protocol::jint(c.length().to_int64())), ("hash", comma_protocol::jstr(sf_hash(c)))])))
+        } else {
+          self.files.remove(file)
+          sf_answer(h, r.id, 200, "{\"path\":\"" + file + "\",\"deleted\":true}")
+        }
+      } else if path == base + "/instructions" {
+        if r.req.method == "PUT" {
+          let expected = body.get_str("expected_hash").unwrap_or("")
+          if expected != "" && expected != sf_hash(self.instructions) {
+            sf_answer(h, r.id, 409, sf_error("conflict"))
+            n = n + 1
+            moved = true
+            break
+          }
+          self.instructions = body.get_str("content").unwrap_or("")
+        }
+        sf_answer(h, r.id, 200, comma_protocol::encode(comma_protocol::jobj([("content", comma_protocol::jstr(self.instructions)), ("hash", comma_protocol::jstr(sf_hash(self.instructions)))])))
+      } else if path == skills {
+        sf_answer(h, r.id, 200, "{\"data\":[{\"skill_id\":\"sk_standup\",\"name\":\"Team/Standup\",\"location\":\"/skills/standup\"}],\"has_more\":false,\"next_cursor\":null}")
+      } else if path == skills + "/sk_standup" {
+        sf_answer(h, r.id, 200, "{\"skill_id\":\"sk_standup\",\"name\":\"Team/Standup\",\"location\":\"/skills/standup\",\"content\":\"# Standup\",\"files\":[]}")
+      } else {
+        continue
+      }
+      n = n + 1
+      moved = true
+      // (an answer may have asked again: look at what waits now)
+      break
+    }
+  }
+  n
+}
+
+fn sf_paths(h : FakeHost) -> Array[String] {
+  match h.core.system_files().files {
+    Some(fs) => {
+      let out : Array[String] = []
+      for f in fs {
+        out.push(f.path)
+      }
+      out
+    }
+    None => []
+  }
+}
+
+fn sf_puts(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "PUT" && r.req.path == "/v1/comma/groups/g_1/system-files/content" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "system files: each root the server lists, page by page, beside the instructions and the skills (never `/`)" {
+  let h = wx_host()
+  let sv = sf_server(2)
+  sv.files.set("/memory/index.md", "x")
+  sv.files.set("/memory/semantic/user.md", "Lin")
+  sv.files.set("/memory/episodes/2026-12-01.md", "day")
+  sv.files.set("/imports/slack/general.md", "raw")
+  sv.files.set("/Comma/Notebook.md", "nb")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  debug_assert(h.core.system_files().loading && h.core.system_files().files.is_none(), "loading")
+  let _ = sv.serve(h)
+  debug_assert(!sv.listed.contains("/") && sv.listed.contains("/memory/") && sv.listed.contains("/imports/") && sv.listed.contains("/Comma/"), "the roots asked, never /")
+  let load = h.core.system_files()
+  debug_assert(!load.loading && load.failed == "", "loaded: \{load.failed}")
+  let paths = sf_paths(h)
+  debug_assert(paths == ["/memory/episodes/2026-12-01.md", "/memory/index.md", "/memory/semantic/user.md", "/imports/slack/general.md", "/Comma/Notebook.md", "/Skills/Team-Standup.md", "/Instructions.md"], "every folder, the skill, the instructions: " + paths.length().to_string())
+  // (the memory root took two pages: the cursor followed)
+  let mut memory_pages = 0
+  for d in sv.listed {
+    if d == "/memory/" {
+      memory_pages = memory_pages + 1
+    }
+  }
+  debug_assert(memory_pages == 2, "two pages of memory")
+  // The instructions opened and saved under the hash read; a skill read-only.
+  h.cmd(tx(TeamCmd::ReadSystemFile(SYSTEM_INSTRUCTIONS_PATH)))
+  let _ = sv.serve(h)
+  debug_assert(h.core.system_file(SYSTEM_INSTRUCTIONS_PATH) == Some(("Be brief", Some(sf_hash("Be brief")))), "the instructions read")
+  h.cmd(tx(TeamCmd::WriteSystemFile(SYSTEM_INSTRUCTIONS_PATH, "Be concise", sf_hash("Be brief"))))
+  debug_assert(wx_body(h, "PUT", "/v1/comma/groups/g_1/system-files/instructions") == "{\"content\":\"Be concise\",\"expected_hash\":\"" + sf_hash("Be brief") + "\"}", "under the hash read")
+  let _ = sv.serve(h)
+  debug_assert(sv.instructions == "Be concise" && h.core.team_change("system-file:/Instructions.md") == Some(SendState::Sent), "saved")
+  h.cmd(tx(TeamCmd::ReadSystemFile("/Skills/Team-Standup.md")))
+  let _ = sv.serve(h)
+  debug_assert(h.core.system_file("/Skills/Team-Standup.md") == Some(("# Standup", None)), "the skill's text")
+  h.cmd(tx(TeamCmd::WriteSystemFile("/Skills/Team-Standup.md", "x", "")))
+  debug_assert(h.core.team_change("system-file:/Skills/Team-Standup.md") == Some(SendState::SendFailed("read_only")) && !h.has_request("PUT", "/v1/comma/workspaces"), "a skill is read-only")
+}
+
+test "system files: a root the server refuses is an error with a retry, never an empty folder; at most 20 pages a root" {
+  let h = wx_host()
+  let sv = sf_server(1)
+  sv.files.set("/memory/index.md", "x")
+  sv.fail_root = "/imports/"
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  let load = h.core.system_files()
+  debug_assert(!load.loading && load.failed == "internal_error" && load.files.is_none(), "failed, nothing shown as empty: \{load.failed}")
+  sv.fail_root = ""
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(h.core.system_files().failed == "" && sf_paths(h).contains("/memory/index.md"), "the retry loaded")
+  // (25 files a page each: the 20th page is the last asked)
+  let mut i = 0
+  while i < 25 {
+    sv.files.set("/Comma/n" + (if i < 10 { "0" } else { "" }) + i.to_string() + ".md", "n")
+    i = i + 1
+  }
+  sv.listed.clear()
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  let mut comma_pages = 0
+  for d in sv.listed {
+    if d == "/Comma/" {
+      comma_pages = comma_pages + 1
+    }
+  }
+  let mut shown = 0
+  for p in sf_paths(h) {
+    if p.starts_with("/Comma/") {
+      shown = shown + 1
+    }
+  }
+  debug_assert(comma_pages == 20 && shown == 20 && h.core.system_files().failed == "", "bounded: \{comma_pages} pages, \{shown} shown")
+}
+
+test "system files: + on a path already there opens it and never writes it empty (memory/index.md keeps its text)" {
+  let h = wx_host()
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "x")
+  h.cmd(tx(TeamCmd::CreateSystemFile("/memory/index.md")))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/system-files/content?path=%2Fmemory%2Findex.md") && sf_puts(h) == 0, "read first, nothing written")
+  let _ = sv.serve(h)
+  debug_assert(sf_puts(h) == 0, "no PUT, empty or not")
+  debug_assert(sv.files.get("/memory/index.md") == Some("x"), "the server's file kept its text")
+  debug_assert(h.core.system_file("/memory/index.md") == Some(("x", Some(sf_hash("x")))), "the file there, opened")
+  debug_assert(h.core.team_change("system-file:/memory/index.md") == Some(SendState::SendFailed("exists")), "said: it was there")
+  // A path where none is: made empty, then listed.
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  h.cmd(tx(TeamCmd::CreateSystemFile("/memory/scoped/trip.md")))
+  let _ = sv.serve(h)
+  debug_assert(sf_puts(h) == 1, "one PUT, the empty file")
+  debug_assert(sv.files.get("/memory/scoped/trip.md") == Some("") && h.core.team_change("system-file:/memory/scoped/trip.md") == Some(SendState::Sent), "made")
+  debug_assert(sf_paths(h).contains("/memory/scoped/trip.md") && h.core.system_file("/memory/scoped/trip.md") == Some(("", Some(sf_hash("")))), "listed and open")
+  // Written under the hash read; a change made meanwhile refused; deleted.
+  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/scoped/trip.md", "plan", sf_hash(""))))
+  sv.files.set("/memory/scoped/trip.md", "router wrote")
+  let _ = sv.serve(h)
+  debug_assert(h.core.team_change("system-file:/memory/scoped/trip.md") == Some(SendState::SendFailed("conflict")) && sv.files.get("/memory/scoped/trip.md") == Some("router wrote"), "refused, the Router's text kept")
+  h.cmd(tx(TeamCmd::DeleteSystemFile("/memory/scoped/trip.md", sf_hash("router wrote"))))
+  let _ = sv.serve(h)
+  debug_assert(sv.files.get("/memory/scoped/trip.md").is_none() && !sf_paths(h).contains("/memory/scoped/trip.md") && h.core.system_file("/memory/scoped/trip.md").is_none(), "deleted, gone from the list")
 }
 
 fn len_of(o : Option[Array[json::Json]]) -> Int {

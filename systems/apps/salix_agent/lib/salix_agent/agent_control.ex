@@ -915,6 +915,25 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
+  @doc """
+  Archives any agent belonging to `tenant_id`, including hidden agents (such as
+  group meeting agents) that `delete/2` skips via `visible?/1`.
+  """
+  def archive_any(agent_id, tenant_id) when is_binary(agent_id) and is_binary(tenant_id) do
+    case get_record(agent_id) do
+      {:ok, %{"tenant_id" => ^tenant_id} = rec} ->
+        if archived?(rec), do: {:ok, rec}, else: delete(agent_id)
+
+      {:ok, _other} ->
+        {:error, :not_found}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def archive_any(_agent_id, _tenant_id), do: {:error, :not_found}
+
   # Modeled in tla/salix/SchedulePauseOnArchive.tla (`UnarchiveRead`,
   # `UnarchiveResume`, `UnarchiveClear`). Resume BEFORE clearing the archive
   # record. If the resume lands and the record write then fails, the rows are

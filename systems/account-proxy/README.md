@@ -35,7 +35,6 @@ Salix provider IDs name subscription products. The worker maps each ID to one na
 | ---------------- | ---------------------- | ----------------------- | ------------------ | --------------------------------- |
 | `codex`          | Codex                  | Callback or device code | Responses          | `wham/usage`                      |
 | `claude`         | Claude                 | Callback                | Anthropic Messages | `api/oauth/usage`                 |
-| `gemini`         | Antigravity            | Callback                | Chat Completions   | `fetchAvailableModels`, per model |
 | `grok`           | xAI (Grok Build proxy) | Device code             | Responses          | `billing?format=credits`          |
 | `kimi-code`      | Kimi                   | Device code             | Anthropic Messages | `coding/v1/usages`                |
 | `github-copilot` | OpenAI-compatible      | Device code             | Chat Completions   | `copilot_internal/user`           |
@@ -53,12 +52,12 @@ Sign-in and imports read the id from GitHub `/user`. They fail when the profile 
 
 Imported credentials keep identity and token fields only. The worker drops endpoint fields such as `base_url` and `token_endpoint`.
 Thus a tenant-supplied URL cannot choose where the worker sends a bearer token.
-Kimi keeps its device ID, which its token endpoint requires for refresh. Gemini keeps its Cloud Code project ID.
+Kimi keeps its device ID, which its token endpoint requires for refresh.
 
 The worker returns each provider's quota answer as the provider gave it. Salix reads it with the Profiles
 logic (`systems/profiles` `quota.rs`). A missing or malformed provider value remains unknown.
-Gemini windows apply only to requests for the reporting model. Copilot premium requests use the `premium` scope and do not exclude an account.
-The Kimi, Grok, Gemini, and Copilot quota readers have only synthetic tests. Validate them with real accounts before you rely on them.
+Copilot premium requests use the `premium` scope and do not exclude an account.
+The Kimi, Grok, and Copilot quota readers have only synthetic tests. Validate them with real accounts before you rely on them.
 Model discovery supports only Codex and Claude.
 Grok has no native compaction. Salix uses its own summary compaction for Grok.
 
@@ -145,7 +144,7 @@ Operations use path names, but they are local dispatch names, not HTTP endpoints
 | `/v1/responses`          | Native Codex or Grok JSON or SSE bytes                                             |
 | `/v1/responses/compact`  | Native Codex compaction result                                                     |
 | `/v1/messages`           | Native Claude or Kimi JSON or SSE bytes                                            |
-| `/v1/chat/completions`   | Chat Completions JSON or SSE bytes from Gemini or Copilot                          |
+| `/v1/chat/completions`   | Chat Completions JSON or SSE bytes from Copilot                          |
 | `/v1/images/generations` | Codex image generation through the SDK image adapter                               |
 | `/v1/images/edits`       | Codex image edits through the SDK JSON image adapter                               |
 

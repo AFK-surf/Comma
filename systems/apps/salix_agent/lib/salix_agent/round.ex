@@ -822,7 +822,10 @@ defmodule SalixAgent.Round do
           {:error, {:billing_unavailable, fee_control_error_decision(meter_ctx, reason)}}
 
         decision ->
-          meter_ctx = LLMMetering.capture_decision(meter_ctx, decision)
+          meter_ctx =
+            meter_ctx
+            |> LLMMetering.capture_decision(decision)
+            |> Map.put(:requester, requester(session, source_message_ids))
 
           stream_progress = SalixAgent.StreamProgress.new()
           # A Router's request budget is shorter than other roles'; the job
@@ -3151,6 +3154,21 @@ defmodule SalixAgent.Round do
        do: InternalSession.query(session, :current_turn_trusted_origins, source_message_ids)
 
   defp current_turn_trusted_origins(_session, _source_message_ids), do: []
+
+  # The one person the activation answers, for usage by person; nil when it
+  # answers several people or nobody.
+  defp requester(session, source_message_ids) do
+    origins = current_turn_trusted_origins(session, source_message_ids)
+
+    with {:person, origin, _source} <- SalixAgent.ToolCallProvenance.activation_acting(origins),
+         principal when is_tuple(principal) <-
+           origin |> SalixAgent.Principal.from_origin() |> SalixAgent.Principal.key(),
+         {:ok, encoded} <- SalixAgent.Principal.encode(principal) do
+      encoded
+    else
+      _ -> nil
+    end
+  end
 
   defp context_only_source_ids(session, source_message_ids)
        when is_list(source_message_ids) and source_message_ids != [],

@@ -13,7 +13,12 @@ import { CODING_START_TEXT_MAX, SANDBOX_TASK_RUNTIMES } from "@comma/core/contra
 import { composeMessageWithAttachments } from "@comma/core/chat";
 import { useCall, useTopic } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { Dialog, DialogPanel, dialogComposeShell } from "@comma/ui/components/dialog";
+import {
+  Dialog,
+  DialogPanel,
+  DialogShortcutIcon,
+  dialogComposeShell,
+} from "@comma/ui/components/dialog";
 import { Button } from "@comma/ui/components/Button";
 import type { DropdownItem } from "@comma/ui/components/dropdown";
 import {
@@ -51,6 +56,7 @@ import {
   useRef,
   useState,
   type Key,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import {
@@ -88,6 +94,7 @@ import { useTaskAttachments } from "./useTaskAttachments";
 import { RequestPersonAvatar } from "../RequestPersonAvatar";
 import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
+import { useCommaSettingsOverlay } from "../../settingsOverlay";
 import { deviceShortId } from "../../devices/deviceShortId";
 import { swarmRequestFailure } from "./swarmRequestFailure";
 import {
@@ -109,6 +116,8 @@ type Run = { profile: StationProfile; model: string | null };
 
 /** Comma's cloud, among the machines: Salix runs the Task, as the Router's Tasks run. */
 const SALIX = "salix";
+/** Menu row prefix for a connected computer without a ready Station: opens Devices settings to install/update it. */
+const INSTALL_STATION_PREFIX = "install-station:";
 
 /**
  * A cloud sandbox of the Task's own, among the machines: a coding session, with a GitHub repository checked out
@@ -512,6 +521,7 @@ function PropertyChip({
   label,
   loading = false,
   onChange,
+  onKeyDown,
   raised = false,
   truncate = false,
   value,
@@ -521,6 +531,7 @@ function PropertyChip({
   label: string;
   loading?: boolean;
   onChange: (id: string) => void;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLElement>) => void;
   /** Raised as the Inbox toolbar's buttons are: a 1px stroke on the button fill, with shadow-xs. */
   raised?: boolean;
   /** The chip gives way to its row: a long choice is cut short rather than pushing the row wider. */
@@ -694,6 +705,7 @@ function PropertyChip({
             )
           }
           isDisabled={disabled}
+          {...(onKeyDown ? { onKeyDown } : {})}
           size="xs"
         >
           {truncate ? <span className="block truncate">{chipText}</span> : chipText}
@@ -897,6 +909,7 @@ export function NewStationTaskDialog({
   const navigate = useNavigate();
   // A Team Workspace runs only in its cloud: no computer or station of the person's is a place for its Tasks, and
   // they are not read for it. Undefined while the workspace's kind is not known: nothing is chosen until it is.
+  const { openSettings } = useCommaSettingsOverlay();
   const localComputers = useWorkspaceCapabilityInScope("localComputers", {
     workspaceId: workspace,
   });
@@ -904,9 +917,60 @@ export function NewStationTaskDialog({
   const stationsTopic = useTopic(
     localMachines ? { topic: "stations", workspace } : null
   );
-  const stations = useMemo(
-    () => stationsTopic.value?.stations ?? [],
-    [stationsTopic.value?.stations]
+  const devicesTopic = useTopic(
+    localMachines ? { topic: "devices", prefer: workspace } : null
+  );
+  const stations = useMemo(() => {
+    const enrolled = stationsTopic.value?.stations ?? [];
+    const own = stationsTopic.value?.ownComputers ?? [];
+    if (own.length === 0) return enrolled;
+    const devices = devicesTopic.value?.devices ?? [];
+    const devicesById = new Map(devices.map((d) => [d.device_id, d]));
+    const devicesByStation = new Map(
+      devices.flatMap((d) => (d.station_id ? [[d.station_id, d] as const] : []))
+    );
+    const seen = new Set(enrolled.map((s) => s.id));
+    const merged = [...enrolled];
+    for (const c of own) {
+      if (seen.has(c.id)) continue;
+      const device =
+        (c.deviceId ? devicesById.get(c.deviceId) : undefined) ??
+        devicesByStation.get(c.id);
+      if (
+        device &&
+        (device.tasks_readiness === "device_needs_station" ||
+          device.tasks_readiness === "station_outdated")
+      )
+        continue;
+      seen.add(c.id);
+      merged.push({
+        id: c.id,
+        name: c.name || device?.name || c.id,
+        version: null,
+        present: c.link.state === "online",
+        enrolledAt: null,
+        enrolledBy: null,
+        link: c.link,
+      });
+    }
+    return merged;
+  }, [
+    stationsTopic.value?.stations,
+    stationsTopic.value?.ownComputers,
+    devicesTopic.value?.devices,
+  ]);
+  const stationIds = useMemo(() => new Set(stations.map((s) => s.id)), [stations]);
+  const connectorOnlyDevices = useMemo(
+    () =>
+      (devicesTopic.value?.devices ?? []).filter(
+        (d) =>
+          !d.isStillfailStation &&
+          d.status === "connected" &&
+          (d.tasks_readiness === "device_needs_station" ||
+            d.tasks_readiness === "station_outdated") &&
+          (!d.station_id || !stationIds.has(d.station_id))
+      ),
+    [devicesTopic.value?.devices, stationIds]
   );
   const shownModels = useTopic({ topic: "models", prefer: workspace }).value;
   // Opening the window reads the models again, as the Model & API page does: the menu-bar item can hold this topic,
@@ -1282,6 +1346,11 @@ export function NewStationTaskDialog({
 
   const selectMachine = useCallback(
     (next: string) => {
+      if (next.startsWith(INSTALL_STATION_PREFIX)) {
+        onClose();
+        openSettings("devices");
+        return;
+      }
       setChosen(next);
       if (request) {
         setRun(undefined);
@@ -1291,7 +1360,7 @@ export function NewStationTaskDialog({
       const saved = updateNewTaskChoice(workspace, { machine: next });
       restoreSelections(next, saved);
     },
-    [request, restoreSelections, workspace]
+    [onClose, openSettings, request, restoreSelections, workspace]
   );
 
   const selectCloudModel = useCallback(
@@ -1404,6 +1473,28 @@ export function NewStationTaskDialog({
         disabled: s.link.state !== "online",
         group: messages.devices_section(),
         ...(subtitle ? { subtitle } : {}),
+      };
+    }),
+    ...connectorOnlyDevices.map((d): PropertyChipItem => {
+      const twin =
+        connectorOnlyDevices.filter(
+          (other) => (other.name || other.device_id) === (d.name || d.device_id)
+        ).length > 1 ||
+        stations.some((s) => (s.name || s.id) === (d.name || d.device_id));
+      const subtitle = [
+        twin ? deviceShortId(d.device_id) : undefined,
+        d.tasks_readiness === "station_outdated"
+          ? messages.station_task_device_outdated()
+          : messages.station_task_device_needs_station(),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        id: `${INSTALL_STATION_PREFIX}${d.device_id}`,
+        label: d.name || d.device_id,
+        leading: <MacbookIcon className="size-4" />,
+        group: messages.devices_section(),
+        subtitle,
       };
     }),
     ...(!asking && !together && !request
@@ -1708,12 +1799,16 @@ export function NewStationTaskDialog({
     const billingError = request
       ? taskRequestAcceptBillingFailure(failure, messages)
       : taskCreateBillingFailure(failure, messages, inSandbox ? "sandbox" : "task");
+    const stationRejected =
+      code === "refused" ||
+      code === "forbidden" ||
+      (code !== undefined && /^http_4\d\d$/.test(code));
     return {
       // A Task refused is not made: another try is another Task. Any other failure may have made it, so another try
       // keeps the key and gets that Task.
       freshKey:
         !!billingError ||
-        code === "refused" ||
+        stationRejected ||
         code === "machine_offline" ||
         code === "conflict",
       message:
@@ -1722,9 +1817,9 @@ export function NewStationTaskDialog({
           ? messages.station_task_machine_offline()
           : code === "github_not_connected"
             ? messages.coding_github_not_connected()
-            : code === "rate_limited"
+            : code === "rate_limited" || code === "http_429"
               ? messages.station_task_create_rate_limited()
-              : code === "refused"
+              : stationRejected
                 ? (failure as Error).message || messages.station_task_create_failed()
                 : messages.station_task_create_failed()),
     };
@@ -1957,6 +2052,17 @@ export function NewStationTaskDialog({
     }
   };
 
+  // ⌘↵ (Ctrl+↵ outside macOS) submits from the message or any focused control inside the window; ↵ alone is a new line.
+  const submitOnModEnter = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+    if (event.altKey || event.shiftKey || event.defaultPrevented) return;
+    if (isImeKeyEvent(event.nativeEvent)) return;
+    if (event.target instanceof Node && !event.currentTarget.contains(event.target))
+      return;
+    event.preventDefault();
+    void create();
+  };
+
   // Where it runs leads the title, as the team leads Linear's New issue; a request's, whom it goes to.
   // The place leads as a chip as the title does, and a long name is cut short rather than widening the window.
   const titleLeading = together ? (
@@ -1966,6 +2072,7 @@ export function NewStationTaskDialog({
       label={messages.people_add_people()}
       loading={people === null}
       onChange={setPerson}
+      onKeyDown={submitOnModEnter}
       truncate
       value={person?.id}
     />
@@ -1977,6 +2084,7 @@ export function NewStationTaskDialog({
       label={messages.task_requests_recipient()}
       loading={targets === null}
       onChange={setTarget}
+      onKeyDown={submitOnModEnter}
       truncate
       value={target}
     />
@@ -1987,6 +2095,7 @@ export function NewStationTaskDialog({
       label={messages.station_task_machine()}
       loading={!known || chosen === undefined}
       onChange={selectMachine}
+      onKeyDown={submitOnModEnter}
       truncate
       value={
         chosenStillfail && chosenStillfailStation
@@ -2005,6 +2114,7 @@ export function NewStationTaskDialog({
       (peopleEnabled && (people?.length ?? 0) > 0)) ? (
       <PropertyChip
         disabled={pending}
+        onKeyDown={submitOnModEnter}
         items={[
           { id: "task", label: messages.station_task_new() },
           { id: "request", label: messages.station_task_new_request() },
@@ -2045,13 +2155,18 @@ export function NewStationTaskDialog({
       }
     );
   };
+  const togetherDisabled = pending || !person || body === "";
+  const sendDisabled = pending || !canSend || body === "";
+  const createDisabled = pending || !ready || !hasContent || files.anyFailed;
   const form = (
     <>
       {/* Not positioned: the drop overlay covers the whole window, inset as on the composer. */}
+      {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- ⌘↵ / Ctrl+↵ submits the window from any control inside it */}
       <div
         className="flex flex-col gap-lg"
         data-drop-active={dropActive ? "true" : undefined}
         data-testid="new-station-task"
+        onKeyDown={submitOnModEnter}
         {...shellDropProps}
       >
         {intake.fileInput}
@@ -2061,13 +2176,6 @@ export function NewStationTaskDialog({
           className="min-h-[calc(var(--text-sm--line-height)*3)] w-full resize-none border-0 bg-transparent p-0 text-sm text-primary outline-none placeholder:text-placeholder"
           onChange={(event) => setText(event.target.value)}
           readOnly={pending}
-          // ⌘↵ makes it from the message, as Linear's does; ↵ alone is a new line.
-          onKeyDown={(event) => {
-            if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
-            if (isImeKeyEvent(event.nativeEvent)) return;
-            event.preventDefault();
-            void create();
-          }}
           onPaste={handlePaste}
           placeholder={messages.station_task_first_message()}
           value={text}
@@ -2128,12 +2236,18 @@ export function NewStationTaskDialog({
         <div className="flex items-center gap-md">
           {together ? (
             <Button
+              adornmentTrailing={
+                <DialogShortcutIcon
+                  shortcut="mod+enter"
+                  tone={togetherDisabled ? "disabled" : "onPrimary"}
+                />
+              }
               className="ml-auto"
               hierarchy="primary"
               {...(pending
                 ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
                 : {})}
-              isDisabled={pending || !person || body === ""}
+              isDisabled={togetherDisabled}
               onPress={() => void startTogether()}
               size="xs"
             >
@@ -2141,12 +2255,18 @@ export function NewStationTaskDialog({
             </Button>
           ) : asking ? (
             <Button
+              adornmentTrailing={
+                <DialogShortcutIcon
+                  shortcut="mod+enter"
+                  tone={sendDisabled ? "disabled" : "onPrimary"}
+                />
+              }
               className="ml-auto"
               hierarchy="primary"
               {...(pending
                 ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
                 : {})}
-              isDisabled={pending || !canSend || body === ""}
+              isDisabled={sendDisabled}
               onPress={() => void send()}
               size="xs"
             >
@@ -2248,13 +2368,19 @@ export function NewStationTaskDialog({
                 </>
               ) : null}
               <Button
+                adornmentTrailing={
+                  <DialogShortcutIcon
+                    shortcut="mod+enter"
+                    tone={createDisabled ? "disabled" : "onPrimary"}
+                  />
+                }
                 {...(request ? {} : { className: "ml-auto" })}
                 hierarchy="primary"
                 // While the Task is made (its files still going up first), the button spins.
                 {...(pending
                   ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
                   : {})}
-                isDisabled={pending || !ready || !hasContent || files.anyFailed}
+                isDisabled={createDisabled}
                 onPress={() => void create()}
                 size="xs"
               >

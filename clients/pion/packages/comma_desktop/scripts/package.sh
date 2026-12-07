@@ -30,6 +30,7 @@ set -euo pipefail
 
 out=""
 prebuilt=""
+notarize_mode="${COMMA_MACOS_NOTARIZE_MODE:-single}"
 channel="${COMMA_CHANNEL:-staging}"
 version="${COMMA_VERSION:-}"
 code="${COMMA_VERSION_CODE:-1}"
@@ -39,11 +40,16 @@ while [ $# -gt 0 ]; do
     --version) version="${2:?--version needs a value}"; shift 2 ;;
     --version-code) code="${2:?--version-code needs a number}"; shift 2 ;;
     --prebuilt) prebuilt="${2:?--prebuilt needs a file}"; shift 2 ;;
+    --notarize) notarize_mode="${2:?--notarize needs single or none}"; shift 2 ;;
     -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--notarize single|none]" >&2; exit 2; }
+case "$notarize_mode" in
+  single | none) ;;
+  *) echo "package.sh: --notarize must be single or none (got '$notarize_mode')" >&2; exit 2 ;;
+esac
 case "$code" in
   '' | *[!0-9]* | 0*) echo "package.sh: --version-code must be a whole number from 1 (got '$code')" >&2; exit 2 ;;
 esac
@@ -178,24 +184,33 @@ PLIST
     tgz="$out/$mac_stem-$code-arm64-mac.tar.gz"
     dmg="$out/$mac_stem-$code-arm64-mac.dmg"
     rm -f "$zip" "$tgz" "$dmg"
-    if [ -n "$ident" ] && [ -n "$notary" ]; then
-      ditto -c -k --keepParent "$app" "$zip"
-      notarize "$zip"
-      xcrun stapler staple "$app"
-      rm -f "$zip"
-      signed="Developer ID, notarized"
-    fi
-    # (the updater's release file: the stapled app, as ditto keeps its signature)
-    ditto -c -k --keepParent "$app" "$zip"
-    tar -C "$out" -czf "$tgz" "$app_name.app"
     hdiutil create -quiet -volname "$app_name" -srcfolder "$app" -format UDZO -ov "$dmg"
     if [ -n "$ident" ]; then
       codesign --force --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$dmg"
-      if [ -n "$notary" ]; then
-        notarize "$dmg"
-        xcrun stapler staple "$dmg"
-      fi
     fi
+    if [ -n "$ident" ] && [ -n "$notary" ] && [ "$notarize_mode" = "single" ]; then
+      # Single-pass Apple notarization: submitting the signed .dmg notarizes both the .dmg and the signed .app inside
+      # it by CDHash in one notarytool round-trip (saves ~30s vs serial .zip + .dmg notarization).
+      notarize "$dmg"
+      xcrun stapler staple "$dmg" &
+      ST_DMG=$!
+      if ! xcrun stapler staple "$app"; then
+        # Safety fallback if Apple's ticket lookup for the inner .app ever lags behind the .dmg.
+        ditto -c -k --keepParent "$app" "$zip"
+        notarize "$zip"
+        xcrun stapler staple "$app"
+        rm -f "$zip"
+      fi
+      wait "$ST_DMG"
+      signed="Developer ID, notarized"
+    fi
+    # (the updater's release file: the stapled app when notarized, packed in parallel with the tar.gz archive)
+    ditto -c -k --keepParent "$app" "$zip" &
+    PID_ZIP=$!
+    tar -C "$out" -czf "$tgz" "$app_name.app" &
+    PID_TGZ=$!
+    wait "$PID_ZIP"
+    wait "$PID_TGZ"
     echo "== otool -L"
     otool -L "$app/Contents/MacOS/comma_desktop"
     sizes
@@ -257,7 +272,11 @@ INSTALL
     chmod +x "$pkg/install.sh" "$pkg/comma_desktop"
     tgz="$out/$linux_stem-$code-x64-linux.tar.gz"
     rm -f "$tgz"
-    tar -C "$out" -czf "$tgz" "$linux_stem"
+    if command -v pigz > /dev/null 2>&1; then
+      tar -C "$out" -cf - "$linux_stem" | pigz > "$tgz"
+    else
+      tar -C "$out" -czf "$tgz" "$linux_stem"
+    fi
     echo "== ldd"
     ldd "$pkg/comma_desktop"
     sizes

@@ -6,6 +6,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
   @api "https://api.notion.com/v1"
   @headers [{"notion-version", "2025-09-03"}, {"user-agent", "Comma"}]
   @recent_seconds 7 * 24 * 3600
+  @open_work_seconds 30 * 24 * 3600
   @databases 5
   @items_per_database 20
   @tasks 40
@@ -24,7 +25,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
       [sources, pages] =
         RecommendationMemberRead.map(~w(data_source page), &search(request, &1), 2)
 
-      {tasks, task_failures} = tasks(sources, user, request)
+      {tasks, task_failures} = tasks(sources, user, request, now)
       {documents, document_failures} = documents(pages, user, request, now)
       {mentions, mention_failures} = comment_mentions(pages, user, request, now)
 
@@ -69,10 +70,11 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
   defp member(_self, _identity), do: {:error, :member_source_identity_mismatch}
 
   # A task database has a people property and a Notion status property. An open
-  # item names the member in a people property and has a status outside the
-  # Complete group. Property names are not interpreted: the name that lists the
-  # member reaches the Router as the member's role.
-  defp tasks({:ok, sources}, user, request) do
+  # item names the member in a people property, has a status outside the
+  # Complete group, and was edited within 30 days. Property names are not
+  # interpreted: the name that lists the member reaches the Router as the
+  # member's role.
+  defp tasks({:ok, sources}, user, request, now) do
     results =
       sources
       |> Enum.flat_map(&task_database/1)
@@ -83,7 +85,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
           {database,
            request.("notion", :post, @api <> "/data_sources/#{database.id}/query",
              headers: @headers,
-             json: open_items_query(database, user)
+             json: open_items_query(database, user, now)
            )}
         end,
         3
@@ -92,13 +94,13 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
     tasks =
       for {database, {:ok, %{"values" => pages}}} when is_list(pages) <- results,
           page <- pages,
-          task <- open_item(page, database, user),
+          task <- open_item(page, database, user, now),
           do: task
 
     {tasks |> Enum.uniq_by(& &1["id"]) |> Enum.take(@tasks), failures(results)}
   end
 
-  defp tasks(_sources, _user, _request), do: {[], []}
+  defp tasks(_sources, _user, _request, _now), do: {[], []}
 
   # A read that returned no usable list is reported; the others are kept.
   defp failures(results) do
@@ -150,7 +152,13 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
 
   defp open_options(_status), do: []
 
-  defp open_items_query(database, user) do
+  defp open_items_query(database, user, now) do
+    open_since =
+      now
+      |> DateTime.add(-@open_work_seconds, :second)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
     %{
       "page_size" => @items_per_database,
       "sorts" => [%{"timestamp" => "last_edited_time", "direction" => "descending"}],
@@ -169,13 +177,17 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
                 {property, option} <- database.open,
                 do: %{"property" => property, "status" => %{"equals" => option}}
               )
+          },
+          %{
+            "timestamp" => "last_edited_time",
+            "last_edited_time" => %{"on_or_after" => open_since}
           }
         ]
       }
     }
   end
 
-  defp open_item(%{"properties" => properties} = page, database, user)
+  defp open_item(%{"properties" => properties} = page, database, user, now)
        when is_map(properties) do
     values = Map.values(properties)
 
@@ -194,7 +206,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
 
     if page["archived"] != true and page["in_trash"] != true and is_binary(page["id"]) and
          is_binary(page["url"]) and get_in(page, ["parent", "data_source_id"]) == database.id and
-         roles != [] and is_binary(status) do
+         recent_open_work?(page["last_edited_time"], now) and roles != [] and is_binary(status) do
       [
         page
         |> Map.put("role", Enum.join(roles, ", "))
@@ -202,6 +214,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
         |> CommaWeb.RecommendationSourceContext.attach(~w(role status last_edited_time))
         |> Map.take(~w(id url context))
         |> Map.put("title", title(page))
+        |> Map.put("modifiedTime", page["last_edited_time"])
         |> Map.put("memberRelation", "involves_you")
         |> RecommendationSourceQuote.put(title: title(page), facts: [status: status])
       ]
@@ -210,7 +223,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
     end
   end
 
-  defp open_item(_page, _database, _user), do: []
+  defp open_item(_page, _database, _user, _now), do: []
 
   # Search sorts by edit time but cannot filter by editor or commenter, so one
   # bounded page of recent edits serves both documents and comment mentions.
@@ -234,7 +247,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
 
     documents =
       for {page, {:ok, %{"values" => blocks}}} when is_list(blocks) <- results,
-          do: document(page, blocks)
+          do: document(page, blocks, now)
 
     {documents, failures(results)}
   end
@@ -298,6 +311,7 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
       "id" => comment["id"],
       "url" => page["url"] <> "?d=" <> String.replace(comment["discussion_id"], "-", ""),
       "title" => title(page),
+      "modifiedTime" => comment["created_time"],
       "mention" => comment["rich_text"] |> Enum.map_join(&(&1["plain_text"] || "")),
       "memberRelation" => "mentioned_you"
     }
@@ -325,7 +339,16 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
 
   defp recent?(_timestamp, _now), do: false
 
-  defp document(page, blocks) do
+  defp recent_open_work?(timestamp, now) when is_binary(timestamp) do
+    case DateTime.from_iso8601(timestamp) do
+      {:ok, time, _} -> DateTime.diff(now, time) in -300..@open_work_seconds
+      _ -> false
+    end
+  end
+
+  defp recent_open_work?(_timestamp, _now), do: false
+
+  defp document(page, blocks, now) do
     texts = Enum.map(blocks, &{&1["type"], block_text(&1)})
 
     outline =
@@ -333,12 +356,18 @@ defmodule CommaWeb.RecommendationNotionMemberSource do
 
     body = for {_type, text} <- texts, text != "", do: text
 
+    modified_time =
+      if recent_open_work?(page["last_edited_time"], now),
+        do: page["last_edited_time"],
+        else: page["created_time"]
+
     page
     |> Map.put("outline", outline |> Enum.join(" / ") |> head(@outline_bytes))
     |> Map.put("content", body |> Enum.join("\n") |> tail(@tail_bytes))
     |> CommaWeb.RecommendationSourceContext.attach(~w(last_edited_time outline content))
     |> Map.take(~w(id url context))
     |> Map.put("title", title(page))
+    |> Map.put("modifiedTime", modified_time)
     |> Map.put("memberRelation", "edited_by_you")
     |> RecommendationSourceQuote.put(title: title(page), body: {:plain, quoted_blocks(blocks)})
   end

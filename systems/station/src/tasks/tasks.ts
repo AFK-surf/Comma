@@ -69,7 +69,7 @@ import { INTERNAL_CHANNEL } from "../sessions/internal.ts";
 import { imageSize } from "../sessions/image-size.ts";
 import { newSessionAtomic } from "../sessions/lifecycle.ts";
 import { Refused, Unreachable } from "../sessions/neighbours.ts";
-import { TASK_CHANNEL, TASK_CONNECT, TASK_SURFACE } from "./names.ts";
+import { MAX_TASK_FILE, TASK_CHANNEL, TASK_CONNECT, TASK_SURFACE } from "./names.ts";
 import { type Repo, repoBranchOf, repoOf } from "./coding.ts";
 
 type Json = any;
@@ -127,8 +127,7 @@ export const PUT_LIMIT = 100;
 const MAX_TEXT = 200_000;
 /// Bytes one task.file answers at most (a peer request is bounded at 1 MiB, and base64 adds a third).
 export const FILE_PART = 256 * 1024;
-/// The largest file of a Message a Station taking part fetches; and the most a Session's post to a station host brings.
-export const MAX_TASK_FILE = 1024 * 1024 * 1024;
+export { MAX_TASK_FILE };
 /// Files one post to a station host brings at most.
 const POST_FILES = 20;
 /// Files given for a post that was never made are kept this long.

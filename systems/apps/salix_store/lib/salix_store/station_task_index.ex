@@ -126,13 +126,55 @@ defmodule SalixStore.StationTaskIndex do
   is one-way for Task launches, while CFT and Router backend tools continue to
   read `still.fail` rows through `list_group/2` and `page_group/2`.
   """
-  def list_for_members(group_id) when is_binary(group_id) do
-    group_id
-    |> group_rows(@max_list)
-    |> where([r, s, f], not is_nil(s.id) and is_nil(f.id))
-    |> select([r, s, f], map(r, ^@list_fields))
+  def list_for_members(group_id, owned_device_ids \\ [])
+      when is_binary(group_id) and is_list(owned_device_ids) do
+    owned =
+      owned_device_ids
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    query =
+      if owned == [] do
+        group_id
+        |> group_rows(@max_list)
+        |> where([r, s, f], not is_nil(s.id) and is_nil(f.id))
+      else
+        from(r in Row,
+          left_join: s in Station,
+          on: s.id == r.station_id,
+          left_join: f in StillfailStations.Station,
+          on: f.id == r.station_id,
+          where:
+            r.group_id == ^group_id and is_nil(f.id) and
+              ((not is_nil(s.id) and is_nil(s.removed_at)) or
+                 (is_nil(s.id) and r.device_id in ^owned)),
+          order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
+          limit: @max_list
+        )
+      end
+
+    query
+    |> select([r], map(r, ^@list_fields))
     |> Repo.all()
     |> Enum.map(&%{&1 | url: nil})
+  end
+
+  @doc """
+  Whether the Group currently holds any Task index rows from unenrolled
+  personal desktop computers (not present in `salix_stations` or
+  `salix_stillfail_stations`). Lets callers skip Registry scans when a Group
+  has only enrolled-station Tasks.
+  """
+  def has_unenrolled_device_rows?(group_id) when is_binary(group_id) do
+    Repo.exists?(
+      from(r in Row,
+        left_join: s in Station,
+        on: s.id == r.station_id,
+        left_join: f in StillfailStations.Station,
+        on: f.id == r.station_id,
+        where: r.group_id == ^group_id and is_nil(s.id) and is_nil(f.id)
+      )
+    )
   end
 
   defp group_rows(group_id, limit) do
@@ -390,6 +432,59 @@ defmodule SalixStore.StationTaskIndex do
   end
 
   def apply_page(_station, _device_id, _page), do: {:error, :invalid_page}
+
+  @doc """
+  Applies a page from an owned desktop computer (`device-mesh`, not enrolled in
+  `salix_stations`). Rows are scoped by `(station_id, group_id)` and stamped
+  with `device_id`, so the computer may serve multiple personal Groups without
+  resetting one Group's Tasks from another's, and only the device's owner sees
+  them (`list_for_members/2`).
+  """
+  def apply_device_page(
+        %{station_id: station_id, tenant_id: tenant_id, group_id: group_id, device_id: device_id},
+        cursor,
+        page
+      )
+      when is_binary(station_id) and is_binary(tenant_id) and is_binary(group_id) and
+             is_binary(device_id) and is_map(cursor) and is_map(page) do
+    held_cursor = %{
+      index_epoch: cursor["epoch"],
+      index_through: cursor["through"] || 0
+    }
+
+    with {:ok, page} <- parse_page(page) do
+      Repo.transaction(fn ->
+        Repo.query!(
+          "SELECT pg_advisory_xact_lock(hashtext($1))",
+          ["device_task_index:#{station_id}:#{group_id}"]
+        )
+
+        if applies?(held_cursor, page) do
+          if page.reset do
+            Repo.delete_all(
+              from(r in Row, where: r.station_id == ^station_id and r.group_id == ^group_id)
+            )
+          end
+
+          station_scope = %{id: station_id, tenant_id: tenant_id, group_id: group_id}
+          write_rows(station_scope, device_id, new_rows(held_cursor, page))
+
+          if count(station_id) > @max_rows, do: Repo.rollback(:too_many_tasks)
+
+          through =
+            if page.reset,
+              do: page.through,
+              else: max(page.through, held_cursor.index_through)
+
+          %{"epoch" => page.epoch, "through" => through}
+        else
+          held(held_cursor)
+        end
+      end)
+    end
+  end
+
+  def apply_device_page(_scope, _cursor, _page), do: {:error, :invalid_page}
 
   @doc """
   Deletes every row of a station and forgets the epoch Salix held, so the

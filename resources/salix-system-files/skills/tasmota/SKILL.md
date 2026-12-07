@@ -2,6 +2,7 @@
 name: tasmota
 description: "Read and switch Tasmota smart plugs, relays and lights on the user's local network through a gateway, and read their power sensors. Use with the home-gateway skill when the user asks about a Tasmota device."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Tasmota Devices

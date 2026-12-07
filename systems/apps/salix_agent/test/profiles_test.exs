@@ -54,7 +54,7 @@ defmodule SalixAgent.ProfilesTest do
              "spent"
            ]
 
-    gemini = account("g", [{300, 0, @now + @hour, "gemini-3-flash"}], %{"source" => "gemini"})
+    gemini = account("g", [{300, 0, @now + @hour, "gemini-3-flash"}])
     assert ids(Profiles.rank([gemini], model: "gemini-3-pro", now: @now)) == ["g"]
 
     assert Profiles.rank([gemini],

@@ -295,3 +295,50 @@ test "web host storage, timers, non-zero payload overflow bound, and start_live/
   comma_ui::set_dark(None)
   reset_fetch()
 }
+
+test "web host GIS Google Sign-In: attempt platform web, ID-token credential completion, and cancel cleanup" {
+  let bodies : Array[String] = []
+  let paths : Array[String] = []
+  hostapi::set_http_host(hostapi::HttpHost::{
+    open: fn(_wire : Int, method : String, url : String, _headers : String, body : Bytes) -> Int {
+      paths.push(method + " " + url)
+      bodies.push(body.to_string())
+      hostapi::http_started
+    },
+    cancel: fn(_wire : Int) -> Unit { () },
+  })
+  let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, google=Some(true))
+  app.start()
+  app.dispatch(comma_core::CoreCmd::SignInWithGoogle)
+  debug_assert(bodies.length() == 1 && bodies[0].contains("\"platform\":\"web\""), "google attempt uses platform web: " + bodies[0])
+  debug_assert(answer(app, "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_7\",\"client_id\":\"cid-web\",\"nonce\":\"nonce-7\",\"platform\":\"web\"}"), "attempt answered")
+  let mut gid = -1
+  for k in app.google_pending.keys() {
+    gid = k
+  }
+  debug_assert(gid > 0, "GIS pending id registered")
+  // Exercise the exact `poll_google_with` protocol ("ok:<credential>") used by `fire_due`.
+  app.poll_google_with(fn(id : Int) { if id == gid { "ok:eyJ.gis.idtoken.7" } else { "" } })
+  debug_assert(app.google_pending.get(gid).is_none(), "GIS pending cleared after poll delivery")
+  let complete_body = bodies[bodies.length() - 1]
+  debug_assert(complete_body.contains("\"attempt_id\":\"gla_web_7\"") && complete_body.contains("\"credential\":\"eyJ.gis.idtoken.7\"") && complete_body.contains("\"client_kind\":\"web\"") && !complete_body.contains("\"authorization_code\""), "GIS completion body: " + complete_body)
+  debug_assert(answer(app, "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_gis\",\"token\":\"gis-bearer-7\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "GIS session issued")
+  debug_assert(app.core.session().phase_name() == "signed_in" && app.gate.is_some(), "signed in via GIS")
+
+  // CancelSignIn clears pending GIS attempt cleanly.
+  for i in 1..<512 {
+    let _ = hostapi::http_cancel(i)
+  }
+  let app2 = WebApp::new("https://api.example.test", 8L, fn(_s : comma_core::Settings) { () }, google=Some(true))
+  app2.start()
+  app2.dispatch(comma_core::CoreCmd::SignInWithGoogle)
+  debug_assert(answer(app2, "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_web_8\",\"client_id\":\"cid-web\",\"nonce\":\"nonce-8\",\"platform\":\"web\"}"), "attempt 2 answered")
+  let mut gid2 = -1
+  for k in app2.google_pending.keys() {
+    gid2 = k
+  }
+  debug_assert(gid2 > 0, "GIS 2 pending")
+  app2.dispatch(comma_core::CoreCmd::CancelSignIn)
+  debug_assert(app2.google_pending.get(gid2).is_none() && app2.core.session().phase_name() == "signed_out", "CancelSignIn cleared pending GIS attempt")
+  reset_fetch()
+}

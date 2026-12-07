@@ -80,6 +80,14 @@ setToastsEnabled(
 
 async function renderComma() {
   const bridge = getNativeBridge();
+  // Start opening the utility-process core channel concurrently with reading
+  // preferences so main/onboarding/recorder windows do not serialize both IPCs.
+  const core = isSitePermissionMenu
+    ? null
+    : new CoreClient(
+        electronCoreOpener(() => bridge.core.open()),
+        { onFault: (error) => reportCommaClientError(error, "core_fault") }
+      );
   const initialPreferences = await bridge.appPreferences.state
     .get()
     .catch(() => undefined);
@@ -105,16 +113,7 @@ async function renderComma() {
                 </CommaAppearanceProvider>
               ) : (
                 // The recorder shows the client core's meeting recorder: a channel of its own, no session calls.
-                <CoreProvider
-                  client={
-                    new CoreClient(
-                      electronCoreOpener(() => bridge.core.open()),
-                      {
-                        onFault: (error) => reportCommaClientError(error, "core_fault"),
-                      }
-                    )
-                  }
-                >
+                <CoreProvider client={core!}>
                   <MeetingRecorderWindowApp />
                 </CoreProvider>
               )}
@@ -127,15 +126,12 @@ async function renderComma() {
   }
   // The client core, in its utility process: Main hands this window a channel. It runs the session; Main keeps the
   // bearer and adds it to this window's product requests (its `/v1` proxy).
-  const core = new CoreClient(
-    electronCoreOpener(() => bridge.core.open()),
-    { onFault: (error) => reportCommaClientError(error, "core_fault") }
-  );
+  const activeCore = core!;
   // The window's channel to the core: what E2E drives.
-  (globalThis as { commaCore?: CoreClient }).commaCore = core;
+  (globalThis as { commaCore?: CoreClient }).commaCore = activeCore;
   const sessionController = createCoreSessionHostController({
     apiBaseUrl: "assets://.",
-    core,
+    core: activeCore,
     host: "electron",
     locale,
   });
@@ -172,7 +168,7 @@ async function renderComma() {
         <CommaClientSettingsI18nProvider>
           <CommaSessionHostProvider controller={sessionController}>
             {rendererRole === "main-window" ? <MainWindowBootDismissal /> : null}
-            <CoreProvider client={core}>
+            <CoreProvider client={activeCore}>
               <CommaAnalyticsLifecycle>
                 <RendererApp />
               </CommaAnalyticsLifecycle>

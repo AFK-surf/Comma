@@ -178,6 +178,30 @@ defmodule SalixWeb.ConversationSSETest do
     assert version_revision(mutation_version) > version_revision(second_version)
   end
 
+  test "shutdown flushes the final chunk and rejects a late stream", %{group: group_id} do
+    on_exit(fn ->
+      :ok = SystemsRuntime.Registry.put_meta(SalixWeb.EventStreams, :draining, false)
+    end)
+
+    client = open_group_stream(group_id)
+    on_exit(fn -> SystemsRuntime.Proc.exit(client, :kill) end)
+    settle_receive({:sse_headers, headers})
+    assert headers =~ "HTTP/1.1 200"
+    settle_receive({:sse_frame, %{"event" => "resync_required"}})
+
+    # Run the actual pre-stop callback on the test clock's driver. Stopping
+    # the application would also stop the listener shared by this test shard.
+    assert :test = SalixWeb.Application.prep_stop(:test)
+    settle_receive({:sse_closed, reason})
+    assert reason == :final_chunk
+
+    late = open_group_stream(group_id)
+    on_exit(fn -> SystemsRuntime.Proc.exit(late, :kill) end)
+    settle_receive({:sse_headers, late_headers})
+    assert late_headers =~ "HTTP/1.1 503"
+    assert late_headers =~ "retry-after: 1"
+  end
+
   defp create_single_agent_conversation(group_id, agent_id) do
     {:ok, conversation} =
       ConversationInput.create_group_conversation(group_id, %{

@@ -5,6 +5,7 @@ import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import { uiClock } from "@comma/ui/clock";
 import { useId, useState } from "react";
+import { teamExhaustionCopy } from "../../billing/billingError";
 
 export const KEEPALIVE_DAYS_OPTIONS = [1, 7, 30] as const;
 export type KeepaliveDays = (typeof KEEPALIVE_DAYS_OPTIONS)[number];
@@ -77,7 +78,10 @@ export function keepaliveErrorMessage(
     case "sandbox_not_running":
       return messages.sandbox_keepalive_not_running();
     case "billing_unavailable":
-      return messages.sandbox_keepalive_billing_unavailable();
+      return (
+        teamExhaustionCopy(error, messages) ??
+        messages.sandbox_keepalive_billing_unavailable()
+      );
     case "pool_grant_pending":
       return messages.sandbox_keepalive_pool_grant_pending();
     default:

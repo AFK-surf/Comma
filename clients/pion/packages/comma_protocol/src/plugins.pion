@@ -10,6 +10,10 @@ pub let PLUGIN_CATALOG_TIMEOUT_MS : Int64 = 20000L
 pub let PLUGIN_CATALOG_RETRY_MS : Int64 = 10000L
 pub let PLUGIN_REQUEST_TIMEOUT_MS : Int64 = 30000L
 
+// `AUTHORIZATION_MS`, `CHECK_EVERY_MS` (plugins.ts:71-72): how long a sign-in in the browser is checked for, how often.
+pub let PLUGIN_AUTHORIZATION_MS : Int64 = 120000L
+pub let PLUGIN_CHECK_EVERY_MS : Int64 = 2000L
+
 pub fn plugins_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/plugins"
 }
@@ -23,9 +27,132 @@ pub fn plugin_install_path(workspace : String, plugin : String) -> String {
   plugin_path(workspace, plugin) + "/install"
 }
 
+pub fn plugin_tool_groups_path(workspace : String, plugin : String) -> String {
+  plugin_path(workspace, plugin) + "/tool-groups"
+}
+
+pub fn plugin_tool_group_path(workspace : String, plugin : String, group : String) -> String {
+  plugin_tool_groups_path(workspace, plugin) + "/" + enc(group)
+}
+
+pub fn plugin_tool_group_body(enabled : Bool) -> json::Json {
+  jobj([("enabled", json::Json::Bool(enabled))])
+}
+
+pub fn plugin_personal_sources_path(workspace : String, plugin : String) -> String {
+  plugin_path(workspace, plugin) + "/personal-sources"
+}
+
+pub fn plugin_reauthorize_path(workspace : String, plugin : String) -> String {
+  plugin_path(workspace, plugin) + "/reauthorize"
+}
+
+pub fn plugin_reauthorize_body(connection_id : String, binding_id : Option[String]) -> json::Json {
+  // Matches `clients/packages/core/src/plugins.ts:1162-1165` & `plugin_connections.ex:579-631` (snake_case).
+  let pairs : Array[(String, json::Json)] = [("connection_id", jstr(connection_id))]
+  match binding_id {
+    Some(b) => if b != "" { pairs.push(("binding_id", jstr(b))) }
+    None => ()
+  }
+  jobj(pairs)
+}
+
+// `pluginToolGroupsSchema` (comma/schemas.ts:208).
+#derive(Eq, Debug)
+pub struct PluginToolGroup {
+  pub id : String
+  pub name : String
+  pub category : Option[String]
+  pub enabled : Bool
+}
+
+pub fn decode_plugin_tool_groups(v : json::Json, path : String) -> Result[Array[PluginToolGroup], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[PluginToolGroup] = []
+  for i, r in req_array(v, "groups", path)? {
+    let p = path + ".groups[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(PluginToolGroup::{
+      id: req_str(r, "id", p)?,
+      name: req_str(r, "name", p)?,
+      category: nullish_str(r, "category", p)?,
+      enabled: req_bool(r, "enabled", p)?,
+    })
+  }
+  Ok(out)
+}
+
+// `pluginPersonalSourcesSchema` (comma/schemas.ts:225).
+#derive(Eq, Debug)
+pub struct PluginPersonalSource {
+  pub binding_id : Option[String]
+  pub connection_id : String
+  pub toolkit : String
+  pub kind : String
+  pub state : String
+  pub missing_scopes : Array[String]
+}
+
+pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[Array[PluginPersonalSource], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[PluginPersonalSource] = []
+  for i, r in req_array(v, "sources", path)? {
+    let p = path + ".sources[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(PluginPersonalSource::{
+      binding_id: nullish_str(r, "bindingId", p)?,
+      connection_id: req_str(r, "connectionId", p)?,
+      toolkit: req_str(r, "toolkit", p)?,
+      kind: req_str(r, "kind", p)?,
+      state: req_str(r, "state", p)?,
+      missing_scopes: opt_str_array(r, "missingScopes", p)?.unwrap_or([]),
+    })
+  }
+  Ok(out)
+}
+
 // The install body without a credential, a device or a verification (plugins.ts:1170).
 pub fn plugin_install_body() -> json::Json {
   jobj([("contract", jstr("unified_v1"))])
+}
+
+// The same request asking only whether the sign-in of `state` finished (plugins.ts:1153 `verify`; the server's
+// `opts["authorization_state"]` and `opts["verify_only"]`, plugin_connections.ex:1008). It starts nothing.
+pub fn plugin_install_verify_body(state : String) -> json::Json {
+  jobj([("contract", jstr("unified_v1")), ("authorization_state", jstr(state)), ("verify_only", json::Json::Bool(true))])
+}
+
+// A reconnect's (plugins.ts:1158; plugin_connections.ex:599).
+pub fn plugin_reauthorize_verify_body(connection_id : String, state : String) -> json::Json {
+  jobj([("connection_id", jstr(connection_id)), ("authorization_state", jstr(state)), ("verify_only", json::Json::Bool(true))])
+}
+
+// `failureReason` (plugins.ts:184): why an install was refused, by the server's code, else by the status.
+pub fn plugin_failure_reason(e : ApiError) -> String {
+  match e.code {
+    "plugin_credential_rejected" | "wrong_google_account" => return "credential_rejected"
+    "authorization_callback_in_progress" | "stale_plugin_operation" => return "busy"
+    "missing_oauth_client" | "not_configured" => return "not_configured"
+    "forbidden" => return "forbidden"
+    "not_found" => return "not_found"
+    _ => ()
+  }
+  match e.status {
+    None => "generic"
+    Some(s) =>
+    if e.code.ends_with("_unavailable") {
+      "unavailable"
+    } else {
+      match s {
+        403 => "forbidden"
+        404 => "not_found"
+        409 => "busy"
+        412 => "not_configured"
+        502 | 503 | 504 => "unavailable"
+        _ => "generic"
+      }
+    }
+  }
 }
 
 pub fn mcp_servers_path(workspace : String) -> String {

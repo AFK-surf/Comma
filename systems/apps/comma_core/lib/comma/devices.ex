@@ -326,12 +326,8 @@ defmodule Comma.Devices do
   # "offline" while the Connector is disconnected. Otherwise "ready", or why
   # the station cannot take Tasks (`SalixStore.StationReadiness`):
   # "device_needs_station" (the old connector) or "station_outdated".
-  defp tasks_readiness(%{"status" => "connected"} = device) do
-    case SalixStore.StationReadiness.check(device["capabilities"]) do
-      :ready -> "ready"
-      {reason, _info} -> Atom.to_string(reason)
-    end
-  end
+  defp tasks_readiness(%{"status" => "connected"} = device),
+    do: SalixStore.StationReadiness.tasks_readiness(device["capabilities"])
 
   defp tasks_readiness(_device), do: "offline"
 

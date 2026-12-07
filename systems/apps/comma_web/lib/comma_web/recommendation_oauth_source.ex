@@ -162,12 +162,16 @@ defmodule CommaWeb.RecommendationOAuthSource do
   defp preview_request(_, _, _, _), do: {:error, :not_found}
 
   @member_linear_query """
-  query CommaMemberIssues {
+  query CommaMemberIssues($openSince: DateTimeOrDuration!) {
     organization { id }
     viewer {
       id
       assignedIssues(first: 40, orderBy: updatedAt,
-        filter: { completedAt: { null: true }, canceledAt: { null: true } }) {
+        filter: {
+          completedAt: { null: true },
+          canceledAt: { null: true },
+          updatedAt: { gte: $openSince }
+        }) {
         nodes {
           id identifier title url priority dueDate updatedAt description
           state { name type }
@@ -435,11 +439,21 @@ defmodule CommaWeb.RecommendationOAuthSource do
     end
   end
 
+  # Assigned issues stay open until someone closes them, so only those touched
+  # within `open_work_since/0` count; mentions keep their 7-day window.
   defp member_request("linear", http, identity, _source) do
+    open_since = DateTime.to_iso8601(open_work_since())
+
     with {:ok, data} <-
            http.(
              "linear",
-             {:post, "https://api.linear.app/graphql", [json: %{"query" => @member_linear_query}]}
+             {:post, "https://api.linear.app/graphql",
+              [
+                json: %{
+                  "query" => @member_linear_query,
+                  "variables" => %{"openSince" => open_since}
+                }
+              ]}
            ),
          do: member_linear_data(data, identity)
   end
@@ -1025,6 +1039,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
         |> Enum.filter(fn issue ->
           is_map(issue) and get_in(issue, ["assignee", "id"]) == viewer and
             get_in(issue, ["state", "type"]) in ~w(triage backlog unstarted started) and
+            recent_open_work?(issue["updatedAt"]) and
             is_binary(issue["id"]) and is_binary(issue["url"])
         end)
         |> Enum.uniq_by(& &1["id"])
@@ -1099,6 +1114,18 @@ defmodule CommaWeb.RecommendationOAuthSource do
   end
 
   defp recent?(_timestamp), do: false
+
+  defp recent_open_work?(timestamp) when is_binary(timestamp) do
+    case DateTime.from_iso8601(timestamp) do
+      {:ok, time, _} ->
+        DateTime.diff(SystemsClock.utc_now(), time) in -300..(@open_work_days * 86_400)
+
+      _ ->
+        false
+    end
+  end
+
+  defp recent_open_work?(_timestamp), do: false
 
   # Slack refusing the grant itself, or a 401 from a provider, marks the
   # connection for reauthorization so Plugins asks the member to reconnect.

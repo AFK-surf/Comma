@@ -628,6 +628,131 @@ defmodule SalixIM.SlackTriageReceiptTest do
     assert CasRecord.get(bucket_key) == {:error, :not_found}
   end
 
+  test "receipt recovery skips already-settled indexed receipts without entering resolve/admit" do
+    previous_backend = SystemsRuntime.get_env(:salix_store, :triage_record_backend)
+    SystemsRuntime.put_env(:salix_store, :triage_record_backend, SalixStore.TriageRecords)
+
+    on_exit(fn ->
+      if previous_backend,
+        do: SystemsRuntime.put_env(:salix_store, :triage_record_backend, previous_backend),
+        else: SystemsRuntime.delete_env(:salix_store, :triage_record_backend)
+    end)
+
+    authority = seed_recovery_connect!()
+
+    assert {:ok, :created, receipt} =
+             ProviderReceipts.record_slack_triage_root(
+               authority,
+               verified_root(
+                 authority,
+                 "Ev-settled-skip-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+               )
+             )
+
+    namespace = "triage-recovery-settled-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    runtime =
+      start_supervised!(
+        {SalixIM.Triage.Runtime, name: nil, mode: :review, namespace: namespace},
+        id: SystemsRuntime.Proc.make_ref()
+      )
+
+    assert {:ok, :accepted} = SalixIM.Triage.Runtime.accept_current(runtime, authority, receipt)
+
+    # Seal the bucket generation so the receipt is settled (not an open_member).
+    bucket_key =
+      SalixStore.TriageKeys.ctl_im_triage_bucket(namespace, Bucketing.scope_key(receipt))
+
+    assert {:ok, %{body: body, etag: etag}} = SalixStore.TriageRecords.get(bucket_key)
+    durable = Jason.decode!(body)
+
+    sealed =
+      durable
+      |> Map.put("open_generation", "next-generation-settled")
+      |> Map.put("open_receipts", [])
+      |> Map.put("sealed_generations", [%{"generation" => durable["open_generation"]}])
+
+    assert {:ok, _} =
+             SalixStore.TriageRecords.put(bucket_key, Jason.encode!(sealed), if_match: etag)
+
+    # Before triage_intake_events records the receipt, recovery keeps it eligible for index repair.
+    assert {:ok, unindexed} =
+             SalixStore.TriageRecordStore.settled_receipt_refs(namespace, [receipt["receipt_ref"]])
+
+    refute MapSet.member?(unindexed, receipt["receipt_ref"])
+
+    assert :ok = SalixStore.TriageIntake.observe(authority["group_id"], receipt)
+
+    assert {:ok, settled} =
+             SalixStore.TriageRecordStore.settled_receipt_refs(namespace, [receipt["receipt_ref"]])
+
+    assert MapSet.member?(settled, receipt["receipt_ref"])
+    assert {:ok, ^namespace} = SalixIM.Triage.Runtime.admission_namespace(runtime)
+
+    # Record a second, unsettled receipt so we also prove the telemetry probe fires
+    # on real string phases ("accept" / "intake_index") when recovery admits work.
+    assert {:ok, :created, unsettled} =
+             ProviderReceipts.record_slack_triage_root(
+               authority,
+               verified_root(
+                 authority,
+                 "Ev-unsettled-admit-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+               )
+               |> Map.put("message_ts", "1787019000.000099")
+               |> Map.put("root_thread_ts", "1787019000.000099")
+             )
+
+    parent = SystemsRuntime.Proc.self()
+    handler_id = "receipt-recovery-settled-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    SystemsRuntime.Telemetry.attach(
+      handler_id,
+      [:salix, :triage, :phase, :stop],
+      fn _event, _measurements, metadata, _config ->
+        if metadata[:phase] in ["accept", "intake_index"] do
+          SystemsRuntime.Proc.send(parent, {:triage_phase, metadata[:phase]})
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> SystemsRuntime.Telemetry.detach(handler_id) end)
+
+    unsettled_bucket_key =
+      SalixStore.TriageKeys.ctl_im_triage_bucket(namespace, Bucketing.scope_key(unsettled))
+
+    recovery =
+      start_supervised!(
+        {SalixIM.Triage.ReceiptRecovery,
+         name: nil,
+         runtime: runtime,
+         page_limit: 5,
+         interval_ms: 5,
+         full_ring_idle_ms: 60_000,
+         held_poll_ms: 5,
+         lease_key:
+           "ctl/test/triage-recovery-settled/#{SystemsRuntime.Proc.unique_integer([:positive])}",
+         lease_ttl_ms: 5_000},
+        id: SystemsRuntime.Proc.make_ref()
+      )
+
+    # First ring pass admits the unsettled receipt (proving the telemetry hook sees "accept"
+    # and "intake_index") while skipping the already-settled receipt (so only 1 accept fires).
+    assert eventually(fn ->
+             match?({:ok, _}, SalixStore.TriageRecords.get(unsettled_bucket_key))
+           end)
+
+    assert eventually(fn ->
+             state = :sys.get_state(recovery, :infinity)
+             state.phase == :list and is_nil(state.page) and not is_nil(state.lease)
+           end)
+
+    assert_received {:triage_phase, "accept"}
+    assert_received {:triage_phase, "intake_index"}
+    refute_received {:triage_phase, "accept"}
+    refute_received {:triage_phase, "intake_index"}
+  end
+
   defp authority do
     %{
       "provider" => "slack",

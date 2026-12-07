@@ -1,5 +1,6 @@
 defmodule CommaWeb.AccountDeletionTest do
   use Comma.DataCase, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma", "Elixir.Salix"]
 
   alias Comma.Accounts
   alias Comma.Accounts.{Identity, Repository, User}
@@ -683,10 +684,745 @@ defmodule CommaWeb.AccountDeletionTest do
 
     assert Repo.get!(User, ctx.user["id"]).status == "deleted"
     refute Repo.exists?(from(i in Identity, where: i.user_id == ^ctx.user["id"]))
+    refute Repo.get(Comma.Accounts.AuthSession, issued["session_id"])
+  end
 
-    session = Repo.get!(Comma.Accounts.AuthSession, issued["session_id"])
-    assert %DateTime{} = session.revoked_at
-    assert is_nil(session.login_identity_id)
+  defmodule OauthCallbacks do
+    @moduledoc false
+    @behaviour Boruta.Oauth.Application
+    @impl true
+    def authorize_success(_conn, response), do: {:authorize_success, response}
+    @impl true
+    def authorize_error(_conn, error), do: {:authorize_error, error}
+    @impl true
+    def token_success(_conn, response), do: {:token_success, response}
+    @impl true
+    def token_error(_conn, error), do: {:token_error, error}
+    @impl true
+    def preauthorize_success(_conn, response), do: {:preauthorize_success, response}
+    @impl true
+    def preauthorize_error(_conn, error), do: {:preauthorize_error, error}
+    @impl true
+    def introspect_success(_conn, response), do: {:introspect_success, response}
+    @impl true
+    def introspect_error(_conn, error), do: {:introspect_error, error}
+    @impl true
+    def revoke_success(_conn), do: :revoke_success
+    @impl true
+    def revoke_error(_conn, error), do: {:revoke_error, error}
+  end
+
+  test "scheduling account deletion revokes OAuth IdP tokens, clears authorize requests, and blocks ResourceOwners",
+       ctx do
+    previous_oauth = SystemsRuntime.get_env(:comma_core, :oauth_idp)
+
+    SystemsRuntime.put_env(:comma_core, :oauth_idp,
+      kek: :crypto.hash(:sha256, "account-deletion-oauth-kek")
+    )
+
+    on_exit(fn ->
+      if is_nil(previous_oauth),
+        do: SystemsRuntime.delete_env(:comma_core, :oauth_idp),
+        else: SystemsRuntime.put_env(:comma_core, :oauth_idp, previous_oauth)
+    end)
+
+    _kid = Comma.OauthIdp.SigningKeys.provision_initial!()
+
+    redirect_uri = "https://oauth-del.example.com/callback"
+
+    {:ok, client} =
+      Boruta.Ecto.Admin.create_client(%{
+        name: "del-app-#{ctx.prefix}",
+        redirect_uris: [redirect_uri],
+        supported_grant_types: ["authorization_code"],
+        access_token_ttl: 600,
+        authorization_code_ttl: 60,
+        id_token_ttl: 600,
+        id_token_signature_alg: "RS256",
+        pkce: true
+      })
+
+    code_verifier = Base.url_encode64(SystemsRuntime.Proc.random_bytes(48), padding: false)
+
+    code_challenge =
+      :sha256 |> :crypto.hash(code_verifier) |> Base.url_encode64(padding: false)
+
+    authorize_conn =
+      Plug.Test.conn(:get, "/oauth2/authorize", %{
+        "response_type" => "code",
+        "client_id" => client.id,
+        "redirect_uri" => redirect_uri,
+        "scope" => "openid",
+        "state" => "s",
+        "nonce" => "n",
+        "code_challenge" => code_challenge,
+        "code_challenge_method" => "S256"
+      })
+      |> Plug.Conn.fetch_query_params()
+
+    {:authorize_success, %Boruta.Oauth.AuthorizeResponse{code: code}} =
+      Boruta.Oauth.authorize(
+        authorize_conn,
+        Comma.OauthIdp.ResourceOwners.to_resource_owner(ctx.user),
+        OauthCallbacks
+      )
+
+    token_conn =
+      Plug.Test.conn(:post, "/oauth2/token", %{
+        "grant_type" => "authorization_code",
+        "client_id" => client.id,
+        "code" => code,
+        "redirect_uri" => redirect_uri,
+        "code_verifier" => code_verifier
+      })
+      |> Plug.Conn.fetch_query_params()
+
+    {:token_success, %Boruta.Oauth.TokenResponse{access_token: access_token}} =
+      Boruta.Oauth.token(token_conn, OauthCallbacks)
+
+    auth_req =
+      Comma.OauthIdp.AuthorizeRequests.create!(%{
+        user_id: ctx.user["id"],
+        client_id: client.id,
+        redirect_uri: redirect_uri,
+        scope: "openid",
+        state: "st",
+        nonce: "no",
+        code_challenge: code_challenge,
+        code_challenge_method: "S256"
+      })
+
+    assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token)
+    assert {:ok, _} = Comma.OauthIdp.ResourceOwners.get_by(sub: ctx.user["id"])
+
+    challenge = call(:post, "/v1/comma/me/account-deletion/code", %{}, ctx.token) |> json()
+
+    assert call(
+             :post,
+             "/v1/comma/me/account-deletion",
+             %{"challenge_id" => challenge["challenge_id"], "code" => challenge["code"]},
+             ctx.token
+           ).status == 200
+
+    assert {:error, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token)
+    assert {:error, _} = Comma.OauthIdp.ResourceOwners.get_by(sub: ctx.user["id"])
+    refute Repo.get(Comma.OauthIdp.AuthorizeRequests.Request, auth_req.id)
+  end
+
+  test "retire_workspace_scope revokes group and tenant API keys and archives agents, while worker skips non-standard workspaces",
+       ctx do
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    prev_salix_client = SystemsRuntime.get_env(:comma_core, :salix_client)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+    SalixAgent.TestSupport.configure_platform_models!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+
+      if is_nil(prev_salix_client),
+        do: SystemsRuntime.delete_env(:comma_core, :salix_client),
+        else: SystemsRuntime.put_env(:comma_core, :salix_client, prev_salix_client)
+    end)
+
+    {:ok, %{"tenant_id" => tenant_id}} =
+      Salix.Control.Tenants.create(%{"name" => "Personal Retire Test"})
+
+    {:ok, %{"key" => tenant_key}} =
+      Salix.Control.Tenants.create_api_key(tenant_id, %{"name" => "t"})
+
+    assert {:ok, ^tenant_id, _} = Salix.Control.Tenants.validate_api_key(tenant_key)
+
+    {:ok, %{"group_id" => group_id}} =
+      Salix.Control.Groups.create(%{"name" => "Personal Group"}, tenant_id)
+
+    {:ok, %{"key" => group_key}} =
+      Salix.Control.GroupApiKeys.create(group_id, tenant_id, %{"name" => "k"}, "tenant_api")
+
+    assert {:ok, _} = Salix.Control.GroupApiKeys.validate(group_key)
+
+    {:ok, agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => group_id, "name" => "retire-agent"},
+        tenant_id
+      )
+
+    agent_id = agent["agent_id"]
+
+    # Also create a hosted collaboration group under the same personal tenant
+    # with a real ConversationServer conversation (regression test for B1:
+    # `retire_collaboration_group` must leave the group record intact until
+    # `SalixTenantErasure` drains its conversations).
+    {:ok, %{"group_id" => collab_group_id}} =
+      Salix.Control.Groups.create(%{"name" => "Hosted Collab", "hidden" => true}, tenant_id)
+
+    {:ok, _collab_conv} =
+      SalixIM.ConversationServer.create_group_conversation(collab_group_id, %{
+        "kind" => "user_chat",
+        "title" => "Collab Thread"
+      })
+
+    ws =
+      Repo.insert!(
+        Workspace.changeset(%Workspace{}, %{
+          id: "wsp_retire_#{ctx.prefix}",
+          owner_user_id: ctx.user["id"],
+          salix_tenant_id: tenant_id,
+          salix_group_id: group_id,
+          group_generation: "gen",
+          salix_router_agent_id: agent_id,
+          salix_worker_agent_id: agent_id,
+          billing_owner_id: "comma-ba-retire-#{ctx.prefix}",
+          name: "Personal Retire",
+          kind: "standard",
+          status: "deleted"
+        })
+      )
+
+    {:ok, %{"tenant_id" => guest_tenant_id}} =
+      Salix.Control.Tenants.create(%{"name" => "Shared Guest Tenant"})
+
+    {:ok, %{"key" => guest_tenant_key}} =
+      Salix.Control.Tenants.create_api_key(guest_tenant_id, %{"name" => "guest-k"})
+
+    guest_ws =
+      Repo.insert!(
+        Workspace.changeset(%Workspace{}, %{
+          id: "wsp_guest_#{ctx.prefix}",
+          owner_user_id: ctx.user["id"],
+          salix_tenant_id: guest_tenant_id,
+          salix_group_id: "grp_guest_never_retire_#{ctx.prefix}",
+          group_generation: "gen",
+          salix_router_agent_id: "router_guest_#{ctx.prefix}",
+          billing_owner_id: "comma-ba-guest-#{ctx.prefix}",
+          name: "Guest",
+          kind: "guest",
+          status: "deleted"
+        })
+      )
+
+    op_id = "op_retire_scope_#{ctx.prefix}"
+
+    Repo.insert!(
+      ExternalOperation.changeset(%ExternalOperation{}, %{
+        operation_id: op_id,
+        operation_type: "account_deletion",
+        owner_type: "user",
+        owner_id: ctx.user["id"],
+        external_idempotency_key: op_id,
+        generation: 1,
+        status: "pending",
+        metadata: %{
+          "workspace_ids" => [ws.id, guest_ws.id],
+          "collaboration_groups" => [
+            %{"salix_tenant_id" => tenant_id, "group_id" => collab_group_id}
+          ]
+        }
+      })
+    )
+
+    assert {:ok, %ExternalOperation{status: "succeeded"}} =
+             Comma.Workers.AccountDeletion.run(op_id)
+
+    assert {:error, _} = Salix.Control.Tenants.validate_api_key(tenant_key)
+    assert {:error, _} = Salix.Control.GroupApiKeys.validate(group_key)
+    assert {:ok, %{"archived_at" => archived_at}} = SalixAgent.Control.get(agent_id)
+    assert is_integer(archived_at)
+    assert {:ok, ^guest_tenant_id, _} = Salix.Control.Tenants.validate_api_key(guest_tenant_key)
+    # Collaboration group stays intact until SalixTenantErasure drains its conversations.
+    assert {:ok, _} = Salix.Control.Groups.get(collab_group_id)
+
+    # Enqueues bounded SalixTenantErasure for the deleted personal standard workspace only.
+    erasure_jobs =
+      Repo.all(
+        from(j in Oban.Job,
+          where:
+            j.worker == "Comma.Workers.SalixTenantErasure" and
+              fragment("?->>'workspace_id'", j.args) in ^[ws.id, guest_ws.id]
+        )
+      )
+
+    assert [%Oban.Job{args: %{"workspace_id" => ws_id, "pass" => "primary"} = args}] =
+             erasure_jobs
+
+    assert ws_id == ws.id
+    assert args["tenant_id"] == tenant_id
+    assert collab_group_id in args["group_ids"]
+
+    # Running primary pass drains the collaboration conversation via ConversationServer,
+    # deletes the collaboration group and tenant, and schedules delayed second_pass.
+    drain =
+      fn drain_fn, step ->
+        case Comma.Workers.SalixTenantErasure.perform(%Oban.Job{args: args, attempt: step}) do
+          :ok ->
+            :ok
+
+          {:snooze, _sec} when step < 15 ->
+            settle_until(fn -> true end)
+            drain_fn.(drain_fn, step + 1)
+
+          other ->
+            flunk("unexpected SalixTenantErasure result at step #{step}: #{inspect(other)}")
+        end
+      end
+
+    assert :ok = drain.(drain, 1)
+
+    assert [[0]] =
+             SalixStore.Repo.query!(
+               "SELECT count(*) FROM salix_conversations WHERE group_id = $1",
+               [collab_group_id]
+             ).rows
+
+    assert {:error, :not_found} = Salix.Control.Groups.get(collab_group_id)
+
+    assert Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "Comma.Workers.SalixTenantErasure" and
+                   fragment("?->>'tenant_id'", j.args) == ^tenant_id and
+                   fragment("?->>'pass'", j.args) == "second_pass"
+             )
+           )
+
+    assert {:error, :not_found} = Salix.Control.Tenants.get(tenant_id)
+  end
+
+  test "account deletion hard-deletes sessions, personal workspace child rows, pending avatars, and scrubs workspace, billing, and admin audit PII",
+       ctx do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    ws = ctx.workspace
+    user_id = ctx.user["id"]
+
+    # Seed legacy unmapped `comma_users.profile` JSONB to verify it is cleared.
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      "UPDATE comma_users SET profile = $1 WHERE id = $2",
+      [%{"bio" => "private legacy profile"}, user_id]
+    )
+
+    # Create a parent session + paired child session (`parent_session_id` RESTRICT)
+    # and a notification target referencing the session.
+    {:ok, parent_sess} = Accounts.create_session(user_id)
+
+    {:ok, child_sess} =
+      Accounts.create_session(user_id,
+        auth_method: "raycast_pairing",
+        parent_session_id: parent_sess["id"]
+      )
+
+    Repo.insert!(%Comma.Notifications.Target{
+      auth_session_id: parent_sess["id"],
+      kind: "device",
+      token: String.duplicate("a", 64),
+      environment: "production",
+      bundle_id: "surf.comma.ios",
+      workspace_id: ws.id,
+      group_id: ws.salix_group_id,
+      expires_at: DateTime.add(now, 3600, :second)
+    })
+
+    # Pending avatar (in addition to active avatars) must also be marked for cleanup.
+    pending_avatar =
+      Repo.insert!(%Comma.Accounts.UserAvatar{
+        id: "avt_pending_#{ctx.prefix}",
+        user_id: user_id,
+        status: "pending",
+        object_key: "avatars/pending-#{ctx.prefix}.png",
+        content_type: "image/png",
+        byte_size: 128,
+        upload_token: "tok_#{ctx.prefix}",
+        upload_deadline_at: DateTime.add(now, 600, :second)
+      })
+
+    # Scrubbed mutable PII fields on personal workspace.
+    ws
+    |> Ecto.Changeset.change(
+      name: "Alice Private Workspace",
+      vm: %{"provider" => "cloudflare"},
+      wechat_connect_id: "wxc_#{ctx.prefix}",
+      wechat_pending_connect_id: "wxc_pend_#{ctx.prefix}",
+      router_notification_state: %{"latest_preview" => "private preview text", "total_count" => 1}
+    )
+    |> Repo.update!()
+
+    # Personal workspace child rows.
+    Repo.insert!(%Comma.LiveStatuses.Status{
+      workspace_id: ws.id,
+      group_id: ws.salix_group_id,
+      live_key: "delivery-1",
+      category: "delivery",
+      status: "active",
+      accent: "auto",
+      title: "Private Order",
+      started_at: now,
+      stale_at: DateTime.add(now, 300, :second),
+      expires_at: DateTime.add(now, 600, :second)
+    })
+
+    Repo.insert!(%Comma.RouterNotifications.MessagePosition{
+      workspace_id: ws.id,
+      seq: 1,
+      message_id: "msg_1",
+      ordinal: 1
+    })
+
+    Repo.insert!(%Comma.Stations.Station{
+      id: Base.encode16(:crypto.hash(:sha256, ctx.prefix), case: :lower),
+      workspace_id: ws.id,
+      name: "My Laptop",
+      enrolled_by: user_id,
+      enrolled_at: now
+    })
+
+    Repo.insert!(%Comma.Data.PluginInstallation{
+      workspace_id: ws.id,
+      plugin_id: "github",
+      connected_observed_at: now
+    })
+
+    Repo.insert!(%Comma.Data.DeviceSetupOffer{
+      id: "dso_#{ctx.prefix}",
+      workspace_id: ws.id,
+      salix_group_id: ws.salix_group_id,
+      short_id: "ABCD",
+      name: "Laptop",
+      model: "macOS",
+      reporter_device_id: "dev_1",
+      reporter_user_id: user_id,
+      request_id: "req_1",
+      status: "open",
+      expires_at: DateTime.add(now, 600, :second)
+    })
+
+    # Swarm task requests: personal row deleted, team-domain row preserved.
+    {:ok, org_uuid} = Ecto.UUID.load(:crypto.hash(:md5, "swarm-org-#{ctx.prefix}"))
+    {:ok, project_uuid} = Ecto.UUID.load(:crypto.hash(:md5, "swarm-proj-#{ctx.prefix}"))
+    {:ok, bft_uuid} = Ecto.UUID.load(:crypto.hash(:md5, "swarm-bft-#{ctx.prefix}"))
+    {:ok, mem_uuid} = Ecto.UUID.load(:crypto.hash(:md5, "swarm-mem-#{ctx.prefix}"))
+    {:ok, bind_uuid} = Ecto.UUID.load(:crypto.hash(:md5, "swarm-bind-#{ctx.prefix}"))
+
+    Repo.insert!(%Comma.SwarmTaskRequests.Request{
+      id: "str_personal_#{ctx.prefix}",
+      requester_user_id: user_id,
+      workspace_id: ws.id,
+      sender_group_id: ws.salix_group_id,
+      source_kind: "personal_link",
+      personal_link_version: 1,
+      client_request_id: "cr_p_#{ctx.prefix}",
+      org_id: org_uuid,
+      org_name: "Org",
+      project_id: project_uuid,
+      swarm_name: "Swarm",
+      salix_group_id: ws.salix_group_id,
+      bft_user_id: bft_uuid,
+      membership_id: mem_uuid,
+      title: "Personal Swarm",
+      content: "Private",
+      status: "pending"
+    })
+
+    Repo.insert!(%Comma.SwarmTaskRequests.Request{
+      id: "str_team_#{ctx.prefix}",
+      requester_user_id: user_id,
+      workspace_id: ws.id,
+      sender_group_id: ws.salix_group_id,
+      source_kind: "team_binding",
+      binding_id: bind_uuid,
+      binding_version: 1,
+      client_request_id: "cr_t_#{ctx.prefix}",
+      org_id: org_uuid,
+      org_name: "Org",
+      project_id: project_uuid,
+      swarm_name: "Swarm",
+      salix_group_id: ws.salix_group_id,
+      bft_user_id: bft_uuid,
+      membership_id: mem_uuid,
+      title: "Company Swarm",
+      content: "Company work",
+      status: "pending"
+    })
+
+    # Billing provider customer snapshot holds raw email/name before deletion.
+    :ok = ensure_billing_account(ws)
+
+    {:ok, _cust} =
+      BillingCommerce.ProviderCustomers.bind_customer(%{
+        repo: BillingCore.Repo,
+        billing_account_id: ws.billing_owner_id,
+        surface: "comma",
+        product_owner_type: "workspace",
+        product_owner_id: ws.id,
+        provider: "stripe",
+        provider_customer_id: "cus_del_#{ctx.prefix}",
+        billing_email_snapshot: ctx.email,
+        display_name_snapshot: "Person Private",
+        source_type: "checkout"
+      })
+
+    # Admin audit event for `create_user` captured raw email in target_id and idempotency_key.
+    audit_event =
+      Repo.insert!(
+        Comma.Admin.AuditEvent.changeset(%Comma.Admin.AuditEvent{}, %{
+          actor_key: "ops",
+          actor_type: "ops",
+          action: "create_user",
+          target_type: "user",
+          target_id: ctx.email,
+          reason: "Manual onboarding for #{ctx.email}",
+          idempotency_key: "create-user:#{ctx.email}",
+          request_fingerprint: :crypto.hash(:sha256, "fp-#{ctx.prefix}"),
+          outcome: "succeeded",
+          evidence: %{}
+        })
+      )
+
+    # Execute immediate deletion directly and verify every cleanup & scrub.
+    assert {:ok, %{operation_id: op_id}} = Comma.AccountDeletion.delete_now(user_id, now)
+    assert op_id == "op_account_deletion_" <> user_id
+
+    refute Repo.exists?(from(s in Comma.Accounts.AuthSession, where: s.user_id == ^user_id))
+    refute Repo.get(Comma.Accounts.AuthSession, parent_sess["id"])
+    refute Repo.get(Comma.Accounts.AuthSession, child_sess["id"])
+
+    refute Repo.exists?(
+             from(t in Comma.Notifications.Target, where: t.auth_session_id == ^parent_sess["id"])
+           )
+
+    refute Repo.exists?(
+             from(m in WorkspaceMembership,
+               where: m.user_id == ^user_id and m.workspace_id == ^ws.id
+             )
+           )
+
+    assert Repo.get!(Comma.Accounts.UserAvatar, pending_avatar.id).status == "cleanup"
+
+    scrubbed_ws = Repo.get!(Workspace, ws.id)
+    assert scrubbed_ws.status == "deleted"
+    assert is_nil(scrubbed_ws.name)
+    assert is_nil(scrubbed_ws.vm)
+    assert is_nil(scrubbed_ws.wechat_connect_id)
+    assert is_nil(scrubbed_ws.wechat_pending_connect_id)
+    assert scrubbed_ws.router_notification_state == %{}
+
+    refute Repo.exists?(from(r in Comma.LiveStatuses.Status, where: r.workspace_id == ^ws.id))
+
+    refute Repo.exists?(
+             from(r in Comma.RouterNotifications.MessagePosition, where: r.workspace_id == ^ws.id)
+           )
+
+    refute Repo.exists?(from(r in Comma.Stations.Station, where: r.workspace_id == ^ws.id))
+
+    refute Repo.exists?(from(r in Comma.Data.PluginInstallation, where: r.workspace_id == ^ws.id))
+
+    refute Repo.exists?(from(r in Comma.Data.DeviceSetupOffer, where: r.workspace_id == ^ws.id))
+
+    refute Repo.get(Comma.SwarmTaskRequests.Request, "str_personal_#{ctx.prefix}")
+    assert Repo.get(Comma.SwarmTaskRequests.Request, "str_team_#{ctx.prefix}")
+
+    assert [[provider_cid, nil, nil]] =
+             Ecto.Adapters.SQL.query!(
+               BillingCore.Repo,
+               "SELECT provider_customer_id, billing_email_snapshot, display_name_snapshot FROM billing_provider_customers WHERE billing_account_id = $1",
+               [ws.billing_owner_id]
+             ).rows
+
+    assert provider_cid == "cus_del_#{ctx.prefix}"
+
+    scrubbed_audit = Repo.get!(Comma.Admin.AuditEvent, audit_event.id)
+    assert scrubbed_audit.target_id == user_id
+    assert scrubbed_audit.idempotency_key == "create-user:#{user_id}"
+    assert scrubbed_audit.reason == "Manual onboarding for #{user_id}"
+    refute scrubbed_audit.idempotency_key =~ ctx.email
+    refute scrubbed_audit.reason =~ ctx.email
+
+    assert [[%{} = scrubbed_profile]] =
+             Ecto.Adapters.SQL.query!(
+               Repo,
+               "SELECT profile FROM comma_users WHERE id = $1",
+               [user_id]
+             ).rows
+
+    assert scrubbed_profile == %{}
+  end
+
+  test "a human administrator immediately deletes an account through the audited command", ctx do
+    {:ok, actor} = Accounts.create_user(%{"email" => "operator-#{ctx.prefix}@comma.surf"})
+    {:ok, actor_session} = Accounts.create_session(actor["id"])
+
+    admin_delete = fn target_id, key, confirmation ->
+      Plug.Test.conn(
+        :post,
+        "/v1/comma/admin/users/#{target_id}/delete",
+        Jason.encode!(%{
+          "confirmation" => confirmation,
+          "reason" => "Verified erasure request",
+          "idempotency_key" => key
+        })
+      )
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> Plug.Conn.put_req_header(
+        "origin",
+        SystemsRuntime.fetch_env!(:comma_web, :admin_cookie_origin)
+      )
+      |> Plug.Conn.put_req_header("x-comma-session-transport", "cookie")
+      |> Plug.Conn.put_req_header("x-comma-session-lifecycle-version", "1")
+      |> Plug.Conn.put_req_header("x-comma-expected-auth-session-id", actor_session["id"])
+      |> Plug.Conn.put_req_header("cookie", "comma_session=" <> actor_session["token"])
+      |> CommaWeb.Router.call(CommaWeb.Router.init([]))
+    end
+
+    # Wrong confirmation fails closed.
+    assert admin_delete.(ctx.user["id"], "admin-del-bad-#{ctx.prefix}", "wrong-confirm").status ==
+             400
+
+    # Self-deletion is refused.
+    self_del =
+      admin_delete.(actor["id"], "admin-del-self-#{ctx.prefix}", "delete-user:#{actor["id"]}")
+
+    assert self_del.status == 409
+    assert json(self_del)["error"] == "cannot_delete_self"
+
+    # Active renewing subscription blocks immediate admin deletion too.
+    sub_id = subscribe!(ctx.workspace)
+
+    sub_blocked =
+      admin_delete.(
+        ctx.user["id"],
+        "admin-del-sub-#{ctx.prefix}",
+        "delete-user:#{ctx.user["id"]}"
+      )
+
+    assert sub_blocked.status == 409
+    assert json(sub_blocked)["error"] == "subscription_active"
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_subscriptions SET source_metadata = source_metadata || '{\"cancel_at_period_end\": true}'::jsonb WHERE id = $1",
+      [sub_id]
+    )
+
+    # Valid audited command executes deletion immediately without 7-day wait.
+    ok_resp =
+      admin_delete.(
+        ctx.user["id"],
+        "admin-del-ok-#{ctx.prefix}",
+        "delete-user:#{ctx.user["id"]}"
+      )
+
+    assert ok_resp.status == 200
+    body = json(ok_resp)
+    assert body["deleted"] == true
+    assert body["user"]["status"] == "deleted"
+    assert body["operation_id"] == "op_account_deletion_" <> ctx.user["id"]
+    assert Repo.get!(User, ctx.user["id"]).status == "deleted"
+    assert Repo.get!(Workspace, ctx.workspace.id).status == "deleted"
+
+    audit =
+      Repo.one!(
+        from(e in Comma.Admin.AuditEvent,
+          where:
+            e.action == "delete_user" and e.target_id == ^ctx.user["id"] and
+              e.outcome == "succeeded"
+        )
+      )
+
+    assert audit.actor_user_id == actor["id"]
+  end
+
+  test "SalixTenantErasure uses bounded backoff, allows >200 progressing snoozes, detects true stalls, and records terminal failure",
+       ctx do
+    alias Comma.Workers.SalixTenantErasure
+    alias SalixStore.TenantPurgeQueue
+
+    # Backoff must stay bounded at <= 300s even when snoozes inflate `attempt`.
+    assert SalixTenantErasure.backoff(%Oban.Job{attempt: 500, meta: %{}}) == 15
+    assert SalixTenantErasure.backoff(%Oban.Job{attempt: 500, meta: %{"error_count" => 0}}) == 15
+    assert SalixTenantErasure.backoff(%Oban.Job{attempt: 500, meta: %{"error_count" => 1}}) == 30
+    assert SalixTenantErasure.backoff(%Oban.Job{attempt: 500, meta: %{"error_count" => 4}}) == 240
+
+    assert SalixTenantErasure.backoff(%Oban.Job{attempt: 500, meta: %{"error_count" => 10}}) ==
+             300
+
+    # Mark workspace deleted so worker executes against our stub Salix client.
+    ws =
+      Repo.update!(Ecto.Changeset.change(ctx.workspace, status: "deleted"))
+
+    {:ok, %Oban.Job{} = job} = SalixTenantErasure.enqueue_for_workspace(ws)
+    prev_client = SystemsRuntime.get_env(:comma_core, :salix_client)
+
+    on_exit(fn ->
+      if is_nil(prev_client),
+        do: SystemsRuntime.delete_env(:comma_core, :salix_client),
+        else: SystemsRuntime.put_env(:comma_core, :salix_client, prev_client)
+    end)
+
+    defmodule ProgressThenStallClient do
+      def erase_tenant_step(_payload) do
+        case Process.get(:erasure_stub_mode) do
+          :progressing -> {:more, %{stage: :group_s3, prefix: "ctl/a/", deleted: 500}}
+          :stalled -> {:more, %{stage: :conversations_draining, remaining: 3}}
+        end
+      end
+
+      def record_tenant_erasure_failure(tenant_id, reason) do
+        TenantPurgeQueue.mark_failed(tenant_id, reason)
+      end
+    end
+
+    SystemsRuntime.put_env(:comma_core, :salix_client, ProgressThenStallClient)
+
+    # Progressing steps with attempt > 200 keep snoozing (never falsely stalled).
+    Process.put(:erasure_stub_mode, :progressing)
+
+    assert {:snooze, 3} =
+             SalixTenantErasure.perform(%Oban.Job{
+               job
+               | attempt: 250,
+                 max_attempts: 275,
+                 meta: %{"last_progress" => "stage=group_s3,prefix=ctl/a/", "stalled_steps" => 19}
+             })
+
+    refreshed = Repo.get!(Oban.Job, job.id)
+    assert refreshed.meta["stalled_steps"] == 0
+    assert refreshed.meta["error_count"] == 0
+
+    # Consecutive identical zero-progress snapshots eventually error and, on the
+    # final attempt, durably persist status="failed" + last_error in TenantPurgeQueue.
+    Process.put(:erasure_stub_mode, :stalled)
+
+    # First stalled snapshot records signature; next 19 identical snapshots snooze.
+    assert {:snooze, 3} =
+             SalixTenantErasure.perform(%Oban.Job{
+               refreshed
+               | attempt: 1,
+                 max_attempts: 25
+             })
+
+    Enum.each(1..19, fn _ ->
+      current = Repo.get!(Oban.Job, job.id)
+
+      assert {:snooze, 3} =
+               SalixTenantErasure.perform(%Oban.Job{current | attempt: 2, max_attempts: 25})
+    end)
+
+    # 20th consecutive zero-progress snapshot triggers stall error; simulate final attempt.
+    current = Repo.get!(Oban.Job, job.id)
+
+    assert {:error, "salix_tenant_erasure:stalled:" <> _} =
+             SalixTenantErasure.perform(%Oban.Job{current | attempt: 25, max_attempts: 25})
+
+    entry = TenantPurgeQueue.get(ws.salix_tenant_id)
+    assert entry.status == "failed"
+    assert entry.last_error =~ "salix_tenant_erasure:stalled:"
   end
 
   defp ensure_billing_account(workspace) do

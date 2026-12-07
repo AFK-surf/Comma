@@ -200,6 +200,21 @@ void app.whenReady().then(async () => {
     path: string;
     body: unknown;
   }) => {
+    // The meeting Task goes to the account's active workspace (#6712), read from this list.
+    if (method === "GET" && path === "/v1/comma/workspaces")
+      return {
+        status: 200,
+        body: {
+          data: [
+            {
+              id: "fixture-workspace",
+              group_id: "fixture-group",
+              name: "Fixture",
+              status: "ready",
+            },
+          ],
+        },
+      };
     if (method === "POST" && path === "/v1/comma/me/bootstrap")
       return {
         status: 200,

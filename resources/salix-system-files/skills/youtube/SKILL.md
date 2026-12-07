@@ -27,8 +27,11 @@ to sign in, so do not run it on Salix servers.
 - Video: `yt-dlp -S "vcodec:h264,res,acodec:m4a" --merge-output-format mp4 -o "%(title)s.%(ext)s" <url>`
   (H.264 and AAC, so it plays on any device; YouTube offers H.264 up to 1080p).
   Add `--cookies-from-browser chrome` for age-restricted or members-only videos.
-Install with `brew install yt-dlp` if it is missing. Copy results with
-`env.copy` when the user needs the file in chat.
+Install `yt-dlp` if missing (`brew install yt-dlp` on macOS,
+`winget install yt-dlp.yt-dlp` on Windows). Follow the download delivery rule
+in `service-access/SKILL.md` (save to `~/Downloads` or the user's chosen folder
+when keeping on their device; copy with `env.copy` when delivering to another
+device or IM within that channel's limit; never split into parts).
 
 ## Web
 

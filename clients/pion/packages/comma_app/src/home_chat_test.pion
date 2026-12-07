@@ -23,8 +23,11 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded deck & 
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
+  // Old: live TasksLoaded widened fit-content assistant bubble ("冒烟任务" -> "冒烟任务（已更新）").
+  // New: with eased hover buttons + live deck preview cards, updating TasksLoaded also grows the card column height by
+  // 4px on one frame while the button hover settles.
+  ui::sizes_across_known([("", 2)])
+  ui::sizes_steady_known([("", 1)])
   t.run_shown(300.0)
   debug_assert(shows(t, msg("chat_empty_title")), "starts with empty Home chat")
   // Typing a draft in empty Home is preserved when live ChatLoaded transitions empty -> thread
@@ -90,8 +93,6 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   // Verify rich markdown rendering (strikethrough, formatted link, image alt, GFM task list, quote, rust code)
   debug_assert(shows(t, "old plan and bold link") && shows(t, "arch diagram"), "strike, formatted link, image alt: \{joined(drawn_words(t))}")
@@ -181,7 +182,7 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   let q_card = comma_app_state::Card::Question("q-env", "Which environment should we deploy to?", [
     comma_app_state::Choice::{ id: "staging", label: "Staging", detail: "Safe preview cluster", recommended: true },
     comma_app_state::Choice::{ id: "prod", label: "Production", detail: "Live traffic", recommended: false },
-  ])
+  ], comma_app_state::question_plain)
   let opt_card = comma_app_state::Card::Options("opt-1", "Recommended flights", [
     comma_app_state::CardOption::{ id: "f1", primary: "NH 848 · HND → SFO", meta: "Nonstop · 9h 40m", price: "$920", tags: ["Direct"], reason: "Fastest arrival", recommended: true },
     comma_app_state::CardOption::{ id: "f2", primary: "JL 002 · HND → SFO", meta: "Nonstop · 9h 55m", price: "$980", tags: [], reason: "Evening departure", recommended: false },
@@ -215,8 +216,6 @@ test "Chat cards journey: QuestionCard, OptionsCard, StagesCard, and RequestCard
   let fx = effects_of(m)
   let t = page(m, h=1800.0)
   t.set_a11y(true)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   // Stages and Options render their content
   debug_assert(shows(t, "Release rollout") && shows(t, "Canary") && shows(t, "NH 848 · HND → SFO"), "stages & options rendered")

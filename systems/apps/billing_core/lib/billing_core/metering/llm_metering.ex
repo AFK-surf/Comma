@@ -278,6 +278,9 @@ defmodule BillingCore.LLMMetering do
       turn_id: fact[:turn_id] || fact["turn_id"],
       round_id: fact[:round_id] || fact["round_id"],
       stale: fact[:stale] || fact["stale"] || false,
+      # Empty, not nil, when the call had none: nil marks a call older than them.
+      requester: requester(fact) || "",
+      model_account_id: fact[:model_account_id] || fact["model_account_id"] || "",
       metered_at: metered_at(fact),
       duration_ms: int_field(fact, :duration_ms),
       started_at: started_at(fact),
@@ -293,8 +296,18 @@ defmodule BillingCore.LLMMetering do
 
   defp fee_context(fact) do
     row_attrs(fact)
+    |> Map.drop([:requester, :model_account_id])
     |> Map.put(:resource_kind, "llm")
     |> Map.put(:source_key, "fee:llm:#{source_key(fact)}")
+  end
+
+  # The person the call was for: the member the billing context names, else
+  # the one person the activation answers (an encoded `SalixAgent.Principal`).
+  defp requester(fact) do
+    case get_nested(fact, :bft_user_id) do
+      user when is_binary(user) and user != "" -> "bft_user|" <> user
+      _ -> fact[:requester] || fact["requester"]
+    end
   end
 
   defp owner_snapshot(fact) do

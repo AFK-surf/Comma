@@ -5,14 +5,20 @@ import base64
 import gzip
 import io
 import json
+import lzma
 import os
 from pathlib import Path
+import struct
 import sys
 
 
 SECRET_NAME = "IOS_TESTFLIGHT_CONFIG"
 MAX_PACKED_BYTES = 48 * 1024
 MAX_JSON_BYTES = 256 * 1024
+GZIP_MAGIC = b"\x1f\x8b"
+XZ_MAGIC = b"\xfd7zXZ\x00"
+V2_MAGIC = b"TFC2"
+V2_HEADER = struct.Struct(">HBI")
 PUBLIC_DEFAULTS = {
     "ASC_APP_ID": "6817786267",
     "ASC_KEY_ID": "3WNBU47WU9",
@@ -53,6 +59,42 @@ def validate(config):
     return public
 
 
+def encode_v2(config):
+    parts = [V2_MAGIC]
+    for key, value in sorted(config.items()):
+        key_bytes = key.encode("utf-8")
+        is_binary = 1 if key.endswith("_B64") else 0
+        raw_value = base64.b64decode(value, validate=True) if is_binary else value.encode("utf-8")
+        parts.append(V2_HEADER.pack(len(key_bytes), is_binary, len(raw_value)))
+        parts.append(key_bytes)
+        parts.append(raw_value)
+    return b"".join(parts)
+
+
+def decode_v2(payload):
+    if not payload.startswith(V2_MAGIC):
+        raise ValueError()
+    config = {}
+    offset = len(V2_MAGIC)
+    total = len(payload)
+    while offset < total:
+        if offset + V2_HEADER.size > total:
+            raise ValueError()
+        key_len, is_binary, val_len = V2_HEADER.unpack_from(payload, offset)
+        offset += V2_HEADER.size
+        if is_binary not in (0, 1) or offset + key_len + val_len > total:
+            raise ValueError()
+        key = payload[offset:offset + key_len].decode("utf-8")
+        offset += key_len
+        raw_value = payload[offset:offset + val_len]
+        offset += val_len
+        if key in config or bool(is_binary) != key.endswith("_B64"):
+            raise ValueError()
+        config[key] = (base64.b64encode(raw_value).decode("ascii")
+                       if is_binary else raw_value.decode("utf-8"))
+    return config
+
+
 def unpack(value):
     try:
         encoded = value.encode("ascii")
@@ -60,13 +102,22 @@ def unpack(value):
             raise ValueError()
         encoded = encoded.strip()
         compressed = base64.b64decode(encoded, validate=True)
-        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-            payload = stream.read(MAX_JSON_BYTES + 1)
-        if len(payload) > MAX_JSON_BYTES:
+        if compressed.startswith(GZIP_MAGIC):
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+                payload = stream.read(MAX_JSON_BYTES + 1)
+            if len(payload) > MAX_JSON_BYTES:
+                raise ValueError()
+            config = json.loads(payload)
+        elif compressed.startswith(XZ_MAGIC):
+            decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+            payload = decompressor.decompress(compressed, max_length=MAX_JSON_BYTES + 1)
+            if len(payload) > MAX_JSON_BYTES or not decompressor.eof or decompressor.unused_data:
+                raise ValueError()
+            config = decode_v2(payload)
+        else:
             raise ValueError()
-        config = json.loads(payload)
-    except (ValueError, UnicodeError, OSError, EOFError, RecursionError):
-        raise ConfigError(f"{SECRET_NAME} must contain Base64-encoded gzip JSON within the size limits")
+    except (ValueError, UnicodeError, OSError, EOFError, RecursionError, lzma.LZMAError):
+        raise ConfigError(f"{SECRET_NAME} must contain a valid Base64-encoded configuration within the size limits")
     validate(config)
     return config
 
@@ -117,10 +168,10 @@ def pack(arguments):
     with (options.signing_dir / "p12-password").open() as source:
         config["IOS_DISTRIBUTION_P12_PASSWORD"] = source.read(MAX_JSON_BYTES + 1).rstrip("\r\n")
     validate(config)
-    payload = json.dumps(config, separators=(",", ":")).encode("utf-8")
+    payload = encode_v2(config)
     if len(payload) > MAX_JSON_BYTES:
         raise ConfigError("TestFlight configuration exceeds the unpacked size limit")
-    packed = base64.b64encode(gzip.compress(payload, mtime=0))
+    packed = base64.b64encode(lzma.compress(payload, format=lzma.FORMAT_XZ, preset=6))
     if len(packed) > MAX_PACKED_BYTES:
         raise ConfigError("Packed TestFlight configuration exceeds GitHub's 48 KiB secret limit")
     descriptor = os.open(options.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -843,25 +843,30 @@ defmodule CommaWeb.SalixClient do
     end
   end
 
-  # The Group's Cloud VM is retired with its IM connections: no Agent of a
-  # deleted Workspace starts one (`SalixAgent.CloudVM.allowed?/1`). Its coding
-  # sandboxes are deleted with their disks.
+  # Stops every live surface of a deleted personal Workspace: Group & Tenant API
+  # keys, live Voice calls, all Agents (pausing Loops and Schedules), live
+  # Meetings across the cluster, IM connections, Cloud VM, coding sandboxes (and
+  # their disks), and Colab accounts/leases. Every step is idempotent, so all
+  # steps run even if one fails and the first error is returned for retry.
   @impl true
   def retire_workspace_scope(workspace) when is_map(workspace) do
     tenant_id = workspace["salix_tenant_id"]
     group_id = workspace["default_group_id"]
 
-    with :ok <-
-           connects_retired(
-             SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)
-           ),
-         :ok <- cloud_vm_retired(Salix.Control.Groups.retire_cloud_vm(group_id, tenant_id)),
-         :ok <-
-           SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id,
-             binding_version: workspace["binding_version"]
-           ) do
+    [
+      revoke_group_api_keys(group_id, tenant_id),
+      revoke_tenant_api_keys(tenant_id),
+      Salix.Control.Groups.revoke_voice(group_id),
+      archive_group_agents(tenant_id, group_id, nil),
+      stop_group_meetings(tenant_id, group_id),
+      connects_retired(SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)),
+      cloud_vm_retired(Salix.Control.Groups.retire_cloud_vm(group_id, tenant_id)),
+      SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id,
+        binding_version: workspace["binding_version"]
+      ),
       SalixAgent.Colab.Account.retire_tenant(tenant_id)
-    end
+    ]
+    |> Enum.find(:ok, &(&1 != :ok))
   end
 
   def suspend_workspace_scope(workspace) when is_map(workspace) do
@@ -947,23 +952,68 @@ defmodule CommaWeb.SalixClient do
 
   defp revoke_group_api_keys(_group_id, _tenant_id), do: :ok
 
+  defp revoke_tenant_api_keys(tenant_id) when is_binary(tenant_id) and tenant_id != "",
+    do: Salix.Control.Tenants.revoke_api_keys(tenant_id)
+
+  defp revoke_tenant_api_keys(_tenant_id), do: :ok
+
+  defp stop_group_meetings(tenant_id, group_id)
+       when is_binary(tenant_id) and is_binary(group_id),
+       do: SalixMeet.Runtime.stop_all_for_group(tenant_id, group_id)
+
+  defp stop_group_meetings(_tenant_id, _group_id), do: :ok
+
   @impl true
   def retire_collaboration_group(%{"salix_tenant_id" => tenant_id, "group_id" => group_id})
       when is_binary(tenant_id) and is_binary(group_id) do
-    # Its sandboxes go before the Group: their L4ES workspace is the Group's.
-    with :ok <- archive_collaboration_group_agents(tenant_id, group_id, nil),
-         :ok <- SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id) do
-      case Salix.Control.Groups.delete(group_id) do
-        :ok -> :ok
-        {:error, :not_found} -> :ok
-        {:error, _reason} = error -> error
-      end
-    end
+    # Stop every live surface without deleting the Group record yet:
+    # `Salix.Control.TenantErasure` needs `ctl/groups/{group_id}.json` present
+    # so `ConversationServer.delete_group_conversation/2` can drain its
+    # conversations cleanly before calling `Groups.delete/1`.
+    [
+      revoke_group_api_keys(group_id, tenant_id),
+      Salix.Control.Groups.revoke_voice(group_id),
+      archive_group_agents(tenant_id, group_id, nil),
+      stop_group_meetings(tenant_id, group_id),
+      connects_retired(SalixIM.ProviderConnects.delete_group_im_connects(tenant_id, group_id)),
+      SalixWeb.CodingSandboxes.retire_group(tenant_id, group_id)
+    ]
+    |> Enum.find(:ok, &(&1 != :ok))
   end
 
   def retire_collaboration_group(_group), do: :ok
 
-  defp archive_collaboration_group_agents(tenant_id, group_id, cursor) do
+  @impl true
+  def retire_linear_connections(connection_ids) when is_list(connection_ids) do
+    Enum.each(connection_ids, &CommaWeb.LinearIntegration.retire_connection/1)
+    :ok
+  end
+
+  def retire_linear_connections(_connection_ids), do: :ok
+
+  @impl true
+  def erase_tenant_step(%{"salix_tenant_id" => tenant_id} = payload)
+      when is_binary(tenant_id) and tenant_id != "" do
+    opts = [
+      group_ids: List.wrap(payload["group_ids"]),
+      second_pass: payload["second_pass"] == true
+    ]
+
+    Salix.Control.TenantErasure.erase_step(tenant_id, opts)
+  end
+
+  def erase_tenant_step(_payload), do: {:error, :invalid_tenant_id}
+
+  @impl true
+  def record_tenant_erasure_failure(tenant_id, reason)
+      when is_binary(tenant_id) and tenant_id != "" do
+    SalixStore.TenantPurgeQueue.mark_failed(tenant_id, reason)
+  end
+
+  def record_tenant_erasure_failure(_tenant_id, _reason), do: :ok
+
+  defp archive_group_agents(tenant_id, group_id, cursor)
+       when is_binary(tenant_id) and is_binary(group_id) do
     case SalixStore.AgentPGStore.page_configs(
            %{tenant_id: tenant_id, group_id: group_id},
            limit: 200,
@@ -975,7 +1025,7 @@ defmodule CommaWeb.SalixClient do
             if Map.has_key?(agent, "archived_at") do
               {:cont, :ok}
             else
-              case SalixAgent.Control.delete(agent["agent_id"], tenant_id) do
+              case SalixAgent.Control.archive_any(agent["agent_id"], tenant_id) do
                 :ok -> {:cont, :ok}
                 {:ok, _} -> {:cont, :ok}
                 {:error, :not_found} -> {:cont, :ok}
@@ -989,7 +1039,7 @@ defmodule CommaWeb.SalixClient do
             :ok
 
           {:ok, next_cursor} ->
-            archive_collaboration_group_agents(tenant_id, group_id, next_cursor)
+            archive_group_agents(tenant_id, group_id, next_cursor)
 
           {{:error, _} = error, _} ->
             error
@@ -1002,6 +1052,8 @@ defmodule CommaWeb.SalixClient do
         error
     end
   end
+
+  defp archive_group_agents(_tenant_id, _group_id, _cursor), do: :ok
 
   defp connects_retired({:error, :not_found}), do: :ok
   defp connects_retired(result), do: result
@@ -1248,6 +1300,18 @@ defmodule CommaWeb.SalixClient do
                "collaboration" => attrs["collaboration"],
                "conversation_metadata" => %{"origin" => %{"provider" => "collaboration"}}
              }
+             |> then(fn map ->
+               case attrs["owner_user_name"] do
+                 name when is_binary(name) ->
+                   case String.trim(name) do
+                     "" -> map
+                     trimmed -> Map.put(map, "owner_user_name", trimmed)
+                   end
+
+                 _ ->
+                   map
+               end
+             end)
              |> then(fn map ->
                if is_binary(upload_source_agent_id),
                  do: Map.put(map, "carry_uploads_from_agent_id", upload_source_agent_id),
@@ -1503,11 +1567,37 @@ defmodule CommaWeb.SalixClient do
   @impl true
   def list_station_tasks(workspace) when is_map(workspace) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, workspace} <- resolve_workspace_scope(workspace) do
-        {:ok, SalixWeb.StationTaskIndex.list(workspace["default_group_id"])}
+      with {:ok, resolved} <- resolve_workspace_scope(workspace) do
+        owned = owned_computer_device_ids(resolved, workspace["viewer_user_id"])
+        {:ok, SalixWeb.StationTaskIndex.list(resolved["default_group_id"], owned)}
       end
     end)
   end
+
+  defp owned_computer_device_ids(workspace, viewer_user_id)
+       when is_binary(viewer_user_id) and viewer_user_id != "" do
+    group_id = workspace["default_group_id"]
+    tenant_id = workspace["salix_tenant_id"]
+
+    if SalixStore.StationTaskIndex.has_unenrolled_device_rows?(group_id) do
+      case SalixEnv.Control.page_owned_environments(group_id, tenant_id, viewer_user_id,
+             limit: 50
+           ) do
+        {:ok, %{records: records}} when is_list(records) ->
+          Enum.flat_map(records, fn
+            %{"device_id" => id} when is_binary(id) and id != "" -> [id]
+            _ -> []
+          end)
+
+        _ ->
+          []
+      end
+    else
+      []
+    end
+  end
+
+  defp owned_computer_device_ids(_workspace, _viewer_user_id), do: []
 
   @impl true
   def read_station_task(workspace, station_id, thread, opts)
@@ -1543,8 +1633,12 @@ defmodule CommaWeb.SalixClient do
   def subscribe_station_tasks(workspace, subscriber)
       when is_map(workspace) and SystemsRuntime.Proc.is_process(subscriber) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, workspace} <- resolve_workspace_scope(workspace) do
-        SalixWeb.StationTaskIndex.subscribe(workspace["default_group_id"], subscriber)
+      with {:ok, resolved} <- resolve_workspace_scope(workspace) do
+        SalixWeb.StationTaskIndex.subscribe(
+          resolved["default_group_id"],
+          subscriber,
+          workspace["viewer_user_id"]
+        )
       end
     end)
   end
@@ -2163,8 +2257,10 @@ defmodule CommaWeb.SalixClient do
 
     with true <- (is_integer(size) and size <= @task_file_max_bytes) || {:error, :file_too_large},
          :ok <- authorize_agent_blob(source_scope, agent_id),
-         {:ok, worker} <- task_worker(workspace, conversation_id),
-         :ok <- link_new_task_file(worker, path, ref) do
+         {:ok, target_scope} <- resolve_workspace_scope(workspace),
+         {:ok, worker} <- task_worker(target_scope, conversation_id),
+         copy? = cross_tenant_scope?(source_scope, target_scope),
+         :ok <- link_new_task_file(worker, path, agent_id, ref, copy?) do
       {:ok, %{"path" => path, "name" => task_file_name(name), "size" => size}}
     end
   end
@@ -2172,8 +2268,10 @@ defmodule CommaWeb.SalixClient do
   def link_task_file(_workspace, _conversation_id, _attachment, _key), do: {:error, :not_found}
 
   # A file already there is never replaced: a retry finds the same blob there
-  # and takes no more room, and any other blob is refused.
-  defp link_new_task_file(worker, path, %{"hash" => hash} = ref) do
+  # and takes no more room, and any other blob is refused. Cross-tenant
+  # forwards copy bytes into a fresh target-owned blob so erasing the source
+  # Tenant never breaks the target Task's attachment.
+  defp link_new_task_file(worker, path, source_agent_id, %{"hash" => hash} = ref, copy?) do
     case SalixAgent.AgentWorkspace.entry(worker, path) do
       {:ok, %{"ref" => %{"hash" => ^hash}}} ->
         :ok
@@ -2182,14 +2280,31 @@ defmodule CommaWeb.SalixClient do
         {:error, {:conflict, "file_exists"}}
 
       {:error, :not_found} ->
-        with :ok <- task_folder_room(worker, Path.dirname(path) <> "/"),
-             {:ok, _file} <- SalixAgent.Workspace.put_ref(worker, path, ref),
-             do: :ok
+        with :ok <- task_folder_room(worker, Path.dirname(path) <> "/") do
+          if copy? do
+            copy_blob_to_task_file(worker, path, source_agent_id, ref)
+          else
+            with {:ok, _file} <- SalixAgent.Workspace.put_ref(worker, path, ref), do: :ok
+          end
+        end
 
       {:error, _reason} = error ->
         error
     end
   end
+
+  defp copy_blob_to_task_file(worker, path, source_agent_id, ref) do
+    with {:ok, stream, _size} <- SalixStore.Blob.stream(source_agent_id, ref),
+         {:ok, _file} <- SalixAgent.Workspace.write_stream(worker, path, stream) do
+      :ok
+    end
+  end
+
+  defp cross_tenant_scope?(%{"salix_tenant_id" => tenant}, %{"salix_tenant_id" => tenant})
+       when is_binary(tenant) and tenant != "",
+       do: false
+
+  defp cross_tenant_scope?(_source_scope, _target_scope), do: true
 
   @impl true
   def read_task_file(workspace, conversation_id, path) when is_map(workspace) do
@@ -2754,7 +2869,12 @@ defmodule CommaWeb.SalixClient do
         model =
           if platform?,
             do: %{"kind" => "platform"},
-            else: %{"kind" => "runtime", "provider" => "codex", "name" => nil, "vendor" => "openai"}
+            else: %{
+              "kind" => "runtime",
+              "provider" => "codex",
+              "name" => nil,
+              "vendor" => "openai"
+            }
 
         {model, caches}
 

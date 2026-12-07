@@ -512,11 +512,7 @@
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "due"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 4,
@@ -541,7 +537,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 17,
@@ -552,7 +548,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 18,
@@ -563,7 +559,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 19,
@@ -574,7 +570,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 20,
@@ -585,7 +581,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 21,
@@ -597,7 +593,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 22,
@@ -608,7 +604,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 5,
@@ -649,28 +645,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 7,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 6,
@@ -691,7 +666,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -717,7 +692,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 23,
@@ -728,7 +703,64 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 18,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 19,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 22,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 7,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 12,
@@ -755,7 +787,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 24,
@@ -767,7 +799,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 25,
@@ -778,7 +810,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 26,
@@ -789,7 +821,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 27,
@@ -801,7 +833,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 28,
@@ -812,7 +844,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 29,
@@ -825,7 +857,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 30,
@@ -838,7 +870,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 31,
@@ -852,7 +884,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 32,
@@ -863,7 +895,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 33,
@@ -874,81 +906,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 34,
-    "call": "chatView.setDraft",
-    "params": {
-     "draft": "创建可归档任务",
-     "workspace": "ws-smoke",
-     "group": "grp-smoke",
-     "conversation": "cnv_public_chat_smoke",
-     "surface": "web:770a8172-5e1c-4ad4-909f-e15d7b9d4caf",
-     "session": {
-      "sessionId": "e2e-session:smoke@comma.local",
-      "audience": "http://comma-stub.test"
-     }
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 18,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 19,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 22,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 33,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 34,
-    "ok": {
-     "revision": 3,
-     "draftEpoch": 1
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 17,
@@ -969,7 +927,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -988,7 +946,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 21,
@@ -996,7 +954,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -1012,164 +970,11 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 24,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 25,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 26,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 27,
-    "value": {
-     "workspace": "ws-smoke",
-     "envelope": null,
-     "failure": null,
-     "discovering": false,
-     "refreshing": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 28,
-    "value": {
-     "status": "loading"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 29,
-    "value": {
-     "catalog": null,
-     "error": false,
-     "loading": true
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 30,
-    "value": {
-     "workspace": "ws-smoke",
-     "envelope": null,
-     "failure": null,
-     "discovering": false,
-     "refreshing": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "value": {
-     "session": {
-      "sessionId": "e2e-session:smoke@comma.local",
-      "audience": "http://comma-stub.test"
-     },
-     "revision": 3,
-     "draftEpoch": 1,
-     "lease": {
-      "leaseId": "98ccbfcd-0517-4f70-99f2-32e46d11cb75",
-      "subscriberId": "web:770a8172-5e1c-4ad4-909f-e15d7b9d4caf:grp-smoke/cnv_public_chat_smoke"
-     },
-     "state": {
-      "awaitingReply": false,
-      "awaitingTimedOut": false,
-      "connection": "connecting",
-      "draft": "创建可归档任务",
-      "draftAttachments": [],
-      "lastBackoffMs": 0,
-      "locallyAwaitingReply": false,
-      "messages": [],
-      "pending": [],
-      "reply": {
-       "coming": false,
-       "thinking": false,
-       "streaming": false,
-       "working": false,
-       "failed": false,
-       "timedOut": false
-      },
-      "serverMessages": [],
-      "status": "loading"
-     }
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "value": {
-     "status": "loading",
-     "skills": []
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 4,
-    "delta": [
-     {
-      "path": [
-       "selected"
-      ],
-      "set": true
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 23,
@@ -1183,11 +988,19 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 33,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -1208,7 +1021,164 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 24,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 25,
+    "value": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 26,
+    "value": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 27,
+    "value": {
+     "workspace": "ws-smoke",
+     "envelope": null,
+     "failure": null,
+     "discovering": false,
+     "refreshing": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 28,
+    "value": {
+     "status": "loading"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 29,
+    "value": {
+     "catalog": null,
+     "error": false,
+     "loading": true
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 30,
+    "value": {
+     "workspace": "ws-smoke",
+     "envelope": null,
+     "failure": null,
+     "discovering": false,
+     "refreshing": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "value": {
+     "session": {
+      "sessionId": "e2e-session:smoke@comma.local",
+      "audience": "http://comma-stub.test"
+     },
+     "revision": 3,
+     "draftEpoch": 0,
+     "lease": {
+      "leaseId": "98ccbfcd-0517-4f70-99f2-32e46d11cb75",
+      "subscriberId": "web:770a8172-5e1c-4ad4-909f-e15d7b9d4caf:grp-smoke/cnv_public_chat_smoke"
+     },
+     "state": {
+      "awaitingReply": false,
+      "awaitingTimedOut": false,
+      "connection": "connecting",
+      "draft": "",
+      "draftAttachments": [],
+      "lastBackoffMs": 0,
+      "locallyAwaitingReply": false,
+      "messages": [],
+      "pending": [],
+      "reply": {
+       "coming": false,
+       "thinking": false,
+       "streaming": false,
+       "working": false,
+       "failed": false,
+       "timedOut": false
+      },
+      "serverMessages": [],
+      "status": "loading"
+     }
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 32,
+    "value": {
+     "status": "loading",
+     "skills": []
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 4,
+    "delta": [
+     {
+      "path": [
+       "selected"
+      ],
+      "set": true
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1216,7 +1186,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1246,7 +1216,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1280,7 +1250,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1301,7 +1271,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1331,7 +1301,57 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 4
+     },
+     {
+      "path": [
+       "state",
+       "conversation"
+      ],
+      "set": {
+       "created_at": 1720000000,
+       "group_id": "grp-smoke",
+       "id": "cnv_public_chat_smoke",
+       "kind": "user_chat",
+       "messages": [],
+       "status": "active",
+       "title": "聊天",
+       "updated_at": 1720000000
+      }
+     },
+     {
+      "path": [
+       "state",
+       "status"
+      ],
+      "set": "ready"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "out",
+   "data": {
+    "id": 34,
+    "subscribe": {
+     "topic": "agentRequests",
+     "group": "grp-smoke",
+     "conversation": "cnv_public_chat_smoke"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 32,
@@ -1392,77 +1412,11 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 4
-     },
-     {
-      "path": [
-       "state",
-       "conversation"
-      ],
-      "set": {
-       "created_at": 1720000000,
-       "group_id": "grp-smoke",
-       "id": "cnv_public_chat_smoke",
-       "kind": "user_chat",
-       "messages": [],
-       "status": "active",
-       "title": "聊天",
-       "updated_at": 1720000000
-      }
-     },
-     {
-      "path": [
-       "state",
-       "status"
-      ],
-      "set": "ready"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 35,
-    "subscribe": {
-     "topic": "agentRequests",
-     "group": "grp-smoke",
-     "conversation": "cnv_public_chat_smoke"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 35,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1497,10 +1451,10 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
-    "id": 36,
+    "id": 35,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1510,10 +1464,26 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 34,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 34,
     "delta": [
      {
       "path": [
@@ -1531,23 +1501,97 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "value": null
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 35,
+    "value": {
+     "browser": null
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 80,
+   "dir": "out",
+   "data": {
+    "id": 36,
+    "call": "chatView.setDraft",
+    "params": {
+     "draft": "创建可归档任务",
+     "workspace": "ws-smoke",
+     "group": "grp-smoke",
+     "conversation": "cnv_public_chat_smoke",
+     "surface": "web:770a8172-5e1c-4ad4-909f-e15d7b9d4caf",
+     "session": {
+      "sessionId": "e2e-session:smoke@comma.local",
+      "audience": "http://comma-stub.test"
+     }
+    }
+   }
+  },
+  {
+   "at": 80,
+   "dir": "rest"
+  },
+  {
+   "at": 80,
+   "dir": "in",
+   "data": {
+    "id": 36,
+    "ok": {
+     "revision": 8,
+     "draftEpoch": 1
+    }
+   }
+  },
+  {
+   "at": 80,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "draftEpoch"
+      ],
+      "set": 1
+     },
+     {
+      "path": [
+       "state",
+       "draft"
+      ],
+      "set": "创建可归档任务"
+     }
+    ]
+   }
+  },
+  {
+   "at": 80,
+   "dir": "rest"
+  },
+  {
+   "at": 100,
+   "dir": "due"
+  },
+  {
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 37,
@@ -1568,11 +1612,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 37,
@@ -1582,21 +1626,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
-   "dir": "in",
-   "data": {
-    "id": 36,
-    "value": {
-     "browser": null
-    }
-   }
-  },
-  {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1625,7 +1659,7 @@
        "state",
        "awaitingSince"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      },
      {
       "path": [
@@ -1659,7 +1693,7 @@
       "put": {
        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
        "attachments": [],
-       "createdAt": 1768478400128,
+       "createdAt": 1768478400144,
        "delivery": "sending",
        "messageId": "pending:0e71d140-70dd-4acd-8b2e-19b50b39675a",
        "display": {
@@ -1691,7 +1725,7 @@
       ],
       "put": {
        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
-       "createdAt": 1768478400128,
+       "createdAt": 1768478400144,
        "status": "sending",
        "text": "创建可归档任务"
       },
@@ -1724,259 +1758,351 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
-   "dir": "in",
-   "data": {
-    "id": 37,
-    "ok": {
-     "revision": 12,
-     "draftEpoch": 2
-    }
-   }
-  },
-  {
-   "at": 128,
-   "dir": "rest"
-  },
-  {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 31,
-    "value": {
-     "session": {
-      "sessionId": "e2e-session:smoke@comma.local",
-      "audience": "http://comma-stub.test"
-     },
-     "revision": 15,
-     "draftEpoch": 2,
-     "lease": {
-      "leaseId": "98ccbfcd-0517-4f70-99f2-32e46d11cb75",
-      "subscriberId": "web:770a8172-5e1c-4ad4-909f-e15d7b9d4caf:grp-smoke/cnv_public_chat_smoke"
-     },
-     "state": {
-      "awaitingReply": false,
-      "awaitingTimedOut": false,
-      "connection": "live",
-      "conversation": {
-       "created_at": 1720000000,
-       "group_id": "grp-smoke",
-       "id": "cnv_public_chat_smoke",
-       "kind": "user_chat",
-       "messages": [],
-       "status": "active",
-       "title": "聊天",
-       "updated_at": 1720000000
-      },
-      "draft": "",
-      "draftAttachments": [],
-      "lastBackoffMs": 0,
-      "locallyAwaitingReply": false,
-      "messages": [
-       {
-        "actorType": "user",
-        "attachments": [],
-        "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
-        "createdAt": 1720000001,
-        "delivery": "sent",
-        "display": {
-         "body": "创建可归档任务",
-         "quotes": [],
-         "files": []
-        },
-        "messageId": "msg-user-smoke",
-        "parts": [
-         {
-          "kind": "markdown",
-          "text": "创建可归档任务"
-         }
-        ],
-        "refs": [],
-        "role": "user",
-        "source": "server",
-        "status": "committed",
-        "text": "创建可归档任务"
-       },
-       {
-        "actorType": "agent",
-        "attachments": [],
-        "blocksKey": "[{\"type\":\"text\",\"text\":\"我已经创建了任务 \"},{\"type\":\"conversation_ref\",\"presentation\":\"inline\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"title\":\"冒烟任务\",\"status\":\"ready_for_review\",\"activity_status\":\"idle\",\"freshness\":{\"state\":\"fresh\"},\"updated_at\":1720000003},{\"type\":\"text\",\"text\":\" 已完成。\"}]",
-        "createdAt": 1720000002,
-        "delivery": "sent",
-        "messageId": "msg-assistant-smoke",
-        "notice": {
-         "preview": "我已经创建了任务\n已完成。"
-        },
-        "replyToMessageId": "msg-user-smoke",
-        "threadRootMessageId": "msg-user-smoke",
-        "parts": [
-         {
-          "kind": "markdown",
-          "text": "我已经创建了任务 "
-         },
-         {
-          "kind": "inline-task",
-          "task": {
-           "activityStatus": "idle",
-           "conversationId": "cnv_public_task_smoke",
-           "status": "ready_for_review",
-           "statusBucket": "needs_review",
-           "title": "冒烟任务",
-           "unavailable": false,
-           "updatedAt": 1720000003
-          }
-         },
-         {
-          "kind": "markdown",
-          "text": " 已完成。"
-         }
-        ],
-        "refs": [],
-        "role": "assistant",
-        "source": "server",
-        "status": "committed",
-        "text": "我已经创建了任务 \n 已完成。",
-        "createdTasks": [
-         {
-          "conversationId": "cnv_public_task_smoke",
-          "title": "冒烟任务",
-          "updatedAt": 1720000003
-         }
-        ],
-        "markdown": [
-         [
-          "p",
-          [
-           "我已经创建了任务 ",
-           [
-            "comma-inline",
-            {
-             "key": "element-1"
-            }
-           ],
-           " 已完成。"
-          ]
-         ]
-        ]
-       }
+    "delta": [
+     {
+      "path": [
+       "revision"
       ],
-      "pending": [],
-      "participantStatus": {
+      "set": 14
+     },
+     {
+      "path": [
+       "state",
+       "participantStatus"
+      ],
+      "set": {
        "conversationId": "cnv_public_chat_smoke",
        "participantId": "ptp-router-smoke",
        "state": "stopped",
        "status": "",
        "updatedAt": 1
-      },
-      "reply": {
-       "coming": false,
-       "thinking": false,
-       "streaming": false,
-       "working": false,
-       "failed": false,
-       "timedOut": false
-      },
-      "serverMessages": [
-       {
-        "actorType": "user",
-        "attachments": [],
-        "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
-        "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
-        "createdAt": 1720000001,
-        "delivery": "sent",
-        "display": {
-         "body": "创建可归档任务",
-         "quotes": [],
-         "files": []
-        },
-        "messageId": "msg-user-smoke",
-        "parts": [
-         {
-          "kind": "markdown",
-          "text": "创建可归档任务"
-         }
-        ],
-        "refs": [],
-        "role": "user",
-        "source": "server",
-        "status": "committed",
-        "text": "创建可归档任务"
-       },
-       {
-        "actorType": "agent",
-        "attachments": [],
-        "blocksKey": "[{\"type\":\"text\",\"text\":\"我已经创建了任务 \"},{\"type\":\"conversation_ref\",\"presentation\":\"inline\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"title\":\"冒烟任务\",\"status\":\"ready_for_review\",\"activity_status\":\"idle\",\"freshness\":{\"state\":\"fresh\"},\"updated_at\":1720000003},{\"type\":\"text\",\"text\":\" 已完成。\"}]",
-        "createdAt": 1720000002,
-        "delivery": "sent",
-        "messageId": "msg-assistant-smoke",
-        "notice": {
-         "preview": "我已经创建了任务\n已完成。"
-        },
-        "replyToMessageId": "msg-user-smoke",
-        "threadRootMessageId": "msg-user-smoke",
-        "parts": [
-         {
-          "kind": "markdown",
-          "text": "我已经创建了任务 "
-         },
-         {
-          "kind": "inline-task",
-          "task": {
-           "activityStatus": "idle",
-           "conversationId": "cnv_public_task_smoke",
-           "status": "ready_for_review",
-           "statusBucket": "needs_review",
-           "title": "冒烟任务",
-           "unavailable": false,
-           "updatedAt": 1720000003
-          }
-         },
-         {
-          "kind": "markdown",
-          "text": " 已完成。"
-         }
-        ],
-        "refs": [],
-        "role": "assistant",
-        "source": "server",
-        "status": "committed",
-        "text": "我已经创建了任务 \n 已完成。",
-        "createdTasks": [
-         {
-          "conversationId": "cnv_public_task_smoke",
-          "title": "冒烟任务",
-          "updatedAt": 1720000003
-         }
-        ],
-        "markdown": [
-         [
-          "p",
-          [
-           "我已经创建了任务 ",
-           [
-            "comma-inline",
-            {
-             "key": "element-1"
-            }
-           ],
-           " 已完成。"
-          ]
-         ]
-        ]
-       }
-      ],
-      "status": "ready"
+      }
      }
+    ]
+   }
+  },
+  {
+   "at": 144,
+   "dir": "rest"
+  },
+  {
+   "at": 144,
+   "dir": "in",
+   "data": {
+    "id": 37,
+    "ok": {
+     "revision": 15,
+     "draftEpoch": 2
     }
    }
   },
   {
-   "at": 128,
+   "at": 144,
+   "dir": "rest"
+  },
+  {
+   "at": 144,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 16
+     },
+     {
+      "path": [
+       "state",
+       "awaitingReply"
+      ],
+      "set": false
+     },
+     {
+      "path": [
+       "state",
+       "locallyAwaitingReply"
+      ],
+      "set": false
+     },
+     {
+      "path": [
+       "state",
+       "messages"
+      ],
+      "key": [
+       "messageId"
+      ],
+      "drop": "pending:0e71d140-70dd-4acd-8b2e-19b50b39675a"
+     },
+     {
+      "path": [
+       "state",
+       "messages"
+      ],
+      "key": [
+       "messageId"
+      ],
+      "put": {
+       "actorType": "agent",
+       "attachments": [],
+       "blocksKey": "[{\"type\":\"text\",\"text\":\"我已经创建了任务 \"},{\"type\":\"conversation_ref\",\"presentation\":\"inline\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"title\":\"冒烟任务\",\"status\":\"ready_for_review\",\"activity_status\":\"idle\",\"freshness\":{\"state\":\"fresh\"},\"updated_at\":1720000003},{\"type\":\"text\",\"text\":\" 已完成。\"}]",
+       "createdAt": 1720000002,
+       "delivery": "sent",
+       "messageId": "msg-assistant-smoke",
+       "notice": {
+        "preview": "我已经创建了任务\n已完成。"
+       },
+       "replyToMessageId": "msg-user-smoke",
+       "threadRootMessageId": "msg-user-smoke",
+       "parts": [
+        {
+         "kind": "markdown",
+         "text": "我已经创建了任务 "
+        },
+        {
+         "kind": "inline-task",
+         "task": {
+          "activityStatus": "idle",
+          "conversationId": "cnv_public_task_smoke",
+          "status": "ready_for_review",
+          "statusBucket": "needs_review",
+          "title": "冒烟任务",
+          "unavailable": false,
+          "updatedAt": 1720000003
+         }
+        },
+        {
+         "kind": "markdown",
+         "text": " 已完成。"
+        }
+       ],
+       "refs": [],
+       "role": "assistant",
+       "source": "server",
+       "status": "committed",
+       "text": "我已经创建了任务 \n 已完成。",
+       "createdTasks": [
+        {
+         "conversationId": "cnv_public_task_smoke",
+         "title": "冒烟任务",
+         "updatedAt": 1720000003
+        }
+       ],
+       "markdown": [
+        [
+         "p",
+         [
+          "我已经创建了任务 ",
+          [
+           "comma-inline",
+           {
+            "key": "element-1"
+           }
+          ],
+          " 已完成。"
+         ]
+        ]
+       ]
+      },
+      "before": null
+     },
+     {
+      "path": [
+       "state",
+       "messages"
+      ],
+      "key": [
+       "messageId"
+      ],
+      "put": {
+       "actorType": "user",
+       "attachments": [],
+       "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
+       "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
+       "createdAt": 1720000001,
+       "delivery": "sent",
+       "display": {
+        "body": "创建可归档任务",
+        "quotes": [],
+        "files": []
+       },
+       "messageId": "msg-user-smoke",
+       "parts": [
+        {
+         "kind": "markdown",
+         "text": "创建可归档任务"
+        }
+       ],
+       "refs": [],
+       "role": "user",
+       "source": "server",
+       "status": "committed",
+       "text": "创建可归档任务"
+      },
+      "before": "msg-assistant-smoke"
+     },
+     {
+      "path": [
+       "state",
+       "pending"
+      ],
+      "key": [
+       "clientRequestId"
+      ],
+      "drop": "0e71d140-70dd-4acd-8b2e-19b50b39675a"
+     },
+     {
+      "path": [
+       "state",
+       "reply",
+       "coming"
+      ],
+      "set": false
+     },
+     {
+      "path": [
+       "state",
+       "reply",
+       "thinking"
+      ],
+      "set": false
+     },
+     {
+      "path": [
+       "state",
+       "serverMessages"
+      ],
+      "key": [
+       "messageId"
+      ],
+      "put": {
+       "actorType": "agent",
+       "attachments": [],
+       "blocksKey": "[{\"type\":\"text\",\"text\":\"我已经创建了任务 \"},{\"type\":\"conversation_ref\",\"presentation\":\"inline\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"title\":\"冒烟任务\",\"status\":\"ready_for_review\",\"activity_status\":\"idle\",\"freshness\":{\"state\":\"fresh\"},\"updated_at\":1720000003},{\"type\":\"text\",\"text\":\" 已完成。\"}]",
+       "createdAt": 1720000002,
+       "delivery": "sent",
+       "messageId": "msg-assistant-smoke",
+       "notice": {
+        "preview": "我已经创建了任务\n已完成。"
+       },
+       "replyToMessageId": "msg-user-smoke",
+       "threadRootMessageId": "msg-user-smoke",
+       "parts": [
+        {
+         "kind": "markdown",
+         "text": "我已经创建了任务 "
+        },
+        {
+         "kind": "inline-task",
+         "task": {
+          "activityStatus": "idle",
+          "conversationId": "cnv_public_task_smoke",
+          "status": "ready_for_review",
+          "statusBucket": "needs_review",
+          "title": "冒烟任务",
+          "unavailable": false,
+          "updatedAt": 1720000003
+         }
+        },
+        {
+         "kind": "markdown",
+         "text": " 已完成。"
+        }
+       ],
+       "refs": [],
+       "role": "assistant",
+       "source": "server",
+       "status": "committed",
+       "text": "我已经创建了任务 \n 已完成。",
+       "createdTasks": [
+        {
+         "conversationId": "cnv_public_task_smoke",
+         "title": "冒烟任务",
+         "updatedAt": 1720000003
+        }
+       ],
+       "markdown": [
+        [
+         "p",
+         [
+          "我已经创建了任务 ",
+          [
+           "comma-inline",
+           {
+            "key": "element-1"
+           }
+          ],
+          " 已完成。"
+         ]
+        ]
+       ]
+      },
+      "before": null
+     },
+     {
+      "path": [
+       "state",
+       "serverMessages"
+      ],
+      "key": [
+       "messageId"
+      ],
+      "put": {
+       "actorType": "user",
+       "attachments": [],
+       "blocksKey": "[{\"type\":\"text\",\"text\":\"创建可归档任务\"}]",
+       "clientRequestId": "0e71d140-70dd-4acd-8b2e-19b50b39675a",
+       "createdAt": 1720000001,
+       "delivery": "sent",
+       "display": {
+        "body": "创建可归档任务",
+        "quotes": [],
+        "files": []
+       },
+       "messageId": "msg-user-smoke",
+       "parts": [
+        {
+         "kind": "markdown",
+         "text": "创建可归档任务"
+        }
+       ],
+       "refs": [],
+       "role": "user",
+       "source": "server",
+       "status": "committed",
+       "text": "创建可归档任务"
+      },
+      "before": "msg-assistant-smoke"
+     },
+     {
+      "path": [
+       "state",
+       "awaitingSince"
+      ],
+      "remove": true
+     },
+     {
+      "path": [
+       "state",
+       "awaitingTurnKey"
+      ],
+      "remove": true
+     }
+    ]
+   }
+  },
+  {
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 38,
@@ -1987,7 +2113,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 39,
@@ -1999,7 +2125,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 40,
@@ -2013,7 +2139,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 41,
@@ -2026,11 +2152,26 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 19
+     }
+    ]
+   }
+  },
+  {
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 7,
@@ -2070,13 +2211,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 17,
@@ -2116,13 +2257,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 24,
@@ -2162,13 +2303,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 29,
@@ -2183,7 +2324,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 39,
@@ -2209,7 +2350,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2217,7 +2358,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 41,
@@ -2229,11 +2370,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 38,
@@ -2248,15 +2389,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 150,
-   "dir": "due"
-  },
-  {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 29,
@@ -2271,7 +2408,7 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 41,
@@ -2286,7 +2423,7 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 40,
@@ -2294,19 +2431,19 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 178,
+   "at": 194,
+   "dir": "due"
+  },
+  {
+   "at": 1050,
    "dir": "due"
   },
   {
    "at": 1100,
-   "dir": "due"
-  },
-  {
-   "at": 1150,
    "dir": "due"
   }
  ]

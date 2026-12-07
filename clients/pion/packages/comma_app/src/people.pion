@@ -5,7 +5,9 @@
 // Request their Comma (secondary-gray sm, one width) and the person's menu (PeopleRoute.tsx PersonMenu: their tasks, how
 // their requests are taken, stop or block); then their Tasks (PersonTasks.tsx), grouped by status). With no one chosen:
 // "Select a person." A Team Workspace's members and invitations are Settings › Organization › Members, not here. The
-// people are the host's (task-requests.ts contacts: `settings_feed.people`), the fixture's while the host gave none.
+// people are the host's (task-requests.ts contacts: `settings_feed.people`): while it reads them the rail says it is
+// loading, a failed read says so with Retry. Only the fixture's model (offscreen pictures) knows made-up people; a
+// model a host drives knows none (`AppModel::new(people=[])`), so a signed-in account never sees them.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -16,14 +18,18 @@ import "ui"
 import "view"
 
 ///|
-/// The people People lists: the host's contacts, else the fixture's (no grants either way).
+/// The people People lists: the host's contacts once it read them, until then the model's own (`known_people`: the
+/// fixture's; none on a model a host drives), never the account itself (no grants either way).
 pub fn people_of(m : comma_app_state::AppModel) -> Array[comma_app_state::PersonRow] {
   match m.settings_feed.get().people {
     Some(ps) => ps
     None => {
+      let me = m.account.get().email
       let out : Array[comma_app_state::PersonRow] = []
-      for p in comma_app_state::people_listed(m.account.get().email) {
-        out.push(comma_app_state::PersonRow::{ id: p.id, name: p.name, email: p.email, sends: None, receives: "", blocked: false })
+      for p in m.known_people {
+        if p.email != me {
+          out.push(comma_app_state::PersonRow::{ id: p.id, name: p.name, email: p.email, sends: None, receives: "", blocked: false })
+        }
       }
       out
     }
@@ -56,13 +62,23 @@ fn person_rail(parent : view::View, m : comma_app_state::AppModel) -> Unit {
     let _ = rail.box(fn(l : view::View) -> Unit {
       let _ = l.fill()
       let _ = comma_ui::scroll_area_node(l, fn(s : view::View) {
-        s.switch_by(fn() { (people_of(m), m.settings_feed.get().people_failed) }, fn(list : view::View, k : (Array[comma_app_state::PersonRow], String)) -> Unit {
-          let (ps, failed) = k
+        s.switch_by(fn() { let f = m.settings_feed.get(); (people_of(m), f.people_failed, f.people is None) }, fn(list : view::View, k : (Array[comma_app_state::PersonRow], String, Bool)) -> Unit {
+          let (ps, failed, reading) = k
           let _ = list.gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
           if ps.length() == 0 {
+            // (PeopleRoute.tsx: a failed read says so and offers it again (`people-load-failed`, Retry secondary-gray
+            // sm), one under way says it is loading, none read says there is no one yet; `gap-lg px-xl text-center`)
             let _ = list.box(fn(e : view::View) -> Unit {
-              let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_xs))
-              let _ = words_node(e, fn() { if failed != "" { msg("people_load_failed") } else { msg("people_empty_title") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              let _ = e.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_lg))
+              if failed != "" {
+                let _ = words_node(e, fn() { msg("people_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              } else if reading {
+                let w = words_node(e, fn() { msg("people_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("people_loading"))) }))
+              } else {
+                let _ = words_node(e, fn() { msg("people_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              }
             })
           }
           for p in ps {
@@ -293,8 +309,8 @@ fn request_dialog(f : Frame) -> Unit {
   }, fn() { msg("common_send") }, fn() {
     let (grant, _) = signals::untracked(target)
     sent.set(signals::untracked(fn() { sent.get() }) + 1)
-    let key = "people-request-" + signals::untracked(fn() { m.clock.get() }).to_string() + "-" + signals::untracked(fn() { sent.get() }).to_string()
-    act_do(m, comma_app_state::SettingsCmd::SendRequest(grant, key, words.text()))
+    // Pass empty key so `comma_core` draws a fresh random `client_request_id` per send (never collides across restarts).
+    act_do(m, comma_app_state::SettingsCmd::SendRequest(grant, "", words.text()))
   }, on_open=fn() { words.set("") })
 }
 

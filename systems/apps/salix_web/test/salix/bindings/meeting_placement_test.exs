@@ -113,72 +113,79 @@ defmodule Salix.Bindings.MeetingPlacementTest do
     %{source: source, tenant: tenant, group: group}
   end
 
-  test "a Group with an Agent VMM Host has its meeting on its VMM Station", ctx do
+  test "automatic placement uses native_runtime directly even when VMM and connected meeting stations are ready",
+       ctx do
     vmm!(ctx)
     {:ok, station} = Compute.ensure_group_station(ctx.tenant, ctx.group)
     device = "dev-station-" <> station.id
     connected!(ctx, {:ok, %{"accepted" => true}}, device)
     connected!(ctx, {:ok, %{"accepted" => true}})
-
-    assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert_received {:connected_request, ^device, %{"method" => "meeting_join"}}
-    refute_received {:connected_request, "meeting-device", _}
-    refute_received {:fake_session, _, _}
-
-    assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
-    assert state["runtime_source"] == "connected_runtime"
-    assert state["runtime_target"]["device_id"] == device
-
-    assert {:ok, _} = SalixMeet.Runtime.send_chat(meeting_id, "hello", "chat-1")
-    assert_received {:connected_request, ^device, %{"method" => "meeting_send_chat"}}
-  end
-
-  test "a VMM Station that does not connect in 15 seconds leaves the meeting to another runtime",
-       ctx do
-    vmm!(ctx)
-    connected!(ctx, {:ok, %{"accepted" => true}})
     started_at = SystemsClock.monotonic_time(:millisecond)
 
     assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert SystemsClock.monotonic_time(:millisecond) - started_at >= 15_000
-    assert_received {:connected_request, "meeting-device", %{"method" => "meeting_join"}}
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 5_000
+    assert_received {:fake_session, _session, _opts}
+    refute_received {:connected_request, _, _}
+
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
-    assert state["runtime_target"]["device_id"] == "meeting-device"
+    assert state["runtime_source"] == "native_runtime"
+    assert state["runtime_target"] == %{"source" => "native_runtime"}
+
+    assert :ok = SalixMeet.Runtime.send_chat(meeting_id, "hello", "chat-1")
+    assert_received {:fake_call, {:send_chat, "hello", "chat-1"}}
+    refute_received {:connected_request, _, _}
   end
 
-  test "a VMM Station that rejects the join leaves the meeting to the native runtime", ctx do
+  test "automatic placement does not wait for a disconnected VMM Station", ctx do
     vmm!(ctx)
-    {:ok, station} = Compute.ensure_group_station(ctx.tenant, ctx.group)
-    device = "dev-station-" <> station.id
-    connected!(ctx, {:ok, %{"accepted" => false, "error" => "runtime unavailable"}}, device)
+    started_at = SystemsClock.monotonic_time(:millisecond)
 
     assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert_received {:connected_request, ^device, %{"method" => "meeting_join"}}
+    assert SystemsClock.monotonic_time(:millisecond) - started_at < 5_000
+    assert_received {:fake_session, _session, _opts}
+    refute_received {:connected_request, _, _}
+
+    assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
+    assert state["runtime_source"] == "native_runtime"
+    assert state["runtime_target"] == %{"source" => "native_runtime"}
+  end
+
+  test "an explicit connected target that rejects the join falls back to the native runtime",
+       ctx do
+    connected!(ctx, {:ok, %{"accepted" => false, "error" => "runtime unavailable"}})
+    meeting_id = create_connected_meeting!(ctx, "meeting-device")
+
+    assert {:ok, _} = JoinDispatch.run(meeting_id)
+    assert_received {:connected_request, "meeting-device", %{"method" => "meeting_join"}}
     assert_received {:fake_session, _session, _opts}
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
     assert state["runtime_source"] == "native_runtime"
 
-    assert [%{"source" => "connected_runtime", "device_id" => ^device}] =
+    assert [%{"source" => "connected_runtime", "device_id" => "meeting-device"}] =
              state["join_dispatch"]["runtime_rejections"]
   end
 
   test "a connected timeout pins the selected device and never starts a native bot", ctx do
     connected!(ctx, {:error, :timeout})
-    assert {:error, {:join_failed, _}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert {:ok, [meeting_id]} = Store.list()
+    meeting_id = create_connected_meeting!(ctx, "meeting-device")
+
+    assert {:error, {:join_failed, _}} = JoinDispatch.run(meeting_id)
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
     assert state["runtime_target"]["source"] == "connected_runtime"
-    vmm!(ctx)
     assert {:error, :join_liveness_unavailable} = JoinDispatch.run(meeting_id)
-    assert_received {:connected_request, _, %{"method" => "meeting_join"}}
-    assert_received {:connected_request, _, %{"method" => "meeting_session_status"}}
+    assert_received {:connected_request, "meeting-device", %{"method" => "meeting_join"}}
+
+    assert_received {:connected_request, "meeting-device",
+                     %{"method" => "meeting_session_status"}}
+
     refute_received {:fake_session, _, _}
   end
 
   test "a provider denial stays on the connected runtime", ctx do
     connected!(ctx, {:ok, %{"accepted" => false, "reason_code" => "admission_denied"}})
-    assert {:error, {:join_failed, _}} = CommaProvider.join_from_router(ctx.source, %{})
-    assert {:ok, [meeting_id]} = Store.list()
+    meeting_id = create_connected_meeting!(ctx, "meeting-device")
+
+    assert {:error, {:join_failed, _}} = JoinDispatch.run(meeting_id)
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
     assert state["runtime_source"] == "connected_runtime"
     assert state["status"] == "failed"
@@ -198,14 +205,11 @@ defmodule Salix.Bindings.MeetingPlacementTest do
        }}
     )
 
-    assert {:ok,
-            %{
-              "meeting_id" => "mtg-cal-existing",
-              "status" => "already_in_meeting",
-              "provider" => "comma"
-            }} = CommaProvider.join_from_router(ctx.source, %{})
+    meeting_id = create_connected_meeting!(ctx, "meeting-device")
 
-    assert {:ok, [meeting_id]} = Store.list()
+    assert {:error, {:join_abandoned, {:already_in_meeting, "mtg-cal-existing"}}} =
+             JoinDispatch.run(meeting_id)
+
     assert {:ok, %{"state" => state}, _} = Store.get(meeting_id)
     assert state["join_dispatch"]["status"] == "abandoned"
     refute_received {:fake_session, _, _}
@@ -314,6 +318,34 @@ defmodule Salix.Bindings.MeetingPlacementTest do
              })
 
     %{registration: registration, environment: environment, binding: binding}
+  end
+
+  defp create_connected_meeting!(ctx, device) do
+    meeting_id = "mtg-connected-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    agent_id = Ids.new_agent_id(ctx.group)
+    session_id = Ids.new_session_id()
+
+    {:ok, _doc, _etag} =
+      Store.create_once(meeting_id,
+        state: %{
+          "meeting_id" => meeting_id,
+          "tenant_id" => ctx.tenant,
+          "group_id" => ctx.group,
+          "meeting_agent_id" => agent_id,
+          "meeting_session_id" => session_id,
+          "provider" => "comma",
+          "meet_url" => "https://meet.google.com/abc-defg-hij",
+          "runtime_token" => "tok-connected",
+          "runtime_source" => "connected_runtime",
+          "runtime_target" => %{
+            "source" => "connected_runtime",
+            "device_id" => device,
+            "connect_id" => device <> "-connect"
+          }
+        }
+      )
+
+    meeting_id
   end
 
   defp connected!(ctx, result, device \\ "meeting-device") do

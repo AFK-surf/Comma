@@ -1,0 +1,103 @@
+// Home's decision deck on the wire: a briefed row's link carries the snapshot's brief and origin with its prompt's
+// quoted words (read into quote lines as `recommendationSourceQuote` does), the settings' sources their app; a brief
+// or origin the snapshot keeps under a prompt is dropped when the schema refuses it, one written on a link refuses the
+// snapshot; and a Task's review accepted at the version the member saw.
+
+import "json"
+
+fn tw_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+let TW_SETTINGS : String = "\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"},{\"appId\":\"gmail\",\"appName\":\"Gmail\",\"connectionId\":\"conn_2\",\"enabled\":true,\"kind\":\"managed_oauth\",\"label\":\"lin@example.com\"}]}"
+
+// (a snapshot of one briefed row; `briefs` and `origins` as the server keeps them beside its prompts, `link` the
+// link's own fields)
+fn tw_envelope(briefs : String, link : String) -> String {
+  let context = "Kai: when do we ship? <@U123|kai> see <https://example.com/plan|the plan> &amp; https://example.com/alpha/beta/gamma/delta/epsilon/zeta.\\n• first point"
+  "{\"state\":\"fresh\"," + TW_SETTINGS + ",\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":2,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[]," +
+  "\"summary\":[{\"kind\":\"markdown\",\"text\":\"One thread.\"}]," +
+  "\"prompts\":{\"p1\":{\"sourceId\":\"slack:C1:1\",\"sourceUrl\":\"https://acme.slack.com/archives/C1/p1\",\"objective\":\"Answer Kai about the launch\",\"context\":\"" + context + "\",\"contextLabel\":\"Slack\"}}," +
+  briefs +
+  "\"origins\":{\"p1\":{\"author\":\"Kai\",\"channel\":\"#launch\",\"relationship\":\"mentioned_you\",\"occurredAt\":1699999000000,\"authorAvatarRef\":\"ref_kai\"}}," +
+  "\"cards\":[{\"id\":\"c1\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"i1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://acme.slack.com/archives/C1/p1\",\"label\":\"Launch thread\",\"sourceId\":\"slack:C1:1\"" + link + ",\"promptId\":\"p1\"}}],\"action\":{\"type\":\"send_to_comma\",\"label\":\"Reply\",\"requiresConfirmation\":true,\"promptId\":\"p1\"}}]}]}}"
+}
+
+let TW_BRIEFS : String = "\"briefs\":{\"p1\":{\"deliveryMode\":\"send\",\"understanding\":\"Kai wants a ship date.\",\"options\":[{\"label\":\"Friday\",\"draft\":\"We ship Friday.\",\"effect\":\"reply\"},{\"label\":\"Ask the team\",\"effect\":\"task\"}]}},"
+
+test "to decide wire: a briefed row carries its brief, its origin and its quote; the sources their app" {
+  let e = match decode_recommendation_envelope(tw_json(tw_envelope(TW_BRIEFS, "")), "$") {
+    Ok(e) => e
+    Err(err) => panic("decoded: " + err.to_string())
+  }
+  debug_assert(e.sources.length() == 2 && e.sources[1].app_id == "gmail" && e.sources[1].app_name == "Gmail", "sources with their apps")
+  let by_conn = match e.source_of("conn_1") { Some(s) => s.app_id; None => "" }
+  let by_app = match e.source_of("gmail") { Some(s) => s.connection_id; None => "" }
+  debug_assert(by_conn == "slack" && by_app == "conn_2" && e.source_of("notion") == None, "a source by connection, else by app")
+  let row = match e.snapshot {
+    Some(s) => s.cards[0].items[0]
+    None => panic("no snapshot")
+  }
+  let link = match row.link {
+    Some(l) => l
+    None => panic("no link")
+  }
+  match row.brief() {
+    Some(b) => {
+      debug_assert(b.delivery_mode == "send" && b.understanding == "Kai wants a ship date." && b.options.length() == 2, "the brief")
+      debug_assert(b.options[0] == RecommendationBriefOption::{ label: "Friday", draft: Some("We ship Friday."), effect: "reply" } && b.options[1].draft == None && b.options[1].effect == "task", "its options")
+    }
+    None => debug_assert(false, "no brief")
+  }
+  debug_assert(row.origin() == Some(RecommendationOrigin::{ author: Some("Kai"), author_avatar_ref: Some("ref_kai"), channel: Some("#launch"), occurred_at: Some(1699999000000L), relationship: Some("mentioned_you"), subject: None }), "the origin")
+  debug_assert(match link.preview_text { Some(t) => t.starts_with("Kai: when do we ship?"); None => false }, "the prompt's context is the link's preview")
+  // (the quote: a line per source line, "• " a list item; a Slack mention opens in the link's own Slack workspace; a
+  // labelled link its label; `&amp;` a literal; a long bare URL its host and last segment, its full stop the words')
+  debug_assert(link.quote.length() == 2 && !link.quote[0].list_item && link.quote[1].list_item, "two lines, the second an item")
+  let runs = link.quote[0].runs
+  debug_assert(runs[1] == RecommendationQuoteRun::{ kind: "mention", text: "@kai", href: Some("https://acme.slack.com/team/U123"), title: None }, "mention: \{runs[1].text}")
+  debug_assert(runs[3] == RecommendationQuoteRun::{ kind: "link", text: "the plan", href: Some("https://example.com/plan"), title: None }, "labelled link")
+  debug_assert(runs[4].kind == "text" && runs[4].text == " & ", "an escaped ampersand is text: [\{runs[4].text}]")
+  debug_assert(runs[5].kind == "link" && runs[5].text == "example.com/…/zeta" && runs[5].title == Some("https://example.com/alpha/beta/gamma/delta/epsilon/zeta"), "a long bare URL shortened: \{runs[5].text}")
+  debug_assert(runs[6].kind == "text" && runs[6].text == ".", "its full stop left to the words")
+  debug_assert(quote_plain_text(link.quote) == "Kai: when do we ship? @kai see the plan & example.com/…/zeta.\nfirst point", "plain: \{quote_plain_text(link.quote)}")
+}
+
+test "to decide wire: a refused brief under a prompt is dropped; one on a link refuses the snapshot" {
+  let bad_root = "\"briefs\":{\"p1\":{\"deliveryMode\":\"send\",\"understanding\":\"x\",\"options\":[]}},"
+  match decode_recommendation_envelope(tw_json(tw_envelope(bad_root, "")), "$") {
+    Ok(e) =>
+    match e.snapshot {
+      Some(s) => debug_assert(s.cards[0].items[0].brief() == None && s.cards[0].items[0].origin() != None, "the bad brief left out, the origin kept")
+      None => debug_assert(false, "no snapshot")
+    }
+    Err(err) => debug_assert(false, "a bad kept brief refused the snapshot: " + err.to_string())
+  }
+  let bad_link = ",\"brief\":{\"deliveryMode\":\"shout\",\"understanding\":\"x\",\"options\":[{\"label\":\"a\",\"effect\":\"reply\"}]}"
+  debug_assert(decode_recommendation_envelope(tw_json(tw_envelope("", bad_link)), "$").is_err(), "a link's own bad brief refuses the snapshot")
+  // (no `briefs` at all: a plain row)
+  match decode_recommendation_envelope(tw_json(tw_envelope("", "")), "$") {
+    Ok(e) => debug_assert(match e.snapshot { Some(s) => s.cards[0].items[0].brief() == None; None => false }, "no brief")
+    Err(err) => debug_assert(false, err.to_string())
+  }
+}
+
+test "to decide wire: quote links open only without credentials; a Slack mention outside Slack has no address" {
+  let lines = recommendation_source_quote("see <https://user:pw@example.com/x|secret> and <#C9|general>", "https://example.com/item")
+  debug_assert(lines.length() == 1, "one line")
+  let runs = lines[0].runs
+  debug_assert(runs[1] == RecommendationQuoteRun::{ kind: "link", text: "secret", href: None, title: None }, "credentials: no address")
+  debug_assert(runs[3] == RecommendationQuoteRun::{ kind: "channel", text: "#general", href: None, title: None }, "a channel outside Slack: words only")
+  debug_assert(recommendation_source_quote("  \n\n  ", "https://example.com").length() == 0, "blank lines left out")
+}
+
+test "to decide wire: a Task's review accepted at the version the member saw" {
+  debug_assert(task_accept_path("g 1", "c/2") == "/v1/comma/groups/g%201/conversations/c%2F2/accept", "path: \{task_accept_path("g 1", "c/2")}")
+  debug_assert(encode(task_accept_body(1720000000000L)) == "{\"review_version\":1720000000000}", "body")
+}

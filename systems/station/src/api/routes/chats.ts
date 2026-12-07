@@ -2,8 +2,27 @@
 import { type Request, error, param } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
 
-export const routes = ({ read }: Tools): Route[] => [
-  { method: "GET", pattern: /^\/chats$/, handle: (r: Request) => read(r, "chats", { viewer: r.viewer, archived: param(r, "archived") === "1" }) },
+export const routes = ({ read, store }: Tools): Route[] => [
+  {
+    method: "GET",
+    pattern: /^\/chats$/,
+    handle: async (r: Request) => {
+      const res = await read(r, "chats", { viewer: r.viewer, archived: param(r, "archived") === "1" });
+      if (!r.host || !store || res.status !== 200 || !Buffer.isBuffer(res.body)) return res;
+      try {
+        const rows = JSON.parse(res.body.toString("utf8"));
+        if (!Array.isArray(rows)) return res;
+        const scoped = rows.filter((row: { thread?: unknown }) => {
+          if (typeof row?.thread !== "number") return false;
+          const owner = store.threadHostOf(row.thread);
+          return owner === r.host;
+        });
+        return { ...res, body: Buffer.from(JSON.stringify(scoped)) };
+      } catch {
+        return res;
+      }
+    },
+  },
   {
     method: "GET",
     pattern: /^\/threads\/([^/]+)\/entries$/,

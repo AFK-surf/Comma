@@ -20,8 +20,6 @@ fn fs_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 90
   } else {
     ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
   }
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(600.0)
   t
 }
@@ -99,6 +97,7 @@ test "Lost Workspace: as the core says it, not dismissable, its action the bridg
   let m = comma_app_state::AppModel::new()
   let fx = fs_effects(m)
   let t = fs_page(m)
+  ui::words_over_known([("", 4)])
   let team = comma_app_state::WorkspaceChoice::{ id: "ws-team", name: "Acme", org_name: "Acme Inc", own: false }
   let own = comma_app_state::WorkspaceChoice::{ id: "ws-own", name: "Lin", org_name: "", own: true }
   fs_feed(m, comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team, Some(own), false)))
@@ -164,6 +163,7 @@ test "Team Workspace: its Settings' three groups, the members as the core read t
   let fx = fs_effects(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
   let t = fs_page(m)
+  ui::words_over_known([("", 4)])
   debug_assert(fs_has(t, view::Role::Button, msg("nav_people")), "People in a Team Workspace's rail")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   t.run_shown(400.0)
@@ -178,8 +178,8 @@ test "Team Workspace: its Settings' three groups, the members as the core read t
     member_count: 2,
     seat_limit: 10,
     members: [
-      comma_app_state::TeamMemberRow::{ id: "u1", name: "Lin", email: "lin@example.com", role: "admin", is_self: true, pending: false },
-      comma_app_state::TeamMemberRow::{ id: "u2", name: "Kai", email: "kai@example.com", role: "member", is_self: false, pending: true },
+      comma_app_state::TeamMemberRow::{ id: "u1", name: "Lin", email: "lin@example.com", role: "admin", is_self: true, pending: false, cap_credits: None, monthly_used_credits: None },
+      comma_app_state::TeamMemberRow::{ id: "u2", name: "Kai", email: "kai@example.com", role: "member", is_self: false, pending: true, cap_credits: None, monthly_used_credits: None },
     ],
   }))
   t.run_shown(300.0)
@@ -277,6 +277,7 @@ test "Privacy › App Reset where the host has one: confirmed first, then the ho
   let fx = fs_effects(m)
   fs_feed(m, comma_app_state::MoreFeed::Abilities(["reset"]))
   let t = fs_page(m)
+  ui::words_over_known([("", 4)])
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
   t.run_shown(400.0)
   t.click(view::Role::Button, label=en_zh("Reset", "重置"))
@@ -345,6 +346,7 @@ test "IM claim: the route opened, checked, previewed signed out, sign in kept th
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
   let fx = fs_effects(m)
   let t = fs_page(m)
+  ui::words_over_known([("", 4)])
   fs_more(m, comma_app_state::MoreAct::OpenRoute("/im-claim/bad"))
   debug_assert(m.more.route.get() == None, "a token too short is no route")
   fs_more(m, comma_app_state::MoreAct::OpenRoute("/im-claim/tok_ABCdef123"))
@@ -366,7 +368,7 @@ test "IM claim: the route opened, checked, previewed signed out, sign in kept th
   fs_feed(m, comma_app_state::MoreFeed::Claim(comma_app_state::ClaimState::ClaimFailed(preview, "im_claim_busy_error")))
   t.run_shown(200.0)
   debug_assert(fs_shows(t, msg("im_claim_busy_error")), "failed, said")
-  fs_feed(m, comma_app_state::MoreFeed::Claim(comma_app_state::ClaimState::ClaimDone(preview, false)))
+  fs_feed(m, comma_app_state::MoreFeed::Claim(comma_app_state::ClaimState::ClaimDone(preview, false, "", "")))
   t.run_shown(200.0)
   debug_assert(fs_shows(t, msg("im_claim_success_title", args=[("provider", "Telegram")])), "connected")
   t.click(view::Role::Button, label=msg("im_claim_open_comma"))
@@ -407,6 +409,8 @@ test "In-window notice: an app in a window of its own shows Show window and Move
   set_apps_host(Some(AppsHost::{
     status: fn(_id : String) { None },
     details: fn(_id : String) { [] },
+    versions: fn(_id : String) { [] },
+    rollback: fn(_id : String, _v : Int64) { () },
     prompt: fn() { None },
     answer: fn(_a : Bool) { () },
     reload: fn(_id : String) { () },
@@ -435,6 +439,7 @@ test "Inbox menus: a row's own at the pointer, and the rail's ··· on every ro
   m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [row("i1", "Review the deck"), row("i2", "Sign the contract"), row("i3", "Plan the offsite")], unread: ["i1", "i2"], has_more: false, loading_more: false }))
   let fx = fs_effects(m)
   let t = fs_page(m)
+  ui::words_over_known([("", 4)])
   debug_assert(t.query(view::Role::Checkbox, label="Review the deck") is None, "no row is checked for a batch")
   let (x1, y1) = fs_at(t, "Review the deck")
   t.right_click(x1, y1)
@@ -536,5 +541,47 @@ test "Home's deck folds in the same frame the right sidebar opens, and comes bac
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   t.run_shown(16.0)
   debug_assert(!m.folds.get().tasks && fs_shows(t, deck), "back at once")
+  t.dispose()
+}
+
+test "Wave 6: Incoming task requests in Inbox & Settings, and Home Task Dock popover Archive action" {
+  let m = comma_app_state::AppModel::new()
+  let fx = fs_effects(m)
+  let reqs = [
+    comma_app_state::IncomingRequestRow::{ id: "rq-1", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check changelog", status: "pending", created_ms: 1719990000000L },
+    comma_app_state::IncomingRequestRow::{ id: "rq-2", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "accepted", created_ms: 1719990000000L },
+  ]
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs) })))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = fs_page(m)
+  debug_assert(fs_shows(t, "Audit release notes") && !fs_shows(t, "Old request"), "Inbox rail shows only pending incoming task requests")
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTaskRequest("rq-1"))), "Inbox Accept emits AcceptTaskRequest")
+  t.click(view::Role::Button, label=msg("task_requests_decline"))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", ""))), "Inbox Decline emits DeclineTaskRequest")
+  // Accept/Decline failure surfaces error inside Inbox card.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs), failed: Some(("task_request:rq-1", "server_error")) })))
+  t.run_shown(200.0)
+  debug_assert(fs_shows(t, msg("task_requests_failed")), "Inbox surfaces accept/decline failure on the request card")
+  // Settings › Task requests shows both pending and accepted rows.
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  t.run_shown(300.0)
+  debug_assert(fs_shows(t, "Audit release notes") && fs_shows(t, "Old request"), "Settings Task requests shows full incoming list")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  // Home Task Dock attention popover exposes Archive button for non-InProgress tasks.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    comma_app_state::TaskItem::{ id: "t-rev-1", title: "Review release notes", state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: 1719990002000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev-2", title: "Verify changelog", state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: 1719990001000L, report: "" },
+  ]))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
+  t.run_shown(300.0)
+  debug_assert(fs_shows(t, "Verify changelog") && fs_has(t, view::Role::Button, msg("tasks_archive") + ": Review release notes"), "Attention dock popover offers Archive action: \{fs_all(t)}")
+  t.click(view::Role::Button, label=msg("tasks_archive") + ": Review release notes")
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("t-rev-1"))), "Dock Archive button emits ArchiveTask")
   t.dispose()
 }

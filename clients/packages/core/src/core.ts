@@ -252,7 +252,7 @@ export class Core {
     });
     this.session = new Session(host, this.runner, now, options.meter);
     const scheduler = new Scheduler(this.runner, this.runner.root, (lane) =>
-      lane === API_LANE ? 4 : 2
+      lane === API_LANE ? 12 : 4
     );
     const ctx: Ctx = {
       host,
@@ -512,9 +512,15 @@ export class Core {
     this.drive = new DriveFiles(ctx, this.workspaces, this.skills);
     reportActivity(ctx);
     if (host.meeting) {
-      this.meeting = new MeetingRecorder(ctx, host.meeting, () => this.chat.locale, {
-        hasActivePersonalBot: () => this.personalMeetings.suppressesLocalDetection(),
-      });
+      this.meeting = new MeetingRecorder(
+        ctx,
+        host.meeting,
+        this.workspaces,
+        () => this.chat.locale,
+        {
+          hasActivePersonalBot: () => this.personalMeetings.suppressesLocalDetection(),
+        }
+      );
       this.personalMeetings.onActiveChanged(() => this.meeting?.personalBotChanged());
     } else registerNoMeetingRecorder(ctx);
     if (host.voiceCall)

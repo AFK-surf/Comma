@@ -2,6 +2,7 @@
 name: wled
 description: "Read and control WLED LED light controllers on the user's local network through a gateway (on/off, brightness, color, effects, presets). Use with the home-gateway skill when the user asks about WLED lights or LED strips."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # WLED Light Controllers

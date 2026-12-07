@@ -27,6 +27,8 @@ defmodule SalixIM.PrivateChatStatus do
   defp private_source?(%{"provider" => "wechat", "wechat_id" => peer}),
     do: is_binary(peer) and peer != ""
 
+  defp private_source?(%{"provider" => "imessage", "message_transport" => "sms"}), do: false
+
   defp private_source?(metadata),
     do:
       metadata["provider"] in ["telegram", "signal", "imessage", "line"] and

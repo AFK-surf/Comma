@@ -77,7 +77,7 @@ pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
 pub fn render_app(root : view::View, b : Bridge) -> Unit {
   let m = b.model
   b.sync()
-  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  let _ = root.fill().ground(view::Live::By(fn() { if comma_ui::window_translucency_translucent_now() { 0L } else { comma_ui::colors().bg_window } }))
   comma_app::follow_device_prefs(root, m)
   // (the window's keys: Tab in a composer takes the turn's follow-up in)
   let _ = root.keymap(view::Live::Is(comma_app::accept_suggestion_keys()))
@@ -101,7 +101,19 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
   })
 }
 
+///|
+/// Whether Escape (`code`, `mods`) is left to the window's own layers: while Settings or the New task window shows
+/// with no palette over it, Escape goes to what is topmost first (a dropdown's or a chip's menu, a dialog over it, then
+/// Settings or the New task window itself), as React Aria's overlays take it, so a menu or a dialog closes before what
+/// it is in does.
+pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
+  code == ui::key_escape && mods == 0 && signals::untracked(fn() { m.palette.get() == None && (m.settings.get() != None || m.new_task.get() != None) })
+}
+
 fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
+  if escape_left_to_settings(b.model, code, mods) {
+    return false
+  }
   match key_press_of(code, mods) {
     None => false
     Some(k) => {

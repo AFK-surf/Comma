@@ -194,6 +194,7 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
             :dependency_job_timeout_ms,
             :dependency_max_children,
             :dependency_max_children_per_tenant,
+            :dependency_max_waiting_per_tenant,
             :mcp_provider_mod,
             :capability_request_store_mod,
             :agent_observability_mod,
@@ -674,8 +675,9 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
     {:ok, actor} =
       InternalSessionFleet.ensure_started(agent_id, session_id, process_on_init: false)
 
-    # A real occupied tenant slot makes the capability return inline, without
-    # relying on scheduler timing to win the zero-wait completion fast path.
+    # A real occupied tenant slot and a full waiting bound make the capability
+    # return inline, without relying on scheduler timing to win the zero-wait
+    # completion fast path.
     {:ok, occupied} =
       SalixAgent.DependencyJob.start(
         :tool,
@@ -689,6 +691,15 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
       )
 
     on_exit(fn -> SalixAgent.DependencyJob.cancel(occupied) end)
+    SystemsRuntime.put_env(:salix_agent, :dependency_max_waiting_per_tenant, 1)
+
+    {:ok, queued} =
+      SalixAgent.DependencyJob.start(:tool, tenant_id, fn -> :ok end,
+        timeout_ms: 10_000,
+        wait: true
+      )
+
+    on_exit(fn -> SalixAgent.DependencyJob.cancel(queued) end)
     owner = SystemsRuntime.Proc.self()
 
     :sys.replace_state(
@@ -722,6 +733,7 @@ defmodule SalixAgent.SessionDependencyLivenessTest do
                id
              )
 
+    :ok = SalixAgent.DependencyJob.cancel(queued)
     :ok = SalixAgent.DependencyJob.cancel(occupied)
 
     :ok = InternalSessionActor.wake(agent_id, session_id)

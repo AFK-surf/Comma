@@ -3,7 +3,7 @@
 // is not here answers 404 as an unknown route does.
 import type { Readers } from "../read/pool.ts";
 import { HttpError } from "../read/views.ts";
-import { type Answer, type Request, error, json } from "./request.ts";
+import { type Answer, type Request, error, json, percentDecode } from "./request.ts";
 import { routes as chats } from "./routes/chats.ts";
 import { routes as usage } from "./routes/usage.ts";
 import { routes as sessions } from "./routes/sessions.ts";
@@ -104,7 +104,7 @@ export class Admin {
       ...(deps.agents?.config ? deviceTools({ config: deps.agents.config, changed: () => deps.events?.overviewChanged() }) : []),
       ...(deps.agents?.accounts ? accounts({ accounts: deps.agents.accounts, sharing: deps.agents.sharing, overview: (r) => deps.agents!.overview(r.viewer, r.lang) }) : []),
       // The station as its settings pages show it.
-      ...(deps.agents?.overview ? [{ method: "GET", pattern: /^\/overview$/, handle: async (r: Request) => json(200, JSON.stringify(await deps.agents!.overview(r.viewer, r.lang))) }] : []),
+      ...(deps.agents?.overview ? [{ method: "GET", pattern: /^\/overview$/, handle: async (r: Request) => json(200, JSON.stringify(await deps.agents!.overview(r.viewer, r.lang, r.host ?? null))) }] : []),
     ];
   }
 
@@ -164,6 +164,29 @@ export class Admin {
   private async answer(r: Request): Promise<Answer> {
     // A viewer reads: no message sent, nothing changed (previews included).
     if (readOnly(r.viewer) && !readOnlyMay(r)) return error(403, "read-only members cannot change this station");
+    // A desktop computer's device-mesh request is scoped to one Workspace instance (`r.host`): threads, sessions and
+    // jobs not owned by `r.host` (including unscoped machine-local ones) are invisible here.
+    if (r.host && this.deps.store) {
+      const threadMatch = /^\/*threads\/+([^/]+)(?:\/|$)/.exec(r.path);
+      if (threadMatch) {
+        const decoded = percentDecode(threadMatch[1]!.replace(/\+/g, "%2B"));
+        const id = /^[+-]?\d+$/.test(decoded) ? Number(decoded) : NaN;
+        if (!Number.isSafeInteger(id) || this.deps.store.threadHostOf(id) !== r.host) {
+          return error(404, `unknown thread ${decoded}`);
+        }
+      }
+      const sessionMatch = /^\/*sessions\/+([^/]+)(?:\/|$)/.exec(r.path);
+      if (sessionMatch) {
+        const key = percentDecode(sessionMatch[1]!.replace(/\+/g, "%2B"));
+        if (this.deps.store.sessionHostOf(key) !== r.host) return error(404, `unknown session ${key}`);
+      }
+      const jobMatch = /^\/*jobs\/+([^/]+)(?:\/|$)/.exec(r.path);
+      if (jobMatch) {
+        const id = percentDecode(jobMatch[1]!.replace(/\+/g, "%2B"));
+        const job = this.deps.store.getJob(id);
+        if (job === null || this.deps.store.sessionHostOf(job.sessionKey) !== r.host) return error(404, `no job ${id}`);
+      }
+    }
     // A web service on this machine, through its preview's path: any method, its answer as it comes.
     const preview = previewTarget(r.path);
     if (preview !== null) {

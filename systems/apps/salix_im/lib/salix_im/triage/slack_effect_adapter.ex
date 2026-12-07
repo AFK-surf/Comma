@@ -682,16 +682,29 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
          true <-
            is_atom(clickhouse_reader) and not is_nil(clickhouse_reader) and
              function_exported?(clickhouse_reader, :read_thread, 3),
+         source_scope = %{
+           "tenant_id" => tenant_id,
+           "workspace_id" => target["workspace_id"],
+           "channel_id" => target["channel_id"]
+         },
          {:ok, page} <-
            current_source_page(
              clickhouse_reader,
-             %{
-               "tenant_id" => tenant_id,
-               "workspace_id" => target["workspace_id"],
-               "channel_id" => target["channel_id"]
-             },
+             source_scope,
              target,
              payload
+           ),
+         {:ok, authority_status} <-
+           if(page.complete? == true,
+             do:
+               verify_source_authority(
+                 clickhouse_reader,
+                 source_scope,
+                 payload["source_authority"] || payload["source_messages"],
+                 page.messages,
+                 payload
+               ),
+             else: {:ok, :unchanged}
            ) do
       authority_ref = authority_ref(product_authority, route.claim_identity)
 
@@ -702,10 +715,7 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
         page.complete? != true ->
           {:ok, %{status: :stale, reason: :freshness_window_incomplete}}
 
-        source_state_changed?(
-          payload["source_authority"] || payload["source_messages"],
-          page.messages
-        ) ->
+        authority_status == :changed ->
           {:ok, %{status: :stale, reason: :source_state_changed}}
 
         not current_source_intake?(payload, opts) and
@@ -720,32 +730,13 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
           {:ok, %{status: :stale, reason: :new_source_message}}
 
         true ->
-          message_roots =
-            Map.new(page.messages, fn msg ->
-              # SlackMirror.Reader rows carry `thread_ts` (empty string for thread roots);
-              # accept `root_thread_ts` too for normalized test fixtures.
-              root =
-                cond do
-                  is_binary(msg["thread_ts"]) and msg["thread_ts"] != "" ->
-                    msg["thread_ts"]
-
-                  is_binary(msg["root_thread_ts"]) and msg["root_thread_ts"] != "" ->
-                    msg["root_thread_ts"]
-
-                  true ->
-                    msg["message_ts"]
-                end
-
-              {msg["message_ts"], root}
-            end)
-
           {:ok,
            %{
              status: :fresh,
              authority_ref: authority_ref,
              route_scope: route.scope,
              route_claim_identity: route.claim_identity,
-             message_roots: message_roots
+             message_roots: message_roots(page.messages)
            }}
       end
     else
@@ -780,7 +771,7 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
 
   defp current_source_page(reader, scope, _target, %{"source_window" => window}) do
     # Re-read all cited threads and channel activity through now in one bounded
-    # query. A thread-only read would incorrectly discard sibling source refs.
+    # strict query (trim_background: false) for legacy channel-batch obligations.
     window =
       Map.put(
         window,
@@ -794,6 +785,83 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
   defp current_source_page(reader, scope, target, _payload) do
     reader.read_thread(scope, target["thread_ts"], limit: 200, max_bytes: 1_048_576)
   end
+
+  defp message_roots(messages) when is_list(messages) do
+    Map.new(messages, fn msg ->
+      # SlackMirror.Reader rows carry `thread_ts` (empty string for thread roots);
+      # accept `root_thread_ts` too for normalized test fixtures.
+      root =
+        cond do
+          is_binary(msg["thread_ts"]) and msg["thread_ts"] != "" ->
+            msg["thread_ts"]
+
+          is_binary(msg["root_thread_ts"]) and msg["root_thread_ts"] != "" ->
+            msg["root_thread_ts"]
+
+          true ->
+            msg["message_ts"]
+        end
+
+      {msg["message_ts"], root}
+    end)
+  end
+
+  # For legacy channel-batch obligations (with source_window), every message in
+  # source_authority must appear unchanged in page.messages. For per-thread
+  # obligations (read_thread), messages inside the target thread are checked
+  # directly from page.messages while any explicitly cited sibling messages are
+  # checked by exact message key via latest_states/2 — avoiding sibling thread
+  # history or unrelated channel traffic competing with the 200-row budget.
+  defp verify_source_authority(reader, scope, messages, current, payload)
+       when is_list(messages) and is_list(current) do
+    expected =
+      Enum.filter(messages, fn message ->
+        is_map(message) and is_integer(message["message_ts_us"]) and
+          is_integer(message["observed_version"])
+      end)
+
+    current_by_key = Map.new(current, &{&1["message_ts_us"], &1})
+
+    {present, missing} =
+      Enum.split_with(expected, &Map.has_key?(current_by_key, &1["message_ts_us"]))
+
+    cond do
+      Enum.any?(present, fn message ->
+        current_by_key[message["message_ts_us"]]["version"] != message["observed_version"]
+      end) ->
+        {:ok, :changed}
+
+      missing == [] ->
+        {:ok, :unchanged}
+
+      Map.has_key?(payload, "source_window") ->
+        {:ok, :changed}
+
+      function_exported?(reader, :latest_states, 2) ->
+        keys = Enum.map(missing, & &1["message_ts_us"])
+
+        with {:ok, states} when is_map(states) <- reader.latest_states(scope, keys) do
+          changed? =
+            Enum.any?(missing, fn message ->
+              case Map.get(states, message["message_ts_us"]) do
+                %{"version" => version, "deleted" => false} ->
+                  version != message["observed_version"]
+
+                _missing_or_deleted ->
+                  true
+              end
+            end)
+
+          {:ok, if(changed?, do: :changed, else: :unchanged)}
+        end
+
+      true ->
+        {:ok, :changed}
+    end
+  end
+
+  defp verify_source_authority(_reader, _scope, _messages, _current, _payload),
+    do: {:ok, :unchanged}
 
   defp expected_product_authority(authority, target) do
     if authority["triage_enabled"] == true and
@@ -878,25 +946,6 @@ defmodule SalixIM.Triage.SlackEffectAdapter.Freshness do
   end
 
   defp self_message?(_message, _authority), do: false
-
-  defp source_state_changed?(messages, current) when is_list(messages) and is_list(current) do
-    expected =
-      Enum.filter(messages, fn message ->
-        is_map(message) and is_integer(message["message_ts_us"]) and
-          is_integer(message["observed_version"])
-      end)
-
-    current_by_key = Map.new(current, &{&1["message_ts_us"], &1})
-
-    Enum.any?(expected, fn message ->
-      case current_by_key[message["message_ts_us"]] do
-        %{"version" => version} -> version != message["observed_version"]
-        _missing -> true
-      end
-    end)
-  end
-
-  defp source_state_changed?(_messages, _current), do: false
 
   defp source_versions(messages) when is_list(messages) do
     for %{"message_ts_us" => timestamp, "observed_version" => version} <- messages,

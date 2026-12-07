@@ -66,6 +66,7 @@ import { StagedImports } from "./staged-imports";
 export interface SynchronicityProvider {
   subscribeChanges?(listener: () => void): () => void;
   state(input: void): Promise<SynchronicityState> | SynchronicityState;
+  whenStarted?(signal?: AbortSignal): Promise<void>;
   list(input: SynchronicityListInput): Promise<SynchronicityListResult>;
   read(input: SynchronicityReadInput): Promise<SynchronicityReadResult>;
   saveDownload(input: SynchronicitySaveDownloadInput): Promise<FilesSaveDownloadResult>;
@@ -473,6 +474,28 @@ export class SynchronicityNodeService implements SynchronicityProvider {
       throw error;
     });
     return this.#starting;
+  }
+
+  /**
+   * Resolves once any in-flight lifecycle turn (`start`, `restart`, `setDomain`,
+   * or `close`) settles, or immediately when none is running or `signal` aborts.
+   * Does not wait for background identity-enrollment retries after `start()` returns.
+   */
+  async whenStarted(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
+    const pending = this.#lifecycleTail;
+    if (!signal) {
+      await pending;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      signal.addEventListener("abort", done, { once: true });
+      void pending.then(done, done);
+    });
   }
 
   #startWithReporting(forceDaemonStart: boolean, signal: AbortSignal) {

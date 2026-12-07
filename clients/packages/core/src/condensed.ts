@@ -111,9 +111,12 @@ export class Condensed {
       const ctx = this.#ctx;
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
       const group =
-        this.#workspaces.resolveForAccount(account.value, prefer)?.group_id ?? null;
+        (yield* this.#workspaces.resolveOrRefresh(
+          account.value,
+          prefer,
+          Priority.shown
+        ))?.group_id ?? null;
       if (!group) {
         this.#publish(prefer, { group: null, state: null, error: true });
         return;

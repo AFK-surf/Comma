@@ -90,6 +90,49 @@ defmodule SalixIM.CollaborationWakeGateTest do
       assert Enum.any?(req["recent_context"], &(&1["from"] == "assistant"))
     end
 
+    test "resolves participant display names from top-level user_name when metadata has no sender_name" do
+      conv = collab_conversation()
+
+      host_msg = %{
+        "seq" => 1,
+        "message_id" => "msg_1",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "usr_host",
+        "user_name" => "Alice",
+        "content" => [%{"type" => "text", "text" => "Opening task"}],
+        "created_at" => 10_000,
+        "metadata" => %{}
+      }
+
+      member_msg = %{
+        "seq" => 2,
+        "message_id" => "msg_2",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "usr_member",
+        "user_name" => "Bob",
+        "content" => [%{"type" => "text", "text" => "Can you check this, Alice?"}],
+        "created_at" => 20_000,
+        "metadata" => %{"context_only" => true}
+      }
+
+      assert {:ok, req} =
+               CollaborationWakeGate.build_request(
+                 conv,
+                 [host_msg, member_msg],
+                 2,
+                 1,
+                 false,
+                 30_000
+               )
+
+      assert [
+               %{"id" => "p1", "role" => "host", "name" => "Alice"},
+               %{"id" => "p2", "role" => "member", "name" => "Bob"}
+             ] = req["participants"]
+    end
+
     test "returns :empty when no candidate context_only messages exist past split_seq" do
       conv = collab_conversation()
       messages = [user_msg(1, "usr_host", "开场", context_only: false), worker_msg(2, "收到")]

@@ -462,6 +462,179 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
              )
   end
 
+  test "per-thread freshness checks target thread via read_thread and cited sibling messages by key via latest_states while legacy channel obligations keep strict read_channel" do
+    Process.put(:product_authority, product_authority())
+
+    target_row = %{
+      "actor_kind" => "user",
+      "actor_id" => "U_TARGET",
+      "message_ts" => "100.000001",
+      "thread_ts" => "",
+      "message_ts_us" => 100_000_001,
+      "version" => 1
+    }
+
+    per_thread_claim = %{
+      obligation_id: "triage-product-" <> String.duplicate("d", 64),
+      claim_token: "triage-product-claim-per-thread",
+      payload: %{
+        "run_id" => "run-per-thread",
+        "target" => %{
+          "connect_id" => "connect-1",
+          "connect_generation" => "generation-1",
+          "workspace_id" => "T1",
+          "channel_id" => "C1",
+          "thread_ts" => "100.000001"
+        },
+        "product_identity" => %{
+          "project_salix_group_id" => "group-1",
+          "salix_agent_id" => "agent-1"
+        },
+        "target_cutoff" => %{"event_message_timestamps" => ["100.000001"]},
+        "source_messages" => [%{"message_ts" => "100.000001"}],
+        "source_authority" => [
+          %{
+            "message_ts" => "100.000001",
+            "message_ts_us" => 100_000_001,
+            "observed_version" => 1
+          }
+        ],
+        "delegations" => [
+          %{
+            "task" => "Handle target question",
+            "source_refs" => ["slack://T1/C1/100.000001/100.000001"]
+          }
+        ]
+      }
+    }
+
+    # Uncited sibling edits and new unrelated channel messages are outside read_thread.
+    Process.put(:clickhouse_thread_page, %{
+      messages: [target_row],
+      reactions: [],
+      complete?: true
+    })
+
+    assert {:ok, %{status: :fresh}} = Freshness.check(per_thread_claim, freshness_opts())
+
+    assert {:ok, [%{"index" => 0, "status" => "routed", "source_count" => 1}]} =
+             SalixIM.Triage.DelegationEffect.apply(per_thread_claim,
+               freshness_port: Freshness,
+               delegation_port: __MODULE__.ChannelDelegationPort,
+               port_opts: freshness_opts()
+             )
+
+    # A new reply inside the target thread still suppresses stale as :new_source_message.
+    target_reply = %{
+      "actor_kind" => "user",
+      "actor_id" => "U_TARGET",
+      "message_ts" => "106.000001",
+      "thread_ts" => "100.000001",
+      "message_ts_us" => 106_000_001,
+      "version" => 1
+    }
+
+    Process.put(:clickhouse_thread_page, %{
+      messages: [target_row, target_reply],
+      reactions: [],
+      complete?: true
+    })
+
+    assert {:ok, %{status: :stale, reason: :new_source_message}} =
+             Freshness.check(per_thread_claim, freshness_opts())
+
+    # Editing the target thread message itself still suppresses stale as :source_state_changed.
+    Process.put(:clickhouse_thread_page, %{
+      messages: [Map.put(target_row, "version", 2)],
+      reactions: [],
+      complete?: true
+    })
+
+    assert {:ok, %{status: :stale, reason: :source_state_changed}} =
+             Freshness.check(per_thread_claim, freshness_opts())
+
+    # Persisted legacy channel obligation (with source_window) keeps strict read_channel
+    # semantics: new top-level answer -> :new_source_message, incomplete page -> :freshness_window_incomplete.
+    unrelated_newer_row = %{
+      "actor_kind" => "user",
+      "actor_id" => "U_OTHER",
+      "message_ts" => "105.000001",
+      "thread_ts" => "",
+      "message_ts_us" => 105_000_001,
+      "version" => 1
+    }
+
+    legacy_channel_claim =
+      put_in(per_thread_claim, [:payload, "source_window"], %{
+        "oldest_ts_us" => 100_000_001,
+        "latest_ts_us" => 100_000_001,
+        "thread_roots" => ["100.000001"]
+      })
+
+    Process.put(:clickhouse_thread_page, %{
+      messages: [target_row, unrelated_newer_row],
+      reactions: [],
+      complete?: true
+    })
+
+    assert {:ok, %{status: :stale, reason: :new_source_message}} =
+             Freshness.check(legacy_channel_claim, freshness_opts())
+
+    Process.put(:clickhouse_thread_page, %{
+      messages: [target_row],
+      reactions: [],
+      complete?: false
+    })
+
+    assert {:ok, %{status: :stale, reason: :freshness_window_incomplete}} =
+             Freshness.check(legacy_channel_claim, freshness_opts())
+
+    # Per-thread public reply citing a message from a sibling thread:
+    # read_thread covers the target thread; latest_states/2 verifies the cited
+    # sibling message by exact key without reading sibling thread history.
+    cited_reply_claim =
+      per_thread_claim
+      |> put_in([:payload, "source_authority"], [
+        %{
+          "message_ts" => "100.000001",
+          "message_ts_us" => 100_000_001,
+          "observed_version" => 1
+        },
+        %{
+          "message_ts" => "101.000001",
+          "message_ts_us" => 101_000_001,
+          "observed_version" => 1
+        }
+      ])
+      |> put_in([:payload, "delegations"], [])
+
+    Process.put(:clickhouse_thread_page, %{
+      messages: [target_row],
+      reactions: [],
+      complete?: true
+    })
+
+    Process.put(:clickhouse_latest_states, %{
+      101_000_001 => %{"version" => 1, "deleted" => false}
+    })
+
+    assert {:ok, %{status: :fresh}} = Freshness.check(cited_reply_claim, freshness_opts())
+
+    Process.put(:clickhouse_latest_states, %{
+      101_000_001 => %{"version" => 2, "deleted" => false}
+    })
+
+    assert {:ok, %{status: :stale, reason: :source_state_changed}} =
+             Freshness.check(cited_reply_claim, freshness_opts())
+
+    Process.put(:clickhouse_latest_states, %{
+      101_000_001 => %{"version" => 1, "deleted" => true}
+    })
+
+    assert {:ok, %{status: :stale, reason: :source_state_changed}} =
+             Freshness.check(cited_reply_claim, freshness_opts())
+  end
+
   defmodule ChannelDelegationPort do
     def prepare(_claim, _delegation, request_id), do: {:ok, request_id}
     def commit(request_id), do: {:ok, %{"disposition" => "routed", "request_id" => request_id}}
@@ -605,6 +778,11 @@ defmodule SalixIM.Triage.SlackEffectAdapterTest do
       )
 
       {:ok, Process.get(:clickhouse_thread_page)}
+    end
+
+    def latest_states(_scope, keys) do
+      states = Process.get(:clickhouse_latest_states, %{})
+      {:ok, Map.take(states, keys)}
     end
   end
 

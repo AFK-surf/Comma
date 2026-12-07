@@ -430,6 +430,67 @@ defmodule SalixAnalytics.AgentTelemetryQueriesClickHouseTest do
     assert row["salix_agent_id"] == "ag-int"
   end
 
+  test "usage_hours adds up one UTC day of Comma for Teams calls by hour, person and account" do
+    usage = fn key, at, extra ->
+      llm(
+        key,
+        "sess-u",
+        "ag-u",
+        at,
+        Keyword.merge(
+          [
+            tenant_id: "t-usage",
+            surface: "bridge",
+            status: "ok",
+            model: "codex-mini",
+            prompt_tokens: 1_000,
+            completion_tokens: 10,
+            cache_read_input_tokens: 400,
+            requester: "bft_user|u1",
+            model_account_id: ""
+          ],
+          extra
+        )
+      )
+    end
+
+    {:ok, 5} =
+      ClickHouseTyped.insert([
+        usage.("u:1", ~U[2026-07-11 02:10:00Z], []),
+        usage.("u:2", ~U[2026-07-11 02:50:00Z], prompt_tokens: 300_000),
+        # Older than the columns: no person or account recorded.
+        usage.("u:3", ~U[2026-07-11 03:00:00Z], requester: nil, model_account_id: nil),
+        # Another day, and a failed call that used nothing.
+        usage.("u:4", ~U[2026-07-12 00:00:00Z], []),
+        usage.("u:5", ~U[2026-07-11 04:00:00Z],
+          status: "error",
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cache_read_input_tokens: 0
+        )
+      ])
+
+    assert {:ok, rows} = Queries.usage_hours(~D[2026-07-11], [200_000])
+    rows = Enum.filter(rows, &(&1["tenant_id"] == "t-usage"))
+
+    hour = fn h -> DateTime.to_unix(DateTime.new!(~D[2026-07-11], Time.new!(h, 0, 0))) end
+    num = fn v -> if is_binary(v), do: String.to_integer(v), else: v end
+
+    summary =
+      rows
+      |> Enum.map(
+        &{num.(&1["hour"]), &1["person"], num.(&1["tier"]), num.(&1["calls"]),
+         num.(&1["recorded"])}
+      )
+      |> Enum.sort()
+
+    assert summary == [
+             {hour.(2), "bft_user|u1", 0, 1, 1},
+             {hour.(2), "bft_user|u1", 1, 1, 1},
+             {hour.(3), "", 0, 1, 0}
+           ]
+  end
+
   test "llm_overview counts retries and measures first word from streaming calls only" do
     assert {:ok, [row]} = Queries.llm_overview("t1", @window)
 

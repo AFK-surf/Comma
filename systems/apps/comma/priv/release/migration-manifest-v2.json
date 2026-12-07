@@ -7819,14 +7819,13 @@
       "version": 20261203151100,
       "phase": "expand",
       "source": "systems/apps/salix_store/priv/repo/migrations/20261203151100_index_conversation_search_tenant.exs",
-      "checksum": "sha256:229e0eb86bb13ce147da18c699c0c56fbce4a2fae7d123ffe2a6d6dc1a8f0ed6",
+      "checksum": "sha256:129ddbb318297bfbcbead32d32b38d100c18e78fbb893d2673647eb5651fc165",
       "execution": {
         "transactional": false,
         "idempotent": true,
-        "timeoutSeconds": 900
+        "timeoutSeconds": 600
       },
       "postconditions": [
-        "postgres.index/conversation_search_documents_tenant_short_grams_idx=valid",
         "postgres.index/conversation_search_documents_tenant_message_time_idx=valid"
       ],
       "repair": "concurrent_index_retry"
@@ -7988,6 +7987,229 @@
         "idempotent": true
       },
       "repair": "retry_exact_version_idempotently"
+    },
+    {
+      "id": "comma-20261207103000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261207103000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261207103000_add_workspace_always_on_admin_audit_actions.exs",
+      "postconditions": [
+        "postgres.comma_admin_audit_events.action=allows-workspace-always-on-admin-actions"
+      ],
+      "checksum": "sha256:caf46b337516360161d22ef2b378360160a1195136fb45aa1c4122533917febb",
+      "execution": {
+        "transactional": false,
+        "idempotent": true
+      },
+      "repair": "retry_exact_version_idempotently"
+    },
+    {
+      "id": "analytics-20261207120000",
+      "owner": "analytics",
+      "store": "clickhouse",
+      "version": 20261207120000,
+      "source": "systems/apps/salix_analytics/priv/clickhouse/migrations/20261207120000_add_llm_requester_and_account.sql",
+      "checksum": "sha256:d40a36484a69f679fb53b84fbb00a16d315f062a6ad661df8dac5bb3aa9abc20",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "clickhouse.column/llm_call_events.requester=present",
+        "clickhouse.column/llm_call_events.model_account_id=present",
+        "clickhouse.column/llm_call_events_v2.requester=present",
+        "clickhouse.column/llm_call_events_v2.model_account_id=present"
+      ],
+      "repair": "inspect_statement_postconditions_then_rerun_exact_version"
+    },
+    {
+      "id": "salix-20261207120100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261207120100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261207120100_create_llm_usage_hours.exs",
+      "checksum": "sha256:a7f51037d854c1b8500b317b350bf0574ed8c98c692224ada4ccdbb38a2844a0",
+      "postconditions": [
+        "postgres.table/salix_llm_usage_hours=present",
+        "postgres.table/salix_llm_usage_days=present"
+      ]
+    },
+    {
+      "id": "salix-20261207120200",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261207120200,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261207120200_index_conversation_participant_sessions.exs",
+      "checksum": "sha256:02f6f8ebf6473f1e41aea769f9b35491a471f6416381adcd5dafc0716fe62d3d",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.index/salix_conversation_participants_session=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261208100000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261208100000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261208100000_park_agent_session_history_transfer.exs",
+      "checksum": "sha256:1d4ff5e735db69010a1316957594ecc2381a551672a73b824a6d6ccf69b3384c",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.column/agent_session_history_states.parked_cold_through=present-nullable",
+        "postgres.index/agent_session_history_pending_work=valid",
+        "postgres.index/agent_session_history_due=absent"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261208100100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261208100100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261208100100_drop_redundant_prefix_indexes.exs",
+      "checksum": "sha256:763eebc2fb1bf7e5d55523b156dbc15d5e4d3fa9721264c7923872bb97e27eee",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.index/agent_group_api_keys_group_id_index=absent",
+        "postgres.index/compute_migration_items_run_id_legacy_id_index=absent",
+        "postgres.index/compute_workloads_allocation_id_index=absent",
+        "postgres.index/runtime_subscription_bindings_tenant_id_account_id_index=absent",
+        "postgres.index/salix_task_feed_entries_conversation_idx=absent"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "bridge-20261208100200",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261208100200,
+      "phase": "expand",
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261208100200_drop_redundant_prefix_indexes.exs",
+      "checksum": "sha256:dc77f277b6445aa31c65e369a2c9774c47cbfb010c88b9ae597d8c776cc90da8",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.index/feishu_app_bindings_org_id_index=absent",
+        "postgres.index/org_sso_identities_org_id_provider_index=absent",
+        "postgres.index/search_grants_org_id_subject_kind_subject_id_index=absent"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261208100300",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261208100300,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261208100300_drop_redundant_prefix_indexes.exs",
+      "checksum": "sha256:57010ffe301acd0fdef531b20eeb4fee156098b0f0b9dbd0b1e8097510f15d2f",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.index/comma_linear_agent_sessions_installation_id_index=absent",
+        "postgres.index/comma_task_collaborators_host_user_id_index=absent"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261208110000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261208110000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261208110000_add_delete_user_admin_audit_action.exs",
+      "checksum": "sha256:c175deef6bb2a589d36ba35e4c9d88af735650ae138e73eda53e9d3f9b5330f3",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.constraint/comma_admin_audit_events.comma_admin_audit_action_valid=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "comma-20261208110100",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261208110100,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261208110100_index_oauth_tokens_sub.exs",
+      "checksum": "sha256:41108b31b168dc5ccd667adaa7bcc52024229c5dc9bebd1c9db1a637a27f2c5a",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.index/oauth_tokens_sub_idx=present"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261208120000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261208120000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261208120000_index_conversation_search_group_message_time.exs",
+      "checksum": "sha256:c1e1b683d7e2ba8622d140c7b0f22e623c156b3e99e059319c0b9646335a94a3",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/conversation_search_documents_group_message_time_idx=valid",
+        "postgres.index/conversation_search_documents_tenant_short_grams_idx=absent"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261208130000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261208130000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261208130000_create_salix_tenant_purge_queue.exs",
+      "checksum": "sha256:fb7a4a72b3299d02bc5a6d19c68a399c01d172237f1fada9483713aad5c60ac9",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/salix_tenant_purge_queue=present",
+        "postgres.index/salix_tenant_purge_queue_due_idx=valid"
+      ],
+      "repair": "rerun_step"
     }
   ],
   "orderingConstraints": [

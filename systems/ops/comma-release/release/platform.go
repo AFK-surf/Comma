@@ -578,7 +578,7 @@ func (p KubectlPlatform) ensureJobCreated(ctx context.Context, spec JobSpec) (ma
 }
 
 func (p KubectlPlatform) waitForJob(ctx context.Context, name string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, 35*time.Minute)
+	waitCtx, cancel := context.WithTimeout(ctx, releaseJobWaitTimeout)
 	defer cancel()
 	pendingTimeout := p.JobPendingTimeout
 	if pendingTimeout <= 0 {
@@ -870,7 +870,7 @@ bin/comma eval "$COMMA_RELEASE_BOOT_EXPRESSION"`}, "envFrom": []any{map[string]a
 		"metadata": map[string]any{"labels": map[string]string{"app.kubernetes.io/name": "comma-release"}, "annotations": podAnnotations},
 		"spec":     podSpec,
 	}
-	jobSpec := map[string]any{"ttlSecondsAfterFinished": 86400, "activeDeadlineSeconds": 2100, "backoffLimit": 0, "template": template}
+	jobSpec := map[string]any{"ttlSecondsAfterFinished": 86400, "activeDeadlineSeconds": ReleaseJobActiveDeadlineSeconds, "backoffLimit": 0, "template": template}
 	return map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",

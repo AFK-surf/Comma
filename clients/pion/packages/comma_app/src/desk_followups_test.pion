@@ -159,7 +159,7 @@ fn briefing(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::Rou
 }
 
 fn routine(id : String, title : String, action : Option[comma_app_state::RoutineAction]) -> comma_app_state::RoutineItem {
-  comma_app_state::RoutineItem::{ id, title, text: "From the release channel", action, source_id: "src-" + id, source_url: "https://example.com/" + id, image_url: "" }
+  comma_app_state::RoutineItem::{ id, title, text: "From the release channel", action, source_id: "src-" + id, source_url: "https://example.com/" + id, image_url: "", detail: comma_app_state::routine_detail_none }
 }
 
 test "Home: the briefing's rows in the deck; an action handles its row, Mark as done dismisses one, Refresh asks once" {
@@ -174,7 +174,9 @@ test "Home: the briefing's rows in the deck; an action handles its row, Mark as 
   debug_assert(shows(t, "Reply to the release thread") && shows(t, "Review the roadmap") && shows(t, "Draft a reply"), "rows: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label="Draft a reply")
   t.run_shown(400.0)
-  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Draft a reply to the release thread")), "its prompt sent to the Router")
+  // (the message composed as buildReviewExecutePrompt does: its verb, then where it came from (the card's title where
+  // the row names no source))
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Help me with: Draft a reply to the release thread (Today)")), "its prompt sent to the Router")
   debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r1", "https://example.com/r1")) && !shows(t, "Reply to the release thread"), "handled: gone")
   // (Mark as done, the card's check (HomeFirstPrinciples' handleDismiss), dismisses the row)
   // (the task's card has its own Mark as done above: the briefing row's is the last)
@@ -182,10 +184,13 @@ test "Home: the briefing's rows in the deck; an action handles its row, Mark as 
   let (dx, dy, dw, dh) = dones[dones.length() - 1].rect
   t.tap(dx + dw / 2.0, dy + dh / 2.0)
   t.run_shown(400.0)
-  debug_assert(fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")) && !shows(t, "Review the roadmap"), "dismissed: gone")
+  // (off the deck at once; dismissed on the server once its Undo window (5 s) ends)
+  debug_assert(!shows(t, "Review the roadmap") && !fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "gone, held for Undo")
+  t.run_shown(5300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "dismissed")
   debug_assert(m.recommendations.get().cards.length() == 0 && t.query(view::Role::Button, label=msg("home_review_edit_in_chat")) is None, "every row gone: nothing left of it")
-  t.click(view::Role::Button, label=msg("common_refresh"))
-  t.click(view::Role::Button, label=msg("common_refresh"))
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
   t.run_shown(200.0)
   let mut asked = 0
   for e in fx {
@@ -264,12 +269,13 @@ test "New task: the place chosen from the Machine chip: a Monoid workspace's sta
   t.click(view::Role::Button, label=msg("station_task_cloud"))
   t.run_shown(400.0)
   debug_assert(shows(t, "Smoke Lab · alpha") && shows(t, "Smoke Lab · beta") && shows(t, msg("coding_repo")), "the places: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label="Smoke Lab · beta")
+  // (the places are the menu's rows (MenuPopover), the one chosen ticked)
+  t.click(view::Role::MenuItem, label="Smoke Lab · beta")
   t.run_shown(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetStation("dev-1", "st-b")), "the station chosen")
   t.click(view::Role::Button, label="Smoke Lab · beta")
   t.run_shown(400.0)
-  t.click(view::Role::Button, label=msg("coding_repo"))
+  t.click(view::Role::MenuItem, label=msg("coding_repo"))
   t.run_shown(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("", "", "")), "a repository, not named yet")
   t.click(view::Role::Button, label=msg("station_task_create"))

@@ -1,5 +1,9 @@
-import { forwardRef, useCallback, useLayoutEffect } from "react";
-import { placeRichCaretAtPlainOffset, readRichSelectionRange } from "./dom/caret";
+import { forwardRef, useCallback, useEffect, useLayoutEffect } from "react";
+import {
+  placeRichCaretAtPlainOffset,
+  readRichSelectionRange,
+  snapCaretPastTrailingTokenSpacer,
+} from "./dom/caret";
 import { useTextEditContextMenuState } from "../../menu";
 import { AiInputEditMenu } from "../AiInputEditMenu";
 import { createPlainAiInputRichValue } from "../richText";
@@ -75,6 +79,20 @@ export const AiInputRichEditor = forwardRef<HTMLDivElement, AiInputRichEditorPro
         caretHandleRef.current = null;
       };
     }, [caretHandleRef, editorRef, tokenMapRef]);
+
+    useEffect(() => {
+      const editor = editorRef.current;
+      if (!editor || immutable) return undefined;
+      const handleNativeBeforeInput = (event: InputEvent) => {
+        if (event.inputType?.startsWith("insert")) {
+          snapCaretPastTrailingTokenSpacer(editor);
+        }
+      };
+      editor.addEventListener("beforeinput", handleNativeBeforeInput);
+      return () => {
+        editor.removeEventListener("beforeinput", handleNativeBeforeInput);
+      };
+    }, [editorRef, immutable]);
 
     const setEditorRef = useCallback(
       (node: HTMLDivElement | null) => {

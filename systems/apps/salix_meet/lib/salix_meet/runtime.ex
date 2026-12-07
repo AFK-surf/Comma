@@ -108,6 +108,55 @@ defmodule SalixMeet.Runtime do
   end
 
   @doc """
+  Stops the Group's meeting agent (if configured), asks any projected meetings
+  to leave, and terminates their `SalixMeet.Meeting` processes across all
+  connected nodes. Idempotent when the Group has no meetings.
+  """
+  @spec stop_all_for_group(String.t(), String.t()) :: :ok | {:error, term()}
+  def stop_all_for_group(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    agent_stop =
+      case stop_for_group(tenant_id, group_id) do
+        {:ok, _agent} -> :ok
+        {:error, :not_found} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+
+    with :ok <- agent_stop do
+      stop_projected_meetings(group_id, nil, 0)
+    end
+  end
+
+  def stop_all_for_group(_tenant_id, _group_id), do: :ok
+
+  @max_stop_meeting_pages 100
+
+  defp stop_projected_meetings(_group_id, _cursor, page) when page >= @max_stop_meeting_pages,
+    do: :ok
+
+  defp stop_projected_meetings(group_id, cursor, page) do
+    opts = if is_nil(cursor), do: [limit: 50], else: [limit: 50, cursor: cursor]
+
+    case SalixStore.MeetingGroupProjections.list_recent_group(group_id, opts) do
+      {:ok, %{meeting_ids: ids, next_cursor: next}} ->
+        Enum.each(ids, fn meeting_id ->
+          _ = leave(group_id, meeting_id)
+          :ok = SalixMeet.Meeting.stop_cluster(meeting_id)
+        end)
+
+        if is_nil(next),
+          do: :ok,
+          else: stop_projected_meetings(group_id, next, page + 1)
+
+      {:error, :invalid} ->
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
   Deliver a meeting provider/runtime event into the group's meeting agent.
 
   This commits directly to the meeting agent state and AgentWorkspace. It does not enqueue
@@ -244,6 +293,7 @@ defmodule SalixMeet.Runtime do
         case Store.get(meeting_id) do
           {:ok, %{"state" => state}, _etag} ->
             state = stringify(state || %{})
+
             payload = %{
               "meeting_id" => meeting_id,
               "tenant_id" => state["tenant_id"],

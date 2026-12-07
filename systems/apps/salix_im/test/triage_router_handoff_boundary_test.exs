@@ -516,6 +516,445 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
     assert lifecycle == settled_lifecycle
   end
 
+  defmodule CmftAckDispatcher do
+    def maybe_dispatch_staged_delivery(_agent_id, _entry, _opts),
+      do: {:cmft_forward, fn -> {:ok, %{"ok" => true}} end}
+  end
+
+  defmodule FreshSlackMirrorReader do
+    def read_thread(_scope, root_ts, _opts) do
+      {:ok,
+       %{
+         messages: [
+           %{
+             "message_ts" => root_ts,
+             "message_ts_us" => 1_789_113_600_000_001,
+             "thread_ts" => "",
+             "version" => 1,
+             "actor_id" => "U_USER",
+             "text" => "Need investigation",
+             "deleted" => false
+           }
+         ],
+         reactions: [],
+         complete?: true
+       }}
+    end
+  end
+
+  test "mixed CMFT turn persists real Tasks through SalixIM.Provider while blocking settled replays and cloud passive bypasses",
+       %{router: router, session_id: session_id} do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
+    group = router["group_id"]
+    router_id = router["agent_id"]
+
+    worker =
+      SalixAgent.TestSupport.create_control_agent_in_group!(router["tenant_id"], group, %{
+        "role" => "worker"
+      })
+
+    overrides = [
+      {:salix_agent, :cmft_inbound_dispatcher, CmftAckDispatcher},
+      {:salix_agent, :im_provider_mod, SalixIM.Provider},
+      {:salix_im, :triage_delegation_mod, TargetAuthority},
+      {:salix_im, :slack_triage_clickhouse_reader_mod, FreshSlackMirrorReader}
+    ]
+
+    previous =
+      Enum.map(overrides, fn {app, key, value} ->
+        old = SystemsRuntime.fetch_env(app, key)
+        SystemsRuntime.put_env(app, key, value)
+        {app, key, old}
+      end)
+
+    on_exit(fn ->
+      for {app, key, old} <- previous do
+        case old do
+          {:ok, value} -> SystemsRuntime.put_env(app, key, value)
+          :error -> SystemsRuntime.delete_env(app, key)
+        end
+      end
+    end)
+
+    connect_id = SalixStore.Ids.new_connect_id()
+    connect_gen = SalixStore.ULID.generate()
+    root_ts = "1789113600.000001"
+
+    connect = %{
+      "tenant_id" => router["tenant_id"],
+      "group_id" => group,
+      "provider" => "slack",
+      "connect_id" => connect_id,
+      "connect_generation" => connect_gen,
+      "workspace_id" => "T_MIXED",
+      "approved_channel_id" => "C_MIXED",
+      "inbound_agent_id" => router_id,
+      "bot_token" => "xoxb-synthetic-never-used",
+      "bot_user_id" => "U_BOT",
+      "bot_id" => "B_BOT",
+      "app_id" => "A_BOT",
+      "oauth_completed_at" => 1,
+      "triage_enabled" => true,
+      "triage_provisioned_at" => 1
+    }
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(SalixStore.Keys.ctl_im_connect(group, connect_id), connect)
+
+    {:ok, _} =
+      SalixStore.SlackTriageChannels.provision(%{
+        "tenant_id" => router["tenant_id"],
+        "group_id" => group,
+        "connect_id" => connect_id,
+        "installation_generation" => connect_gen,
+        "workspace_id" => "T_MIXED",
+        "channel_id" => "C_MIXED",
+        "channel_name" => "mixed"
+      })
+
+    {:ok, live_authority} =
+      SalixIM.ProviderConnects.get_slack_triage_authority(
+        router["tenant_id"],
+        group,
+        connect_id,
+        "C_MIXED"
+      )
+
+    route_scope = %{
+      "tenant_id" => router["tenant_id"],
+      "group_id" => group,
+      "connect_id" => connect_id,
+      "connect_generation" => live_authority["connect_generation"],
+      "workspace_id" => "T_MIXED",
+      "channel_id" => "C_MIXED",
+      "root_thread_ts" => root_ts
+    }
+
+    assert {:ok, :triage} =
+             SalixIM.Provider.Slack.ThreadRouteOwner.claim_triage(
+               route_scope,
+               String.duplicate("c", 64)
+             )
+
+    seed_triage_turn = fn task_text ->
+      {namespace, obligation, _project_id} =
+        seed_original!(router, %{
+          "target" => %{
+            "connect_id" => connect_id,
+            "connect_generation" => live_authority["connect_generation"],
+            "workspace_id" => "T_MIXED",
+            "channel_id" => "C_MIXED",
+            "thread_ts" => root_ts
+          },
+          "target_cutoff" => %{"event_message_timestamps" => [root_ts]},
+          "source_messages" => [
+            %{
+              "message_ts" => root_ts,
+              "message_ts_us" => 1_789_113_600_000_001,
+              "observed_version" => 1
+            }
+          ],
+          "delegations" => [
+            %{
+              "task" => task_text,
+              "source_refs" => ["source-A"],
+              "worker_ref" => "comma-agent://" <> worker["agent_id"]
+            }
+          ]
+        })
+
+      ref = "triage-delegation:#{obligation}:0"
+
+      origin = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_system",
+        "source_message_id" => ref,
+        "agent_group_id" => group,
+        "triage_delegation" => %{
+          "schema" => "comma.triage-delegation-origin.v1",
+          "namespace_key" => TriageKeys.namespace_key(namespace),
+          "obligation_id" => obligation,
+          "index" => 0,
+          "request_id" => ref,
+          "router_agent_id" => router_id,
+          "group_id" => group
+        }
+      }
+
+      {obligation, ref, origin}
+    end
+
+    stage_cmft = fn source_id, origin ->
+      assert {:ok, :committed, []} =
+               SalixAgent.AgentActor.SessionDelivery.stage(
+                 router_id,
+                 %{
+                   source_message_id: source_id,
+                   payload: %{
+                     session_id: session_id,
+                     kind: "user",
+                     role: "user",
+                     content: "input " <> source_id,
+                     trusted_origin: origin
+                   }
+                 },
+                 cmft_check: true
+               )
+    end
+
+    {obligation_1, triage_ref_1, triage_origin_1} = seed_triage_turn.("Inspect Turn 1")
+    schedule_id = "schedule:sch_brief:1700000000"
+    human_id = "slack:C_MIXED:1789113605.000001"
+
+    human_origin = %{
+      "provider" => "slack",
+      "source_actor_type" => "provider_user",
+      "source_message_id" => human_id,
+      "agent_group_id" => group,
+      "provider_context" => %{
+        "connect_id" => connect_id,
+        "channel_id" => "C_MIXED",
+        "thread_ts" => "1789113605.000001"
+      }
+    }
+
+    stage_cmft.(schedule_id, nil)
+    stage_cmft.(triage_ref_1, triage_origin_1)
+    stage_cmft.(human_id, human_origin)
+
+    mixed_opts = [
+      role: "router",
+      source_message_ids: [schedule_id, triage_ref_1, human_id],
+      requester_source_message_ids: [human_id],
+      origins: %{human_id => human_origin}
+    ]
+
+    # 1. Valid mixed turn: triage_delegation_ref creates a real canonical Triage Task.
+    assert {:ok, %{error: false, content: triage_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Inspect Turn 1",
+                 "content" => "Inspect Turn 1 source",
+                 "triage_delegation_ref" => triage_ref_1
+               },
+               mixed_opts
+             )
+
+    triage_task_id = Jason.decode!(triage_json)["conversation_id"]
+    assert {:ok, triage_task} = Conversations.get_group_conversation(group, triage_task_id)
+    assert triage_task["source_refs"]["triage_obligation_id"] == obligation_1
+
+    # 2. Valid mixed turn: explicit own_work creates a real ordinary Task without Triage refs.
+    assert {:ok, %{error: false, content: own_work_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "PR merge brief",
+                 "content" => "Run PR merge brief",
+                 "own_work" => true
+               },
+               mixed_opts
+             )
+
+    own_work_task_id = Jason.decode!(own_work_json)["conversation_id"]
+    assert {:ok, own_work_task} = Conversations.get_group_conversation(group, own_work_task_id)
+    assert own_work_task["source_refs"]["triage_obligation_id"] == nil
+    assert own_work_task["source_refs"]["task_reply_source"] == nil
+
+    # 3. Valid mixed turn: signed human source creates a real human Task without hitting Triage auth.
+    assert {:ok, %{error: false, content: human_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Human request",
+                 "content" => "Handle human question",
+                 "source_message_id" => human_id
+               },
+               mixed_opts
+             )
+
+    human_task_id = Jason.decode!(human_json)["conversation_id"]
+    assert {:ok, human_task} = Conversations.get_group_conversation(group, human_task_id)
+    assert human_task["source_refs"]["triage_obligation_id"] == nil
+    assert length(tasks(group)) == 3
+
+    # 4. Idempotency and negative boundaries: repeating the same Triage ref
+    # returns the same Task, while forged/non-Session refs, forged schedules,
+    # truncated batches, and unsigned human selections persist no new Task.
+    assert {:ok, %{error: false, content: triage_repeat_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Inspect Turn 1",
+                 "content" => "Inspect Turn 1 source",
+                 "triage_delegation_ref" => triage_ref_1
+               },
+               mixed_opts
+             )
+
+    assert Jason.decode!(triage_repeat_json)["conversation_id"] == triage_task_id
+
+    {_obligation_2, triage_ref_2, triage_origin_2} = seed_triage_turn.("Unstaged Turn 2")
+
+    # Unstaged Triage ref (not delivered to this Session) is rejected.
+    assert {:ok, %{error: true, error_class: "triage_delegation_ref_unknown"}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Unstaged ref",
+                 "content" => "Unstaged ref",
+                 "triage_delegation_ref" => triage_ref_2
+               },
+               role: "router",
+               source_message_ids: [triage_ref_2, human_id],
+               requester_source_message_ids: [human_id],
+               origins: %{human_id => human_origin}
+             )
+
+    # Pure Triage + forged non-Session schedule cannot unlock own_work.
+    stage_cmft.(triage_ref_2, triage_origin_2)
+
+    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Forged schedule own_work",
+                 "content" => "Forged schedule own_work",
+                 "own_work" => true
+               },
+               role: "router",
+               source_message_ids: ["schedule:never_delivered:1", triage_ref_2],
+               requester_source_message_ids: [triage_ref_2],
+               origins: %{triage_ref_2 => triage_origin_2}
+             )
+
+    # Truncated mixed batch fails closed on own_work.
+    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Truncated own_work",
+                 "content" => "Truncated own_work",
+                 "own_work" => true
+               },
+               Keyword.put(mixed_opts, :source_message_ids_truncated, true)
+             )
+
+    # Unsigned human source cannot bypass token signing.
+    assert {:ok, %{error: true, error_class: "task_source_invalid"}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               %{
+                 "connect_id" => "internal",
+                 "agent_id" => worker["agent_id"],
+                 "runs_on" => %{"kind" => "default"},
+                 "title" => "Unsigned human",
+                 "content" => "Unsigned human",
+                 "source_message_id" => human_id
+               },
+               role: "router",
+               source_message_ids: [human_id, triage_ref_2],
+               requester_source_message_ids: [triage_ref_2],
+               origins: %{triage_ref_2 => triage_origin_2}
+             )
+
+    # 5. Cloud passive context riding beside Triage cannot unlock own_work or persist a Task.
+    cloud_ctx =
+      %{
+        agent_id: router_id,
+        session_id: session_id,
+        tenant_id: router["tenant_id"],
+        group_id: group,
+        role: "router",
+        runtime_kind: :internal,
+        llm_tool_envelope: true,
+        source_message_ids: [triage_ref_2, "meeting-passive-1"],
+        context_only_source_message_ids: ["meeting-passive-1"],
+        passive_source_message_ids: ["meeting-passive-1"],
+        trusted_origins: [
+          triage_origin_2,
+          %{
+            "provider" => "feishu",
+            "source_actor_type" => "provider_system",
+            "source_message_id" => "meeting-passive-1",
+            "agent_group_id" => group
+          }
+        ]
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    cloud_ctx =
+      Map.put(
+        cloud_ctx,
+        :tool_disclosure,
+        SalixAgent.ToolDisclosure.materialize("router", :internal, cloud_ctx)
+      )
+
+    assert [%{error: true, error_class: "triage_delegation_ref_required"}] =
+             SalixAgent.Tools.execute(
+               [
+                 %{
+                   id: "cloud-passive-own-work",
+                   name: "call",
+                   args: %{
+                     "tool" => "im_api.internal.task.create",
+                     "params" => %{
+                       "connect_id" => "internal",
+                       "agent_id" => worker["agent_id"],
+                       "runs_on" => %{"kind" => "default"},
+                       "title" => "Passive bypass",
+                       "content" => "Passive bypass",
+                       "own_work" => true
+                     }
+                   }
+                 }
+               ],
+               cloud_ctx
+             )
+
+    assert length(tasks(group)) == 3
+  end
+
   defp seed_original!(router, payload_overrides \\ %{}) do
     run_id = "handoff-read-" <> SalixStore.ULID.generate()
     namespace = "handoff-boundary"

@@ -232,15 +232,30 @@ export class Store {
   insertSession(s: NewSession): void {
     this.#with((changes) => {
       this.#run(
-        `INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, created_at, last_active_at, told_notes, fast)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, created_at, last_active_at, told_notes, fast, host)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         s.key, s.connect, s.scope ?? "thread", s.title ?? null, s.createdBy ?? null, s.runtime, s.profile, flag(s.profilePinned ?? false),
         s.model ?? null, s.effort ?? null, s.workspace, s.cwd ?? null, s.runtimeSessionId ?? null, s.token, s.createdAt, s.lastActiveAt,
         // A new session begins with today's instructions: no note is news to it.
-        latestNote(), optFlag(s.fast),
+        latestNote(), optFlag(s.fast), s.host ?? null,
       );
       changes.push({ type: "session", key: s.key });
     });
+  }
+
+  /// The workspace instance host (`salix:<id>`) this session belongs to, when scoped to one; null otherwise.
+  sessionHostOf(key: string): string | null {
+    const r = this.#one("SELECT host FROM sessions WHERE key = ?", key);
+    return typeof r?.host === "string" && r.host !== "" ? r.host : null;
+  }
+
+  /// The workspace instance host (`salix:<id>`) owning a thread's home/primary session; null when unscoped.
+  threadHostOf(thread: number): string | null {
+    const t = this.#one("SELECT home FROM threads WHERE id = ?", thread);
+    if (t === undefined) return null;
+    if (typeof t.home === "string" && t.home !== "") return this.sessionHostOf(t.home);
+    const r = this.#one("SELECT s.host FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.host IS NOT NULL LIMIT 1", thread);
+    return typeof r?.host === "string" && r.host !== "" ? r.host : null;
   }
 
   /// Moves a session to another profile (its transcripts are shared by its runtime's profiles); `pinned` keeps it there.
@@ -459,8 +474,11 @@ export class Store {
     this.#with((changes) => {
       const kept: number[] = [];
       const removed: number[] = [];
+      const sessionHost = this.sessionHostOf(key);
+      const threadHosts = new Map<number, string | null>();
       this.#tx(() => {
         const threads: number[] = this.#all("SELECT thread FROM thread_sessions WHERE session = ?", key).map((r) => r.thread);
+        for (const thread of threads) threadHosts.set(thread, this.threadHostOf(thread));
         this.#run("DELETE FROM thread_sessions WHERE session = ?", key);
         this.#run("DELETE FROM task_session_slots WHERE session = ?", key);
         this.#run("DELETE FROM deliveries WHERE session = ?", key);
@@ -493,9 +511,9 @@ export class Store {
         this.#archived = this.#archived.filter(([id]) => id !== thread);
         rmSync(this.#threadFile(thread), { force: true });
       }
-      changes.push({ type: "sessionRemoved", key });
+      changes.push({ type: "sessionRemoved", key, host: sessionHost });
       // Clients drop what they keep of the threads that went with it.
-      for (const id of removed) changes.push({ type: "threadRemoved", id });
+      for (const id of removed) changes.push({ type: "threadRemoved", id, host: threadHosts.get(id) ?? sessionHost });
       for (const id of kept) changes.push({ type: "thread", id, entries: [] });
     });
   }
@@ -609,8 +627,8 @@ export class Store {
     return this.#with((changes) => {
       const { thread, added, createdThread } = this.#tx(() => {
         this.#run(
-          `INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, created_at, last_active_at, told_notes, fast)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, created_at, last_active_at, told_notes, fast, host)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           session.key,
           session.connect,
           session.scope ?? "thread",
@@ -629,6 +647,7 @@ export class Store {
           session.lastActiveAt,
           latestNote(),
           optFlag(session.fast),
+          session.host ?? null,
         );
 
         let resolved: ThreadRow | null = existingThreadId !== null ? this.getThread(existingThreadId) : null;
@@ -2045,8 +2064,15 @@ export class Store {
 
   /// The rows changed after rev `since`, the first `limit` of them by rev: Tasks as they are now, and the tombstones of
   /// those deleted (not yet pruned).
-  taskIndexSince(since: number, limit: number): TaskIndexRow[] {
-    return this.#all("SELECT thread, rev, removed, json FROM task_index WHERE rev > ? ORDER BY rev LIMIT ?", since, limit).map((r) => ({
+  taskIndexSince(since: number, limit: number, host?: string | null): TaskIndexRow[] {
+    const rows =
+      host && host.startsWith("salix:")
+        ? this.#all(
+            "SELECT thread, rev, removed, json FROM task_index WHERE rev > ? AND (host = ? OR (host IS NULL AND ? = 'salix:device')) ORDER BY rev LIMIT ?",
+            since, host, host, limit,
+          )
+        : this.#all("SELECT thread, rev, removed, json FROM task_index WHERE rev > ? ORDER BY rev LIMIT ?", since, limit);
+    return rows.map((r) => ({
       thread: r.thread, rev: r.rev, removed: r.removed !== 0, json: r.json,
     }));
   }
@@ -2168,7 +2194,7 @@ export class Store {
   #indexTask(id: number): void {
     const t = this.#one("SELECT * FROM threads WHERE id = ?", id);
     if (t === undefined || t.surface !== COMMA_STATION_SURFACE) return;
-    const prev = this.#one("SELECT rev, json, removed, marked, labels FROM task_index WHERE thread = ?", id);
+    const prev = this.#one("SELECT rev, json, removed, marked, labels, host FROM task_index WHERE thread = ?", id);
     const was: Json | undefined = prev !== undefined && prev.removed === 0 ? parsed(prev.json) : undefined;
     const archived = t.archived_at !== null;
     const sessions = this.threadSessions(id).map((m) => m.session);
@@ -2190,12 +2216,13 @@ export class Store {
       model: elsewhere === null ? (session?.model ?? null) : typeof started?.model === "string" ? started.model : null,
       labels: labelsOf(prev?.labels),
     };
-    if (was !== undefined && prev.json === JSON.stringify({ ...body, rev: prev.rev })) return;
+    const host = session?.host ?? null;
+    if (was !== undefined && prev.json === JSON.stringify({ ...body, rev: prev.rev }) && (prev.host ?? null) === host) return;
     const rev = this.#nextTaskRev();
     this.#run(
-      `INSERT INTO task_index (thread, rev, json, removed) VALUES (?, ?, ?, 0)
-       ON CONFLICT (thread) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0`,
-      id, rev, JSON.stringify({ ...body, rev }),
+      `INSERT INTO task_index (thread, rev, json, removed, host) VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT (thread) DO UPDATE SET rev = excluded.rev, json = excluded.json, removed = 0, host = excluded.host`,
+      id, rev, JSON.stringify({ ...body, rev }), host,
     );
   }
 

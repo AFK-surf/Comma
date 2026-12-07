@@ -415,6 +415,7 @@ pub struct AudioHost {
   // (what the last recording ended as: the file kept, or why none: what the tests and the smoke test read)
   pub mut last_path : String
   pub mut last_said : String
+  pub mut last_bytes : ImmArray[Byte]
   mut dictation : Bool
   // Told each time a recording ends (its phase back to idle): what waits on it looks then, not every frame.
   idle : Array[() -> Unit]
@@ -436,6 +437,7 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     seq: 0,
     last_path: "",
     last_said: "",
+    last_bytes: [].to_imm(),
     dictation: false,
     idle: [],
   }
@@ -453,7 +455,9 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
   self.ctl = AtomicInt::new(0)
   self.dictation = dictation
   self.phase.set(RecPhase::RecStarting)
-  let path = self.dir + "/" + RECORDING_PREFIX + self.seq.to_string() + ".wav"
+  let ts = signals::untracked(fn() { self.bridge.model.clock.get() })
+  let suffix = if ts > 0L { ts.to_string() + "-" + self.seq.to_string() } else { self.seq.to_string() }
+  let path = self.dir + "/" + RECORDING_PREFIX + suffix + ".wav"
   if !self.worker.send(AudioCmd::Record(device, path, self.scripted, self.ctl)) {
     self.phase.set(RecPhase::RecIdle)
     return false
@@ -544,6 +548,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.level.set(0.0)
       self.last_path = path
       self.last_said = "saved " + ms.to_string() + " ms"
+      self.last_bytes = small
       if self.dictation && small.length() > 0 {
         let b = Bytes::new(small.length())
         for i in 0..<small.length() {
@@ -556,33 +561,39 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
         } else {
           notice(comma_host::refusal_words(a.refused), comma_app_state::NoticeTone::NoticeFailed)
         }
-      } else {
+      } else if self.dictation {
         notice(comma_app::en_zh("Recording saved", "录音已保存"), comma_app_state::NoticeTone::NoticeDone)
       }
+      // (a meeting recording is NOT marked saved until MoreHost confirms its cloud upload)
     }
     AudioEv::NoAudio => {
       self.phase.set(RecPhase::RecIdle)
       self.last_path = ""
       self.last_said = "no audio"
+      self.last_bytes = [].to_imm()
       voice_idle(comma_app::en_zh("The microphone gave no sound", "麦克风没有采集到声音"))
     }
     AudioEv::Cancelled => {
       self.phase.set(RecPhase::RecIdle)
       self.last_said = "cancelled"
+      self.last_bytes = [].to_imm()
     }
     AudioEv::Unavailable(why) => {
       self.phase.set(RecPhase::RecIdle)
       self.last_said = "unavailable"
+      self.last_bytes = [].to_imm()
       voice_idle(why)
     }
     AudioEv::Denied => {
       self.phase.set(RecPhase::RecIdle)
       self.last_said = "denied"
+      self.last_bytes = [].to_imm()
       voice_idle(comma_app::en_zh("The system does not let Comma use the microphone. Allow it in the system's privacy settings.", "系统未允许 Comma 使用麦克风，请在系统隐私设置中允许。"))
     }
     AudioEv::Failed(why) => {
       self.phase.set(RecPhase::RecIdle)
       self.last_said = "failed: " + why
+      self.last_bytes = [].to_imm()
       voice_idle(why)
     }
   }

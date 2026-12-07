@@ -508,6 +508,71 @@ defmodule SalixAnalytics.AgentTelemetryQueries do
   end
 
   @doc """
+  The model calls of every Comma for Teams Group on one UTC day, added up by
+  tenant, Group, hour, Session, model, person, account, how far the prompt
+  reached into `context_tiers` (a price can depend on it) and whether the
+  call's counters were all reported. A failed call that used nothing is left
+  out.
+
+  One read covers every tenant: no tenant has an index (see the seam notes),
+  so a read of one costs the same. `SalixWeb.LLMUsageRollup` is its only
+  caller.
+  """
+  @spec usage_hours(Date.t(), [pos_integer()]) :: result()
+  def usage_hours(%Date{} = day, context_tiers) do
+    columns =
+      "source, source_key, version, metered_at, tenant_id, group_id, surface, status," <>
+        " session_id, sku, model, requester, model_account_id, usage_reported," <>
+        " prompt_tokens_reported, completion_tokens_reported, cache_read_tokens_reported," <>
+        " prompt_tokens, completion_tokens, cache_read_input_tokens, cache_write_input_tokens"
+
+    # A day more on each side, as `events/2` does.
+    dates =
+      " WHERE event_date >= toDate({day:String}) - 1 AND event_date <= toDate({day:String}) + 1" <>
+        " AND surface = 'bridge'"
+
+    sql = fn db ->
+      """
+      SELECT tenant_id, group_id,
+             toUnixTimestamp(toStartOfHour(observed_at, 'UTC')) AS hour,
+             ifNull(session_id, '') AS session,
+             ifNull(nullIf(sku, 'unknown'), ifNull(model, '')) AS model_id,
+             ifNull(requester, '') AS person,
+             ifNull(model_account_id, '') AS account,
+             arrayCount(size -> prompt_tokens > size, {tiers:Array(UInt64)}) AS tier,
+             ifNull(usage_reported, true) AND ifNull(prompt_tokens_reported, true)
+               AND ifNull(completion_tokens_reported, true)
+               AND ifNull(cache_read_tokens_reported, true)
+               AND prompt_tokens + completion_tokens > 0 AS reported,
+             max(isNotNull(model_account_id)) AS recorded,
+             count() AS calls,
+             sum(prompt_tokens) AS input,
+             sum(completion_tokens) AS output,
+             sum(cache_read_input_tokens) AS cache_read,
+             sum(cache_write_input_tokens) AS cache_write
+      FROM (
+        SELECT * FROM (
+          SELECT #{columns}, observed_at FROM #{db}.llm_call_events_v2#{dates}
+          UNION ALL
+          SELECT #{columns}, #{parse_metered_at()} AS observed_at
+          FROM #{db}.llm_call_events#{dates}
+        ) #{converge()}
+      )
+      WHERE toDate(observed_at, 'UTC') = toDate({day:String})
+        AND (status = 'ok' OR prompt_tokens + completion_tokens > 0)
+      GROUP BY tenant_id, group_id, hour, session, model_id, person, account, tier, reported
+      FORMAT JSONEachRow
+      """
+    end
+
+    ClickHouseRead.run(
+      sql,
+      [day: Date.to_iso8601(day), tiers: "[#{Enum.join(context_tiers, ",")}]"],
+      query: "usage_hours"
+    )
+  end
+
+  @doc """
   Q3 counts, parameterized: one row per
   `(provider, model, entrypoint, status, error_type, http_status)` with
   `calls` and `retried`. The caller rolls up totals and picks each group's

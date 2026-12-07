@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SynchronicityState } from "@comma/native-bridge";
+import { resolveLocalDriveTarget } from "../modules/synchronicity/local-path";
 import {
   SynchronicityNodeService,
   parseSynchAdoptTree,
@@ -1617,6 +1618,123 @@ describe("SynchronicityNodeService space management", () => {
       service.setDomain({ domain: "default.acme.example" })
     ).resolves.toMatchObject({ status: "ready" });
     expect(commands.calls).toContainEqual(["daemon", "start"]);
+    await service.close();
+  });
+
+  it("resolveLocalDriveTarget waits for an in-flight start() to reach ready", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const control = new FakeSynchControl({
+      spaces,
+      run: (command) => {
+        if ("id" in command) return idOutput;
+        if ("sourceLs" in command) return "comma-drive fs /x\n";
+        return "";
+      },
+    });
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control,
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: join(dataDir, "Comma Drive") },
+      deviceName: "Studio",
+      runCommand: async (_command, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return { code: 1, stderr: "stopped", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          entered.resolve();
+          await release.promise;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+
+    const starting = service.start();
+    await entered.promise;
+    let resolved = false;
+    const targetPromise = resolveLocalDriveTarget(service).then((result) => {
+      resolved = true;
+      return result;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    release.resolve();
+    await expect(targetPromise).resolves.toEqual({
+      localRoot: "/x",
+      space: "comma-drive",
+    });
+    await starting;
+    await service.close();
+  });
+
+  it("resolveLocalDriveTarget fails promptly when start() settles into error or waitingOn", async () => {
+    const { service: failing } = readyService(
+      {},
+      {
+        "daemon status": { code: 1, stderr: "stopped" },
+        "daemon start": { code: 1, stderr: "daemon failed" },
+      }
+    );
+    const failingStart = failing.start();
+    await expect(resolveLocalDriveTarget(failing)).rejects.toThrow(
+      "Drive is unavailable. Open Drive and try again."
+    );
+    await failingStart;
+    await failing.close();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { service: pending, table } = readyService();
+      table.id = pendingIdOutput;
+      const pendingStart = pending.start();
+      await expect(resolveLocalDriveTarget(pending)).rejects.toThrow(
+        "Drive is unavailable. Open Drive and try again."
+      );
+      await pendingStart;
+      await pending.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resolveLocalDriveTarget unblocks immediately when its signal aborts", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const service = new SynchronicityNodeService({
+      binaryPath,
+      control: new FakeSynchControl({ spaces }),
+      dataDir,
+      defaultSpace: { id: "comma-drive", root: join(dataDir, "Comma Drive") },
+      deviceName: "Studio",
+      runCommand: async (_command, args) => {
+        if (args[0] === "daemon" && args[1] === "status") {
+          return { code: 1, stderr: "stopped", stdout: "" };
+        }
+        if (args[0] === "daemon" && args[1] === "start") {
+          entered.resolve();
+          await release.promise;
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 0, stderr: "", stdout: "" };
+      },
+    });
+
+    const starting = service.start();
+    await entered.promise;
+    const controller = new AbortController();
+    const targetPromise = resolveLocalDriveTarget(service, {
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(targetPromise).rejects.toThrow(
+      "Drive is unavailable. Open Drive and try again."
+    );
+
+    release.resolve();
+    await starting;
     await service.close();
   });
 });

@@ -14,6 +14,8 @@ export interface SettingsSidebarItem {
   shortcut?: ReactNode;
   trailing?: ReactNode;
   onPress?: () => void;
+  /** Called on hover or focus so the category can warm its data before selection. */
+  onPrepare?: () => void;
 }
 
 const settingsSidebarItemClassName = (item: SettingsSidebarItem) =>
@@ -70,6 +72,9 @@ export const SettingsSidebarItemControl = ({ item }: { item: SettingsSidebarItem
             }
             item.onPress?.();
           }}
+          {...(item.onPrepare && !item.disabled
+            ? { onPointerEnter: item.onPrepare, onFocus: item.onPrepare }
+            : {})}
           {...stateProps}
         >
           <SidebarItemContent item={item} />
@@ -81,7 +86,12 @@ export const SettingsSidebarItemControl = ({ item }: { item: SettingsSidebarItem
   return (
     <AriaButton
       {...(item.ariaLabel ? { "aria-label": item.ariaLabel } : {})}
-      {...definedProps({ onPress: item.onPress, isDisabled: item.disabled })}
+      {...definedProps({
+        onPress: item.onPress,
+        onHoverStart: item.disabled ? undefined : item.onPrepare,
+        onFocus: item.disabled ? undefined : item.onPrepare,
+        isDisabled: item.disabled,
+      })}
       {...(item.selected ? { "aria-current": "page" as const } : {})}
       className={className}
       {...stateProps}

@@ -2,6 +2,7 @@
 name: apple-pim
 description: "Apple Calendar, Reminders, Contacts, Notes, Messages and Mail on the user's Mac: read and create events, reminders and notes, look people up, send messages, draft email, and run the user's Shortcuts."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 Shared procedure: `/.runtime/skills/service-access/SKILL.md`.

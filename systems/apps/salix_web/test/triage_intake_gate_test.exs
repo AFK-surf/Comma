@@ -463,6 +463,57 @@ defmodule SalixWeb.TriageIntakeGateTest do
     assert get_in(args, ["state", "target_message", "source_ref"]) == "source://run/s20"
   end
 
+  test "delayed processing keeps an immediate top-level answer in after_target_context ahead of later channel chatter" do
+    snapshot = %{
+      "slack_context" => %{
+        "messages" => [
+          %{
+            "ordinal" => 1,
+            "actor_ref" => "participant://run/u001",
+            "actor_kind" => "human",
+            "thread_ref" => "thread://run/t001",
+            "message_ref" => "msg://run/m001",
+            "text" => "Is the deploy broken?",
+            "source_ref" => "source://run/s001",
+            "observed_reactions" => []
+          },
+          %{
+            "ordinal" => 2,
+            "actor_ref" => "participant://run/u002",
+            "actor_kind" => "human",
+            "thread_ref" => "thread://run/t002",
+            "message_ref" => "msg://run/m002",
+            "text" => "Already fixed",
+            "source_ref" => "source://run/s002",
+            "observed_reactions" => []
+          },
+          %{
+            "ordinal" => 3,
+            "actor_ref" => "participant://run/u003",
+            "actor_kind" => "human",
+            "thread_ref" => "thread://run/t003",
+            "message_ref" => "msg://run/m003",
+            "text" => "Unrelated chatter an hour later",
+            "source_ref" => "source://run/s003",
+            "observed_reactions" => []
+          }
+        ],
+        "decision_target" => %{
+          "source_ref" => "source://run/s001",
+          "syntactic_addressee" => "none",
+          "link_refs" => []
+        }
+      }
+    }
+
+    payload = TriageIntakeGate.build_payload(snapshot)
+
+    assert [
+             %{"text" => "Already fixed", "same_thread" => false},
+             %{"text" => "Unrelated chatter an hour later", "same_thread" => false}
+           ] = payload["after_target_context"]
+  end
+
   defp jev_dual_response(class_choice, class_probs, wake_choice, wake_probs) do
     %{
       "model" => "jev-1.13.0",

@@ -6,7 +6,6 @@
 import "comma_icons"
 import "comma_tokens"
 import "halt"
-import "mbt_compat"
 import "signals"
 import "ui"
 import "view"
@@ -38,7 +37,7 @@ pub fn input_node(
   let px = if sm { tw(3.0) } else { tw(3.5) }
   let icon_side = if sm { tw(4.0) } else { tw(5.0) }
   let icon_room = if sm { tw(9.0) } else { tw(10.0) }
-  let typed : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+  let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = parent.box(fn(f : view::View) -> Unit {
     let writing = fn() {
       match typed.v {
@@ -52,6 +51,8 @@ pub fn input_node(
     .min_height(view::Live::Is(Some(height)))
     .min_width(view::Live::Is(Some(0.0)))
     .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    .points(view::Live::By(disabled))
+    .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
     face(
       f,
       fn() { comma_tokens::radius_md },
@@ -131,7 +132,9 @@ pub fn input_node(
       let _ = t
       .grow(view::Live::Is(1.0))
       .presses(view::Live::By(fn() { !disabled() }))
+      .points(view::Live::By(disabled))
       .focusable(view::Live::By(fn() { !disabled() }), keys=0)
+      .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else { view::Cursor::IBeam }) }))
       typed.v = Some(t)
     })
   })
@@ -152,7 +155,7 @@ pub fn text_area_node(parent : view::View, field : ui::Field, placeholder~ : Str
 /// `label` shown over the input (form/label.tsx `text-sm font-medium text-secondary`) and its `hint` under it
 /// (form/hint-text.tsx `text-sm text-tertiary`), `width` wide. The input's node.
 pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String = "", hint~ : String = "", placeholder~ : String = "", width~ : Double = tw(80.0), disabled~ : () -> Bool = fn() { false }, invalid~ : () -> Bool = fn() { false }) -> view::View {
-  let made : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+  let made : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c.width(view::Live::Is(Some(width))).gap(view::Live::Is(tw(1.5)))
     if label != "" {

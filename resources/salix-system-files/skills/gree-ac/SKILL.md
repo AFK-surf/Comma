@@ -2,6 +2,7 @@
 name: gree-ac
 description: "Read and control Gree air conditioners on the user's local network through a gateway (格力空调, and other brands with a Gree Wi-Fi module): power, mode, target temperature, fan speed, swing, quiet, turbo and sleep. Use with the home-gateway skill when the user asks about an air conditioner or AC (空调), or says a room is too hot or too cold."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Gree Air Conditioners

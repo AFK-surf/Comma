@@ -2611,6 +2611,43 @@ describe("ConversationChannel", () => {
         status: "failed",
       },
     ]);
+
+    const teamApi = createConversationApi();
+    const teamChannel = createChannel(teamApi, {
+      locale: "zh-CN",
+      requestIds: ["req_team_cap", "req_team_pool"],
+    });
+    const capSend = start(teamChannel.send("团队限额"));
+    teamApi.rejectSend(
+      0,
+      new CommaApiError(402, "billing_unavailable", {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_member_cap",
+      })
+    );
+    await expect(capSend).rejects.toThrow("billing_unavailable");
+    expect(teamChannel.getSnapshot().pending[0]).toMatchObject({
+      error: "你在该公司工作空间的个人当月限额已用完，请联系组织管理员调整额度。",
+      failureAction: "billing",
+      status: "failed",
+    });
+
+    const poolSend = start(teamChannel.send("团队额度池"));
+    teamApi.rejectSend(
+      1,
+      new CommaApiError(402, "billing_unavailable", {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_pool_exhausted",
+      })
+    );
+    await expect(poolSend).rejects.toThrow("billing_unavailable");
+    expect(teamChannel.getSnapshot().pending[1]).toMatchObject({
+      error: "本周期公司工作空间共享额度池已用完，请联系组织管理员。",
+      failureAction: "billing",
+      status: "failed",
+    });
   });
 
   it("reconciles optimistic sends when Salix echoes the request id as message_id only", async () => {

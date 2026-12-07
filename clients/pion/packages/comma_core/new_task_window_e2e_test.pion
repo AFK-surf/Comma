@@ -1,0 +1,109 @@
+// The New task window's core end to end through `FakeHost`: the cloud models read as models.ts reads them (catalog,
+// profiles, Agents) and listed as `cloudTaskModels` lists them, a Task on the model chosen (`model: {id}`), a request
+// through a grant (task-requests.ts `send`), a failed sandbox Task tried again under its request id, and the window's
+// choice kept per workspace on the device.
+
+import "comma_protocol"
+
+fn nw_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  h
+}
+
+let nw_catalog : String = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"},\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"}},\"models\":[" +
+  "{\"id\":\"claude-opus-5-5\",\"name\":\"Opus 5.5\",\"family\":\"Opus\",\"vendor\":\"anthropic\",\"efforts\":[],\"routes\":{\"anthropic\":{\"model\":\"claude-opus-5-5\",\"protocol\":\"anthropic\"}}}," +
+  "{\"id\":\"gpt-6-1\",\"name\":\"GPT-6.1\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-6.1\",\"protocol\":\"responses\"}}}," +
+  "{\"id\":\"gemini-4\",\"name\":\"Gemini 4\",\"vendor\":\"google\",\"efforts\":[],\"routes\":{\"google\":{\"model\":\"gemini-4\",\"protocol\":\"chat_completions\"}}}]}"
+
+// (an Anthropic key on; a ChatGPT plan signed out: only Opus is served)
+let nw_profiles : String = "{\"accounts\":[" +
+  "{\"id\":\"pf_a\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"disabled\":false,\"status\":\"ok\",\"version\":\"1\",\"models\":null}," +
+  "{\"id\":\"pf_c\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"disabled\":false,\"status\":\"expired\",\"version\":\"1\"}],\"next\":\"\"}"
+
+fn nw_models(h : FakeHost, agents : String) -> Array[comma_protocol::CloudTaskModel] {
+  h.cmd(CoreCmd::ReadTaskModels)
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, nw_catalog), "the catalog read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, nw_profiles), "the profiles read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents), "the Agents read")
+  h.core.task_models()
+}
+
+test "New task core: the cloud models are the served ones, the Workspace's default first; a Team's its platform list, the built-in one named" {
+  let h = nw_host()
+  let personal = nw_models(h, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}")
+  debug_assert(personal.length() == 2 && personal[0].id == "" && personal[0].default && !personal[0].explicit && personal[1].id == "claude-opus-5-5" && personal[1].name == "Opus 5.5", "built-in first, then the served Opus: \{personal.length()}")
+  let chosen = nw_models(h, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus-5-5\",\"reasoning_effort\":null,\"allow_paid\":true}}}")
+  debug_assert(chosen.length() == 1 && chosen[0].id == "claude-opus-5-5" && chosen[0].default, "a catalog choice: no built-in in a personal workspace")
+  let team = nw_models(h, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"gemini-4\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"gemini-4\",\"gpt-6-1\"]}")
+  debug_assert(team.length() == 3 && team[0].id == "gemini-4" && team[0].default && team[1].id == "gpt-6-1" && team[2].id == "" && team[2].explicit, "a Team: its platform models, the default first, the built-in last and named")
+}
+
+test "New task core: a Task on the chosen cloud model sends model {id}; the built-in one named sends {kind: platform}" {
+  let h = nw_host()
+  h.cmd(CoreCmd::StartTaskAt("key_model_1", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("claude-opus-5-5")))
+  match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"text\":\"Plan it\",\"model\":{\"id\":\"claude-opus-5-5\"}"), "model id: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "no start")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 201, "{\"task_id\":\"t1\",\"group_id\":\"g_1\"}"), "made")
+  h.cmd(CoreCmd::StartTaskAt("key_model_2", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("")))
+  match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"model\":{\"kind\":\"platform\"}"), "platform: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "no start")
+  }
+}
+
+test "New task core: a request through a grant is made once under its key; refused, the server's words are kept" {
+  let h = nw_host()
+  h.cmd(CoreCmd::SendTaskRequest("key_req_1", "gt-mia", "  Review the deck  "))
+  let body = match h.find("POST", "/v1/comma/task-request-targets/gt-mia/requests") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(body.starts_with("{\"content\":\"Review the deck\",\"client_request_id\":\"people-req_") && body.ends_with("\",\"sender_workspace_id\":\"ws_1\"}"), "send's fields: \{body}")
+  h.cmd(CoreCmd::SendTaskRequest("key_req_1", "gt-mia", "Review the deck"))
+  debug_assert(h.respond("POST", "/v1/comma/task-request-targets/gt-mia/requests", 201, "{\"id\":\"rq_1\",\"status\":\"pending\"}"), "sent once")
+  debug_assert(!h.has_request("POST", "/v1/comma/task-request-targets/gt-mia/requests"), "not twice")
+  match h.core.started_task("key_req_1") {
+    Some(StartState::Started(_, id)) => debug_assert(id == "rq_1", "sent")
+    _ => debug_assert(false, "not sent")
+  }
+  h.cmd(CoreCmd::SendTaskRequest("key_req_2", "gt-mia", "Again"))
+  debug_assert(h.respond("POST", "/v1/comma/task-request-targets/gt-mia/requests", 429, "{\"error\":{\"code\":\"rate_limited\",\"message\":\"Mia takes no more requests today\"}}"), "refused")
+  match h.core.started_task("key_req_2") {
+    Some(StartState::StartFailed(_, why)) => debug_assert(why == "Mia takes no more requests today", "the server's words: \{why}")
+    _ => debug_assert(false, "not refused")
+  }
+}
+
+test "New task core: a sandbox Task that failed goes again under the same request id (the same Task)" {
+  let h = nw_host()
+  let crid = fn() { match h.find("POST", "/v1/comma/workspaces/ws_1/coding/sessions") { Some(r) => { let b = r.req.body.unwrap_or(""); let at = b.index_of("\"client_request_id\":\""); b.slice(at + 21, at + 21 + 20) }; None => "" } }
+  h.cmd(CoreCmd::StartTaskAt("key_sandbox", "", "Fix it", comma_protocol::TaskPlace::RepoPlace("acme", "app", "")))
+  let first = crid()
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions", 500, "{\"error\":\"internal_error\"}"), "500")
+  h.cmd(CoreCmd::StartTaskAt("key_sandbox", "", "Fix it", comma_protocol::TaskPlace::RepoPlace("acme", "app", "")))
+  debug_assert(first != "" && crid() == first, "after a 500: the same id")
+}
+
+test "New task core: the window's choice is kept per workspace on the device, the most recent 32" {
+  let h = nw_host()
+  h.cmd(CoreCmd::KeepNewTaskChoice("", "stillfail:dev_1\tst_2", "model:claude-opus-5-5"))
+  h.cmd(CoreCmd::KeepNewTaskChoice("ws_2", "sandbox:acme/app", ""))
+  debug_assert(h.core.new_task_choice("") == Some(("stillfail:dev_1\tst_2", "model:claude-opus-5-5")), "the current workspace's")
+  debug_assert(h.core.new_task_choice("ws_2") == Some(("sandbox:acme/app", "")), "another's apart")
+  h.cmd(CoreCmd::KeepNewTaskChoice("ws_1", "salix", "builtin"))
+  debug_assert(h.core.new_task_choice("ws_1") == Some(("salix", "builtin")) && h.core.new_task_choice("ws_2") == Some(("sandbox:acme/app", "")), "replaced in place")
+  for i in 0..<40 {
+    h.cmd(CoreCmd::KeepNewTaskChoice("ws_x" + i.to_string(), "salix", ""))
+  }
+  debug_assert(h.core.new_task_choice("ws_1") == None && h.core.new_task_choice("ws_x39") == Some(("salix", "")), "at most 32, the oldest dropped")
+}

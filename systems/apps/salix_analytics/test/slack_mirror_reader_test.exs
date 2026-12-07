@@ -388,6 +388,208 @@ defmodule SalixAnalytics.SlackMirror.ReaderTest do
     assert length(Mock.requests()) == 1
   end
 
+  test "read_channel prioritizes target thread rows over older background and keeps target-thread overflow fail-closed" do
+    base = thread_row()
+    base_ts_us = 1_787_019_000_000_000
+
+    bg_rows =
+      for n <- 1..200 do
+        ts_us = base_ts_us + n * 250_000
+
+        ts =
+          "#{div(ts_us, 1_000_000)}.#{String.pad_leading(Integer.to_string(rem(ts_us, 1_000_000)), 6, "0")}"
+
+        base
+        |> Map.put("message_ts", ts)
+        |> Map.put("message_ts_us", ts_us)
+        |> Map.put("thread_ts", "")
+        |> Map.put("text", "bg-#{n}")
+      end
+
+    target_ts_us = base_ts_us + 90_000_000
+    target_ts = "#{div(target_ts_us, 1_000_000)}.000000"
+
+    target_row =
+      base
+      |> Map.put("message_ts", target_ts)
+      |> Map.put("message_ts_us", target_ts_us)
+      |> Map.put("thread_ts", "")
+      |> Map.put("text", "target question")
+
+    window = %{
+      "oldest_ts_us" => target_ts_us - 120_000_000,
+      "latest_ts_us" => target_ts_us,
+      "thread_roots" => [target_ts]
+    }
+
+    # ClickHouse returns target rows first (ASC), then background rows newest-first (DESC), LIMIT 201.
+    index_rows =
+      [Map.put(index_row(target_row), "in_target", 1)] ++
+        Enum.map(Enum.reverse(bg_rows), &Map.put(index_row(&1), "in_target", 0))
+
+    expected_messages = Enum.drop(bg_rows, 1) ++ [target_row]
+
+    Mock.respond_with_many([
+      Enum.map_join(index_rows, "\n", &Jason.encode!/1),
+      Enum.map_join(expected_messages, "\n", &Jason.encode!/1),
+      ""
+    ])
+
+    assert {:ok, %{messages: messages, complete?: true, truncated_reason: nil}} =
+             Reader.read_channel(scope(), window,
+               limit: 200,
+               max_bytes: 1_048_576,
+               trim_background: true
+             )
+
+    assert length(messages) == 200
+    assert List.last(messages)["message_ts"] == target_ts
+    assert hd(messages)["text"] == "bg-2"
+
+    # When the target thread itself exceeds limit (201 target rows), read_channel still fails closed.
+    overflow_target_index =
+      for n <- 1..201 do
+        %{
+          "message_ts_us" => base_ts_us + n,
+          "payload_bytes" => 10,
+          "text_bytes" => 5,
+          "in_target" => 1
+        }
+      end
+
+    overflow_rows =
+      for n <- 1..200 do
+        ts_us = base_ts_us + n
+
+        ts =
+          "#{div(ts_us, 1_000_000)}.#{String.pad_leading(Integer.to_string(rem(ts_us, 1_000_000)), 6, "0")}"
+
+        base
+        |> Map.put("message_ts", ts)
+        |> Map.put("message_ts_us", ts_us)
+        |> Map.put("thread_ts", target_ts)
+      end
+
+    Mock.respond_with_many([
+      Enum.map_join(overflow_target_index, "\n", &Jason.encode!/1),
+      Enum.map_join(overflow_rows, "\n", &Jason.encode!/1)
+    ])
+
+    assert {:ok, %{complete?: false, truncated_reason: :count}} =
+             Reader.read_channel(scope(), window,
+               limit: 200,
+               max_bytes: 1_048_576,
+               trim_background: true
+             )
+
+    # Background bytes (payload or reactions) exceeding max_bytes trim background rather than truncating the target.
+    small_target =
+      base
+      |> Map.put("message_ts", target_ts)
+      |> Map.put("message_ts_us", target_ts_us)
+      |> Map.put("thread_ts", "")
+      |> Map.put("text", "ok")
+      |> Map.put("payload", "{}")
+
+    big_bg =
+      base
+      |> Map.put("message_ts", hd(bg_rows)["message_ts"])
+      |> Map.put("message_ts_us", hd(bg_rows)["message_ts_us"])
+      |> Map.put("thread_ts", "")
+      |> Map.put("text", String.duplicate("b", 40))
+      |> Map.put("payload", "{}")
+
+    Mock.respond_with_many([
+      Enum.map_join(
+        [
+          Map.put(index_row(small_target), "in_target", 1),
+          Map.put(index_row(big_bg), "in_target", 0)
+        ],
+        "\n",
+        &Jason.encode!/1
+      ),
+      Jason.encode!(small_target),
+      ""
+    ])
+
+    assert {:ok, %{messages: [returned], complete?: true, truncated_reason: nil}} =
+             Reader.read_channel(scope(), window,
+               limit: 200,
+               max_bytes: 20,
+               trim_background: true
+             )
+
+    assert returned["message_ts"] == target_ts
+
+    # Delayed processing: an answer 1s after the target beats 200 unrelated
+    # messages posted an hour later because background ordering prioritizes
+    # proximity to latest_ts_us.
+    answer_ts_us = target_ts_us + 1_000_000
+    answer_ts = "#{div(answer_ts_us, 1_000_000)}.000000"
+
+    answer_row =
+      base
+      |> Map.put("message_ts", answer_ts)
+      |> Map.put("message_ts_us", answer_ts_us)
+      |> Map.put("thread_ts", "")
+      |> Map.put("text", "Already fixed")
+
+    later_rows =
+      for n <- 1..200 do
+        ts_us = target_ts_us + 3_600_000_000 + n * 1_000_000
+        ts = "#{div(ts_us, 1_000_000)}.000000"
+
+        base
+        |> Map.put("message_ts", ts)
+        |> Map.put("message_ts_us", ts_us)
+        |> Map.put("thread_ts", "")
+        |> Map.put("text", "later-#{n}")
+      end
+
+    delayed_index =
+      [Map.put(index_row(target_row), "in_target", 1)] ++
+        [Map.put(index_row(answer_row), "in_target", 0)] ++
+        Enum.map(Enum.take(later_rows, 199), &Map.put(index_row(&1), "in_target", 0))
+
+    delayed_expected = [target_row, answer_row] ++ Enum.take(later_rows, 198)
+
+    Mock.respond_with_many([
+      Enum.map_join(delayed_index, "\n", &Jason.encode!/1),
+      Enum.map_join(delayed_expected, "\n", &Jason.encode!/1),
+      ""
+    ])
+
+    assert {:ok, %{messages: delayed_messages, complete?: true, truncated_reason: nil}} =
+             Reader.read_channel(scope(), window,
+               limit: 200,
+               max_bytes: 1_048_576,
+               trim_background: true
+             )
+
+    assert length(delayed_messages) == 200
+    assert Enum.at(delayed_messages, 0)["message_ts"] == target_ts
+    assert Enum.at(delayed_messages, 1)["text"] == "Already fixed"
+
+    # Without trim_background (default strict legacy channel read), 200 target
+    # rows plus 1 later channel message still fails closed with :count.
+    strict_overflow_index =
+      for n <- 1..201 do
+        %{
+          "message_ts_us" => base_ts_us + n,
+          "payload_bytes" => 10,
+          "text_bytes" => 5
+        }
+      end
+
+    Mock.respond_with_many([
+      Enum.map_join(strict_overflow_index, "\n", &Jason.encode!/1),
+      Enum.map_join(overflow_rows, "\n", &Jason.encode!/1)
+    ])
+
+    assert {:ok, %{complete?: false, truncated_reason: :count}} =
+             Reader.read_channel(scope(), window, limit: 200, max_bytes: 1_048_576)
+  end
+
   test "history returns channel-visible Slack objects newest first" do
     root = thread_row()
 

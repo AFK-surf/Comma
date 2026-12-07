@@ -93,6 +93,8 @@ defmodule SalixAgent.Tools.Schedules do
       |> put_optional(args, "timezone", :timezone)
       |> put_present(:name, ScheduleReceipt.title(arg(args, "title")))
       |> put_creator(ctx)
+      |> put_origin_chat(ctx)
+      |> put_present(:deliver_to, deliver_to(args))
 
     case schedules_mod().create(unique_id(), params) do
       {:ok, sched} ->
@@ -198,6 +200,46 @@ defmodule SalixAgent.Tools.Schedules do
       end
     end
   end
+
+  # Where the fired message posts, as the agent states it. Only that
+  # statement says it: the dashboard shows nothing for a schedule without it.
+  @deliver_to_keys ~w(provider connect_id chat_id chat_name)
+
+  defp deliver_to(args) do
+    case args["deliver_to"] || args[:deliver_to] do
+      %{} = target ->
+        target =
+          for key <- @deliver_to_keys,
+              value = target[key] || target[String.to_atom(key)],
+              is_binary(value),
+              value = String.trim(value),
+              value != "",
+              into: %{},
+              do: {key, String.slice(value, 0, 200)}
+
+        target =
+          case target_flag(args) do
+            nil -> target
+            private? -> Map.put(target, "private", private?)
+          end
+
+        if is_binary(target["provider"]) and is_binary(target["chat_id"]), do: target
+
+      _none ->
+        nil
+    end
+  end
+
+  defp target_flag(args) do
+    case (args["deliver_to"] || args[:deliver_to] || %{})["private"] do
+      flag when is_boolean(flag) -> flag
+      _unsaid -> nil
+    end
+  end
+
+  # Which chat asked for it, recorded once like `ifc_creator`.
+  defp put_origin_chat(params, ctx),
+    do: put_present(params, :origin_chat, SalixAgent.OriginChat.from_ctx(ctx))
 
   defp put_present(params, _key, nil), do: params
   defp put_present(params, _key, ""), do: params

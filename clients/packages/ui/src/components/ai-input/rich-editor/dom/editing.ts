@@ -1,4 +1,21 @@
-import { placeCaretInText } from "./caret";
+import {
+  placeCaretAfter,
+  placeCaretAtStart,
+  placeCaretBefore,
+  placeCaretInText,
+} from "./caret";
+
+function isTokenElement(node: Node | null): node is HTMLElement {
+  return node instanceof HTMLElement && Boolean(node.dataset.aiInputToken);
+}
+
+function isTokenSpacer(node: Node | null): node is HTMLElement {
+  return node instanceof HTMLElement && node.dataset.aiInputTokenSpacer !== undefined;
+}
+
+function isEmptyTextNode(node: Node | null): boolean {
+  return node?.nodeType === Node.TEXT_NODE && (node.textContent ?? "") === "";
+}
 
 export function consumeLeadingBoundarySpace(range: Range) {
   const container = range.startContainer;
@@ -63,9 +80,18 @@ export function deleteAdjacentToken(key: "Backspace" | "Delete") {
   const selection = window.getSelection();
   if (!selection?.isCollapsed || !selection.anchorNode) return false;
   const anchor = selection.anchorNode;
+  const step = (node: Node | null) =>
+    key === "Backspace" ? (node?.previousSibling ?? null) : (node?.nextSibling ?? null);
   let candidate: Node | null = null;
 
-  if (anchor.nodeType === Node.TEXT_NODE) {
+  const anchorElement = anchor instanceof Element ? anchor : anchor.parentElement;
+  const insideSpacer = anchorElement?.closest<HTMLElement>(
+    "[data-ai-input-token-spacer]"
+  );
+
+  if (insideSpacer) {
+    candidate = step(insideSpacer);
+  } else if (anchor.nodeType === Node.TEXT_NODE) {
     const length = anchor.textContent?.length ?? 0;
     if (key === "Backspace" && selection.anchorOffset === 0) {
       candidate = anchor.previousSibling;
@@ -77,14 +103,18 @@ export function deleteAdjacentToken(key: "Backspace" | "Delete") {
     candidate = anchor.childNodes[index] ?? null;
   }
 
-  if (
-    candidate instanceof HTMLElement &&
-    candidate.dataset.aiInputTokenSpacer !== undefined
-  ) {
-    candidate = key === "Backspace" ? candidate.previousSibling : candidate.nextSibling;
+  while (isEmptyTextNode(candidate)) {
+    candidate = step(candidate);
   }
 
-  if (!(candidate instanceof HTMLElement) || !candidate.dataset.aiInputToken) {
+  if (isTokenSpacer(candidate)) {
+    candidate = step(candidate);
+    while (isEmptyTextNode(candidate)) {
+      candidate = step(candidate);
+    }
+  }
+
+  if (!isTokenElement(candidate)) {
     return false;
   }
   removeTokenAndCollapseWhitespace(candidate);
@@ -92,28 +122,34 @@ export function deleteAdjacentToken(key: "Backspace" | "Delete") {
 }
 
 export function removeTokenAndCollapseWhitespace(tokenElement: HTMLElement) {
-  tokenElement.parentNode?.normalize();
-  const previous = tokenElement.previousSibling;
-  const tokenSpacer = tokenElement.nextSibling;
-  const next =
-    tokenSpacer instanceof HTMLElement &&
-    tokenSpacer.dataset.aiInputTokenSpacer !== undefined
-      ? tokenSpacer.nextSibling
-      : tokenSpacer;
+  const parent = tokenElement.parentNode;
+  parent?.normalize();
+  const rawPrevious = tokenElement.previousSibling;
+  const leadingSpacer =
+    isTokenSpacer(rawPrevious) && !isTokenElement(rawPrevious.previousSibling)
+      ? rawPrevious
+      : null;
+  const previous = leadingSpacer ? leadingSpacer.previousSibling : rawPrevious;
+
+  const rawNext = tokenElement.nextSibling;
+  const trailingSpacer = isTokenSpacer(rawNext) ? rawNext : null;
+  const next = trailingSpacer ? trailingSpacer.nextSibling : rawNext;
+
   const previousText =
     previous?.nodeType === Node.TEXT_NODE ? (previous as Text) : null;
   const nextText = next?.nodeType === Node.TEXT_NODE ? (next as Text) : null;
 
   tokenElement.remove();
-  if (
-    tokenSpacer instanceof HTMLElement &&
-    tokenSpacer.dataset.aiInputTokenSpacer !== undefined
-  ) {
-    tokenSpacer.remove();
-  }
+  leadingSpacer?.remove();
+  trailingSpacer?.remove();
 
   if (previousText && nextText) {
-    if (previousText.data.endsWith(" ") && nextText.data.startsWith(" ")) {
+    if (leadingSpacer) {
+      nextText.data = nextText.data.replace(/^ +/u, "");
+      if (!previousText.data.endsWith(" ") && !/^[,.;:!?)]/u.test(nextText.data)) {
+        previousText.appendData(" ");
+      }
+    } else if (previousText.data.endsWith(" ") && nextText.data.startsWith(" ")) {
       nextText.data = nextText.data.replace(/^ +/u, "");
     } else if (previousText.data.endsWith(" ") && /^[,.;:!?)]/u.test(nextText.data)) {
       previousText.data = previousText.data.replace(/ +$/u, "");
@@ -125,14 +161,45 @@ export function removeTokenAndCollapseWhitespace(tokenElement: HTMLElement) {
     return;
   }
 
+  let fallbackPrevious = previous;
+  let fallbackNext = next;
+
   if (nextText) {
     nextText.data = nextText.data.replace(/^ +/u, "");
-    placeCaretInText(nextText, 0);
-    return;
+    if (nextText.data.length > 0) {
+      placeCaretInText(nextText, 0);
+      return;
+    }
+    fallbackNext = nextText.nextSibling;
+    nextText.remove();
   }
 
   if (previousText) {
+    if (leadingSpacer) {
+      if (!previousText.data.endsWith(" ")) {
+        previousText.appendData(" ");
+      }
+      placeCaretInText(previousText, previousText.data.length);
+      return;
+    }
     previousText.data = previousText.data.replace(/ +$/u, "");
-    placeCaretInText(previousText, previousText.data.length);
+    if (previousText.data.length > 0) {
+      placeCaretInText(previousText, previousText.data.length);
+      return;
+    }
+    fallbackPrevious = previousText.previousSibling;
+    previousText.remove();
+  }
+
+  if (fallbackNext && fallbackNext.parentNode === parent) {
+    placeCaretBefore(fallbackNext);
+    return;
+  }
+  if (fallbackPrevious && fallbackPrevious.parentNode === parent) {
+    placeCaretAfter(fallbackPrevious);
+    return;
+  }
+  if (parent) {
+    placeCaretAtStart(parent);
   }
 }

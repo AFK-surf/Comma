@@ -9,7 +9,7 @@ import "comma_icons"
 import "comma_tokens"
 import "headless"
 import "dmath"
-import "mbt_compat"
+import "collections"
 import "signals"
 import "text"
 import "ui"
@@ -561,10 +561,10 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
     return layout_sequence(d)
   }
   let n = d.nodes.length()
-  let ends : Array[(Int, Int)] = mbt_compat::arr_map(d.edges, fn(e : MermaidEdge) { (index_of(d.nodes, e.from), index_of(d.nodes, e.to)) })
+  let ends : Array[(Int, Int)] = collections::arr_map(d.edges, fn(e : MermaidEdge) { (index_of(d.nodes, e.from), index_of(d.nodes, e.to)) })
   // (back lines: found walking from each box in its order, a line to a box still on the walk)
-  let state : Array[Int] = mbt_compat::arr_makei(n, fn(_i : Int) { 0 })
-  let back : Array[Bool] = mbt_compat::arr_makei(d.edges.length(), fn(_i : Int) { false })
+  let state : Array[Int] = collections::arr_makei(n, fn(_i : Int) { 0 })
+  let back : Array[Bool] = collections::arr_makei(d.edges.length(), fn(_i : Int) { false })
   let rec_walk : Array[(Int) -> Unit] = []
   let walk = fn(v : Int) -> Unit {
     state[v] = 1
@@ -586,7 +586,7 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
       walk(v)
     }
   }
-  let rank : Array[Int] = mbt_compat::arr_makei(n, fn(_i : Int) { 0 })
+  let rank : Array[Int] = collections::arr_makei(n, fn(_i : Int) { 0 })
   let mut changed = true
   let mut rounds = 0
   while changed && rounds <= n {
@@ -603,8 +603,8 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
   // (the items laid out: the boxes, then a waypoint in each layer a line passes over (dagre's virtual nodes), so a
   // line from one layer to one further down goes round what lies between, not through it)
   let item_rank : Array[Int] = rank.copy()
-  let sizes : Array[(Double, Double)] = mbt_compat::arr_map(d.nodes, box_size)
-  let preds : Array[Array[Int]] = mbt_compat::arr_makei(n, fn(_i : Int) { [] })
+  let sizes : Array[(Double, Double)] = collections::arr_map(d.nodes, box_size)
+  let preds : Array[Array[Int]] = collections::arr_makei(n, fn(_i : Int) { [] })
   let chains : Array[Array[Int]] = []
   for k in 0..<ends.length() {
     let (a, b) = ends[k]
@@ -639,7 +639,7 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
   }
   // (each layer's items, by where their predecessors stand, else in the order they were named)
   let layers : Array[Array[Int]] = []
-  let pos : Array[Double] = mbt_compat::arr_makei(m, fn(_i : Int) { 0.0 })
+  let pos : Array[Double] = collections::arr_makei(m, fn(_i : Int) { 0.0 })
   for r in 0..<ranks {
     let these : Array[Int] = []
     for v in 0..<m {
@@ -654,7 +654,7 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
         these.push(v)
       }
     }
-    mbt_compat::arr_sort_by(these, fn(a : Int, b : Int) { if pos[a] < pos[b] { -1 } else if pos[a] > pos[b] { 1 } else { a - b } })
+    collections::arr_sort_by(these, fn(a : Int, b : Int) { if pos[a] < pos[b] { -1 } else if pos[a] > pos[b] { 1 } else { a - b } })
     for i in 0..<these.length() {
       pos[these[i]] = i.to_double()
     }
@@ -692,7 +692,7 @@ pub fn layout_mermaid(d : MermaidDiagram) -> MermaidLayout {
   }
   total = total + rank_gap * (if ranks > 1 { (ranks - 1).to_double() } else { 0.0 })
   let boxes : Array[MermaidBox] = []
-  let centres : Array[(Double, Double)] = mbt_compat::arr_makei(m, fn(_i : Int) { (0.0, 0.0) })
+  let centres : Array[(Double, Double)] = collections::arr_makei(m, fn(_i : Int) { (0.0, 0.0) })
   let mut at_depth = 0.0
   for r in 0..<ranks {
     let li = if flipped { ranks - 1 - r } else { r }
@@ -1011,7 +1011,7 @@ let mermaid_keywords : Array[String] = ["flowchart", "graph", "sequenceDiagram",
 pub fn mermaid_source_runs(source : String) -> Array[text::Run] {
   let runs : Array[text::Run] = []
   let c = colors()
-  let word : mbt_compat::Ref[String] = mbt_compat::ref_new("")
+  let word : signals::Ref[String] = signals::ref_new("")
   let flush = fn(w : String) {
     if w == "" {
       return

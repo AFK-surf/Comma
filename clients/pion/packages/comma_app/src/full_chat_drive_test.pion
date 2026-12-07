@@ -24,7 +24,6 @@ fn task_with(msgs : Array[comma_app_state::Message]) -> (comma_app_state::AppMod
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(300.0)
   (m, fx, t)
 }
@@ -47,8 +46,8 @@ test "chat: a Markdown picture is read through the workspace, Mermaid is drawn, 
   debug_assert(shows(t, "Draft") && shows(t, "Ship"), "the diagram's nodes, not its source: \{joined(drawn_words(t))}")
   debug_assert(!shows(t, "flowchart TD"), "no source shown")
   more_fed(m, comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "m1", index: 2, name: "clip.mp4", mime: "video/mp4", kind: "video" },
-    comma_app_state::ChatFile::{ message: "m1", index: 3, name: "report.pdf", mime: "application/pdf", kind: "file" },
+    comma_app_state::ChatFile::{ message: "m1", index: 2, name: "clip.mp4", mime: "video/mp4", kind: "video", path: "", size: 0L, local: false },
+    comma_app_state::ChatFile::{ message: "m1", index: 3, name: "report.pdf", mime: "application/pdf", kind: "file", path: "", size: 0L, local: false },
   ]))
   t.run_shown(300.0)
   debug_assert(shows(t, "report.pdf") && shows(t, "clip.mp4"), "its files: \{joined(drawn_words(t))}")
@@ -101,7 +100,7 @@ test "composer: `@` lists Tasks and Drive files, `/` lists skills, a pick takes 
   t.click(view::Role::Button, label="Deploy runbook")
   t.run_shown(300.0)
   let typed = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
-  debug_assert(typed == "ask @Deploy runbook ", "the pick in the words: \{typed}")
+  debug_assert(typed == "ask [Deploy runbook](comma:task/t-q4) ", "the Task named as the Agent reads it (taskMentionPlainText): \{typed}")
   t.dispose()
   let (m2, fx2, t2) = task_with([said_msg("m1", "hello")])
   t2.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
@@ -117,23 +116,27 @@ test "composer: `@` lists Tasks and Drive files, `/` lists skills, a pick takes 
 test "composer: dropped files attach, dictation writes its words, a failed send offers Retry" {
   let (m, fx, t) = task_with([said_msg("m-user", "ship it")])
   // (what a drop or a paste of files hands on: each file to the workspace's files, keyed once)
-  attach_files(m, [("notes.txt", "hello".to_bytes())], false)
+  attach_files(m, [("notes.txt", "hello".to_bytes())], false, thread="t-smoke")
   t.run_shown(100.0)
   let mut dropped = false
   for e in fx {
     match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(files, _)) => if files.length() == 1 && files[0].1 == "notes.txt" { dropped = true }
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(th, files, _)) => if th == "t-smoke" && files.length() == 1 && files[0].1 == "notes.txt" { dropped = true }
       _ => ()
     }
   }
   debug_assert(dropped, "the dropped file goes to the workspace's files")
   let (a, _) = comma_app_state::Attachments::new().add([("drop-1", "notes.txt", 5L)], false)
-  more_fed(m, comma_app_state::MoreFeed::Attachments(a))
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("t-smoke", a)))
   t.run_shown(200.0)
-  debug_assert(shows(t, "notes.txt"), "its chip over the composer")
-  t.click(view::Role::Button, label=msg("common_close") + " notes.txt")
+  debug_assert(shows(t, "notes.txt"), "its card in the composer")
+  // (its × comes out under the pointer)
+  let (cx, cy, cw, ch) = t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "notes.txt")])).rect
+  t.move_to(cx + cw / 2.0, cy + ch / 2.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "notes.txt")]))
   t.run_shown(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RemoveAttachment("drop-1")) && m.more.attachments.get().items.length() == 0, "taken off again")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RemoveAttachment("drop-1")) && m.pasted_for("t-smoke").items.length() == 0, "taken off again")
   t.run_shown(200.0)
   // (dictation: the microphone asks, the host listens, Stop ends it, the words go in the composer)
   t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
@@ -191,7 +194,6 @@ test "chat sidebar: a file opens as a tab in the strip; the browser's screenshot
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
   m.act(comma_app_state::AppAction::ToggleRightSidebar)
   m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
   t.run_shown(400.0)
@@ -227,28 +229,27 @@ test "drive: System Files listed, opened, saved under their hash, a conflict off
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(300.0)
   t.tap_text(msg("drive_system_files_space"))
   t.run_shown(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ListSystemFiles("/")), "listed")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }] }))
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }] }))
   t.run_shown(200.0)
-  t.tap_text("/memory/notes.md")
+  t.tap_text("index.md")
   t.run_shown(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md")), "read")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }], open: Some(("/memory/notes.md", "# Notes", "h1")) }))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md")), "read")
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }], open: Some(("/memory/index.md", "# Notes", "h1")) }))
   t.run_shown(200.0)
   t.click(view::Role::Button, label=msg("settings_profile_save"))
   t.run_shown(100.0)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::WriteSystemFile("/memory/notes.md", "# Notes", "h1")), "written under the hash read")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/notes.md", size: 8L, hash: "h1" }], open: Some(("/memory/notes.md", "# Notes", "h1")), conflict: true, failed: "conflict" }))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::WriteSystemFile("/memory/index.md", "# Notes", "h1")), "written under the hash read")
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }], open: Some(("/memory/index.md", "# Notes", "h1")), conflict: true, failed: "conflict" }))
   t.run_shown(200.0)
   t.click(view::Role::Button, label="Reload")
   t.run_shown(100.0)
   let mut reads = 0
   for e in fx {
-    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md")) {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md")) {
       reads += 1
     }
   }

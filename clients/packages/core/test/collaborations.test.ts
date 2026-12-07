@@ -338,4 +338,80 @@ describe("People › adding people to a Task together after it starts", () => {
       task: { id: "t9", group_id: "g9" },
     });
   });
+
+  it("writes nothing to SQLite and checks memberships before routing a newly joined external Task deep link", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", { data: [workspace] });
+    host.api.on("GET", "/v1/comma/collaborations", { data: [] });
+    const core1 = startTestCore(host);
+    const client1 = new CoreClient(inProcessOpener(core1, host), {
+      schedule: () => undefined,
+    });
+    client1.subscribe(
+      { topic: "collaborations" },
+      () => undefined,
+      () => undefined
+    );
+    core1.observeSession(signedIn());
+    await host.time!.pass(100);
+    for (const db of host.dbs.values()) {
+      const rows = db.all("SELECT name FROM doc WHERE name LIKE 'collaborations:%'");
+      expect(rows).toHaveLength(0);
+    }
+    client1.close();
+    await core1.close();
+
+    // User joins a Collaborative Task on another device; on restart here, deep-linking that external Task
+    // must query /v1/comma/collaborations before choosing the route, then hit the member route (not host Group).
+    host.api.on("GET", "/v1/comma/collaborations", {
+      data: [
+        {
+          id: "c_new",
+          status: "active",
+          title: "Joined elsewhere",
+          task: { id: "t_ext", group_id: "g_host_other", workspace_id: "ws_other" },
+          host: { id: "u9", name: "Host", email: null },
+          members: [],
+          invited_at: 1,
+        },
+      ],
+    });
+    host.api.on("GET", "/v1/comma/collaborations/g_host_other/t_ext", {
+      group_id: "g_host_other",
+      id: "t_ext",
+      kind: "user_chat",
+      title: "Joined elsewhere",
+      status: "completed",
+      messages: [],
+    });
+    host.api.onStream("/v1/comma/collaborations/g_host_other/t_ext/events");
+    host.api.onStream(
+      "/v1/comma/collaborations/g_host_other/t_ext/conversations/events"
+    );
+
+    const core2 = startTestCore(host);
+    const client2 = new CoreClient(inProcessOpener(core2, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    core2.observeSession(signedIn());
+    await host.time!.pass(50);
+    await client2.call("chat.retain", {
+      workspaceId: "wsp",
+      groupId: "g_host_other",
+      conversationId: "t_ext",
+      subscriberId: "win_main:g_host_other/t_ext",
+      leaseId: "00000000-0000-4000-8000-000000000001",
+    });
+    await host.time!.pass(200);
+
+    expect(
+      host.api.seen("GET", "/v1/comma/collaborations/g_host_other/t_ext")
+    ).toHaveLength(1);
+    expect(
+      host.api.seen("GET", "/v1/comma/groups/g_host_other/conversations/t_ext")
+    ).toHaveLength(0);
+
+    client2.close();
+    await core2.close();
+  });
 });

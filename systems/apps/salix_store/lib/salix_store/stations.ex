@@ -76,6 +76,16 @@ defmodule SalixStore.Stations do
   end
 
   @doc """
+  Whether `station_id` has ever been enrolled in `salix_stations` (active or
+  removed). Distinguishes unenrolled personal desktop computers from removed
+  enrolled stations.
+  """
+  def enrolled_station?(station_id) do
+    valid_id?(station_id) and
+      Repo.exists?(from(s in Station, where: s.id == ^station_id))
+  end
+
+  @doc """
   `:ok` when the Group has room for one more station, not counting
   `station_id` (a station already there takes no new room).
   """
@@ -268,6 +278,84 @@ defmodule SalixStore.Stations do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @doc """
+  Anonymizes every station tombstone row in `(tenant_id, group_id)` during
+  personal account deletion while keeping the row itself so `enrolled_station?/1`
+  never fails open as an unenrolled desktop station. Deletes Task/Stats indexes,
+  workspace projections, and broadcasts `station_removed` for each station.
+  `salix_station_revocations` rows are intentionally preserved for their 31-day
+  offline credential revocation window.
+  """
+  @spec anonymize_group_tombstones(String.t(), String.t()) :: :ok | {:error, term()}
+  def anonymize_group_tombstones(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    now = SystemsClock.utc_now()
+
+    result =
+      Repo.transaction(fn ->
+        station_ids =
+          Repo.all(
+            from(s in "salix_stations",
+              where: s.tenant_id == ^tenant_id and s.group_id == ^group_id,
+              select: s.id
+            )
+          )
+
+        if station_ids != [] do
+          Repo.query!(
+            """
+            UPDATE salix_stations
+            SET name = 'Removed Station',
+                version = NULL,
+                enrolled_by = NULL,
+                last_seen_at = NULL,
+                index_epoch = NULL,
+                index_through = NULL,
+                stats_epoch = NULL,
+                stats_through = NULL,
+                removed_at = COALESCE(removed_at, $3),
+                updated_at = $3
+            WHERE tenant_id = $1 AND group_id = $2
+            """,
+            [tenant_id, group_id, now]
+          )
+
+          Enum.each(station_ids, fn station_id ->
+            StationTaskIndex.delete_station(station_id)
+            StationStatsIndex.delete_station(station_id)
+          end)
+        end
+
+        Repo.query!(
+          "DELETE FROM salix_station_workspaces WHERE tenant_id = $1 AND group_id = $2",
+          [tenant_id, group_id]
+        )
+
+        Repo.query!(
+          "DELETE FROM station_device_lookup WHERE tenant_id = $1 AND group_id = $2",
+          [tenant_id, group_id]
+        )
+
+        Repo.query!(
+          "DELETE FROM station_task_sessions WHERE tenant_id = $1 AND group_id = $2",
+          [tenant_id, group_id]
+        )
+
+        station_ids
+      end)
+
+    case result do
+      {:ok, station_ids} ->
+        Enum.each(station_ids, &SalixStore.Stations.Events.station_removed/1)
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def anonymize_group_tombstones(_tenant_id, _group_id), do: :ok
 
   # ── presence ────────────────────────────────────────────────────────────
 

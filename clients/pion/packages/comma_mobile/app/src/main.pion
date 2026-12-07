@@ -165,6 +165,7 @@ fn live(w : World, channel : comma_protocol::CommaChannel) -> Int {
   let open = fn(u : String) { let _ = hostapi::open_url(u) }
   let app = comma_host::NetApp::new(comma_mobile::phone_info(channel, comma_net::os_random_i64()), calls, "", open, comma_bridge::apply_settings)
   let b = comma_bridge::Bridge::new(app.ports(open, comma_app_state::Platform::MacOS, false), w=402.0, h=874.0)
+  b.model.version = comma_mobile::mobile_bundle_version
   app.on_step(fn() { b.sync() })
   let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
   follow_push(b)

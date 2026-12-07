@@ -33,6 +33,7 @@ defmodule SalixIM.ProviderHTTP do
     InitialChannelContext,
     InitialThreadContext,
     MessageReferences,
+    Permalink,
     SourceMessageId,
     TableBlocks
   }
@@ -154,6 +155,7 @@ defmodule SalixIM.ProviderHTTP do
             "bot_username" => bot_identity.bot_username,
             "workspace_id" => workspace_id,
             "workspace_name" => get_in(body, ["team", "name"]),
+            "workspace_url" => bot_identity.workspace_url,
             "enterprise_id" => get_in(body, ["enterprise", "id"]),
             "owner_user_id" => get_in(body, ["authed_user", "id"])
           }
@@ -182,7 +184,8 @@ defmodule SalixIM.ProviderHTTP do
           connect,
           identity.bot_id,
           identity.bot_user_id,
-          identity.bot_username
+          identity.bot_username,
+          identity.workspace_url
         )
       end
     end
@@ -197,6 +200,7 @@ defmodule SalixIM.ProviderHTTP do
     bot_user_id = trim(identity["user_id"])
     bot_username = trim(identity["user"])
     workspace_id = trim(identity["team_id"])
+    workspace_url = Permalink.normalize_workspace_url(identity["url"])
     expected_workspace_id = trim(expected_workspace_id)
     expected_bot_user_id = trim(expected_bot_user_id)
 
@@ -211,7 +215,13 @@ defmodule SalixIM.ProviderHTTP do
         {:error, "Slack auth.test bot user identity mismatch"}
 
       true ->
-        {:ok, %{bot_id: bot_id, bot_user_id: bot_user_id, bot_username: bot_username}}
+        {:ok,
+         %{
+           bot_id: bot_id,
+           bot_user_id: bot_user_id,
+           bot_username: bot_username,
+           workspace_url: workspace_url
+         }}
     end
   end
 
@@ -1666,6 +1676,9 @@ defmodule SalixIM.ProviderHTTP do
       %{"my_chat_member" => %{} = event} ->
         SalixIM.ChatPresence.Observed.telegram_membership(connect, event, update["update_id"])
 
+      %{"message_reaction" => %{} = event} ->
+        handle_telegram_reaction(connect, event)
+
       _ ->
         case SalixIM.TelegramInteractions.handle_update(connect, update) do
           :unhandled -> handle_telegram_message(connect, update, opts)
@@ -1673,6 +1686,42 @@ defmodule SalixIM.ProviderHTTP do
         end
     end
   end
+
+  defp handle_telegram_reaction(connect, event) do
+    chat = if is_map(event["chat"]), do: event["chat"], else: %{}
+    user = if is_map(event["user"]), do: event["user"], else: %{}
+    chat_id = trim(chat["id"])
+    message_id = trim(event["message_id"])
+    bot_id = trim(connect["bot_user_id"])
+
+    with :ok <- ensure_active_provider_connect(connect, "telegram"),
+         true <- chat_id != "" || {:error, :ignored},
+         true <- telegram_reaction_chat_allowed?(connect, chat_id) || {:error, :ignored} do
+      from_bot? =
+        user["is_bot"] == true or
+          (bot_id != "" and trim(user["id"]) == bot_id)
+
+      if not from_bot? do
+        _ =
+          ProviderObservations.record_telegram_reaction(
+            connect,
+            chat_id,
+            message_id,
+            List.wrap(event["new_reaction"])
+          )
+      end
+
+      {:ok, :observed}
+    end
+  end
+
+  defp telegram_reaction_chat_allowed?(%{"managed_by" => "comma_product"} = connect, chat_id) do
+    peer_id = trim(connect["managed_peer_id"])
+    peer_id != "" and peer_id == chat_id
+  end
+
+  defp telegram_reaction_chat_allowed?(connect, chat_id),
+    do: SalixIM.Provider.Telegram.chat_allowed?(connect, chat_id)
 
   defp handle_telegram_message(connect, update, opts) do
     with :ok <- ensure_active_provider_connect(connect, "telegram"),
@@ -2079,6 +2128,10 @@ defmodule SalixIM.ProviderHTTP do
 
           trim(get_in(envelope, ["header", "event_type"])) == SalixIM.LarkBotMenu.event_type() ->
             dispatch_feishu_bot_menu(connect, envelope)
+
+          trim(get_in(envelope, ["header", "event_type"])) == "im.message.reaction.created_v1" ->
+            SalixIM.GroupTriage.LarkSuite.observe_reaction("feishu", connect, envelope)
+            {:ok, %{ok: true, status: "reaction_observed"}}
 
           true ->
             connect
@@ -4582,14 +4635,31 @@ defmodule SalixIM.ProviderHTTP do
       (bot_id != "" and trim(get_in(message, ["reply_to_message", "from", "id"])) == bot_id)
   end
 
-  defp telegram_message_text(%{"location" => %{"latitude" => lat, "longitude" => lng}})
-       when is_number(lat) and lat >= -90 and lat <= 90 and is_number(lng) and lng >= -180 and
-              lng <= 180,
-       do:
-         "User explicitly shared a location: " <>
-           Jason.encode!(%{"latitude" => lat, "longitude" => lng})
+  @doc false
+  def telegram_message_text(%{"location" => %{"latitude" => lat, "longitude" => lng}})
+      when is_number(lat) and lat >= -90 and lat <= 90 and is_number(lng) and lng >= -180 and
+             lng <= 180,
+      do:
+        "User explicitly shared a location: " <>
+          Jason.encode!(%{"latitude" => lat, "longitude" => lng})
 
-  defp telegram_message_text(message),
+  def telegram_message_text(%{"sticker" => %{} = sticker}) do
+    summary =
+      %{
+        "emoji" => trim(sticker["emoji"]),
+        "set_name" => trim(sticker["set_name"]),
+        "file_id" => trim(sticker["file_id"]),
+        "custom_emoji_id" => trim(sticker["custom_emoji_id"])
+      }
+      |> Enum.reject(fn {_key, value} -> value == "" end)
+      |> Map.new()
+
+    if map_size(summary) > 0,
+      do: "User sent a Telegram sticker: " <> Jason.encode!(summary),
+      else: "[Telegram sticker]"
+  end
+
+  def telegram_message_text(message),
     do: first_nonblank([message["text"], message["caption"], "[non-text Telegram message]"])
 
   defp telegram_message_metadata(connect, update, message) do

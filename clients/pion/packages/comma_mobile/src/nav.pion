@@ -60,6 +60,8 @@ pub fn Tab::id(self : Tab) -> String {
 #derive(Eq, Debug)
 pub enum SettingsPage {
   Profile
+  Workspaces
+  Sessions
   // A category of Settings (comma_app's page for it).
   Category(comma_app_state::SettingsTab)
 }

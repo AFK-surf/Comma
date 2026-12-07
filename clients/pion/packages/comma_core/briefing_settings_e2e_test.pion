@@ -1,0 +1,94 @@
+// Briefing's settings saved through `FakeHost`: every control (Personalization, the schedule, its time, new sources,
+// one source) sends the PATCH body the server takes (recommendations.ex `normalize_settings`: the whole schedule with
+// its timezone and `autoEnableNewSources` each time, else 400), the schedule's changes on this device's timezone.
+
+import "comma_protocol"
+
+let BRIEFING_PATH : String = "/v1/comma/workspaces/ws_1/recommendations/settings"
+
+// The envelope the server answers (its settings held in Etc/UTC; this device is in Asia/Shanghai: `test_host_info`).
+fn briefing_envelope(auto : Bool, on : Bool, hour : Int, minute : Int, zone : String, slack : Bool) -> String {
+  "{\"state\":\"fresh\",\"snapshot\":null,\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":" + auto.to_string() +
+  ",\"schedule\":{\"enabled\":" + on.to_string() + ",\"hour\":" + hour.to_string() + ",\"minute\":" + minute.to_string() + ",\"timezone\":\"" + zone + "\"}," +
+  "\"sourcesCheckedAt\":null,\"sourceRevision\":1,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"c-slack\",\"enabled\":" + slack.to_string() +
+  ",\"kind\":\"composio\",\"label\":\"Smoke\"},{\"appId\":\"linear\",\"appName\":\"Linear\",\"connectionId\":\"c-linear\",\"enabled\":false,\"kind\":\"composio\",\"label\":\"Smoke\"}]}}"
+}
+
+// The PATCH's body as the server reads it: what `normalize_settings` requires, as (enabled, hour, minute, timezone,
+// autoEnableNewSources), or why it answers 400.
+fn briefing_accepted(body : String) -> Result[(Bool, Int64, Int64, String, Bool), String] {
+  let v = match comma_protocol::parse_body(body.to_bytes()) {
+    Some(x) => x
+    None => return Err("not JSON: " + body)
+  }
+  let sch = match v.get("schedule") {
+    Some(x) => x
+    None => return Err("no schedule: " + body)
+  }
+  let field = fn(r : Result[Int64, comma_protocol::DecodeError]) -> Int64 { match r { Ok(n) => n; Err(_) => -1L } }
+  let enabled = match comma_protocol::req_bool(sch, "enabled", "$") { Ok(b) => b; Err(_) => return Err("schedule.enabled: " + body) }
+  let hour = field(comma_protocol::req_int(sch, "hour", "$"))
+  let minute = field(comma_protocol::req_int(sch, "minute", "$"))
+  if hour < 0L || hour > 23L || minute < 0L || minute > 59L {
+    return Err("schedule.hour/minute: " + body)
+  }
+  let zone = match comma_protocol::opt_str(sch, "timezone", "$") { Ok(Some(z)) => z; _ => "" }
+  if zone == "" {
+    return Err("schedule.timezone: " + body)
+  }
+  let auto = match comma_protocol::req_bool(v, "autoEnableNewSources", "$") { Ok(b) => b; Err(_) => return Err("autoEnableNewSources: " + body) }
+  Ok((enabled, hour, minute, zone, auto))
+}
+
+fn briefing_saved(h : FakeHost, answer : String) -> (Bool, Int64, Int64, String, Bool) {
+  let body = wx_body(h, "PATCH", BRIEFING_PATH)
+  let got = match briefing_accepted(body) {
+    Ok(x) => x
+    Err(why) => {
+      debug_assert(false, "the server would refuse it (400): " + why)
+      (false, -1L, -1L, "", false)
+    }
+  }
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, answer), "saved")
+  got
+}
+
+test "briefing settings: every control's PATCH carries the whole schedule, its timezone and autoEnableNewSources" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations", 200, briefing_envelope(true, true, 9, 0, "Etc/UTC", true)), "briefing read")
+  // (new sources off: the held schedule and its timezone go with it)
+  h.cmd(wx(ExtraCmd::SetBriefing("auto_sources", "false")))
+  debug_assert(briefing_saved(h, briefing_envelope(false, true, 9, 0, "Etc/UTC", true)) == (true, 9L, 0L, "Etc/UTC", false), "auto_sources")
+  // (the schedule off: on this device's timezone, as the schedule's own changes are)
+  h.cmd(wx(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(briefing_saved(h, briefing_envelope(false, false, 9, 0, "Asia/Shanghai", true)) == (false, 9L, 0L, "Asia/Shanghai", false), "schedule")
+  // (its time: the schedule kept off, new sources kept off)
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(briefing_saved(h, briefing_envelope(false, false, 7, 30, "Asia/Shanghai", true)) == (false, 7L, 30L, "Asia/Shanghai", false), "time")
+  // (Personalization: its mode beside the whole schedule)
+  h.cmd(wx(ExtraCmd::SetBriefing("member", "false")))
+  let member = wx_body(h, "PATCH", BRIEFING_PATH)
+  debug_assert(member.contains("\"relevanceMode\":\"generic\""), "member mode: \{member}")
+  debug_assert(briefing_saved(h, briefing_envelope(false, false, 7, 30, "Asia/Shanghai", true)) == (false, 7L, 30L, "Asia/Shanghai", false), "member")
+  // (one source: only that connection named)
+  h.cmd(wx(ExtraCmd::SetBriefing("source:c-slack", "false")))
+  let source = wx_body(h, "PATCH", BRIEFING_PATH)
+  debug_assert(source.contains("\"sources\":[{\"connectionId\":\"c-slack\",\"enabled\":false}]"), "one source: \{source}")
+  debug_assert(briefing_saved(h, briefing_envelope(false, false, 7, 30, "Asia/Shanghai", false)) == (false, 7L, 30L, "Asia/Shanghai", false), "source")
+  let shown = h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING)
+  debug_assert(!shown.auto_sources && !shown.schedule_on && shown.hour == 7 && shown.minute == 30 && shown.sources[0].enabled == false, "the server's answer shown")
+  debug_assert(h.core.extra().failed == None, "no change refused")
+}
+
+test "briefing settings: nothing is saved before the settings were read; a refused save is said and read again" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(!h.has_request("PATCH", BRIEFING_PATH), "no partial settings sent")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations", 200, briefing_envelope(true, true, 9, 0, "Etc/UTC", true)), "briefing read")
+  h.cmd(wx(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 400, "{\"error\":{\"code\":\"invalid_recommendation_settings\",\"message\":\"invalid\"}}"), "refused")
+  debug_assert(match h.core.extra().failed { Some((k, _)) => k == "briefing:schedule"; None => false }, "the failed change kept for the page to say")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/recommendations"), "the held settings read again")
+}

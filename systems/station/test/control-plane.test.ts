@@ -274,3 +274,18 @@ test("a viewer reads and keeps their own marks, and changes nothing else", () =>
   assert.ok(!readOnlyMay({ method: "PUT", path: "/tools/access" }));
   assert.ok(!readOnlyMay({ method: "DELETE", path: "/sessions/k" }));
 });
+
+test("enroll explains single-use token expiration on 410 and rejected requests on 405", async (t) => {
+  const fake = new FakeControlPlane({ provider: "comma" });
+  const origin = await fake.start();
+  t.after(() => fake.close());
+  const data = mkdtempSync(join(tmpdir(), "plane-enroll-err-"));
+
+  fake.enrollReply = [410, { error: "token_expired_or_used" }];
+  await assert.rejects(() => enroll(data, origin, "tok_used", "comma"), /token_expired_or_used/);
+  await assert.rejects(() => enroll(data, origin, "tok_used", "comma"), /重新生成|fresh install command/);
+
+  fake.enrollReply = [405, { error: "method_not_allowed" }];
+  await assert.rejects(() => enroll(data, origin, "tok_used", "comma"), /405/);
+  await assert.rejects(() => enroll(data, origin, "tok_used", "comma"), /重新生成|fresh install command/);
+});

@@ -456,7 +456,8 @@ defmodule Comma.Conversations do
 
     with {:ok, workspace} <- Workspaces.authorize_group(user, session, group_id),
          :ok <- Workspaces.group_session_scope(session, group_id, nil),
-         {:ok, rows} <- fetch_station_tasks(client, workspace) do
+         {:ok, rows} <-
+           fetch_station_tasks(client, Map.put(workspace, "viewer_user_id", user["id"])) do
       {:ok, %{"tasks" => Enum.map(rows, &public_station_task/1)}}
     end
   end
@@ -3098,8 +3099,18 @@ defmodule Comma.Conversations do
       "user_id" => user["id"],
       "content" => content
     }
+    |> put_optional("user_name", trimmed_optional_string(user["name"]))
     |> put_message_client_metadata(client_metadata)
   end
+
+  defp trimmed_optional_string(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp trimmed_optional_string(_value), do: nil
 
   # Server-trusted sender email for Home card answers forwarded to stations.
   # Always overwrites/strips any pre-existing key so clients cannot spoof it.

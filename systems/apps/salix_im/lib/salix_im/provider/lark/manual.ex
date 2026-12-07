@@ -166,7 +166,7 @@ defmodule SalixIM.Provider.Lark.Manual do
             "reply_to" =>
               "Optional message_id of a message of this chat to answer under. Not allowed with user_id.",
             "reply_in_thread" =>
-              "Optional boolean, with reply_to. A reply goes into the thread of the message (and opens one when it has none) unless the chat is private; false makes it a plain quoting reply in the chat.",
+              "Optional boolean, with reply_to. A reply goes into the thread of the message (and opens one when it has none); false makes it a plain quoting reply in the chat. In a private chat a reply never goes into a thread.",
             "mentions" =>
               "Optional list of {user_id, name} to mention, by open_id. Each shows at the start, unless the text places it with <at user_id=\"ID\">name</at>.",
             "mention_all" =>
@@ -196,7 +196,7 @@ defmodule SalixIM.Provider.Lark.Manual do
           "name" => "lark.post_task_card",
           "safety" => "write",
           "description" =>
-            "Publish the Task card of a Task after im_api.internal.task.create. The card answers the source message, and the runtime keeps the same card in step with the status and the public progress of the Task.",
+            "Publish the Task card of a Task after im_api.internal.task.create. The card answers the source message, and the runtime keeps the same card in step with the status of the Task. The card shows no result: report the result to the source yourself.",
           "required_params" => ["conversation_id", "chat_id", "message_id"],
           "parameters" => %{
             "conversation_id" => "The conversation_id im_api.internal.task.create returned.",
@@ -346,7 +346,8 @@ defmodule SalixIM.Provider.Lark.Manual do
           "required_params" => ["message_id", "emoji_type"],
           "parameters" => %{
             "message_id" => "The message to react to.",
-            "emoji_type" => "Lark's name of the emoji, such as THUMBSUP, OK or DONE."
+            "emoji_type" =>
+              "Lark's name of the emoji, such as THUMBSUP, OK, DONE, SMILE, or an org custom emoji_type observed via lark.list_reactions."
           }
         },
         %{

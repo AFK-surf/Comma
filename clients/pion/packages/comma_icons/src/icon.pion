@@ -11,14 +11,17 @@ pub struct Icon {
   svg : String
 }
 
+let icon_index : Map[String, Icon] = Map::new()
+let icon_indexed : Array[Bool] = [false]
+
 ///|
 /// The glyph iconRegistry.ts names `export_name` (e.g. "CloudIcon"), if it has one.
 pub fn icon_named(export_name : String) -> Option[Icon] {
-  for e in registry() {
-    let (n, i) = e
-    if n == export_name {
-      return Some(i)
+  if !icon_indexed[0] {
+    for e in registry() {
+      icon_index.set(e.0, e.1)
     }
+    icon_indexed[0] = true
   }
-  None
+  icon_index.get(export_name)
 }

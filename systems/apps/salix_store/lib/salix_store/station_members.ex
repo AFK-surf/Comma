@@ -64,12 +64,13 @@ defmodule SalixStore.StationMembers do
   def personal_sandbox_owner?(_tenant, _group, _user), do: false
 
   @doc """
-  The organization tenant whose sandbox quotas apply to the Group, the
-  quota tenant `K`: `{:ok, K}`, `{:denied, reason}` when the product's
-  workspace may not keep a sandbox running (a personal or guest Workspace,
-  a privacy Project, one not in use), or `:none` for a Group of another
-  product. Both the always-on seats and the live-sandbox limit
-  (`SalixWeb.L4ES.max_sandboxes/2`) are read at `K`.
+  The tenant whose sandbox quotas apply to the Group, the quota tenant `K`
+  (an organization's tenant, or an active personal `standard` Workspace's
+  own tenant): `{:ok, K}`, `{:denied, reason}` when the product's workspace
+  may not keep a sandbox running (a guest Workspace, a privacy Project, one
+  not in use), or `:none` for a Group of another product. Both the
+  always-on seats and the live-sandbox limit (`SalixWeb.L4ES.max_sandboxes/2`)
+  are read at `K`.
   """
   @callback canonical_quota_tenant(tenant_id :: String.t(), group_id :: String.t()) ::
               {:ok, String.t()} | {:denied, atom()} | :none

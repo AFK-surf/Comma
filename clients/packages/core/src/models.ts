@@ -215,7 +215,21 @@ export class Models {
     const { kernel } = ctx;
     kernel.source("models", {
       start: (topic) => {
-        const held = this.#held.get(String(topic.prefer ?? ""));
+        const prefer = String(topic.prefer ?? "");
+        let held = this.#held.get(prefer);
+        if (!held) {
+          const account = ctx.session.current();
+          const ws = account
+            ? this.#workspaces.resolveForAccount(account, prefer)?.id
+            : undefined;
+          const cached =
+            account && ws ? account.doc<Raw>(`models:${ws}`)?.value : undefined;
+          if (cached && cached.workspace === ws) {
+            held = cached;
+            if (cached.agents?.agents.router.agent_id)
+              this.#routers.set(ws, cached.agents.agents.router.agent_id);
+          }
+        }
         this.#shown.set(keyOf(topic), { ...(held ?? empty()), reading: null });
         this.#live.run(topic, this.#load(topic));
       },
@@ -227,7 +241,18 @@ export class Models {
       compute: (topic): Value => ({ ok: this.#value(topic) }),
     });
     kernel.source("router", {
-      start: (topic) => this.#live.run(topic, this.#readRouter(topic)),
+      start: (topic) => {
+        const workspace = String(topic.workspace ?? "");
+        const cached = workspace
+          ? ctx.session.current()?.doc<{
+              agent: string;
+              name: string;
+              reply_style?: ReplyStyle;
+            }>(`router:${workspace}`)?.value
+          : undefined;
+        if (cached) this.#router.set(routerKey(topic), cached);
+        this.#live.run(topic, this.#readRouter(topic));
+      },
       stop: (topic) => {
         this.#live.stop(topic);
         this.#router.delete(routerKey(topic));
@@ -645,16 +670,23 @@ export class Models {
   #publish(key: string, shown: Shown): void {
     const { reading: _reading, ...raw } = shown;
     this.#held.set(key, raw);
+    if (!raw.error && raw.workspace && raw.catalog && raw.profiles && raw.agents)
+      this.#ctx.session
+        .current()
+        ?.putDoc(`models:${raw.workspace}`, raw, this.#ctx.now());
     for (const topic of this.#topics())
       if (keyOf(topic) === key) this.#ctx.kernel.store.invalidate(topic);
   }
 
   #each(workspace: string, change: (shown: Shown) => void): void {
+    let matched = false;
     for (const [key, shown] of this.#shown) {
       if (shown.workspace !== workspace) continue;
+      matched = true;
       change(shown);
       this.#publish(key, shown);
     }
+    if (!matched) this.#ctx.session.current()?.deleteDoc(`models:${workspace}`);
   }
 
   #profile(workspace: string, id: string): ModelProfile | undefined {
@@ -673,11 +705,9 @@ export class Models {
   }
 
   #workspaceOf(account: Account, prefer: string): Effect.Effect<string | null> {
-    return Effect.gen({ self: this }, function* () {
-      if (!this.#workspaces.list(account)?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      return this.#workspaces.resolveForAccount(account, prefer)?.id ?? null;
-    });
+    return this.#workspaces
+      .resolveOrRefresh(account, prefer, Priority.shown)
+      .pipe(Effect.map((w) => w?.id ?? null));
   }
 
   /** A read of a workspace's own route: one still being set up fails with `workspace_provisioning`. */
@@ -1100,6 +1130,11 @@ export class Models {
           agents: { router: { ...s.agents.agents.router, reply_style: style } },
         };
     });
+    this.#ctx.session.current()?.updateDoc<{
+      agent: string;
+      name: string;
+      reply_style?: ReplyStyle;
+    }>(`router:${workspace}`, (prev) => ({ ...prev, reply_style: style }), this.#ctx.now());
     for (const topic of this.#ctx.kernel.store.liveTopics()) {
       if (topic.topic !== "router" || topic.workspace !== workspace) continue;
       const shown = this.#router.get(routerKey(topic));
@@ -1281,12 +1316,16 @@ export class Models {
   }
 
   #showRouter(topic: Topic, router: AgentModels["agents"]["router"]) {
-    this.#router.set(routerKey(topic), {
+    const next = {
       agent: router.agent_id,
       name: router.name,
       // Left out when a server older than the setting does not say.
       ...(router.reply_style ? { reply_style: router.reply_style } : {}),
-    });
+    };
+    const workspace = String(topic.workspace ?? "");
+    if (workspace)
+      this.#ctx.session.current()?.putDoc(`router:${workspace}`, next, this.#ctx.now());
+    this.#router.set(routerKey(topic), next);
     this.#ctx.kernel.store.invalidate(topic);
   }
 }

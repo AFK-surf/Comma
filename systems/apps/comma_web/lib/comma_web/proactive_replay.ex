@@ -486,7 +486,12 @@ defmodule CommaWeb.ProactiveReplay do
       )
 
     allow_investigate? = view["relationship"] != "in_your_junk_folder"
-    env = CommaWeb.ProactiveResearch.from_replay(kase, view["url"])
+    env = CommaWeb.ProactiveResearch.from_replay(kase, view["url"], now: now)
+
+    effective_notebook =
+      if view["meeting_prep"] == true,
+        do: CommaWeb.ProactiveNotebook.strip_open_threads(kase["notebook"]),
+        else: kase["notebook"]
 
     local =
       if allow_investigate?,
@@ -513,7 +518,7 @@ defmodule CommaWeb.ProactiveReplay do
              ProactiveCheck.decide(answer, view, now, matters,
                allow_investigate: allow_investigate?,
                related_context: local,
-               notebook: kase["notebook"],
+               notebook: effective_notebook,
                member_identity: identity
              ) do
         case round1 do
@@ -545,7 +550,7 @@ defmodule CommaWeb.ProactiveReplay do
                        allow_investigate: false,
                        related_context: local,
                        research: findings,
-                       notebook: kase["notebook"],
+                       notebook: effective_notebook,
                        member_identity: identity
                      )
                  ) do
@@ -670,6 +675,11 @@ defmodule CommaWeb.ProactiveReplay do
         "actor_type" => message["from"],
         "content" => [%{"type" => "text", "text" => message["text"]}]
       }
+      |> then(fn row ->
+        if is_nil(message["created_at"]),
+          do: row,
+          else: Map.put(row, "created_at", message["created_at"])
+      end)
     end)
   end
 

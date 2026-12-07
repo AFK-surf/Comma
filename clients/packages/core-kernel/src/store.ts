@@ -33,6 +33,40 @@ export function sameValue(a: Value | undefined, b: Value | undefined): boolean {
   return "err" in b && a.err.equals(b.err);
 }
 
+/**
+ * Whether an emitted value is still a loading/placeholder state whose transition to real data should flush on the next
+ * turn rather than waiting inside `coalesceMs`. Once a settled value has been sent, subsequent updates coalesce normally.
+ */
+function isLoadingValue(value: Value | undefined): boolean {
+  if (value === undefined || !("ok" in value)) return false;
+  const v = value.ok;
+  if (v === null) return true;
+  if (v === undefined || typeof v !== "object") return false;
+  const o = v as Record<string, unknown>;
+  if (o.status === "loading" || o.kind === "loading" || o.source === "empty")
+    return true;
+  if (o.loading === true || o.loaded === false) return true;
+  if ("envelope" in o && o.envelope === null && !o.failure) return true;
+  if ("items" in o && o.items === null && !o.error) return true;
+  if ("keys" in o && o.keys === null && !o.error) return true;
+  if ("catalog" in o && o.catalog === null && !o.error) return true;
+  if ("projection" in o && o.projection === null && !o.error) return true;
+  if ("state" in o && o.state === null && !o.error) return true;
+  if ("integration" in o && o.integration === null && !o.integrationError) return true;
+  if ("status" in o && o.status === null && !o.error) return true;
+  if ("own" in o && o.own === null && !o.error) return true;
+  if (
+    "spaces" in o &&
+    "files" in o &&
+    Array.isArray(o.spaces) &&
+    o.spaces.length === 0 &&
+    Array.isArray(o.files) &&
+    o.files.length === 0
+  )
+    return true;
+  return false;
+}
+
 /// Whoever produces a kind of topic.
 export interface Source {
   /// The topic got its first subscriber (or watcher): keep it current.
@@ -153,17 +187,26 @@ export class Store {
     if (source?.compute) this.invalidate(topic);
   }
 
-  /// Adds a subscriber; sends the value last sent at once if there is one, and starts the topic if it was not live.
+  /// Adds a subscriber; sends the current value at once if there is one, and starts the topic if it was not live.
   subscribe(client: ClientId, id: RequestId, topic: Topic): void {
     this.unsubscribe(client, id);
     this.#subscriptions.set(`${client}/${id}`, topic);
     const [entry, started] = this.#entry(topic);
     entry.subscribers.push([client, id]);
-    if (entry.sent !== undefined) this.#options.emit(client, to(whole(entry.sent), id));
-    else if (!started && entry.value !== undefined && !entry.emitScheduled) {
-      // Kept for a watcher but never sent: it goes out now.
-      entry.emitScheduled = true;
-      this.#scheduleEmit(topic);
+    if (entry.sent !== undefined) {
+      this.#options.emit(client, to(whole(entry.sent), id));
+    } else if (!started && (entry.value !== undefined || entry.stale)) {
+      // Kept for a watcher or within its eviction grace: compute if stale and emit synchronously.
+      if (entry.stale && this.#compute(entry))
+        for (const [, w] of entry.watchers.slice()) w();
+      if (entry.value !== undefined) {
+        entry.emitScheduled = false;
+        entry.sent = entry.value;
+        const out = whole(entry.value);
+        const meter = this.#options.meter;
+        if (meter) meter.emitted(topic, noWork(), JSON.stringify(to(out, 0)).length);
+        for (const [c, i] of entry.subscribers) this.#options.emit(c, to(out, i));
+      }
     }
     if (started) this.#start(topic);
   }
@@ -337,11 +380,14 @@ export class Store {
   #scheduleEmit(topic: Topic): void {
     this.#pending.push(topic);
     const entry = this.#topics.get(topicKey(topic));
-    // A first value, and every change of a source that is not coalesced, goes out as soon as the core yields.
+    // A first value, a transition out of a loading placeholder, and every change of a source that is not coalesced,
+    // goes out as soon as the core yields rather than waiting inside the coalescing window.
     const first =
       (entry !== undefined &&
-        entry.sent === undefined &&
-        entry.subscribers.length > 0) ||
+        entry.subscribers.length > 0 &&
+        (entry.sent === undefined ||
+          isLoadingValue(entry.sent) ||
+          this.#options.sourceOf(topic)?.pending?.(topic) === true)) ||
       this.#options.sourceOf(topic)?.coalesce === false;
     if (first) {
       if (this.#soon) return;

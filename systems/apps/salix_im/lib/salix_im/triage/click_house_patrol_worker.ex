@@ -1,10 +1,13 @@
 defmodule SalixIM.Triage.ClickHousePatrolWorker do
+  require SystemsRuntime.Proc
+
   @moduledoc """
   Bounded discovery and execution loop for ClickHouse-only ambient Triage.
 
   Enabled channels are discovered from PostgreSQL, new generations start at
   the current ClickHouse tail, and due cursor claims are fenced by PostgreSQL.
-  The worker itself owns no durable queue or retry state.
+  The worker itself owns no durable queue or retry state. Commit-driven wakeups
+  run the next pass without waiting for the periodic fallback interval.
   """
 
   use SystemsRuntime.Server
@@ -17,7 +20,7 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
 
   @default_interval_ms 2_000
   @default_discovery_limit 5
-  @default_batch_size 1
+  @default_batch_size 20
   @default_lease_ms 60_000
   @default_failure_backoff_ms 1_000
   @default_overlap_ms 5_000
@@ -34,6 +37,21 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
 
   def start_link(opts) when is_list(opts) do
     SystemsRuntime.Server.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
+  end
+
+  @doc "Best-effort nudge to run a patrol pass immediately without waiting for `interval_ms`."
+  @spec notify(GenServer.server()) :: :ok
+  def notify(server \\ __MODULE__) do
+    case whereis_target(server) do
+      pid when SystemsRuntime.Proc.is_process(pid) -> SystemsRuntime.Proc.send(pid, :wake)
+      nil -> :ok
+    end
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
   end
 
   @doc "Runs one bounded discovery page and one bounded claimed batch."
@@ -68,15 +86,16 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
   def init(opts) do
     case normalize_config(opts) do
       {:ok, config} ->
-        schedule_tick(config.initial_delay_ms)
+        state = %{
+          config: config,
+          discovery_cursor: nil,
+          discovery_sync_errors: 0,
+          sync_errors: 0,
+          timer: nil,
+          backoff?: false
+        }
 
-        {:ok,
-         %{
-           config: config,
-           discovery_cursor: nil,
-           discovery_sync_errors: 0,
-           sync_errors: 0
-         }}
+        {:ok, schedule_tick(state, config.initial_delay_ms)}
 
       {:error, reason} ->
         {:stop, reason}
@@ -84,30 +103,64 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
   end
 
   @impl true
+  def handle_info({:timeout, ref, :tick}, %{timer: {ref, _timer_ref}} = state) do
+    {:noreply, run_pass(%{state | timer: nil})}
+  end
+
   def handle_info(:tick, state) do
+    {:noreply, state |> cancel_timer() |> run_pass()}
+  end
+
+  def handle_info(:wake, %{backoff?: true} = state) do
+    {:noreply, state}
+  end
+
+  def handle_info(:wake, state) do
+    {:noreply, state |> cancel_timer() |> run_pass()}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp run_pass(state) do
+    flush_wakes()
     opts = Keyword.put(state.config.raw_opts, :discovery_cursor, state.discovery_cursor)
 
-    {next_cursor, sync_errors, discovery_sync_errors} =
+    {next_cursor, sync_errors, discovery_sync_errors, delay, backoff?} =
       case process_once(opts) do
         {:ok, summary} ->
           {sync_errors, discovery_sync_errors} = next_sync_error_state(state, summary)
           log_sync_transition(state.sync_errors, sync_errors)
-          {summary.discovery_cursor, sync_errors, discovery_sync_errors}
+
+          delay =
+            if summary.claimed >= state.config.batch_size and summary.failed == 0,
+              do: 0,
+              else: state.config.interval_ms
+
+          {summary.discovery_cursor, sync_errors, discovery_sync_errors, delay, false}
 
         {:error, reason} ->
           Logger.warning("triage ClickHouse patrol unavailable reason=#{inspect(reason)}")
-          {state.discovery_cursor, state.sync_errors, state.discovery_sync_errors}
+
+          {state.discovery_cursor, state.sync_errors, state.discovery_sync_errors,
+           state.config.interval_ms, true}
       end
 
-    schedule_tick(state.config.interval_ms)
+    state
+    |> Map.merge(%{
+      discovery_cursor: next_cursor,
+      discovery_sync_errors: discovery_sync_errors,
+      sync_errors: sync_errors,
+      backoff?: backoff?
+    })
+    |> schedule_tick(delay)
+  end
 
-    {:noreply,
-     %{
-       state
-       | discovery_cursor: next_cursor,
-         discovery_sync_errors: discovery_sync_errors,
-         sync_errors: sync_errors
-     }}
+  defp flush_wakes do
+    receive do
+      :wake -> flush_wakes()
+    after
+      0 -> :ok
+    end
   end
 
   defp sync_channels(config, cursor) do
@@ -392,6 +445,24 @@ defmodule SalixIM.Triage.ClickHousePatrolWorker do
   defp increment(summary, key), do: Map.update!(summary, key, &(&1 + 1))
   defp add(summary, key, count), do: Map.update!(summary, key, &(&1 + count))
 
-  defp schedule_tick(delay_ms),
-    do: SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, delay_ms)
+  defp schedule_tick(state, delay_ms) do
+    state = cancel_timer(state)
+    ref = SystemsRuntime.Proc.make_ref()
+
+    timer_ref =
+      SystemsClock.send_after(SystemsRuntime.Proc.self(), {:timeout, ref, :tick}, delay_ms)
+
+    %{state | timer: {ref, timer_ref}}
+  end
+
+  defp cancel_timer(%{timer: {_ref, timer_ref}} = state) do
+    _ = SystemsClock.cancel_timer(timer_ref)
+    %{state | timer: nil}
+  end
+
+  defp cancel_timer(state), do: state
+
+  defp whereis_target(pid) when SystemsRuntime.Proc.is_process(pid), do: pid
+  defp whereis_target(name) when is_atom(name), do: SystemsRuntime.Proc.whereis(name)
+  defp whereis_target(_other), do: nil
 end

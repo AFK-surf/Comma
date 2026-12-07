@@ -2,8 +2,7 @@ defmodule SalixMeet.MeetingRuntimePolicy do
   @moduledoc """
   Runtime placement policy for one Meeting attempt.
 
-  Automatic placement prefers the Group's VMM Station, then another connected
-  runtime, then native.
+  Automatic placement routes directly to `native_runtime`.
   The Meeting records the selected target before dispatch.
   `lark_bot` dispatches nothing: Lark holds the bot in the meeting
   (`SalixMeet.LarkBot`).

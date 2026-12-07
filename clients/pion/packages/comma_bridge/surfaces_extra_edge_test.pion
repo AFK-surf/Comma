@@ -158,8 +158,10 @@ test "extra & settings: billing price formatting, late responses across tab swit
   debug_assert(b.model.settings_feed.get().labels.unwrap_or([]).length() == 1, "late labels preserved")
   debug_assert(b.model.settings_feed.get().sessions.unwrap_or([]).length() == 1, "sessions loaded")
 
-  // WeChat disconnect routes to DisconnectWeChat command.
+  // WeChat is disconnected from Settings › Channels; it is no plugin, so nothing of Plugins disconnects it.
   let r = signed_in()
   r.b.act(comma_app_state::AppAction::SetPlugin("wechat", false))
+  debug_assert(!r.cmds.contains("DisconnectWeChat"), "no plugin's uninstall disconnects a channel")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DisconnectWeChat)))
   debug_assert(r.cmds.contains("DisconnectWeChat"), "wechat disconnect command sent")
 }

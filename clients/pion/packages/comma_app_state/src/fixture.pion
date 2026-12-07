@@ -2,6 +2,8 @@
 // a chat, the same as the React parity baselines' scripted stand-in (e2e/p0/chat-stub.ts) shows, for the pictures and
 // the tests. Nothing here names a real person or customer.
 
+import "signals"
+
 ///|
 /// A person (a member of the workspace).
 #derive(Eq, Debug)
@@ -31,6 +33,10 @@ pub struct TaskItem {
 pub enum Part {
   // The person's own words (a bubble).
   Said(String)
+  // A quoted passage the person replied with (`Quoted from this conversation:`).
+  Quote(String)
+  // An attached text block (source, text) the person attached (`Attached text from …:`).
+  AttachedText(String, String)
   // An agent's Markdown (bubbles of its blocks).
   Markdown(String)
   // A line of words with a task chip in it: the words before it, the task's id, the words after it.
@@ -239,10 +245,30 @@ pub fn count_in(tasks : Array[TaskItem], s : TaskState) -> Int {
   n
 }
 
+// (how far this machine's clock is ahead of UTC at a moment, in minutes: UTC's until the app is told its own)
+let local_offset_by : signals::Ref[(Int64) -> Int] = signals::ref_new(fn(_ms : Int64) { 0 })
+
 ///|
-/// "Jul 3" for a moment (UTC), the short date the task rows show.
-pub fn short_date(ms : Int64) -> String {
-  let days = ms / 86400000L
+/// How far this machine's local time is ahead of UTC at a moment (ms since 1970), in minutes, its zone and summer time
+/// told: the app says it from its host (`comma_app::follow_device_prefs`, Invar's `ui::utc_offset_min`); UTC's until
+/// then, and in tests that do not say one.
+pub fn set_local_offset(by : (Int64) -> Int) -> Unit {
+  local_offset_by.v = by
+}
+
+///|
+/// This machine's offset from UTC at `ms`, in minutes.
+pub fn local_offset_min(ms : Int64) -> Int {
+  (local_offset_by.v)(ms)
+}
+
+// (the moment as this machine's wall clock reads it, still counted in ms)
+fn local_ms(ms : Int64) -> Int64 {
+  ms + local_offset_min(ms).to_int64() * 60000L
+}
+
+// (a day number since 1970 as year, month (1-12), day)
+fn civil(days : Int64) -> (Int64, Int, Int) {
   // (civil from days, Howard Hinnant's algorithm)
   let z = days + 719468L
   let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
@@ -252,19 +278,76 @@ pub fn short_date(ms : Int64) -> String {
   let mp = (5L * doy + 2L) / 153L
   let d = doy - (153L * mp + 2L) / 5L + 1L
   let m = if mp < 10L { mp + 3L } else { mp - 9L }
-  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-  "\{names[(m - 1L).to_int()]} \{d}"
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  (y, m.to_int(), d.to_int())
+}
+
+// (floor division of ms into days, before 1970 too)
+fn day_of(ms : Int64) -> Int64 {
+  if ms >= 0L { ms / 86400000L } else { (ms - 86399999L) / 86400000L }
 }
 
 ///|
-/// "Jul 3, 9:46 AM" for a moment (UTC), the stamp over a chat's first message.
-pub fn stamp(ms : Int64) -> String {
-  let in_day = ms % 86400000L
-  let minutes = in_day / 60000L
+/// "Jul 3" for a moment (UTC), the short date the task rows show.
+pub fn short_date(ms : Int64) -> String {
+  let (_, m, d) = civil(day_of(ms))
+  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  "\{names[m - 1]} \{d}"
+}
+
+///|
+/// A Task's short date (TaskSummaryCard.tsx taskShortDateLabel: `formatDate(…, { month: "short", day: "numeric" })`)
+/// on this machine's clock (`set_local_offset`; UTC's until told), in the language spoken: "Jul 4", or in Chinese
+/// "7月4日".
+pub fn task_short_date(ms : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  if !zh {
+    return short_date(local)
+  }
+  let (_, m, d) = civil(day_of(local))
+  "\{m}月\{d}日"
+}
+
+// (the time of day of a local moment: "9:46 AM", or in Chinese the 24-hour "09:46")
+fn time_of_day(local : Int64, zh : Bool) -> String {
+  let minutes = (local - day_of(local) * 86400000L) / 60000L
   let h24 = (minutes / 60L).to_int()
   let mm = (minutes % 60L).to_int()
-  let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
-  let ampm = if h24 < 12 { "AM" } else { "PM" }
   let pad = if mm < 10 { "0\{mm}" } else { "\{mm}" }
-  "\{short_date(ms)}, \{h12}:\{pad} \{ampm}"
+  if zh {
+    (if h24 < 10 { "0\{h24}" } else { "\{h24}" }) + ":" + pad
+  } else {
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    "\{h12}:\{pad} " + (if h24 < 12 { "AM" } else { "PM" })
+  }
+}
+
+///|
+/// "Jul 3, 9:46 AM" for a moment, on this machine's clock (`set_local_offset`; UTC's until told), the stamp a file's
+/// change and a chat's first message show.
+pub fn stamp(ms : Int64) -> String {
+  let local = local_ms(ms)
+  "\{short_date(local)}, \{time_of_day(local, false)}"
+}
+
+///|
+/// A chat message's time label (ConversationTimestamp.tsx, messageTimestamp.ts `formatConversationTimestamp`) on this
+/// machine's clock, `now` the moment it is read at: today "Today 9:46 AM" / "今天 09:46"; another day "Dec 6, 9:46 AM"
+/// / "12月6日 09:46" (and the year where it is not this one's: "Dec 6, 2025, 9:46 AM" / "2025年12月6日 09:46").
+pub fn message_stamp(ms : Int64, now : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  let today = day_of(local_ms(now))
+  let day = day_of(local)
+  let clock = time_of_day(local, zh)
+  if day == today {
+    return (if zh { "今天 " } else { "Today " }) + clock
+  }
+  let (y, m, d) = civil(day)
+  let (this_year, _, _) = civil(today)
+  if zh {
+    (if y != this_year { "\{y}年" } else { "" }) + "\{m}月\{d}日 " + clock
+  } else {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "\{names[m - 1]} \{d}, " + (if y != this_year { "\{y}, " } else { "" }) + clock
+  }
 }

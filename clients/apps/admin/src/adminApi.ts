@@ -95,6 +95,11 @@ export type AdminWorkspaceResult = typeof S.AdminWorkspaceResult.Type;
 export type AdminWorkspaceBilling = typeof S.AdminWorkspaceBilling.Type;
 export type AdminWorkspaceSignalNumber = typeof S.AdminWorkspaceSignalNumber.Type;
 export type AdminWorkspaceSandboxLimit = typeof S.AdminWorkspaceSandboxLimit.Type;
+export type AdminWorkspaceAlwaysOn = typeof S.AdminWorkspaceAlwaysOn.Type;
+export type AdminWorkspaceAlwaysOnWorkload =
+  AdminWorkspaceAlwaysOn["workloads"][number];
+export type AdminWorkspaceAlwaysOnLimit = typeof S.AdminWorkspaceAlwaysOnLimit.Type;
+export type AdminWorkspaceAlwaysOnRelease = typeof S.AdminWorkspaceAlwaysOnRelease.Type;
 export type AdminWorkspaceAgentRole = typeof S.AdminWorkspaceAgentRole.Type;
 export type AdminWorkspaceAgentModel = typeof S.AdminWorkspaceAgentModel.Type;
 export type AdminWorkspaceAgentModelChange =
@@ -409,6 +414,16 @@ export interface AdminApiShape {
     userId: string,
     input: AdminCommandMetadata & { maxSandboxes: number | null }
   ): Request<AdminWorkspaceSandboxLimit>;
+  getUserWorkspaceAlwaysOn(userId: string): Request<AdminWorkspaceAlwaysOn>;
+  setUserWorkspaceAlwaysOnLimit(
+    userId: string,
+    input: SetOrganizationAlwaysOnLimitInput
+  ): Request<AdminWorkspaceAlwaysOnLimit>;
+  releaseUserWorkspaceAlwaysOn(
+    userId: string,
+    workloadId: string,
+    metadata: AdminCommandMetadata
+  ): Request<AdminWorkspaceAlwaysOnRelease>;
   getUserWorkspaceAgentModels(id: string): Request<AdminWorkspaceAgentModels>;
   issueUserWorkspaceCredits(
     userId: string,
@@ -925,6 +940,27 @@ export const AdminApiLive = Layer.effect(
             body: { ...commandBody(input), max_sandboxes: input.maxSandboxes },
             method: "PUT",
           }
+        ),
+      getUserWorkspaceAlwaysOn: (userId) =>
+        lenient(`${user(userId)}/workspaces/always-on`, S.AdminWorkspaceAlwaysOn),
+      setUserWorkspaceAlwaysOnLimit: (userId, input) =>
+        lenient(
+          `${user(userId)}/workspaces/always-on-limit`,
+          S.AdminWorkspaceAlwaysOnLimit,
+          {
+            body: {
+              ...commandBody(input),
+              expected_revision: input.expectedRevision,
+              limit: input.limit,
+            },
+            method: "PUT",
+          }
+        ),
+      releaseUserWorkspaceAlwaysOn: (userId, workloadId, metadata) =>
+        lenient(
+          `${user(userId)}/workspaces/always-on/${encodeURIComponent(workloadId)}/release`,
+          S.AdminWorkspaceAlwaysOnRelease,
+          { body: commandBody(metadata), method: "POST" }
         ),
       getUserWorkspaceAgentModels: (id) =>
         lenient(`${user(id)}/workspaces/agent-models`, S.AdminWorkspaceAgentModels),

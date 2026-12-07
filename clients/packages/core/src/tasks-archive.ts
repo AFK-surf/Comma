@@ -141,7 +141,26 @@ export class TasksArchive {
     const { kernel } = ctx;
     kernel.source("archivedTasks", {
       start: (topic) => {
-        this.#shown.set(keyOf(topic), TasksArchive.#empty());
+        const key = keyOf(topic);
+        const shown = TasksArchive.#empty();
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#tasks.workspace(account, key);
+          const cached = ws
+            ? account.doc<{
+                workspace: TaskWorkspace;
+                tasks: TaskSummary[];
+                cursor: string | null;
+              }>(`archivedTasks:${ws.group_id}`)?.value
+            : undefined;
+          if (ws && cached && cached.workspace.id === ws.id) {
+            shown.workspace = cached.workspace;
+            shown.tasks = cached.tasks;
+            shown.cursor = cached.cursor;
+            shown.loading = false;
+          }
+        }
+        this.#shown.set(key, shown);
         // The workspace's station-hosted Tasks are kept current while it shows their archived ones.
         this.#live.run(
           topic,
@@ -163,9 +182,14 @@ export class TasksArchive {
     });
     kernel.source("taskPins", {
       start: (topic) => {
-        this.#pins.set(String(topic.group), { status: "loading", ids: [] });
-        this.#live.run(topic, this.#readPins(String(topic.group)));
-        this.hosted?.showPins(String(topic.group));
+        const group = String(topic.group);
+        const cached = ctx.session.current()?.doc<string[]>(`taskPins:${group}`)?.value;
+        this.#pins.set(
+          group,
+          cached ? { status: "ready", ids: cached } : { status: "loading", ids: [] }
+        );
+        this.#live.run(topic, this.#readPins(group));
+        this.hosted?.showPins(group);
       },
       stop: (topic) => {
         this.#live.stop(topic);
@@ -291,13 +315,28 @@ export class TasksArchive {
           const path = `${route`/v1/comma/groups/${group}/conversations/${conversation}`}/pin`;
           return ctx.session.account().pipe(
             Effect.flatMap((account) =>
-              ctx.api.request(
-                account,
-                pinned ? "PUT" : "DELETE",
-                path,
-                z.unknown(),
-                pinned ? {} : undefined
-              )
+              ctx.api
+                .request(
+                  account,
+                  pinned ? "PUT" : "DELETE",
+                  path,
+                  z.unknown(),
+                  pinned ? {} : undefined
+                )
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      account.updateDoc<string[]>(
+                        `taskPins:${group}`,
+                        (prev) => {
+                          const rest = prev.filter((id) => id !== conversation);
+                          return pinned ? [...rest, conversation] : rest;
+                        },
+                        ctx.now()
+                      );
+                    })
+                  )
+                )
             ),
             Effect.ensuring(
               this.#pins.has(group) ? this.#readPins(group) : Effect.void
@@ -387,7 +426,23 @@ export class TasksArchive {
             }
             this.#summaries.invalidate();
             this.#summaries.record(committed);
-            if (action === "unarchive") this.#drop(conversation);
+            if (action === "unarchive") {
+              this.#ctx.session.current()?.updateDoc<{
+                workspace: TaskWorkspace;
+                tasks: TaskSummary[];
+                cursor: string | null;
+              }>(
+                `archivedTasks:${group}`,
+                (prev) => ({
+                  ...prev,
+                  tasks: prev.tasks.filter((t) => t.id !== conversation),
+                }),
+                ctx.now()
+              );
+              this.#drop(conversation);
+            } else {
+              this.#ctx.session.current()?.deleteDoc(`archivedTasks:${group}`);
+            }
             this.onArchiveChanged?.(group, conversation, action);
             this.#reconcile(conversation);
           })
@@ -439,6 +494,7 @@ export class TasksArchive {
       ),
       Effect.tap((committed) =>
         Effect.sync(() => {
+          this.#ctx.session.current()?.deleteDoc(`archivedTasks:${task.groupId}`);
           this.#summaries.invalidate();
           this.#summaries.record(committed);
           this.#reconcile(task.conversationId);
@@ -482,11 +538,15 @@ export class TasksArchive {
       Effect.match({
         onSuccess: (answer) => {
           if (!this.#pins.has(group)) return;
+          const ids = answer.data
+            .filter((pin) => pin.conversation.group_id === group)
+            .map((pin) => pin.conversation.id);
+          this.#ctx.session
+            .current()
+            ?.putDoc(`taskPins:${group}`, ids, this.#ctx.now());
           this.#pins.set(group, {
             status: "ready",
-            ids: answer.data
-              .filter((pin) => pin.conversation.group_id === group)
-              .map((pin) => pin.conversation.id),
+            ids,
           });
           this.#pinsChanged(group);
         },
@@ -533,9 +593,14 @@ export class TasksArchive {
       const cursor = more ? shown.cursor : null;
       if (more && (shown.loading || !cursor)) return;
       const read = ++shown.reads;
-      shown.loading = true;
-      shown.error = null;
-      this.#changed(key);
+      const hydrated = !more && shown.workspace !== null && !shown.loading;
+      if (!hydrated) {
+        shown.loading = true;
+        shown.error = null;
+        this.#changed(key);
+      } else {
+        shown.error = null;
+      }
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
       const workspace = yield* this.#workspaceOf(account.value, key);
@@ -577,6 +642,12 @@ export class TasksArchive {
       );
       shown.cursor =
         page.success.has_more === true ? (page.success.next_cursor ?? null) : null;
+      if (!cursor)
+        account.value.putDoc(
+          `archivedTasks:${workspace.group_id}`,
+          { workspace, tasks: shown.tasks, cursor: shown.cursor },
+          ctx.now()
+        );
       this.#changed(key);
     });
   }

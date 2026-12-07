@@ -2,6 +2,7 @@
 name: lan-printer
 description: "Print on and read the state of a network printer on the user's local network through a gateway (IPP, AirPrint/IPP Everywhere printers such as HP, Epson, Canon, Brother): print text, images or documents, check ink, paper and errors. Use with the home-gateway skill when the user asks to print, or asks about a printer."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Network Printers

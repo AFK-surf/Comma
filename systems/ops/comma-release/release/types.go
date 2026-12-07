@@ -48,6 +48,21 @@ type MigrationStepV2 struct {
 	Repair         string                  `json:"repair"`
 }
 
+// A release Job runs every pending step of its stage and Kubernetes kills it at
+// ReleaseJobActiveDeadlineSeconds. Each step's timeoutSeconds is also its
+// Postgres statement_timeout (Comma.Release), so a step may use at most
+// MaxStepTimeoutSeconds: the rest of the Job deadline covers Pod start, the
+// Cloud SQL proxy, BEAM boot, and the other steps. A longer step would be
+// killed with the Pod before its own deadline. Comma.ReleaseManifestV2
+// enforces the same bound on new manifest steps.
+const (
+	ReleaseJobActiveDeadlineSeconds = 2100
+	MaxStepTimeoutSeconds           = 1800
+	// The wait outlives the deadline long enough to observe the Job's
+	// DeadlineExceeded failure instead of racing it.
+	releaseJobWaitTimeout = (ReleaseJobActiveDeadlineSeconds + 60) * time.Second
+)
+
 type MigrationExecutionFacts struct {
 	Transactional     bool `json:"transactional"`
 	Idempotent        bool `json:"idempotent"`
@@ -142,6 +157,9 @@ func (p Plan) validate(legacyUpgrade bool) error {
 		}
 		if step.Execution.TimeoutSeconds <= 0 || step.Execution.LockBudgetSeconds <= 0 {
 			return fmt.Errorf("migration V2 step %q has invalid budgets", step.ID)
+		}
+		if step.Execution.TimeoutSeconds > MaxStepTimeoutSeconds {
+			return fmt.Errorf("migration V2 step %q timeoutSeconds %d exceeds the %d s step budget of a %d s release Job", step.ID, step.Execution.TimeoutSeconds, MaxStepTimeoutSeconds, ReleaseJobActiveDeadlineSeconds)
 		}
 		if !slices.Contains([]string{"none", "compensating", "reversible_manual"}, step.Safety.RollbackStrategy) {
 			return fmt.Errorf("migration V2 step %q has invalid safety facts", step.ID)

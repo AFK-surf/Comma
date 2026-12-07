@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/AFK-surf/comma/systems/runtime-images/internal/runtimeinputs"
 )
@@ -25,6 +29,10 @@ type approvedImage struct {
 }
 
 func Copy(inputs runtimeinputs.Manifest, approvedDir, outputDir string) ([]string, error) {
+	return CopyWithDownload(inputs, approvedDir, outputDir, "")
+}
+
+func CopyWithDownload(inputs runtimeinputs.Manifest, approvedDir, outputDir, archiveBaseURL string) ([]string, error) {
 	if approvedDir == "" {
 		return nil, nil
 	}
@@ -54,8 +62,10 @@ func Copy(inputs runtimeinputs.Manifest, approvedDir, outputDir string) ([]strin
 		indexed[image.Class] = image
 	}
 
-	var reused []string
-	for _, current := range inputs.Images {
+	var downloads sync.WaitGroup
+	defer downloads.Wait()
+	reused := make([]bool, len(inputs.Images))
+	for i, current := range inputs.Images {
 		prior, ok := indexed[current.Class]
 		if !ok {
 			continue
@@ -64,23 +74,81 @@ func Copy(inputs runtimeinputs.Manifest, approvedDir, outputDir string) ([]strin
 			continue
 		}
 		source := filepath.Join(approvedDir, current.Class+".erofs.zst")
+		target := filepath.Join(outputDir, current.Class+".erofs.zst")
+		if archiveBaseURL != "" {
+			if _, err := os.Stat(source); os.IsNotExist(err) {
+				downloads.Go(func() {
+					if err := downloadArchive(archiveBaseURL, prior, target); err != nil {
+						fmt.Fprintf(os.Stderr, "Could not reuse approved %s runtime archive: %v; rebuilding.\n", current.Class, err)
+						return
+					}
+					reused[i] = true
+				})
+				continue
+			}
+		}
 		if err := verifyArchive(source, prior.ArchiveSHA256, prior.ArchiveSize); err != nil {
 			continue
 		}
-		if err := copyFile(source, filepath.Join(outputDir, current.Class+".erofs.zst")); err != nil {
+		if err := copyFile(source, target); err != nil {
 			return nil, fmt.Errorf("copy approved %s runtime archive: %w", current.Class, err)
 		}
-		reused = append(reused, current.Class)
+		reused[i] = true
 	}
-	return reused, nil
+	downloads.Wait()
+	var classes []string
+	for i, accepted := range reused {
+		if accepted {
+			classes = append(classes, inputs.Images[i].Class)
+		}
+	}
+	return classes, nil
 }
 
-func verifyArchive(path, wantSHA string, wantSize int64) error {
+func downloadArchive(baseURL string, prior approvedImage, target string) error {
+	if err := validateArchiveIdentity(prior.ArchiveSHA256, prior.ArchiveSize); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(target), ".runtime-archive-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	url := strings.TrimRight(baseURL, "/") + "/" + prior.ArchiveSHA256 + ".erofs.zst"
+	cmd := exec.Command("curl", "--disable", "--proto", "=https", "--proto-redir", "=https",
+		"--fail", "--silent", "--show-error", "--location",
+		"--connect-timeout", "10", "--max-time", "300",
+		"--max-filesize", strconv.FormatInt(prior.ArchiveSize, 10),
+		"--output", temp.Name(), "--", url)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if err := verifyArchive(temp.Name(), prior.ArchiveSHA256, prior.ArchiveSize); err != nil {
+		return err
+	}
+	if err := os.Chmod(temp.Name(), 0o644); err != nil {
+		return err
+	}
+	return os.Link(temp.Name(), target)
+}
+
+func validateArchiveIdentity(wantSHA string, wantSize int64) error {
 	if len(wantSHA) != 64 || wantSize <= 0 {
 		return fmt.Errorf("invalid archive cache identity")
 	}
 	if _, err := hex.DecodeString(wantSHA); err != nil {
 		return fmt.Errorf("invalid archive cache SHA-256")
+	}
+	return nil
+}
+
+func verifyArchive(path, wantSHA string, wantSize int64) error {
+	if err := validateArchiveIdentity(wantSHA, wantSize); err != nil {
+		return err
 	}
 	file, err := os.Open(path)
 	if err != nil {

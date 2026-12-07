@@ -6,7 +6,8 @@ defmodule SalixIM.Ports.GroupTriageEvaluator do
   `in_thread`, `target_message_id`, `messages` (`message_id`, `sender_name`,
   `text`, `sent_at_ms`), `recent_context`, optional `team_context`, optional
   `team_knowledge` (active shared facts and decisions from the Swarm's
-  `triage_context_entries`), `allowed_emoji`, and `silence_reasons`.
+  `triage_context_entries`), `allowed_emoji`, `expression_context` (platform
+  standard/custom emojis, observed reactions, and guidance), and `silence_reasons`.
   `identity` is the batch's archive identity (`tenant_id`, `agent_id`,
   `session_id`, `round_id`), which the implementation passes to
   `SalixAgent.LLM.complete/4`.

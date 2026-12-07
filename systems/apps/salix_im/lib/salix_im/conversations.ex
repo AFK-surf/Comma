@@ -833,6 +833,49 @@ defmodule SalixIM.Conversations do
 
   def task_search_content_window(_conversation), do: {:error, :not_agent_task}
 
+  @doc """
+  The Task-search entries of the appended Messages `from_seq..tail` of a Task,
+  oldest first, for an incremental projection write. The range is at most one
+  projection window and must end in `tail_message_id`. Any other shape is
+  `{:error, :requires_rebuild}`.
+  """
+  @spec task_search_appended_messages(map(), term(), String.t()) ::
+          {:ok, [SearchDocumentEnvelope.message_entry()]} | {:error, term()}
+  def task_search_appended_messages(
+        %{
+          "kind" => "agent_task",
+          "agent_group_id" => group_id,
+          "conversation_id" => conversation_id
+        } = conversation,
+        from_seq,
+        tail_message_id
+      ) do
+    tail_seq = conversation_tail_seq(conversation)
+
+    with true <- is_integer(from_seq) and from_seq > 0 and from_seq <= tail_seq,
+         true <- from_seq >= conversation_head_seq(conversation),
+         count = tail_seq - from_seq + 1,
+         true <- count <= SearchDocumentEnvelope.message_slots(),
+         {:ok, messages} <-
+           ConversationPGStore.messages(
+             ConversationPGStore.new(group_id, conversation_id),
+             from_seq,
+             tail_seq,
+             count
+           ),
+         true <- Enum.map(messages, & &1["seq"]) == Enum.to_list(from_seq..tail_seq),
+         true <- List.last(messages)["message_id"] == tail_message_id,
+         {:ok, slots} <- project_task_search_slots(messages) do
+      {:ok, for(%{message: message} when not is_nil(message) <- slots, do: message)}
+    else
+      false -> {:error, :requires_rebuild}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  def task_search_appended_messages(_conversation, _from_seq, _tail_message_id),
+    do: {:error, :not_agent_task}
+
   def group_conversation_delivery_status(group_id, conversation_id, opts \\ []) do
     with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id),
          :ok <-
@@ -1355,7 +1398,7 @@ defmodule SalixIM.Conversations do
         SearchDocumentEnvelope.message_slot(%{
           id: message["message_id"],
           seq: message["seq"],
-          created_at: message["created_at"],
+          created_at: ConversationSearch.epoch_ms(message["created_at"]),
           content: ConversationMessage.visible_text(message)
         })
 

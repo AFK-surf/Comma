@@ -19,7 +19,10 @@ Run `yt-dlp` with `env.exec` on the user's device:
 - Share links (`v.douyin.com/...`) work; yt-dlp follows the redirect.
 - `yt-dlp -J <url>` returns metadata (title, author, counts) without a
   download.
-Copy the file with `env.copy` when the user needs it in chat.
+Follow the download delivery rule in `service-access/SKILL.md` (save to
+`~/Downloads` or the user's chosen folder when keeping on their device; copy
+with `env.copy` when delivering to another device or IM within that channel's
+limit; never split into parts).
 
 ## Browse and search
 

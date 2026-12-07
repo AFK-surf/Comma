@@ -1,0 +1,276 @@
+// Tasks board and list, as a person sees them: a Task's date on this machine's clock in the language spoken; a
+// running Task's glyph turning on its card and row while its column's stays still (and nothing turns where motion is
+// reduced); a column keeps where it was scrolled to as the Tasks change, its cards kept; the cards, New task and the
+// view tiles answer the pointer; and a Task that may be archived has its menu, by a right press or its More button,
+// whose Archive task asks the core and never opens the Task.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// 2026-07-03T23:30Z: 07:30 on Jul 4 in Shanghai
+let tbg_late_ms : Int64 = 1783121400000L
+
+fn tbg_task(id : String, title : String, state : comma_app_state::TaskState, at : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: at, report: "" }
+}
+
+fn tbg_board(tasks : Array[comma_app_state::TaskItem]) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks~)
+}
+
+fn tbg_list(tasks : Array[comma_app_state::TaskItem]) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks~)
+}
+
+fn tbg_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn tbg_said(t : ui::Tester) -> String {
+  let sb = StringBuilder::new()
+  for w in tbg_words(t) {
+    sb.write_string(w)
+    sb.write_string(" | ")
+  }
+  sb.to_string()
+}
+
+fn tbg_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+fn tbg_seen(t : ui::Tester, w : String) -> Bool {
+  tbg_words(t).contains(w)
+}
+
+// (the 18-across glyph drawn inside `r`: its turn)
+fn tbg_glyph_turn(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[Double] {
+  let (x, y, w, h) = r
+  for d in t.drawn() {
+    if (d.w - 18.0).abs() < 0.5 && (d.h - 18.0).abs() < 0.5 && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
+      return Some(d.turn)
+    }
+  }
+  None
+}
+
+// (the ground drawn exactly over `r`)
+fn tbg_ground(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let (x, y, w, h) = r
+  let mut g = 0L
+  for d in t.drawn() {
+    if (d.x - x).abs() <= 1.0 && (d.y - y).abs() <= 1.0 && (d.w - w).abs() <= 1.0 && (d.h - h).abs() <= 1.0 && d.ground != 0L {
+      g = d.ground
+    }
+  }
+  g
+}
+
+fn tbg_card(t : ui::Tester, title : String) -> ui::SemNode {
+  t.get(view::Role::Button, label=title)
+}
+
+test "Tasks P1-021: a card's and a row's date on the machine's clock, in Chinese and in English" {
+  let tasks = [tbg_task("t-late", "Late night task", comma_app_state::TaskState::Done, tbg_late_ms)]
+  let m = tbg_board(tasks)
+  let t = page(m)
+  t.set_utc_offset(480)
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_shown(300.0)
+  debug_assert(tbg_seen(t, "更新于 7月4日"), "Chinese, UTC+8: the card says Jul 4 there: \{tbg_said(t)}")
+  set_locale(comma_i18n::Locale::En)
+  t.run_shown(300.0)
+  debug_assert(tbg_seen(t, "Updated Jul 4"), "English, UTC+8: \{tbg_said(t)}")
+  // (the machine at UTC: still Jul 3)
+  t.set_utc_offset(0)
+  m.act(comma_app_state::AppAction::TasksLoaded([comma_app_state::TaskItem::{ ..tasks[0], title: "Late night task again" }]))
+  t.run_shown(300.0)
+  debug_assert(tbg_seen(t, "Updated Jul 3"), "English, UTC: \{tbg_said(t)}")
+  t.dispose()
+  // (the list's rows the same)
+  let ml = tbg_list(tasks)
+  let tl = page(ml)
+  tl.set_utc_offset(480)
+  set_locale(comma_i18n::Locale::ZhCn)
+  tl.run_shown(300.0)
+  debug_assert(tbg_seen(tl, "7月4日"), "a row in Chinese, UTC+8: \{tbg_said(tl)}")
+  tl.set_utc_offset(0)
+  tl.dispose()
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "Tasks P1-022: a running card's and row's glyph turns, its column's stays still; reduced motion stills both" {
+  let tasks = [tbg_task("t-run", "Running task", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms), tbg_task("t-done", "Done task", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 1000L)]
+  let m = tbg_board(tasks)
+  let t = page(m)
+  t.run_shown(300.0)
+  let card = tbg_card(t, "Running task").rect
+  let (hx, hy) = match t.drawn_of(msg("tasks_in_progress")) { Some(p) => p; None => (0.0, 0.0) }
+  let head = (hx - 60.0, hy - 20.0, 60.0, 40.0)
+  let a = tbg_glyph_turn(t, card).unwrap_or(-1.0)
+  let ha = tbg_glyph_turn(t, head).unwrap_or(-1.0)
+  t.run_shown(250.0)
+  let b = tbg_glyph_turn(t, card).unwrap_or(-1.0)
+  let hb = tbg_glyph_turn(t, head).unwrap_or(-1.0)
+  debug_assert(a >= 0.0 && b >= 0.0 && (a - b).abs() > 0.01, "the running card's glyph turns: \{a} -> \{b}")
+  debug_assert(ha == 0.0 && hb == 0.0, "the column's glyph stays at 0: \{ha} -> \{hb}")
+  // (the done card's glyph never turns)
+  debug_assert(tbg_glyph_turn(t, tbg_card(t, "Done task").rect) == Some(0.0), "a finished Task's glyph is still")
+  // (Reduce motion: still)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(250.0)
+  let c = tbg_glyph_turn(t, card).unwrap_or(-1.0)
+  t.run_shown(250.0)
+  let d = tbg_glyph_turn(t, card).unwrap_or(-1.0)
+  debug_assert(c == 0.0 && d == 0.0, "reduced motion: still at 0: \{c}, \{d}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "false"))))
+  t.run_shown(50.0)
+  t.dispose()
+  // (the list's row turns too)
+  let ml = tbg_list(tasks)
+  let tl = page(ml)
+  tl.run_shown(300.0)
+  let row = tbg_card(tl, "Running task").rect
+  let ra = tbg_glyph_turn(tl, row).unwrap_or(-1.0)
+  tl.run_shown(250.0)
+  let rb = tbg_glyph_turn(tl, row).unwrap_or(-1.0)
+  debug_assert(ra >= 0.0 && rb >= 0.0 && (ra - rb).abs() > 0.01, "the running row's glyph turns: \{ra} -> \{rb}")
+  tl.dispose()
+  ui::set_motion_chosen(None)
+}
+
+test "Tasks P1-067: a column scrolled stays where it was as another column's Task changes; its cards kept" {
+  let tasks = [tbg_task("t-run", "Running task", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms)]
+  for i in 0..<30 {
+    tasks.push(tbg_task("t-d\{i}", "Done \{i}", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 10000L - i.to_int64() * 1000L))
+  }
+  let m = tbg_board(tasks)
+  let t = page(m)
+  t.run_shown(300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("tasks_done"))
+  let first = tbg_card(t, "Done 0").rect
+  t.wheel(area.rect.0 + area.rect.2 * 0.5, area.rect.1 + area.rect.3 * 0.5, 600.0)
+  t.run_shown(600.0)
+  let scrolled_y = match t.query(view::Role::Button, label="Done 0") { Some(n) => n.rect.1; None => first.1 - 600.0 }
+  debug_assert((first.1 - scrolled_y - 600.0).abs() <= 1.0, "the Done column scrolled 600: \{first.1} -> \{scrolled_y}")
+  let mid = tbg_card(t, "Done 12")
+  // (only the running Task changes)
+  let changed = tasks.copy()
+  changed[0] = comma_app_state::TaskItem::{ ..tasks[0], updated_ms: comma_app_state::fixture_now_ms + 60000L }
+  m.act(comma_app_state::AppAction::TasksLoaded(changed))
+  t.run_shown(300.0)
+  let mid2 = tbg_card(t, "Done 12")
+  debug_assert((mid2.rect.1 - mid.rect.1).abs() <= 1.0, "the Done column stays at 600: \{mid.rect.1} -> \{mid2.rect.1}")
+  debug_assert(mid2.id == mid.id, "the Done column's cards are kept: \{mid.id} -> \{mid2.id}")
+  // (a Task finished as the server says: it comes into Done, its column kept, the cards under it in place)
+  let arrived = changed.copy()
+  arrived.push(tbg_task("t-new", "Done new", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 5000L))
+  m.act(comma_app_state::AppAction::TasksLoaded(arrived))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label="Done new") is Some(_) && tbg_card(t, "Done 12").id == mid.id, "a new card comes, the others kept")
+  // (the running Task finished: In progress goes, the board laid out anew)
+  let finished = arrived.copy()
+  finished[0] = comma_app_state::TaskItem::{ ..arrived[0], state: comma_app_state::TaskState::Done }
+  m.act(comma_app_state::AppAction::TasksLoaded(finished))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::ScrollArea, label=msg("tasks_in_progress")) is None, "In progress gone")
+  t.dispose()
+}
+
+test "Tasks P1-068: a card, New task and the view tiles answer the pointer, and go back as it leaves" {
+  let m = tbg_board([tbg_task("t-done", "Done task", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms)])
+  let t = page(m)
+  t.run_shown(300.0)
+  let c = comma_ui::colors()
+  let card = tbg_card(t, "Done task").rect
+  let rest = tbg_ground(t, card)
+  t.move_to(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(tbg_ground(t, card) == c.bg_quaternary_hover, "a hovered card is bg-quaternary-hover")
+  t.move_to(1.0, 1.0)
+  t.run_shown(400.0)
+  debug_assert(tbg_ground(t, card) == rest && rest == c.todo_kanban_bg_card_primary, "and goes back")
+  let nt = t.get(view::Role::Button, label=msg("tasks_create_new")).rect
+  debug_assert(tbg_ground(t, nt) == c.button_secondary_bg, "New task at rest")
+  t.move_to(nt.0 + nt.2 * 0.5, nt.1 + nt.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(tbg_ground(t, nt) == c.bg_secondary, "New task hovered: bg-secondary")
+  t.move_to(1.0, 1.0)
+  t.run_shown(400.0)
+  debug_assert(tbg_ground(t, nt) == c.button_secondary_bg, "New task back")
+  // (the view panel's tiles: the one not chosen goes bg-quaternary)
+  t.click(view::Role::Button, label=msg("tasks_list_view"))
+  t.run_shown(400.0)
+  let tile = t.get(view::Role::Button, label=msg("tasks_list")).rect
+  let tile_rest = tbg_ground(t, tile)
+  t.move_to(tile.0 + tile.2 * 0.5, tile.1 + tile.3 * 0.5)
+  t.run_shown(400.0)
+  debug_assert(tile_rest == c.fg_button_secondary && tbg_ground(t, tile) == c.bg_quaternary, "a view tile answers the pointer")
+  t.move_to(tile.0 - 300.0, tile.1 + 300.0)
+  t.run_shown(400.0)
+  debug_assert(tbg_ground(t, tile) == tile_rest, "and goes back")
+  t.dispose()
+}
+
+fn tbg_menu_gate(label : String, m : comma_app_state::AppModel, title : String) -> Unit {
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  t.run_shown(300.0)
+  let r = tbg_card(t, title).rect
+  // (a right press: the menu, Archive task in it)
+  t.right_click(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "\{label}: the right press's menu has Archive task")
+  t.click(view::Role::MenuItem, label=msg("tasks_archive"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("t-done"))), "\{label}: Archive task asks the core")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals_view(m), None, None), "\{label}: the Task is not opened")
+  // (the More button: shown under the pointer, at the card's top end; its press opens the menu and not the Task)
+  t.move_to(1.0, 1.0)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("tasks_archive")) is None, "\{label}: no More button away from the pointer")
+  t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  t.run_shown(300.0)
+  let more = t.get(view::Role::Button, label=msg("tasks_archive")).rect
+  debug_assert((more.2 - 20.0).abs() <= 0.5 && (more.3 - 20.0).abs() <= 0.5, "\{label}: 20 × 20: \{tbg_r(more)}")
+  if label == "board" {
+    debug_assert((more.1 - r.1 - 8.0).abs() <= 0.5 && (r.0 + r.2 - more.0 - more.2 - 10.0).abs() <= 0.5, "\{label}: 8 from its top, 10 from its end: \{tbg_r(more)} in \{tbg_r(r)}")
+  } else {
+    debug_assert((r.0 + r.2 - more.0 - more.2 - 12.0).abs() <= 0.5 && (more.1 + more.3 * 0.5 - r.1 - r.3 * 0.5).abs() <= 0.5, "\{label}: 12 from its end, centred: \{tbg_r(more)} in \{tbg_r(r)}")
+  }
+  fx.clear()
+  t.click(view::Role::Button, label=msg("tasks_archive"))
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals_view(m), None, None), "\{label}: the More button never opens the Task")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_), "\{label}: the More button opens the same menu")
+  t.click(view::Role::MenuItem, label=msg("tasks_archive"))
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask("t-done"))), "\{label}: its Archive task asks the core")
+  // (the core took it: the Task leaves)
+  m.act(comma_app_state::AppAction::TasksLoaded([tbg_task("t-run", "Running task", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms)]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=title) is None, "\{label}: archived, it leaves")
+  // (a running Task has no menu)
+  let rr = tbg_card(t, "Running task").rect
+  t.right_click(rr.0 + rr.2 * 0.5, rr.1 + rr.3 * 0.5)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_archive")) is None, "\{label}: a running Task offers no Archive")
+  t.dispose()
+}
+
+test "Tasks P1-069: a card's and a row's menu by a right press or the More button; Archive task asks the core" {
+  let tasks = [tbg_task("t-run", "Running task", comma_app_state::TaskState::InProgress, comma_app_state::fixture_now_ms), tbg_task("t-done", "Done task", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - 1000L)]
+  tbg_menu_gate("board", tbg_board(tasks), "Done task")
+  tbg_menu_gate("list", tbg_list(tasks), "Done task")
+}

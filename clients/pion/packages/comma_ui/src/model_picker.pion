@@ -401,7 +401,11 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
     let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::End, offset=comma_tokens::space_xs)
     let _ = p.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=label))))
     panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { picker.open.get() })
+    // (its ground whole before its words come, going after them: never its words over the page's)
+    let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
+    let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { words_share(e.shown(p)) })) }
     let _ = p.box(fn(cols : view::View) -> Unit {
+      words(cols)
       let _ = cols.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Start)))
       let _ = cols.box(fn(list : view::View) -> Unit {
         let _ = list.width(view::Live::Is(Some(tw(64.0)))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Group, label=labels.models))))
@@ -481,6 +485,7 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
     })
     if picker.choose_account {
       p.show(fn() { picker.model(picker.draft.get().model) is Some(_) }, fn(row : view::View) -> Unit {
+        words(row)
         let _ = row.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
         let _ = row.box(fn(line : view::View) -> Unit {
           let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().border_secondary }))
@@ -514,6 +519,11 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
           let _ = ap.beside(acct.id(), side=view::Side::Right, along=view::Along::End, offset=comma_tokens::space_md)
           let _ = ap.width(view::Live::Is(Some(tw(72.0)))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Dialog, label=labels.account))))
           panel_look(ap, ae, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, from=comma_tokens::motion_scale_menu_enter, open=fn() { accounts_open.get() })
+          let _ = ap.alpha(view::Live::By(fn() { ground_share(ae.shown(ap)) }))
+          let outer = ap
+          // (its rows in one group, shown once its ground is whole)
+          let _ = ap.box(fn(ap : view::View) -> Unit {
+          let _ = ap.gap(view::Live::Is(comma_tokens::space_xxs)).alpha(view::Live::By(fn() { words_share(ae.shown(outer)) }))
           picker_heading(ap, labels.account)
           let _ = picker_option(ap, labels.auto, fn() { picker.draft.get().profile is None }, fn() { picker.choose_profile(None) }, note=labels.auto_note)
           ap.show(fn() { picker.draft.get().profile is None }, fn(sw : view::View) -> Unit {
@@ -537,10 +547,12 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
             None => ()
           }
           })
+          })
         })
       })
     }
     p.show(fn() { picker.auto_paid.get() }, fn(n : view::View) -> Unit {
+      words(n)
       let _ = n.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, 0.0))).max_width(view::Live::Is(Some(tw(64.0) + tw(36.0) + comma_tokens::space_sm))).words(view::Live::Is(labels.allow_paid_auto), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=labels.allow_paid_auto))))
     })
   })

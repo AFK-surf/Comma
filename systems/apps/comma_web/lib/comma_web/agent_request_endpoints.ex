@@ -65,23 +65,22 @@ defmodule CommaWeb.AgentRequestEndpoints do
         conn =
           conn
           |> put_resp_header("cache-control", "no-cache")
-          |> put_resp_header("x-accel-buffering", "no")
-          |> put_resp_content_type("text/event-stream")
-          |> send_chunked(200)
 
-        case chunk(conn, event("snapshot", %{data: data})) do
-          {:ok, conn} ->
-            SystemsClock.send_after(
-              SystemsRuntime.Proc.self(),
-              :agent_requests_tick,
-              heartbeat_ms()
-            )
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          case chunk(conn, event("snapshot", %{data: data})) do
+            {:ok, conn} ->
+              SystemsClock.send_after(
+                SystemsRuntime.Proc.self(),
+                :agent_requests_tick,
+                heartbeat_ms()
+              )
 
-            loop(conn, user, session, {group_id, tenant_id, conversation_id})
+              loop(conn, user, session, {group_id, tenant_id, conversation_id})
 
-          {:error, _} ->
-            conn
-        end
+            {:error, _} ->
+              conn
+          end
+        end)
       else
         error -> error(conn, error)
       end
@@ -105,23 +104,22 @@ defmodule CommaWeb.AgentRequestEndpoints do
         conn =
           conn
           |> put_resp_header("cache-control", "no-cache")
-          |> put_resp_header("x-accel-buffering", "no")
-          |> put_resp_content_type("text/event-stream")
-          |> send_chunked(200)
 
-        case chunk(conn, event("snapshot", %{data: data})) do
-          {:ok, conn} ->
-            SystemsClock.send_after(
-              SystemsRuntime.Proc.self(),
-              :agent_requests_tick,
-              heartbeat_ms()
-            )
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          case chunk(conn, event("snapshot", %{data: data})) do
+            {:ok, conn} ->
+              SystemsClock.send_after(
+                SystemsRuntime.Proc.self(),
+                :agent_requests_tick,
+                heartbeat_ms()
+              )
 
-            location_loop(conn, user, session)
+              location_loop(conn, user, session)
 
-          {:error, _} ->
-            conn
-        end
+            {:error, _} ->
+              conn
+          end
+        end)
       else
         error -> error(conn, error)
       end
@@ -130,6 +128,12 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   defp location_loop(conn, user, session) do
     SystemsRuntime.Proc.receive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:location_request_event, group_id, tenant_id, request_id} ->
         case CapabilityRequests.get(group_id, request_id, tenant_id) do
           {:ok, request} ->
@@ -491,6 +495,12 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   defp loop(conn, user, session, {group_id, tenant_id, conversation_id} = scope) do
     SystemsRuntime.Proc.receive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:capability_request_event, ^group_id, request_id} ->
         case CapabilityRequests.get(group_id, request_id, tenant_id) do
           {:ok, request} ->

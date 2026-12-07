@@ -8,7 +8,7 @@ test "cards: CardSkip and CardType post-answer immutability regressions and requ
   let q_card = Card::Question("q-hotel", "Pick hotel", [
     Choice::{ id: "h1", label: "Hotel A", detail: "", recommended: true },
     Choice::{ id: "h2", label: "Hotel B", detail: "", recommended: false },
-  ])
+  ], question_plain)
   // Submit q-hotel -> Picked("h1"). Subsequent CardSkip MUST be a no-op (regression).
   let _ = m.dispatch(AppAction::CardPick("q-hotel", "h1"))
   debug_assert(m.dispatch(AppAction::CardSubmit(q_card)) == [Effect::AnswerCard("q-hotel", "h1")], "submitted")

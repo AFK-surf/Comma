@@ -142,10 +142,15 @@ defmodule CommaWeb.ProactiveResearchTest do
 
   test "ProactiveResearch.run/3 searches Chinese and English memory, pool, web_search and web_read deterministically" do
     kase = %{
+      "now" => "2026-11-25T03:05:00Z",
       "memory" => [
         %{
-          "path" => "/memory/episodes/2026-11-23.md",
+          "path" => "/memory/semantic/billing.md",
           "text" => "Comma 1.0.4 沙盒积分规则：仅 cue.surf 或 comma.surf 邮箱工作区入账。"
+        },
+        %{
+          "path" => "/memory/episodes/2026-11-23.md",
+          "text" => "11 月 23 日排查 TestFlight 内购沙盒日志，确认余额到账白名单。"
         },
         %{
           "path" => "/memory/scoped/private.md",
@@ -157,7 +162,9 @@ defmodule CommaWeb.ProactiveResearchTest do
           "app" => "GitHub",
           "title" => "feat(billing): gate TestFlight sandbox credits to cue.surf",
           "url" => "https://github.com/AFK-surf/Cue/pull/5590",
-          "excerpt" => "Only @cue.surf or @comma.surf workspace owners receive sandbox credits."
+          "excerpt" => "Only @cue.surf or @comma.surf workspace owners receive sandbox credits.",
+          "outcome" => "routed",
+          "at" => "2026-11-24T12:00:00Z"
         }
       ],
       "web" => [
@@ -196,11 +203,19 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert [
              %{
                "source" => "memory",
-               "matches" => [%{"path" => "/memory/episodes/2026-11-23.md", "excerpt" => mem_text}]
+               "matches" => [
+                 %{"path" => "/memory/semantic/billing.md", "excerpt" => mem_text} | _
+               ]
              },
              %{
                "source" => "pool",
-               "matches" => [%{"url" => "https://github.com/AFK-surf/Cue/pull/5590"}]
+               "matches" => [
+                 %{
+                   "url" => "https://github.com/AFK-surf/Cue/pull/5590",
+                   "outcome" => "routed",
+                   "at" => "2026-11-24T12:00:00Z"
+                 }
+               ]
              },
              %{
                "source" => "web_search",
@@ -213,7 +228,8 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert mem_text =~ "cue.surf"
     refute Jason.encode!(findings) =~ "Scoped secret"
 
-    # Zero-cost local_context matches specific overlapping items and stays empty for unrelated or junk arrivals.
+    # Zero-cost local_context matches semantic memory and pool (never /memory/episodes/*)
+    # and stays empty for unrelated or junk arrivals.
     tf_matches =
       ProactiveResearch.local_context(
         %{
@@ -223,11 +239,23 @@ defmodule CommaWeb.ProactiveResearchTest do
         env
       )
 
-    assert Enum.any?(tf_matches, &(&1["source"] == "memory" and &1["excerpt"] =~ "cue.surf"))
+    assert Enum.any?(
+             tf_matches,
+             &(&1["source"] == "memory" and &1["path"] == "/memory/semantic/billing.md" and
+                 &1["excerpt"] =~ "cue.surf")
+           )
+
+    refute Enum.any?(
+             tf_matches,
+             &(&1["source"] == "memory" and
+                 String.starts_with?(&1["path"] || "", "/memory/episodes/"))
+           )
 
     assert Enum.any?(
              tf_matches,
-             &(&1["source"] == "pool" and &1["url"] == "https://github.com/AFK-surf/Cue/pull/5590")
+             &(&1["source"] == "pool" and
+                 &1["url"] == "https://github.com/AFK-surf/Cue/pull/5590" and
+                 &1["outcome"] == "routed" and &1["at"] == "2026-11-24T12:00:00Z")
            )
 
     assert ProactiveResearch.local_context(
@@ -1826,5 +1854,64 @@ defmodule CommaWeb.ProactiveResearchTest do
     assert "https://example.slack.com/archives/C_APP/p1796356002000100" in urls
     refute "https://example.slack.com/archives/C_APP/p1796356003000100" in urls
     refute "https://example.slack.com/archives/C_APP/p1796356004000100" in urls
+  end
+
+  test "ProactiveResearch enforces 14-day episode cutoff, excludes episodes from local_context, and propagates pool state" do
+    now = ~U[2026-12-07 03:00:00Z]
+
+    kase = %{
+      "memory" => [
+        %{
+          "path" => "/memory/episodes/2026-10-28.md",
+          "text" => "Cue Team stand-up: zanwei.guo@cue.surf discussed old October rollout."
+        },
+        %{
+          "path" => "/memory/episodes/2026-12-01.md",
+          "text" => "arc-shell chromium-engine R2 upload notes for zanwei.guo@cue.surf."
+        },
+        %{
+          "path" => "/memory/semantic/team.md",
+          "text" => "zanwei.guo@cue.surf leads browser runtime integration."
+        }
+      ],
+      "pool_items" => [
+        %{
+          "app" => "Slack",
+          "title" => "arc-shell R2 upload check",
+          "url" => "https://team.slack.com/archives/C1/p1",
+          "excerpt" => "zanwei.guo@cue.surf asked where chromium-engine repo is",
+          "attention" => %{"outcome" => "resolved"},
+          "facts" => %{"messageTimestamp" => "2026-12-06T08:00:00Z"}
+        }
+      ]
+    }
+
+    env = ProactiveResearch.from_replay(kase, nil, now: now)
+
+    meeting = %{
+      "meeting_prep" => true,
+      "title" => "Cue Team's Stand-up Meeting",
+      "excerpt" => "Attendees: zanwei.guo@cue.surf",
+      "facts" => %{"attendeesSummary" => "zanwei.guo@cue.surf"}
+    }
+
+    local = ProactiveResearch.local_context(meeting, env)
+    assert Enum.any?(local, &(&1["path"] == "/memory/semantic/team.md"))
+    refute Enum.any?(local, &String.starts_with?(&1["path"] || "", "/memory/episodes/"))
+
+    assert Enum.any?(
+             local,
+             &(&1["source"] == "pool" and &1["outcome"] == "resolved" and
+                 &1["at"] == "2026-12-06T08:00:00Z")
+           )
+
+    # Explicit investigate finds fresh (<=14d) episodes and semantic notes, never 40-day-old episodes.
+    [%{"source" => "memory", "matches" => matches}] =
+      ProactiveResearch.run([%{"source" => "memory", "query" => "zanwei.guo@cue.surf"}], env)
+
+    paths = Enum.map(matches, & &1["path"])
+    assert "/memory/episodes/2026-12-01.md" in paths
+    assert "/memory/semantic/team.md" in paths
+    refute "/memory/episodes/2026-10-28.md" in paths
   end
 end

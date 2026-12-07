@@ -68,13 +68,17 @@ export const routes = ({ read, store }: Tools): Route[] => {
       return error(500, (e as Error).message);
     }
   };
-  const session = (s: Store, key: string) => {
-    if (s.getSession(key) === null) throw new Refused(404, `unknown session ${key}`);
+  const session = (r: Request, s: Store, key: string) => {
+    if (s.getSession(key) === null || (r.host && s.sessionHostOf(key) !== r.host)) {
+      throw new Refused(404, `unknown session ${key}`);
+    }
   };
-  const thread = (s: Store, id: string) => {
+  const thread = (r: Request, s: Store, id: string) => {
     const n = /^[+-]?\d+$/.test(id) ? Number(id) : NaN;
     const found = Number.isSafeInteger(n) ? s.getThread(n) : null;
-    if (found === null) throw new Refused(404, `unknown thread ${id}`);
+    if (found === null || (r.host && s.threadHostOf(found.id) !== r.host)) {
+      throw new Refused(404, `unknown thread ${id}`);
+    }
     return found;
   };
   const threadView = (r: Request, id: number) => read(r, "thread", { id: String(id), viewer: r.viewer, lang: r.lang });
@@ -87,7 +91,7 @@ export const routes = ({ read, store }: Tools): Route[] => {
         write((s) => {
           const i = input(r);
           const key = segment(k!);
-          session(s, key);
+          session(r, s, key);
           const name = title(i);
           s.setTitle(key, name);
           // Once the session has a chat of its own, the list names it by that chat: the chat takes the name too.
@@ -103,7 +107,7 @@ export const routes = ({ read, store }: Tools): Route[] => {
         write((s) => {
           const i = input(r);
           const key = segment(k!);
-          session(s, key);
+          session(r, s, key);
           const path = i.path === undefined || i.path === null ? "" : typeof i.path === "string" ? i.path : JSON.stringify(i.path);
           if (path === "") throw new Refused(400, "path is required");
           const state = i.state === undefined ? null : i.state;
@@ -121,7 +125,7 @@ export const routes = ({ read, store }: Tools): Route[] => {
         handle: (r, [k]) =>
           write((s) => {
             const key = segment(k!);
-            session(s, key);
+            session(r, s, key);
             s.setPin(r.viewer.email, key, method === "PUT");
             return ok({ session: key, pinned: method === "PUT" });
           }),
@@ -132,7 +136,7 @@ export const routes = ({ read, store }: Tools): Route[] => {
       pattern: /^\/*threads\/+([^/]+)\/+(read|title|status|keep|dismissed|closed-card)(?:\/.*)?$/,
       handle: (r, [rawId, action]) =>
         write(async (s) => {
-          const t = thread(s, segment(rawId!));
+          const t = thread(r, s, segment(rawId!));
           const viewer = r.viewer.email;
           switch (action) {
             case "read": {

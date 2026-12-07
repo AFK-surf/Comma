@@ -1499,6 +1499,20 @@ defmodule CommaWeb.CmftV2ParityTest do
     end
 
     refute_received {:mcp_exec, _, _, "task_request." <> _, _, _}
+
+    # Over-cap `_meta.source_message_ids` (> 50 distinct ids) is truncated and
+    # flagged so mixed-turn own_work fails closed.
+    many_ids = ["src_a" | Enum.map(1..55, &"extra_src_#{&1}")]
+
+    assert tool_call.("web__search", %{"query" => "ok"}, %{"source_message_ids" => many_ids},
+             token: token
+           ).status == 200
+
+    assert_received {:mcp_exec, ^router_id, ^router_session, "web.search", %{"query" => "ok"},
+                     truncated_opts}
+
+    assert length(Keyword.fetch!(truncated_opts, :source_message_ids)) == 50
+    assert Keyword.get(truncated_opts, :source_message_ids_truncated) == true
   end
 
   test "turn usage is stored and archived once per Project turn, and drafts drive the Session activity",

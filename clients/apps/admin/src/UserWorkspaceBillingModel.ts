@@ -44,6 +44,10 @@ import {
   makeWorkspaceSandboxLimitModel,
   type WorkspaceSandboxLimitModel,
 } from "./WorkspaceSandboxLimitModel";
+import {
+  makeWorkspaceAlwaysOnModel,
+  type WorkspaceAlwaysOnModel,
+} from "./WorkspaceAlwaysOnModel";
 import { messages } from "@comma/i18n";
 
 type Services = AdminApi | AdminBrowser | AdminShellLinks;
@@ -61,6 +65,8 @@ export interface WorkspaceSections {
   readonly agentModels: WorkspaceAgentModelsModel | undefined;
   /** Present when the Workspace is ready. */
   readonly sandboxLimit: WorkspaceSandboxLimitModel | undefined;
+  /** Present when the Workspace is ready. */
+  readonly alwaysOn: WorkspaceAlwaysOnModel | undefined;
   /** Present when the Workspace is ready. */
   readonly signal: WorkspaceSignalModel | undefined;
 }
@@ -173,6 +179,7 @@ export const makeUserWorkspaceBillingModel = (
             sandboxLimit: ready
               ? yield* makeWorkspaceSandboxLimitModel(user.id)
               : undefined,
+            alwaysOn: ready ? yield* makeWorkspaceAlwaysOnModel(user.id) : undefined,
             signal: ready ? yield* makeWorkspaceSignalModel(user.id) : undefined,
           };
           return sections;

@@ -18,6 +18,7 @@ defmodule Comma.Workers.AccountDeletion do
 
   require Logger
 
+  alias Comma.Accounts.UserAvatar
   alias Comma.Data.{ExternalOperation, Workspace}
   alias Comma.{Operations, Repo}
 
@@ -49,29 +50,44 @@ defmodule Comma.Workers.AccountDeletion do
   defp retire(%ExternalOperation{} = operation, final_attempt?) do
     ids = List.wrap(operation.metadata["workspace_ids"])
     collab_groups = List.wrap(operation.metadata["collaboration_groups"])
+    linear_connection_ids = List.wrap(operation.metadata["linear_connection_ids"])
 
     result =
       try do
+        workspaces =
+          from(w in Workspace,
+            where: w.id in ^ids and w.status == "deleted" and w.kind == "standard",
+            order_by: w.id
+          )
+          |> Repo.all()
+
+        billing_account_ids =
+          workspaces
+          |> Enum.map(& &1.billing_owner_id)
+          |> Enum.filter(&(is_binary(&1) and &1 != ""))
+          |> Enum.uniq()
+
         with :ok <-
-               from(w in Workspace,
-                 where: w.id in ^ids and w.status == "deleted" and w.kind != "team",
-                 order_by: w.id
-               )
-               |> Repo.all()
-               |> Enum.reduce_while(:ok, fn workspace, :ok ->
+               Enum.reduce_while(workspaces, :ok, fn workspace, :ok ->
                  case Comma.Salix.Client.retire_workspace_scope(payload(workspace)) do
                    :ok -> {:cont, :ok}
                    {:error, :salix_client_not_configured} -> {:cont, :ok}
                    {:error, reason} -> {:halt, {:error, reason}}
                  end
-               end) do
-          Enum.reduce_while(collab_groups, :ok, fn group, :ok ->
-            case Comma.Salix.Client.retire_collaboration_group(group) do
-              :ok -> {:cont, :ok}
-              {:error, :salix_client_not_configured} -> {:cont, :ok}
-              {:error, reason} -> {:halt, {:error, reason}}
-            end
-          end)
+               end),
+             :ok <-
+               Enum.reduce_while(collab_groups, :ok, fn group, :ok ->
+                 case Comma.Salix.Client.retire_collaboration_group(group) do
+                   :ok -> {:cont, :ok}
+                   {:error, :salix_client_not_configured} -> {:cont, :ok}
+                   {:error, reason} -> {:halt, {:error, reason}}
+                 end
+               end),
+             :ok <- retire_linear_connections(linear_connection_ids),
+             :ok <- scrub_billing_customer_pii(billing_account_ids),
+             :ok <- enqueue_pending_avatar_cleanups(operation.owner_id),
+             :ok <- cleanup_analytics_person(operation.owner_id) do
+          enqueue_salix_tenant_erasures(workspaces, collab_groups)
         end
       rescue
         exception ->
@@ -102,6 +118,71 @@ defmodule Comma.Workers.AccountDeletion do
       "salix_tenant_id" => workspace.salix_tenant_id,
       "default_group_id" => workspace.salix_group_id
     }
+  end
+
+  defp retire_linear_connections([]), do: :ok
+
+  defp retire_linear_connections(connection_ids) do
+    case Comma.Salix.Client.retire_linear_connections(connection_ids) do
+      :ok -> :ok
+      {:error, :salix_client_not_configured} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp scrub_billing_customer_pii([]), do: :ok
+
+  defp scrub_billing_customer_pii(billing_account_ids) do
+    case BillingCore.Accounts.scrub_provider_customer_pii(billing_account_ids) do
+      {:ok, _count} -> :ok
+      {:error, :billing_repo_not_started} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp enqueue_pending_avatar_cleanups(user_id) when is_binary(user_id) do
+    from(a in UserAvatar,
+      where: a.user_id == ^user_id and a.status == "cleanup",
+      select: a.id
+    )
+    |> Repo.all()
+    |> Enum.each(fn avatar_id ->
+      _ =
+        Oban.insert(
+          Comma.Oban,
+          Comma.Workers.ProfileAvatarCleanup.new(%{"avatar_id" => avatar_id})
+        )
+    end)
+
+    :ok
+  end
+
+  defp enqueue_pending_avatar_cleanups(_user_id), do: :ok
+
+  defp cleanup_analytics_person(user_id) do
+    if Comma.Analytics.person_deletion_configured?() do
+      Comma.Analytics.delete_person(user_id)
+    else
+      Comma.Analytics.identify(user_id)
+      :ok
+    end
+  end
+
+  defp enqueue_salix_tenant_erasures(workspaces, collab_groups) do
+    collab_by_tenant =
+      collab_groups
+      |> Enum.group_by(& &1["salix_tenant_id"], & &1["group_id"])
+
+    Enum.each(workspaces, fn workspace ->
+      extra = Map.get(collab_by_tenant, workspace.salix_tenant_id, [])
+
+      _ =
+        Comma.Workers.SalixTenantErasure.enqueue_for_workspace(workspace,
+          extra_group_ids: extra
+        )
+    end)
+
+    :ok
   end
 
   defp fail(operation, reason, final_attempt?) do

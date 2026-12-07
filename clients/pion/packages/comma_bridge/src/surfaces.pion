@@ -5,8 +5,10 @@
 //   says it (`AttachmentSaid`: its path, or why not). Files picked for Drive are refused with the reason: the hosted
 //   Drive takes no file from a client (its API reads only), as the web's Drive disables Add files on a space that is
 //   not writable.
-// - A Drive file saved (`SaveFile`): read through the core, then handed to the host to save (`Bridge::on_save`, the
-//   desktop's Downloads); its transfer row says where it went or why not.
+// - A Drive file saved (`SaveFile`): read through the core (again where a read failed or the file changed since), then
+//   handed to the host to save (`Bridge::on_keep` where the host tells where the file landed once the system has it,
+//   the desktop's Downloads; else `Bridge::on_save`); its transfer row says where it went (the file's path where the
+//   host tells it) or why not.
 // - An image's or an Office document's bytes for the preview: read through the core as it is previewed; the previews
 //   read them through comma_app's `set_file_reader` (`Bridge::document`) and again as the core's Drive moves.
 // - Home's Refresh (the tasks and the Router chat's unread replies), a workspace chosen in the account menu, a task's
@@ -35,6 +37,13 @@ pub struct SurfaceLink {
   mut has_shell : Bool
   // How the host saves a file where downloads go (its name, its bytes): where it went ("" unsaid), or why not.
   mut save : (String, Bytes) -> Result[String, String]
+  // Whether the host's net worker writes a download where downloads go as it arrives (`Effect::Download`).
+  mut streams : Bool
+  // How the host keeps a Drive file where downloads go (its name, its bytes, told once the system has it: the file's
+  // path, or why not); None: `save`.
+  mut keep : Option[(String, Bytes, (Result[String, String]) -> Unit) -> Unit]
+  // Each Drive file's modified time and size as last listed: a change lets go of its text read before.
+  drive_stamps : Map[String, (Int64, Int64)]
 }
 
 ///|
@@ -49,6 +58,9 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     workspace_seen: "",
     has_shell: false,
     save: fn(_n : String, _b : Bytes) { Err("This app cannot save files on this device") },
+    streams: false,
+    keep: None,
+    drive_stamps: Map::new(),
   }
 }
 
@@ -59,6 +71,7 @@ fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
   self.drive_ver = -1
   self.workspaces_seen = []
   self.workspace_seen = ""
+  self.drive_stamps.clear()
 }
 
 ///|
@@ -68,9 +81,57 @@ pub fn Bridge::on_save(self : Bridge, f : (String, Bytes) -> Result[String, Stri
 }
 
 ///|
+/// How the host keeps a Drive file where downloads go, telling where it landed once the system has it (the desktop:
+/// `hostapi::keep`, its path with the number a name already taken gets, `name (2).pdf`): the transfer stays under way
+/// till then.
+pub fn Bridge::on_keep(self : Bridge, f : (String, Bytes, (Result[String, String]) -> Unit) -> Unit) -> Unit {
+  self.surf.keep = Some(f)
+}
+
+///|
+/// Whether the host's net worker writes a chat file where downloads go as it arrives (the desktop's), so a file of any
+/// size is saved without being read whole first.
+pub fn Bridge::on_stream_downloads(self : Bridge, on : Bool) -> Unit {
+  self.surf.streams = on
+}
+
+// (the keys of the images picked for question cards, one each)
+let card_pick_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
 /// Files the host's picker gave for `p`, with their bytes: listed in the model, then sent (attachments) or refused
-/// (Drive).
+/// (Drive); a question card's images held under the card.
+
 pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array[(String, Bytes)]) -> Unit {
+  match p {
+    // (a question card's Other images: the pictures among them, held under the card, never a composer's)
+    comma_app_state::PickFor::PickCardImages(card) => {
+      let images : Array[(String, String, Bytes)] = []
+      for f in files {
+        if comma_app_state::kind_of_name(f.0) == comma_app_state::FileKind::KindImage {
+          card_pick_serial.v = card_pick_serial.v + 1
+          images.push(("card-pick-" + card_pick_serial.v.to_string(), f.0, f.1))
+        }
+      }
+      if images.length() > 0 {
+        self.attach(comma_app_state::card_thread(card), images, false)
+      }
+      return
+    }
+    // (the New task window's paperclip: its files go with the Task's first message, the window's own)
+    comma_app_state::PickFor::PickNewTask => {
+      let held : Array[(String, String, Bytes)] = []
+      for f in files {
+        card_pick_serial.v = card_pick_serial.v + 1
+        held.push(("new-task-pick-" + card_pick_serial.v.to_string(), f.0, f.1))
+      }
+      if held.length() > 0 {
+        self.attach(comma_app_state::new_task_thread, held, false)
+      }
+      return
+    }
+    _ => ()
+  }
   let listed : Array[comma_app_state::PickedFile] = []
   for f in files {
     self.surf.waiting.push(f)
@@ -121,12 +182,13 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     }
     comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
       self.surf.saves.push((tid, fid, name))
-      if self.document(fid).is_none() {
+      // (read again where the read before failed or was let go: a save never ends on a past failure)
+      if !self.document_here(fid) {
         send(comma_core::CoreCmd::ReadDriveFile(fid))
       }
       self.saves_from_core()
     }
-    comma_app_state::SurfaceFx::ReadFile(fid) => if self.document(fid).is_none() { send(comma_core::CoreCmd::ReadDriveFile(fid)) }
+    comma_app_state::SurfaceFx::ReadFile(fid) => if !self.document_here(fid) { send(comma_core::CoreCmd::ReadDriveFile(fid)) }
     comma_app_state::SurfaceFx::RefreshHome => {
       send(comma_core::CoreCmd::RefreshTasks)
       send(comma_core::CoreCmd::RefreshRouterUnread)
@@ -181,9 +243,23 @@ fn Bridge::saves_from_core(self : Bridge) -> Unit {
       }
       Some(Err(code)) => comma_app_state::TransferStage::Refused(if code == "too_large" { comma_app::msg("file_preview_too_large") } else { comma_app::msg("file_preview_failed") + " (" + code + ")" })
       Some(Ok((bytes, _))) =>
-        match (self.surf.save)(name, bytes) {
-          Ok(at) => comma_app_state::TransferStage::Moved(at)
-          Err(why) => comma_app_state::TransferStage::Refused(why)
+        match self.surf.keep {
+          // (the host tells where it landed once the system has it: the row stays under way till then)
+          Some(host_keep) => {
+            host_keep(name, bytes, fn(r : Result[String, String]) {
+              let stage = match r {
+                Ok(at) => comma_app_state::TransferStage::Moved(at)
+                Err(why) => comma_app_state::TransferStage::Refused(why)
+              }
+              self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+            })
+            continue
+          }
+          None =>
+            match (self.surf.save)(name, bytes) {
+              Ok(at) => comma_app_state::TransferStage::Moved(at)
+              Err(why) => comma_app_state::TransferStage::Refused(why)
+            }
         }
     }
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
@@ -247,7 +323,3 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
   }))
 }
 
-// (a file previewed that the preview draws from its bytes: an image or an Office document)
-fn reads_bytes(k : comma_app_state::FileKind) -> Bool {
-  k == comma_app_state::FileKind::KindImage || k == comma_app_state::FileKind::KindOffice || k == comma_app_state::FileKind::KindPdf
-}

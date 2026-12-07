@@ -77,6 +77,7 @@ export function useSelectMenuItem(
         range.insertNode(text);
         range.setStartAfter(text);
         range.collapse(true);
+        editor.focus({ preventScroll: true });
         const selection = window.getSelection();
         selection?.removeAllRanges();
         selection?.addRange(range);
@@ -84,7 +85,6 @@ export function useSelectMenuItem(
         dismissedMenuSignatureRef.current = null;
         setActiveMenu(null);
         commitEditor();
-        editor.focus();
         return;
       }
 
@@ -124,13 +124,13 @@ export function useSelectMenuItem(
       if (hasLeadingBoundarySpace) insertion.append(createTokenSpacer());
       insertion.append(tokenElement, trailingSpacer);
       range.insertNode(insertion);
+      editor.focus({ preventScroll: true });
       placeCaretAfter(trailingSpacer);
 
       triggerRangeRef.current = null;
       dismissedMenuSignatureRef.current = null;
       setActiveMenu(null);
       commitEditor();
-      editor.focus();
     },
     [
       activeMenu,

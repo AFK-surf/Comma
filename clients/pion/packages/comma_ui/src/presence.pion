@@ -22,7 +22,13 @@ pub fn cause(f : () -> Unit) -> Unit {
 /// the row's trailing edge over `--motion-duration-panel-enter` on surface-smooth-out, and out the same way over what
 /// the row holds while its room is given back at once (RightSidebar.tsx:277-278, right-sidebar-tabs.css: the aside
 /// takes its width in one step, the surface moves by transform). The row clips it.
-pub fn side_panel_node(row : view::View, open : () -> Bool, width : () -> Double, body : (view::View) -> Unit) -> Unit {
+pub fn side_panel_node(
+  row : view::View,
+  open : () -> Bool,
+  width : () -> Double,
+  body : (view::View) -> Unit,
+  resize? : (Double) -> Unit,
+) -> Unit {
   let ms = comma_tokens::ms_panel_enter
   // (its room in the row: there while it is open, given back as it closes)
   row.show(open, fn(room : view::View) -> Unit {
@@ -41,6 +47,51 @@ pub fn side_panel_node(row : view::View, open : () -> Bool, width : () -> Double
       .points(view::Live::By(open))
       body(s)
     })
+    // (resize splitter centered directly over the panel's leading border inside `holder` so its entire 16px hit target
+    // stays within positive coordinates inside `holder` instead of clipping past the panel's left edge)
+    match resize {
+      Some(on_resize) => {
+        let start : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+        holder.show(open, fn(wrap : view::View) -> Unit {
+          let _ = wrap
+          .over(view::Live::Is(true))
+          .row(view::Live::Is(true))
+          .lies_along(view::Live::Is(view::Lies::End))
+          .points(view::Live::Is(false))
+          let _ = wrap.box(fn(h : view::View) -> Unit {
+            let _ = h
+            .width(view::Live::Is(Some(comma_tokens::space_xl)))
+            .shrink(view::Live::Is(0.0))
+            .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+            let _ = h.on_drag(fn(d : view::Drag) {
+              match d.kind {
+                view::DragIs::Down => start.set((signals::untracked(width), d.wx))
+                view::DragIs::Moved | view::DragIs::Up => {
+                  let (w0, x0) = signals::untracked(fn() { start.get() })
+                  let want = w0 + (x0 - d.wx)
+                  on_resize(want)
+                  let actual = signals::untracked(width)
+                  if (actual - want).abs() > 0.5 {
+                    start.set((actual, d.wx))
+                  }
+                }
+                view::DragIs::Off => ()
+              }
+            })
+          })
+          let _ = wrap.box(fn(sp : view::View) -> Unit {
+            let _ = sp
+            .width(view::Live::By(fn() {
+              let rem = width() - comma_tokens::space_xl * 0.5
+              Some(if rem > 0.0 { rem } else { 0.0 })
+            }))
+            .shrink(view::Live::Is(0.0))
+            .points(view::Live::Is(false))
+          })
+        })
+      }
+      None => ()
+    }
   })
 }
 

@@ -637,6 +637,110 @@ pub fn voice_key_path(workspace : String, key : String) -> String {
   voice_keys_path(workspace) + "/" + enc(key)
 }
 
+pub fn voice_verify_start_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/numbers/verify-start"
+}
+
+pub fn voice_verify_check_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/numbers/verify-check"
+}
+
+pub fn voice_pin_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/pin"
+}
+
+pub fn voice_preferences_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/preferences"
+}
+
+pub fn voice_custom_voice_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/custom-voice"
+}
+
+pub fn voice_preview_path(workspace : String) -> String {
+  voice_line_path(workspace) + "/preview"
+}
+
+pub fn voice_verify_start_body(e164 : String, line : Option[String]) -> json::Json {
+  let fs : Array[(String, json::Json)] = [("e164", jstr(e164))]
+  match line {
+    Some(l) => if l != "" { fs.push(("line", jstr(l))) }
+    None => ()
+  }
+  jobj(fs)
+}
+
+pub fn voice_verify_check_body(e164 : String, code : String, line : Option[String]) -> json::Json {
+  let fs : Array[(String, json::Json)] = [("e164", jstr(e164)), ("code", jstr(code))]
+  match line {
+    Some(l) => if l != "" { fs.push(("line", jstr(l))) }
+    None => ()
+  }
+  jobj(fs)
+}
+
+pub fn voice_pin_body(e164 : String, pin : String) -> json::Json {
+  jobj([("e164", jstr(e164)), ("pin", jstr(pin))])
+}
+
+pub fn voice_choice_json(kind : String, name : String) -> json::Json {
+  if kind == "custom" {
+    jobj([("kind", jstr("custom"))])
+  } else if kind == "preset" && name != "" {
+    jobj([("kind", jstr("preset")), ("name", jstr(name))])
+  } else {
+    json::Json::Null
+  }
+}
+
+pub fn voice_preferences_body(voice : Option[(String, String)], router_calls : Option[Bool]) -> json::Json {
+  let fs : Array[(String, json::Json)] = []
+  match voice {
+    Some((kind, name)) => fs.push(("voice", voice_choice_json(kind, name)))
+    None => ()
+  }
+  match router_calls {
+    Some(on) => fs.push(("router_calls", json::Json::Bool(on)))
+    None => ()
+  }
+  jobj(fs)
+}
+
+pub fn voice_custom_voice_body(description : String, name : Option[String]) -> json::Json {
+  let fs : Array[(String, json::Json)] = [("description", jstr(description))]
+  match name {
+    Some(n) => if n.trim(" \t\r\n").to_string() != "" { fs.push(("name", jstr(n.trim(" \t\r\n").to_string()))) }
+    None => ()
+  }
+  jobj(fs)
+}
+
+pub fn voice_preview_body(kind : String, name : String, language : Option[String]) -> json::Json {
+  let fs : Array[(String, json::Json)] = [("voice", voice_choice_json(kind, name))]
+  match language {
+    Some(l) => if l != "" { fs.push(("language", jstr(l))) }
+    None => ()
+  }
+  jobj(fs)
+}
+
+pub fn voice_create_key_body(name : String) -> json::Json {
+  jobj([("name", jstr(name))])
+}
+
+pub fn voice_update_key_body(name : Option[String], active : Option[Bool]) -> json::Json {
+  let fs : Array[(String, json::Json)] = []
+  match name {
+    Some(n) => if n != "" { fs.push(("name", jstr(n))) }
+    None => ()
+  }
+  match active {
+    Some(on) => fs.push(("status", jstr(if on { "active" } else { "disabled" })))
+    None => ()
+  }
+  jobj(fs)
+}
+
 #derive(Eq, Debug)
 pub struct VoiceNumber {
   pub e164 : String
@@ -648,6 +752,15 @@ pub struct VoiceNumber {
 pub struct VoiceLine {
   pub lines : Array[String]
   pub numbers : Array[VoiceNumber]
+  pub ready : Bool
+  pub readiness_reason : String
+  pub call_ready : Bool
+  pub voice_kind : String
+  pub voice_name : String
+  pub custom_voice_name : String
+  pub custom_voice_desc : String
+  pub router_calls : Bool
+  pub voices : Array[String]
 }
 
 pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, DecodeError] {
@@ -669,7 +782,101 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
       pin_set: req_bool(r, "pin_set", p)?,
     })
   }
-  Ok(VoiceLine::{ lines, numbers })
+  let (ready, readiness_reason) = match v.get("readiness") {
+    Some(rd) =>
+      match rd {
+        json::Json::Null => (lines.length() > 0, "")
+        _ => {
+          let _ = obj_of(rd, path + ".readiness")?
+          (opt_bool(rd, "ready", path + ".readiness")?.unwrap_or(false), nullish_str(rd, "reason", path + ".readiness")?.unwrap_or(""))
+        }
+      }
+    None => (lines.length() > 0, "")
+  }
+  let call_ready = match v.get("call_readiness") {
+    Some(cr) =>
+      match cr {
+        json::Json::Null => ready
+        _ => {
+          let _ = obj_of(cr, path + ".call_readiness")?
+          opt_bool(cr, "ready", path + ".call_readiness")?.unwrap_or(ready)
+        }
+      }
+    None => ready
+  }
+  let mut voice_kind = ""
+  let mut voice_name = ""
+  let mut custom_voice_name = ""
+  let mut custom_voice_desc = ""
+  let mut router_calls = true
+  match v.get("preferences") {
+    Some(pref) =>
+      match pref {
+        json::Json::Null => ()
+        _ => {
+          let pp = path + ".preferences"
+          let _ = obj_of(pref, pp)?
+          router_calls = opt_bool(pref, "router_calls", pp)?.unwrap_or(true)
+          match pref.get("voice") {
+            Some(vo) =>
+              match vo {
+                json::Json::Null => ()
+                _ => {
+                  let vp = pp + ".voice"
+                  let _ = obj_of(vo, vp)?
+                  let k = req_enum(vo, "kind", vp, ["preset", "custom"])?
+                  voice_kind = k
+                  if k == "preset" {
+                    voice_name = req_str(vo, "name", vp)?
+                  }
+                }
+              }
+            None => ()
+          }
+          match pref.get("custom_voice") {
+            Some(cv) =>
+              match cv {
+                json::Json::Null => ()
+                _ => {
+                  let cp = pp + ".custom_voice"
+                  let _ = obj_of(cv, cp)?
+                  custom_voice_name = opt_str(cv, "name", cp)?.unwrap_or("")
+                  custom_voice_desc = opt_str(cv, "description", cp)?.unwrap_or("")
+                }
+              }
+            None => ()
+          }
+        }
+      }
+    None => ()
+  }
+  let voices : Array[String] = []
+  match v.get("voices") {
+    Some(json::Json::Array(xs)) => {
+      for i, x in xs {
+        match x {
+          json::Json::Str(s) => voices.push(s)
+          _ => return Err(DecodeError::new(path + ".voices[" + i.to_string() + "]", "expected string"))
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(VoiceLine::{ lines, numbers, ready, readiness_reason, call_ready, voice_kind, voice_name, custom_voice_name, custom_voice_desc, router_calls, voices })
+}
+
+#derive(Eq, Debug)
+pub struct VoicePreview {
+  pub content_type : String
+  pub audio : String
+}
+
+pub fn decode_voice_preview(v : json::Json, path : String) -> Result[VoicePreview, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(VoicePreview::{
+    content_type: req_str(v, "content_type", path)?,
+    audio: req_str(v, "audio", path)?,
+  })
 }
 
 #derive(Eq, Debug)
@@ -680,6 +887,28 @@ pub struct VoiceKey {
   pub active : Bool
   pub created_at : Option[Double]
   pub last_used_at : Option[Double]
+}
+
+#derive(Eq, Debug)
+pub struct VoiceKeyCreated {
+  pub key_id : String
+  pub name : String
+  pub prefix : String
+  pub key : String
+  pub sessions_url : String
+  pub readiness_url : String
+}
+
+pub fn decode_voice_key_created(v : json::Json, path : String) -> Result[VoiceKeyCreated, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(VoiceKeyCreated::{
+    key_id: req_str(v, "key_id", path)?,
+    name: req_str(v, "name", path)?,
+    prefix: req_str(v, "prefix", path)?,
+    key: req_str(v, "key", path)?,
+    sessions_url: req_str(v, "sessions_url", path)?,
+    readiness_url: nullish_str(v, "readiness_url", path)?.unwrap_or(""),
+  })
 }
 
 pub fn decode_voice_key(v : json::Json, path : String) -> Result[VoiceKey, DecodeError] {
@@ -731,6 +960,85 @@ pub fn task_request_block_path(workspace : String, user : String) -> String {
 
 pub fn task_request_send_path(grant : String) -> String {
   "/v1/comma/task-request-targets/" + enc(grant) + "/requests"
+}
+
+pub fn incoming_task_requests_path(workspace : String, cursor : Option[String]) -> String {
+  let base = "/v1/comma/workspaces/" + enc(workspace) + "/task-requests?status=all"
+  match cursor {
+    Some(c) => base + "&cursor=" + enc(c)
+    None => base
+  }
+}
+
+pub fn incoming_task_request_accept_path(workspace : String, request : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-requests/" + enc(request) + "/accept"
+}
+
+pub fn incoming_task_request_decline_path(workspace : String, request : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/task-requests/" + enc(request) + "/decline"
+}
+
+pub fn accept_task_request_body() -> json::Json {
+  jobj([("to", jstr("task"))])
+}
+
+pub fn decline_task_request_body(reason : String) -> json::Json {
+  let r = reason.trim(" ").to_string()
+  if r == "" { jobj([]) } else { jobj([("reason", jstr(r))]) }
+}
+
+#derive(Eq, Debug)
+pub struct IncomingTaskRequest {
+  pub id : String
+  pub sender_name : String
+  pub sender_email : String
+  pub title : String
+  pub content : String
+  pub status : String
+  pub task_id : Option[String]
+  pub task_group_id : Option[String]
+  pub created_at : Option[Double]
+}
+
+pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[IncomingTaskRequest, DecodeError] {
+  let _ = obj_of(v, path)?
+  let sender = opt_person(v, "sender", path)?
+  let (sender_name, sender_email) = match sender {
+    Some(p) => (p.name.unwrap_or(""), p.email.unwrap_or(""))
+    None => ("", "")
+  }
+  let (task_id, task_group_id) = match v.get("task") {
+    Some(t) =>
+      match t {
+        json::Json::Null => (None, None)
+        _ => {
+          let _ = obj_of(t, path + ".task")?
+          (Some(req_str(t, "id", path + ".task")?), nullish_str(t, "group_id", path + ".task")?)
+        }
+      }
+    None => (None, None)
+  }
+  Ok(IncomingTaskRequest::{
+    id: req_str(v, "id", path)?,
+    sender_name,
+    sender_email,
+    title: req_str(v, "title", path)?,
+    content: req_str(v, "content", path)?,
+    status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
+    task_id,
+    task_group_id,
+    created_at: nullish_num(v, "created_at", path)?,
+  })
+}
+
+pub fn decode_incoming_task_requests(v : json::Json, path : String) -> Result[Array[IncomingTaskRequest], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  let out : Array[IncomingTaskRequest] = []
+  for i, r in rows {
+    out.push(decode_incoming_task_request(r, path + ".data[" + i.to_string() + "]")?)
+  }
+  Ok(out)
 }
 
 pub fn request_mode_body(auto : Bool) -> json::Json {
@@ -917,6 +1225,17 @@ pub fn model_profiles_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/subscription-accounts"
 }
 
+// (the first page of profiles, disabled ones included: `view=profiles`, models.ts `#load`)
+pub fn model_profiles_page_path(workspace : String) -> String {
+  model_profiles_path(workspace) + "?view=profiles&after="
+}
+
+pub fn model_profile_path(workspace : String, id : String) -> String {
+  model_profiles_path(workspace) + "/" + enc(id)
+}
+
+pub let MODEL_CATALOG_PATH : String = "/v1/comma/model-catalog"
+
 pub fn router_instructions_path(group : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/system-files/instructions"
 }
@@ -925,7 +1244,8 @@ pub fn router_instructions_path(group : String) -> String {
 #derive(Eq, Debug)
 pub enum ModelChoice {
   Builtin
-  Catalog(String, Option[String])
+  // (model, reasoning_effort (None its default), profile_id (None the system's choice), allow_paid)
+  Catalog(String, Option[String], Option[String], Bool)
   // A runtime's model (the Router only): its id.
   Runtime(String)
 }
@@ -933,12 +1253,12 @@ pub enum ModelChoice {
 pub fn model_choice_json(c : ModelChoice) -> json::Json {
   match c {
     ModelChoice::Builtin | ModelChoice::Runtime(_) => jobj([("kind", jstr("builtin"))])
-    ModelChoice::Catalog(model, profile) =>
+    ModelChoice::Catalog(model, effort, profile, paid) =>
       jobj([
         ("kind", jstr("catalog")),
         ("model", jstr(model)),
-        ("reasoning_effort", json::Json::Null),
-        ("allow_paid", json::Json::Bool(false)),
+        ("reasoning_effort", match effort { Some(e) => jstr(e); None => json::Json::Null }),
+        ("allow_paid", json::Json::Bool(paid)),
         ("profile_id", match profile { Some(p) => jstr(p); None => json::Json::Null }),
       ])
   }
@@ -950,7 +1270,7 @@ fn decode_choice(v : Option[json::Json], path : String) -> Result[ModelChoice, D
     Some(s) => {
       let _ = obj_of(s, path)?
       match req_enum(s, "kind", path, ["builtin", "catalog", "runtime"])? {
-        "catalog" => Ok(ModelChoice::Catalog(req_str(s, "model", path)?, nullish_str(s, "profile_id", path)?))
+        "catalog" => Ok(ModelChoice::Catalog(req_str(s, "model", path)?, nullish_str(s, "reasoning_effort", path)?, nullish_str(s, "profile_id", path)?, opt_bool(s, "allow_paid", path)?.unwrap_or(false)))
         "runtime" => Ok(ModelChoice::Runtime(req_str(s, "model", path)?))
         _ => Ok(ModelChoice::Builtin)
       }
@@ -997,6 +1317,17 @@ pub fn decode_agent_models(v : json::Json, path : String) -> Result[AgentModels,
   })
 }
 
+// A plan's window of its quota (`modelProfileSchema.quota.windows`): its period, what is left (None unknown), when it
+// resets, the one model it is of.
+#derive(Eq, Debug)
+pub struct QuotaWindow {
+  pub period : String
+  pub remaining : Option[Double]
+  pub reset_at : Option[String]
+  pub model : Option[String]
+}
+
+// A profile (`modelProfileSchema`): a signed-in subscription or a provider API key.
 #derive(Eq, Debug)
 pub struct ModelProfile {
   pub id : String
@@ -1005,19 +1336,165 @@ pub struct ModelProfile {
   pub key_hint : Option[String]
   pub models : Array[String]
   pub disabled : Bool
+  // credential_kind is subscription_oauth
+  pub subscription : Bool
+  pub status : String
+  pub version : String
+  pub disabled_models : Array[String]
+  // connection.protocol: anthropic_messages | openai_completions | openai_responses ("" none)
+  pub protocol : String
+  pub plan : String
+  pub windows : Array[QuotaWindow]
 }
 
 pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfile, DecodeError] {
   let _ = obj_of(v, path)?
   let source = req_str(v, "source", path)?
+  let quota = match v.get("quota") { Some(json::Json::Object(_)) => v.get("quota"); _ => None }
+  let windows : Array[QuotaWindow] = []
+  match quota {
+    Some(q) =>
+      match q.get("windows") {
+        Some(json::Json::Array(ws)) => {
+          for i, w in ws {
+            let wp = path + ".quota.windows[" + i.to_string() + "]"
+            windows.push(QuotaWindow::{ period: req_str(w, "period", wp)?, remaining: nullish_num(w, "remaining_percent", wp)?, reset_at: nullish_str(w, "reset_at", wp)?, model: nullish_str(w, "model", wp)? })
+          }
+        }
+        _ => ()
+      }
+    None => ()
+  }
   Ok(ModelProfile::{
     id: req_str(v, "id", path)?,
-    name: nullish_str(v, "name", path)?.unwrap_or(source),
+    name: match nullish_str(v, "name", path)? { Some(n) if n.trim(" ").to_string() != "" => n; _ => nullish_str(v, "email", path)?.unwrap_or(source) },
     source,
     key_hint: nullish_str(v, "key_hint", path)?,
     models: match v.get("models") { Some(json::Json::Array(_)) => opt_str_array(v, "models", path)?.unwrap_or([]); _ => [] },
     disabled: req_bool(v, "disabled", path)?,
+    subscription: req_str(v, "credential_kind", path)? == "subscription_oauth",
+    status: req_str(v, "status", path)?,
+    version: req_str(v, "version", path)?,
+    disabled_models: opt_str_array(v, "disabled_models", path)?.unwrap_or([]),
+    protocol: match v.get("connection") { Some(c) => c.get_str("protocol").unwrap_or(""); None => "" },
+    plan: match quota { Some(q) => q.get_str("plan_type").unwrap_or(""); None => "" },
+    windows,
   })
+}
+
+// A page of profiles (`profilePageSchema`): its accounts and the next page's cursor ("" none).
+pub fn decode_profile_page(v : json::Json, path : String) -> Result[(Array[ModelProfile], String), DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[ModelProfile] = []
+  for i, a in req_array(v, "accounts", path)? {
+    out.push(decode_model_profile(a, path + ".accounts[" + i.to_string() + "]")?)
+  }
+  Ok((out, req_str(v, "next", path)?))
+}
+
+// A change to a profile (`models.updateProfile`, AccountPool.update): the version it was read at and one field.
+pub fn profile_change_body(version : String, field : String, value : json::Json) -> json::Json {
+  jobj([("version", jstr(version)), (field, value)])
+}
+
+// A catalog model (`modelCatalogSchema.models`): its routes, each the protocol a source serves it over.
+#derive(Eq, Debug)
+pub struct CatalogModel {
+  pub id : String
+  pub name : String
+  pub family : String
+  pub vendor : String
+  pub efforts : Array[String]
+  pub routes : Array[(String, String)]
+}
+
+// Every model Comma can route, each source's name and the sources that need an endpoint of their own.
+#derive(Eq, Debug)
+pub struct ModelCatalog {
+  pub models : Array[CatalogModel]
+  pub names : Array[(String, String)]
+  pub endpoint_required : Array[String]
+}
+
+pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalog, DecodeError] {
+  let _ = obj_of(v, path)?
+  let required : Array[String] = []
+  let names : Array[(String, String)] = []
+  match v.get("sources") {
+    Some(json::Json::Object(o)) => {
+      for e in o.entries() {
+        names.push((e.0, req_str(e.1, "name", path + ".sources." + e.0)?))
+        if e.1.get_bool("endpoint_required").unwrap_or(false) {
+          required.push(e.0)
+        }
+      }
+    }
+    _ => return Err(DecodeError::new(path + ".sources", "expected object"))
+  }
+  let models : Array[CatalogModel] = []
+  for i, m in req_array(v, "models", path)? {
+    let mp = path + ".models[" + i.to_string() + "]"
+    let routes : Array[(String, String)] = []
+    match m.get("routes") {
+      Some(json::Json::Object(o)) => { for e in o.entries() { routes.push((e.0, req_str(e.1, "protocol", mp + ".routes." + e.0)?)) } }
+      _ => return Err(DecodeError::new(mp + ".routes", "expected object"))
+    }
+    models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), routes })
+  }
+  Ok(ModelCatalog::{ models, names, endpoint_required: required })
+}
+
+fn wire_protocol(p : String) -> String {
+  match p {
+    "anthropic_messages" => "anthropic"
+    "openai_completions" => "chat_completions"
+    "openai_responses" => "responses"
+    _ => ""
+  }
+}
+
+// Whether `p` can serve `m`, on or off (model-view.ts `servableRoute`): a source's route, kept to the one protocol a
+// plan or an own endpoint speaks; a Custom endpoint serves the catalog ids it listed.
+pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
+  let own = wire_protocol(p.protocol)
+  if p.source == "custom" {
+    return own != "" && p.models.contains(m.id)
+  }
+  for r in m.routes {
+    if r.0 == p.source {
+      if p.subscription && r.1 == "responses" && p.source != "codex" && p.source != "grok" {
+        return false
+      }
+      return !(c.endpoint_required.contains(p.source) && own != "" && own != r.1)
+    }
+  }
+  false
+}
+
+// Whether an Agent's requests can run on `p` (model-view.ts `usable`): on and, for a plan, signed in.
+pub fn profile_usable(p : ModelProfile) -> Bool {
+  !p.disabled && (!p.subscription || p.status == "active" || p.status == "connected")
+}
+
+// The models to choose from (model-view.ts `choosable`): the catalog's, then what Custom endpoints list that it does
+// not know (no efforts, vendor `custom`).
+pub fn choosable(c : ModelCatalog, profiles : Array[ModelProfile]) -> Array[CatalogModel] {
+  let out = c.models.copy()
+  let known : Array[String] = []
+  for m in c.models {
+    known.push(m.id)
+  }
+  for p in profiles {
+    if p.source == "custom" {
+      for id in p.models {
+        if !known.contains(id) {
+          known.push(id)
+          out.push(CatalogModel::{ id, name: id, family: "", vendor: "custom", efforts: [], routes: [] })
+        }
+      }
+    }
+  }
+  out
 }
 
 // A provider API key added (`models.createProfile` without discovery).
@@ -1047,4 +1524,91 @@ pub fn instructions_body(content : String, hash : Option[String]) -> json::Json 
     Some(h) => jobj([("content", jstr(content)), ("expected_hash", jstr(h))])
     None => jobj([("content", jstr(content))])
   }
+}
+
+// --- Condensed Workspace (Settings › Condensed Workspace, condensed.ts) --------------------------------------------
+
+pub fn condensed_workspace_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/condensed-workspace"
+}
+
+pub fn condensed_workspace_settings_path(group : String) -> String {
+  condensed_workspace_path(group) + "/settings"
+}
+
+pub fn condensed_workspace_ops_path(group : String) -> String {
+  condensed_workspace_path(group) + "/operations"
+}
+
+#derive(Eq, Debug)
+pub struct CondensedStatement {
+  pub id : String
+  pub text : String
+}
+
+#derive(Eq, Debug)
+pub struct CondensedWorkspace {
+  pub enabled : Bool
+  pub revision : Int64
+  pub statements : Array[CondensedStatement]
+  pub bytes : Int64
+  pub recommended_max_bytes : Int64
+  pub max_bytes : Int64
+}
+
+pub fn decode_condensed_workspace(v : json::Json, path : String) -> Result[CondensedWorkspace, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "statements", path)?
+  let statements : Array[CondensedStatement] = []
+  for i, r in rows {
+    let rp = path + ".statements[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    statements.push(CondensedStatement::{ id: req_str(r, "id", rp)?, text: req_str(r, "text", rp)? })
+  }
+  Ok(CondensedWorkspace::{
+    enabled: req_bool(v, "enabled", path)?,
+    revision: req_num(v, "revision", path)?.to_int64(),
+    statements,
+    bytes: req_num(v, "bytes", path)?.to_int64(),
+    recommended_max_bytes: req_num(v, "recommended_max_bytes", path)?.to_int64(),
+    max_bytes: req_num(v, "max_bytes", path)?.to_int64(),
+  })
+}
+
+pub fn condensed_enabled_body(enabled : Bool) -> json::Json {
+  jobj([("enabled", json::Json::Bool(enabled))])
+}
+
+pub fn condensed_add_body(text : String) -> json::Json {
+  jobj([("operations", json::Json::Array([jobj([("op", jstr("add")), ("text", jstr(text))])]))])
+}
+
+pub fn condensed_replace_body(id : String, text : String) -> json::Json {
+  jobj([("operations", json::Json::Array([jobj([("op", jstr("replace")), ("id", jstr(id)), ("text", jstr(text))])]))])
+}
+
+pub fn condensed_remove_body(id : String) -> json::Json {
+  jobj([("operations", json::Json::Array([jobj([("op", jstr("remove")), ("id", jstr(id))])]))])
+}
+
+// --- Device / Station Enrollment (Settings › Devices › Add device, stations/control.ts) ----------------------------
+
+pub fn station_enrollments_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/stations/enrollments"
+}
+
+#derive(Eq, Debug)
+pub struct StationEnrollment {
+  pub token : String
+  pub command : String
+  pub expires_at : Int64
+}
+
+pub fn decode_station_enrollment(v : json::Json, path : String) -> Result[StationEnrollment, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(StationEnrollment::{
+    token: req_str_bounded(v, "token", path, 1, 4096)?,
+    command: req_str_bounded(v, "command", path, 1, 8192)?,
+    expires_at: req_int(v, "expires_at", path)?,
+  })
 }

@@ -61,6 +61,9 @@ export function useCommitEditor(
         next.plainText.trim().length === 0
       ) {
         editor.replaceChildren();
+        if (editor.ownerDocument.activeElement === editor) {
+          placeCaretAtEnd(editor);
+        }
         snapshot = readEditorSnapshot(editor, tokenMapRef.current);
         next = snapshot.richValue;
       }

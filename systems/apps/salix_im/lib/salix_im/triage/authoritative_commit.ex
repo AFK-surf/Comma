@@ -10,7 +10,14 @@ defmodule SalixIM.Triage.AuthoritativeCommit do
   `tla/salix/TriageCompoundCommunication.tla`.
   """
 
-  alias SalixIM.Triage.{Bucketing, Ledger, ProductObligation, RunFence}
+  alias SalixIM.Triage.{
+    Bucketing,
+    Ledger,
+    ProductEffectWorker,
+    ProductObligation,
+    RunFence
+  }
+
   alias SalixIM.Triage.RunFence.Settlement
   alias SalixStore.TriageRecordStore
 
@@ -76,6 +83,8 @@ defmodule SalixIM.Triage.AuthoritativeCommit do
              companion_product_obligation: product_obligations.companion,
              archived_generations: archived_generations(namespace, prepared.fence)
            }) do
+      notify_product_effect_workers(product_obligations)
+
       {:ok,
        %Settlement{
          fence: prepared.fence,
@@ -83,6 +92,15 @@ defmodule SalixIM.Triage.AuthoritativeCommit do
          requested_terminal: prepared.requested_terminal
        }}
     end
+  end
+
+  defp notify_product_effect_workers(%{primary: primary, companion: companion}) do
+    if not is_nil(primary), do: ProductEffectWorker.notify()
+
+    if not is_nil(companion),
+      do: ProductEffectWorker.notify(SalixIM.Triage.CompanionReactionEffectWorker)
+
+    :ok
   end
 
   # Offers this commit's generation and a bounded backlog of older settled

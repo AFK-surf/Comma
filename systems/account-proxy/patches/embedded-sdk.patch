@@ -410,10 +410,10 @@ index 0000000..3dd2f4d
 +}
 diff --git a/sdk/cliproxy/subscription_executor.go b/sdk/cliproxy/subscription_executor.go
 new file mode 100644
-index 0000000..573d055
+index 0000000..7c61889
 --- /dev/null
 +++ b/sdk/cliproxy/subscription_executor.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,42 @@
 +package cliproxy
 +
 +import (
@@ -435,8 +435,6 @@ index 0000000..573d055
 +		return executor.NewCodexExecutor(cfg), nil
 +	case "claude":
 +		return executor.NewClaudeExecutor(cfg), nil
-+	case "antigravity":
-+		return executor.NewAntigravityExecutor(cfg), nil
 +	case "xai":
 +		return executor.NewXAIExecutor(cfg), nil
 +	case "kimi":
@@ -460,10 +458,10 @@ index 0000000..573d055
 +func StartXAIVersionUpdater(ctx context.Context) { executor.StartXAIVersionUpdater(ctx, "") }
 diff --git a/sdk/oauth/subscription.go b/sdk/oauth/subscription.go
 new file mode 100644
-index 0000000..fa9c351
+index 0000000..2cd7f95
 --- /dev/null
 +++ b/sdk/oauth/subscription.go
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,82 @@
 +// Package oauth exposes split-phase subscription enrollment without a callback listener.
 +package oauth
 +
@@ -471,11 +469,9 @@ index 0000000..fa9c351
 +	"context"
 +	"encoding/json"
 +	"fmt"
-+	"time"
 +
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
-+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 +	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 +)
 +
@@ -507,10 +503,6 @@ index 0000000..fa9c351
 +		a.Verifier, a.Challenge = p.CodeVerifier, p.CodeChallenge
 +		a.URL, _, err = claude.NewClaudeAuth(cfg).GenerateAuthURL(state, p)
 +		return a, err
-+	case "antigravity":
-+		// Google's installed-app client uses its client secret, not PKCE.
-+		a.URL = sdkauth.BuildAntigravityAuthURL(state, sdkauth.AntigravityDefaultCallbackURI())
-+		return a, nil
 +	default:
 +		return nil, fmt.Errorf("unsupported provider")
 +	}
@@ -535,13 +527,6 @@ index 0000000..fa9c351
 +			return nil, err
 +		}
 +		token, last, devices = b.TokenData, b.LastRefresh, b.DeviceIDs
-+	case "antigravity":
-+		// Completion also resolves the account email and Cloud Code project.
-+		r, err := sdkauth.CompleteAntigravityOAuth(ctx, code, sdkauth.AntigravityDefaultCallbackURI(), nil)
-+		if err != nil {
-+			return nil, err
-+		}
-+		token, last = r.Metadata, time.Now().UTC().Format(time.RFC3339)
 +	default:
 +		return nil, fmt.Errorf("unsupported provider")
 +	}

@@ -1,0 +1,328 @@
+// Plugins' catalog as a person works it (P1-058, 059, 248, 249): the hover of a row, an installed card and Show all; a
+// category shown whole that stays so, and the scroll with it, as one of its plugins is added; the page while the catalog
+// is read and when it could not be; a row that waits where it is while its install or uninstall is asked of the server,
+// then moves once. The host is played by the model's own actions.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pcg_plugin(id : String, category : String, status : comma_app_state::PluginStatus) -> comma_app_state::Plugin {
+  comma_app_state::Plugin::{
+    id,
+    name: "Name " + id,
+    summary: "Summary " + id,
+    description: "",
+    icon: "",
+    kind: comma_app_state::PluginKind::Mcp,
+    category,
+    status,
+    tools: [],
+    skills: [],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+  }
+}
+
+// Two plugins added, six that can be in one category (`a1`..`a6`), and more categories under it, past the window.
+// `added`: those added besides.
+fn pcg_catalog(added~ : Array[String] = [], gone~ : Array[String] = []) -> Array[comma_app_state::Plugin] {
+  let out : Array[comma_app_state::Plugin] = []
+  let put = fn(id : String, category : String, on : Bool) {
+    let yes = (on || added.contains(id)) && !gone.contains(id)
+    out.push(pcg_plugin(id, category, if yes { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available }))
+  }
+  put("in1", "Aa", true)
+  put("in2", "Aa", true)
+  for i in 1..<7 {
+    put("a\{i}", "Aa", false)
+  }
+  for c in 0..<6 {
+    for i in 1..<5 {
+      put("z\{c}\{i}", "Zz\{c}", false)
+    }
+  }
+  out
+}
+
+fn pcg_fed(m : comma_app_state::AppModel, ps : Array[comma_app_state::Plugin], acting~ : Array[(String, comma_app_state::PluginActivity)] = []) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed(ps, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting }))
+}
+
+fn pcg_page(ps : Array[comma_app_state::Plugin]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=ps)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  (m, fx, t)
+}
+
+fn pcg_open(id : String) -> String {
+  msg("plugins_view_details", args=[("name", "Name " + id)])
+}
+
+// (where the button that opens plugin `id` is; none: not shown)
+fn pcg_at(t : ui::Tester, id : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Button, label=pcg_open(id)) {
+    Some(b) => Some(b.rect)
+    None => None
+  }
+}
+
+fn pcg_rect(t : ui::Tester, id : String) -> (Double, Double, Double, Double) {
+  match pcg_at(t, id) {
+    Some(r) => r
+    None => {
+      debug_assert(false, "\{id} is shown")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+// (the Add button on plugin `id`'s row: its rect and whether it is disabled)
+fn pcg_add(t : ui::Tester, id : String) -> Option[((Double, Double, Double, Double), Bool)] {
+  let (_, y, _, h) = pcg_rect(t, id)
+  for b in t.all(view::Role::Button, label=msg("plugins_add")) {
+    let mid = b.rect.1 + b.rect.3 / 2.0
+    if mid > y && mid < y + h {
+      return Some((b.rect, b.disabled))
+    }
+  }
+  None
+}
+
+// (the ground painted by the smallest box round `r`, its own or one that holds it within `by`)
+fn pcg_ground(t : ui::Tester, r : (Double, Double, Double, Double), by : Double) -> Int64 {
+  let mut best = 1.0e9
+  let mut ground = 0L
+  for d in t.drawn() {
+    let holds = d.x <= r.0 + 0.5 && d.y <= r.1 + 0.5 && d.x + d.w >= r.0 + r.2 - 0.5 && d.y + d.h >= r.1 + r.3 - 0.5
+    if holds && d.h <= r.3 + by && d.ground != 0L && d.w * d.h < best {
+      best = d.w * d.h
+      ground = d.ground
+    }
+  }
+  if (ground & 0xFFL) == 0L { 0L } else { ground }
+}
+
+// (the glyph inside `r`, the innermost of its size: its turn)
+fn pcg_turn(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[Double] {
+  let side = comma_ui::Size::Sm.icon()
+  let mut turn : Option[Double] = None
+  for d in t.drawn() {
+    if d.alpha > 0.5 && (d.w - side).abs() < 0.5 && (d.h - side).abs() < 0.5 && d.x >= r.0 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y >= r.1 - 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 {
+      turn = Some(d.turn)
+    }
+  }
+  turn
+}
+
+// (how far the catalog is scrolled: where its tabs are)
+fn pcg_top(t : ui::Tester) -> Double {
+  t.get(view::Role::Tab, label=msg("plugins_title")).rect.1
+}
+
+fn pcg_middle(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+test "Plugins P1-058: a row, its Add too, an installed card and Show all light as React's do, and go out within 150 ms" {
+  for dark in [false, true] {
+    let (_m, _fx, t) = pcg_page(pcg_catalog())
+    comma_ui::set_dark(Some(dark))
+    t.run_shown(200.0)
+    let c = comma_ui::colors()
+    let lights = fn(name : String, r : (Double, Double, Double, Double), by : Double, at : (Double, Double), rest : Int64, on : Int64) {
+      t.move_to(2.0, 2.0)
+      t.run_shown(300.0)
+      let was = pcg_ground(t, r, by)
+      debug_assert(was == rest, "\{name} at rest (dark \{dark}): \{was} for \{rest}")
+      t.move_to(at.0, at.1)
+      t.run_shown(300.0)
+      let lit = pcg_ground(t, r, by)
+      debug_assert(lit == on, "\{name} pointed at (dark \{dark}): \{lit} for \{on}")
+      t.move_to(2.0, 2.0)
+      t.run_shown(150.0)
+      let out = pcg_ground(t, r, by)
+      debug_assert(out == rest, "\{name} left for 150 ms (dark \{dark}): \{out} for \{rest}")
+    }
+    let row = pcg_rect(t, "a1")
+    let pad = comma_tokens::space_md * 2.0 + 1.0
+    lights("the row by its summary", row, pad, pcg_middle(row), 0L, c.plugin_row_bg_hover)
+    let add = match pcg_add(t, "a1") { Some((r, _)) => r; None => row }
+    lights("the row by its Add", row, pad, pcg_middle(add), 0L, c.plugin_row_bg_hover)
+    // (the row's own room, left of the artwork)
+    lights("the row by its edge", row, pad, (row.0 - comma_tokens::space_md / 2.0, row.1 + row.3 / 2.0), 0L, c.plugin_row_bg_hover)
+    let card = pcg_rect(t, "in1")
+    lights("an installed card", card, 1.0, pcg_middle(card), c.bg_primary, c.bg_secondary)
+    let more = t.get(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")])).rect
+    lights("Show all", more, 1.0, pcg_middle(more), 0L, c.plugin_row_bg_hover)
+    t.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "Plugins P1-059: Add in a category shown whole leaves it whole, the rest of it listed and the scroll where it was" {
+  let (m, fx, t) = pcg_page(pcg_catalog())
+  debug_assert(pcg_at(t, "a3").is_some() && pcg_at(t, "a4").is_none(), "three rows, then Show all")
+  t.click(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")]))
+  t.run_shown(600.0)
+  for i in 1..<7 {
+    debug_assert(pcg_at(t, "a\{i}").is_some(), "a\{i} listed")
+  }
+  t.wheel(720.0, 500.0, 120.0)
+  t.run_shown(600.0)
+  let top = pcg_top(t)
+  match pcg_add(t, "a5") {
+    Some((r, _)) => t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    None => debug_assert(false, "a5 has its Add")
+  }
+  let holds = fn(when : String, five : Bool) {
+    debug_assert((pcg_top(t) - top).abs() <= 1.0, "\{when}: the scroll where it was: \{top} -> \{pcg_top(t)}")
+    for i in 1..<7 {
+      if i != 5 || five {
+        debug_assert(pcg_at(t, "a\{i}").is_some(), "\{when}: a\{i} still listed")
+      }
+    }
+    debug_assert(t.query(view::Role::Button, label=msg("plugins_show_all_category", args=[("category", "Aa")])) is None, "\{when}: no Show all")
+  }
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a5", true)), "asked of the host")
+  holds("pressed", true)
+  pcg_fed(m, pcg_catalog(), acting=[("a5", comma_app_state::PluginActivity::PluginInstalling)])
+  t.run_shown(200.0)
+  holds("installing", true)
+  // (what else comes meanwhile: the MCP servers, the skills, the catalog read again)
+  let _ = m.dispatch(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "x", name: "X", url: "", status: "connected", tools: 1 }]))
+  pcg_fed(m, pcg_catalog(), acting=[("a5", comma_app_state::PluginActivity::PluginInstalling)])
+  t.run_shown(200.0)
+  holds("read again", true)
+  pcg_fed(m, pcg_catalog(added=["a5"]))
+  t.run_shown(400.0)
+  holds("added", false)
+  t.dispose()
+}
+
+test "Plugins P1-248: being read shows only that; a failure says so with Retry, which asks again; then the catalog" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins=[])
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "being read")
+  debug_assert(!shows(t, msg("plugins_no_results")) && !shows(t, msg("plugins_load_failed")) && t.query(view::Role::Button, label=msg("common_retry")) is None, "and nothing else: \{drawn_words(t).join(" | ")}")
+  let fail = fn() {
+    let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsFailed, acting: [] }))
+    t.run_shown(300.0)
+  }
+  fail()
+  debug_assert(shows(t, msg("plugins_load_failed")) && !shows(t, msg("plugins_no_results")), "what failed: \{drawn_words(t).join(" | ")}")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::RefreshChannels), "the catalog asked for again")
+  pcg_fed(m, pcg_catalog())
+  t.run_shown(300.0)
+  debug_assert(pcg_at(t, "a1").is_some() && !shows(t, msg("plugins_load_failed")), "the catalog")
+  // (a catalog read and empty is no failure, and no wait)
+  pcg_fed(m, [])
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_no_results")), "nothing to list")
+  t.dispose()
+}
+
+test "Plugins P1-249: Add waits on its row, disabled with the loader turning, then the plugin moves once; Uninstall waits on its page" {
+  let (m, fx, t) = pcg_page(pcg_catalog())
+  // (the places a plugin is in, frame by frame: how many cards, and whether `a1` is a row)
+  let seen : Array[(Int, Bool)] = []
+  let frames = fn(ms : Double) {
+    let mut at = 0.0
+    while at < ms {
+      t.run_shown(1000.0 / 60.0)
+      at += 1000.0 / 60.0
+      let mut cards = 0
+      for id in ["in1", "in2", "a1"] {
+        match pcg_at(t, id) {
+          Some(r) => if r.2 < 200.0 { cards += 1 }
+          None => ()
+        }
+      }
+      let now = (cards, pcg_at(t, "a1").is_some() && pcg_rect(t, "a1").2 > 200.0)
+      if seen.length() == 0 || seen[seen.length() - 1] != now {
+        seen.push(now)
+      }
+    }
+  }
+  frames(32.0)
+  let plain = match pcg_add(t, "a1") { Some((r, off)) => { debug_assert(!off, "Add can be pressed"); r } None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(pcg_turn(t, plain).is_none(), "no loader at rest")
+  t.tap(plain.0 + plain.2 / 2.0, plain.1 + plain.3 / 2.0)
+  frames(100.0)
+  pcg_fed(m, pcg_catalog(), acting=[("a1", comma_app_state::PluginActivity::PluginInstalling)])
+  frames(200.0)
+  match pcg_add(t, "a1") {
+    Some((r, off)) => {
+      debug_assert(off, "Add is disabled while it is asked")
+      let a = pcg_turn(t, r).unwrap_or(-1.0)
+      // (an endless turn asks `run_shown` for no frame: the moment itself is drawn)
+      t.run_for(250.0)
+      let b = pcg_turn(t, r).unwrap_or(-1.0)
+      debug_assert(a >= 0.0 && b >= 0.0 && (a - b).abs() > 0.01, "the loader turns in it: \{a} -> \{b}")
+      // (pressed again: nothing more is asked)
+      t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      frames(50.0)
+    }
+    None => debug_assert(false, "the row keeps its Add")
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::SetPlugin("a1", true))
+  let mut asks = 0
+  for e in fx {
+    if e == comma_app_state::Effect::SetPlugin("a1", true) {
+      asks += 1
+    }
+  }
+  debug_assert(asks == 1, "asked once: \{asks}")
+  debug_assert(seen == [(2, true)], "it stays a row, two cards, at every frame")
+  pcg_fed(m, pcg_catalog(added=["a1"]))
+  frames(400.0)
+  debug_assert(seen == [(2, true), (3, false)], "and moves once: \{seen.length()} places")
+  // Uninstall: on its page, disabled with the loader, its state as it was until the answer.
+  m.act(comma_app_state::AppAction::OpenPlugin(Some("in1")))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("plugins_uninstall"))
+  t.run_shown(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("in1", false)) && shows(t, msg("plugins_station_connected")), "asked, and still connected")
+  pcg_fed(m, pcg_catalog(added=["a1"]), acting=[("in1", comma_app_state::PluginActivity::PluginUninstalling)])
+  t.run_shown(200.0)
+  let un = t.get(view::Role::Button, label=msg("plugins_uninstall"))
+  debug_assert(un.disabled && pcg_turn(t, un.rect).is_some() && shows(t, msg("plugins_station_connected")), "it waits with the loader")
+  pcg_fed(m, pcg_catalog(added=["a1"], gone=["in1"]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_uninstall")) is None && t.query(view::Role::Button, label=msg("plugins_add_to_comma")) is Some(_), "then it can be added")
+  t.dispose()
+}
+
+test "Plugins P1-246: an install waiting on the browser stays in its category, said so, its Add at hand; done, it moves once" {
+  let (m, fx, t) = pcg_page(pcg_catalog())
+  let waits : Array[comma_app_state::Plugin] = []
+  for p in pcg_catalog() {
+    waits.push(if p.id == "a1" { comma_app_state::Plugin::{ ..p, status: comma_app_state::PluginStatus::NeedsSetup } } else { p })
+  }
+  pcg_fed(m, waits, acting=[("a1", comma_app_state::PluginActivity::PluginAuthorizing)])
+  t.run_shown(300.0)
+  debug_assert(pcg_rect(t, "a1").2 > 200.0 && shows(t, msg("plugins_personal_source_needs_authorization")), "a row that says what it waits on")
+  match pcg_add(t, "a1") {
+    Some((r, off)) => {
+      debug_assert(!off, "its page can be opened again")
+      t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      t.run_shown(50.0)
+    }
+    None => debug_assert(false, "its Add")
+  }
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("a1", true)), "asked again")
+  pcg_fed(m, pcg_catalog(added=["a1"]))
+  t.run_shown(300.0)
+  debug_assert(pcg_rect(t, "a1").2 < 200.0 && !shows(t, msg("plugins_personal_source_needs_authorization")), "a card, nothing waited on")
+  t.dispose()
+}

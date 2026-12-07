@@ -414,12 +414,12 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert opts["base_url"] == "subscription://worker/v1"
 
     # A plan pinned for a model it does not serve fails without a call or a crash.
-    gemini = subscription(tenant, "gemini")
-    refute AccountPool.profile_serves?(tenant, gemini["id"], "gpt-5.6-sol")
+    kimi = subscription(tenant, "kimi-code")
+    refute AccountPool.profile_serves?(tenant, kimi["id"], "gpt-5.6-sol")
 
     assert {:error, _} =
              route(tenant, "gpt-5.6-sol", false)
-             |> Map.put("profile_id", gemini["id"])
+             |> Map.put("profile_id", kimi["id"])
              |> AccountPool.dispatch(fn _ -> flunk("must not dispatch") end)
 
     assert AccountPool.profile_serves?(tenant, openai["id"], "gpt-5.6-sol")

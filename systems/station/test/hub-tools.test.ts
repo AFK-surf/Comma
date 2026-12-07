@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { cardArg, optionsArg } from "../src/sessions/args.ts";
@@ -514,6 +514,80 @@ test("files posted to Slack go into the thread; apps without files:write link to
   await r.call(key, "chat_post", { to, text: "再看", files: ["shot.png"] });
   assert.equal(r.chat.lastText(), `再看\n\n<${link}?file=shot.png|在 Comma 里查看附件>`, "no files:write: linked as before");
   assert.deepEqual(r.chat.files.at(-1), []);
+  await r.close();
+});
+
+test("Comma chats accept attachments up to 1 GiB total; Slack keeps its 50 MB per-file cap", async () => {
+  const r = new Rig();
+  const [key, thread] = newSession(r.hub, web("local"));
+  const workspace = r.session(key).workspace;
+  const uploads = join(workspace, "uploads");
+  const to = `EMBER/${thread.threadTs}`;
+  const sparse = (name: string, bytes: number) => {
+    const file = join(workspace, name);
+    writeFileSync(file, "head");
+    truncateSync(file, bytes);
+    return file;
+  };
+  const head = (file: string, n: number) => {
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(n);
+      readSync(fd, buf, 0, n, 0);
+      return buf.toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  // A 76 MiB video exceeds the old 50 MB cap and attaches whole in a Comma chat.
+  const video = sparse("clip.mp4", 76 * 1024 * 1024);
+  await r.call(key, "chat_post", { to, text: "video ready", files: [video] });
+  const posted = r.said(thread.id).at(-1)!;
+  assert.equal(posted.attachments.length, 1);
+  assert.equal(posted.attachments[0]!.size, 76 * 1024 * 1024);
+  writeFileSync(video, "mutated");
+  assert.equal(head(posted.attachments[0]!.path, 4), "head");
+
+  // Two posts in the same second with the same long filename (230 bytes) keep separate immutable copies without ENAMETOOLONG.
+  const longName = `${"a".repeat(226)}.pdf`;
+  const report = join(workspace, longName);
+  writeFileSync(report, "first-version");
+  await r.call(key, "chat_post", { to, text: "v1", files: [report] });
+  const firstAttachment = r.said(thread.id).at(-1)!.attachments[0]!;
+  assert.equal(firstAttachment.name, longName);
+  writeFileSync(report, "second-version");
+  await r.call(key, "chat_post", { to, text: "v2", files: [report] });
+  const secondAttachment = r.said(thread.id).at(-1)!.attachments[0]!;
+  assert.equal(secondAttachment.name, longName);
+  assert.notEqual(secondAttachment.path, firstAttachment.path);
+  assert.equal(readFileSync(firstAttachment.path, "utf8"), "first-version");
+  assert.equal(readFileSync(secondAttachment.path, "utf8"), "second-version");
+
+  // Single file over 1 GiB and combined files over 1 GiB are rejected before copying into uploads;
+  // reporting the local path as inline code stays on disk without attaching or copying.
+  const keptBefore = readdirSync(uploads).sort();
+  const huge = sparse("huge.bin", 1024 * 1024 * 1024 + 1);
+  assert.ok((await r.refused(key, "chat_post", { to, text: "too big", files: [huge] })).includes("over 1 GiB"));
+  const partA = sparse("part-a.bin", 600 * 1024 * 1024);
+  const partB = sparse("part-b.bin", 600 * 1024 * 1024);
+  assert.ok((await r.refused(key, "chat_post", { to, text: "combined too big", files: [partA, partB] })).includes("over 1 GiB total"));
+  await r.call(key, "chat_post", { to, text: `Saved to \`${huge}\`` });
+  assert.equal(r.said(thread.id).at(-1)!.attachments.length, 0);
+  assert.deepEqual(readdirSync(uploads).sort(), keptBefore);
+
+  // Slack threads keep the 50 MB per-file limit.
+  const m = say("<@UBOT> send it");
+  await r.accept(m);
+  await settle();
+  const slackKey = sessionKey("cl", "C1", m.threadTs);
+  const slackTo = `C1/${m.threadTs}`;
+  const slackWorkspace = r.session(slackKey).workspace;
+  const slackFile = join(slackWorkspace, "clip.mp4");
+  writeFileSync(slackFile, "");
+  truncateSync(slackFile, 50 * 1024 * 1024 + 1);
+  assert.ok((await r.refused(slackKey, "chat_post", { to: slackTo, text: "video", files: [slackFile] })).includes("over 50 MB"));
+  assert.equal(existsSync(join(slackWorkspace, "uploads")), false);
   await r.close();
 });
 

@@ -173,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "next_page": STATE["next_page"], "file_read": STATE["file_read"],
                                    "installed": STATE["installed"], "app_opened": STATE["app_opened"],
                                    "bundle_read": STATE["bundle_read"], "app_storage": STATE["app_storage"]})
+        if t.startswith("/v1/comma/auth/") and self.headers.get("x-comma-session-transport") != "bearer":
+            return self.json(400, {"error": "invalid_session_transport"})
         product = t.startswith("/v1/comma/") and not t.startswith("/v1/comma/auth/")
         if product and auth != "Bearer " + BEARER:
             return self.json(401, {"error": "unauthorized"})

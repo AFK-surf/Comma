@@ -8,7 +8,6 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
-import "mbt_compat"
 import "signals"
 import "ui"
 import "view"
@@ -85,7 +84,7 @@ pub fn context_menu_on(anchor : view::View, cm : ContextMenu) -> view::View {
 }
 
 // (a row of a context menu, as the menu's: its gutter `px-sm`, the row's look)
-fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, first~ : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None), subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
+fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : Array[ContextEntry], close : () -> Unit, first~ : signals::Ref[Option[view::View]] = signals::ref_new(None), subs~ : Array[signals::Signal[Bool]] = []) -> Unit {
   for e in entries {
     match e {
       ContextEntry::Row(item) => {
@@ -115,7 +114,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         let _ = m.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
           let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph }, chevron=true)
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None }, chevron=true)
           })
           let h = layer.holder(trigger)
           h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
@@ -173,8 +172,8 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
     }
     let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
-    let first : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
-    mbt_compat::arr_truncate(subs, 0)
+    let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    subs.clear()
     let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
       context_rows(m, menu, layer, signals::untracked(entries), close, first~, subs~)
     })

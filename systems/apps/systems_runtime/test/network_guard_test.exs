@@ -5,6 +5,26 @@ defmodule SystemsRuntime.NetworkGuardTest do
   alias SystemsRuntime.NetworkGuard
   alias SystemsRuntime.NetworkGuard.Blocked
 
+  test "explicit live tests retain their HTTP proxy without exposing it to child processes" do
+    script = """
+    {:ok, _} = SystemsRuntime.NetworkGuard.start_link([])
+    IO.puts(SystemsRuntime.NetworkGuard.proxy_env("HTTPS_PROXY"))
+    {proxy, 0} = System.cmd("sh", ["-c", "printf '%s' \\\"$HTTPS_PROXY\\\""])
+    IO.puts(proxy)
+    """
+
+    proxy = "http://proxy.example.invalid:8080"
+    closed = "http://127.0.0.1:9"
+    ebin = :code.which(NetworkGuard) |> Path.dirname()
+    args = ["--erl", "+S 2:2", "-pa", ebin, "-e", script, "--"]
+    env = [{"HTTPS_PROXY", proxy}]
+
+    assert System.cmd("elixir", args ++ ["--only", "live_llm"], env: env) ==
+             {"#{proxy}\n#{closed}\n", 0}
+
+    assert System.cmd("elixir", args, env: env) == {"#{closed}\n#{closed}\n", 0}
+  end
+
   test "this machine is local and other hosts are not" do
     for address <-
           ["localhost", ~c"localhost", "nohost", "app-shell.localhost", "127.0.0.1", "::1"] ++

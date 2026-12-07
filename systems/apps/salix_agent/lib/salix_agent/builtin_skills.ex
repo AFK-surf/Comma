@@ -82,7 +82,9 @@ defmodule SalixAgent.BuiltinSkills do
     with {:ok, body} <- File.read(Path.join(dir, "SKILL.md")),
          {:ok, files} <- read_files(dir),
          {:ok, metadata} <- SkillFrontmatter.metadata(body, %{"name" => id}),
-         {:ok, roles} <- SkillFrontmatter.parse_builtin_roles(metadata["roles"]) do
+         {:ok, roles} <- SkillFrontmatter.parse_builtin_roles(metadata["roles"]),
+         {:ok, workspace_capability} <-
+           SkillFrontmatter.parse_builtin_workspace_capability(metadata["workspace_capability"]) do
       {:ok,
        %{
          "skill_id" => id,
@@ -91,6 +93,7 @@ defmodule SalixAgent.BuiltinSkills do
          "prompt_summary" => metadata["prompt_summary"],
          "activation" => metadata["activation"],
          "roles" => roles,
+         "workspace_capability" => workspace_capability,
          "origin" => "builtin",
          "editable" => false,
          "version" => 1,

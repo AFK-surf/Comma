@@ -44,8 +44,13 @@ const here = dirname(fileURLToPath(import.meta.url));
  * Raised to 1_970_000 for streaming agent reply pipeline optimizations (`chat/http.ts`, `markdown/parse.ts`,
  * `markdown/syntax.ts`, `channelStateChange.ts`), team/personal workspace alignment (`collaborations.ts`), and
  * `collaboration-forwards.ts` member forwarding, which pushed the bundle to 1,960,143 bytes.
+ * Raised to 1_980_000 for per-account SQLite stale-while-revalidate persistence and write invalidation across 13 core
+ * modules (`account-sessions`, `compute`, `devices`, `drive`, `miniapps`, `models`, `recommendations`, `router-keys`,
+ * `tailnet`, `task-shares`, `tasks-archive`, `voice`, and `proactive`), which pushed the bundle to 1,976,040 bytes.
+ * Raised to 1_990_000 for Team Workspace local recording isolation and start-time workspace rebind in
+ * `meeting/tasks.ts` / `meeting/recorder.ts` plus local archive i18n copy, which pushed the bundle to ~1,982 KB.
  */
-const MAX_BUNDLE_BYTES = 1_970_000;
+const MAX_BUNDLE_BYTES = 1_990_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

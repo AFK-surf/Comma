@@ -106,7 +106,7 @@ const preset = (
 const knownPresets: readonly ProviderPreset[] = [
   preset("labs", "openai", "openai", { subscriptionSource: "codex" }),
   preset("labs", "anthropic", "anthropic", { subscriptionSource: "claude" }),
-  preset("labs", "google", "google", { subscriptionSource: "gemini" }),
+  preset("labs", "google", "google"),
   preset("labs", "xai", "xai", { subscriptionSource: "grok" }),
   preset("labs", "mistral", "mistral"),
   preset("china", "deepseek", "deepseek"),
@@ -144,8 +144,8 @@ const knownPresets: readonly ProviderPreset[] = [
   preset("inference", "baseten", "baseten"),
   preset("inference", "cloudflare-workers-ai", "cloudflare"),
   // The backend reaches these over the internet. A server on the person's own
-  // computer is a station's: its agents are pointed at it there (Settings ›
-  // Devices, the agent's Local model).
+  // computer is a station's: configured as a Local model in Settings › Model & API
+  // in the desktop app.
   preset("local", "ollama", "ollama", {
     keySource: "custom",
     name: "Ollama",
@@ -215,12 +215,16 @@ export function catalogPresets(catalog: ModelCatalog | null): ProviderPreset[] {
   return [...known, ...added].toSorted((a, b) => order(a) - order(b));
 }
 
+/** Plans the cloud no longer serves, by the tile of the provider that offered them. */
+const retiredPlans: Record<string, string> = { gemini: "google" };
+
 /** The tile a profile was added from. */
 const presetForSource = (presets: readonly ProviderPreset[], source: string) =>
   presets.find((entry) => entry.id === source) ??
   presets.find(
     (entry) => entry.keySource === source || entry.subscriptionSource === source
-  );
+  ) ??
+  presets.find((entry) => entry.id === retiredPlans[source]);
 
 const isSubscription = (account: ModelProfile) =>
   account.credential_kind === "subscription_oauth";

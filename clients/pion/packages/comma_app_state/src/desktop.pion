@@ -183,17 +183,18 @@ pub fn parse_app_link(url : String, scheme : String) -> Option[AppLink] {
 }
 
 ///|
-/// The shell's own preferences (Settings › General): start at login, and keep an icon in the menu bar (macOS) or the
-/// system tray (Windows, Linux) while the window is closed.
+/// The shell's own preferences (Settings › General): start at login (with optional macOS `requires-approval`
+/// status), and keep an icon in the menu bar (macOS) or the system tray (Windows, Linux) while the window is closed.
 #derive(Eq, Debug)
 pub struct DesktopPrefs {
   launch_at_login : Bool
   in_menu_bar : Bool
+  launch_at_login_requires_approval : Bool
 }
 
 ///|
 /// What a desktop starts with before the host says what the system has.
-pub let desktop_prefs_default : DesktopPrefs = DesktopPrefs::{ launch_at_login: false, in_menu_bar: true }
+pub let desktop_prefs_default : DesktopPrefs = DesktopPrefs::{ launch_at_login: false, in_menu_bar: true, launch_at_login_requires_approval: false }
 
 ///|
 /// The updater as Settings › About shows it: no release feed set (nothing to check), nothing asked yet, asking the

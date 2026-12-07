@@ -61,6 +61,8 @@
   "station.claudeAuth.refreshUnavailable": "Claude 登录暂时无法续期（{status}），请稍后重试",
   "station.claudeAuth.saveFailed": "无法保存续期后的 Claude 登录",
   "station.cli.badChannel": "channel 必须是 stable 或 beta，不是 {channel}",
+  "station.cli.enrollTokenUsed": "{plane} 返回 {status}：注册 token 为一次性且已过期或已被使用，请在 {plane} 中重新生成安装命令后再运行。（{detail}）",
+  "station.cli.enrollRejected": "{plane} 返回 {status}：注册请求被拒绝，请在 {plane} 中重新生成安装命令后再运行。（{detail}）",
   "station.cli.held": "另一个 Comma station 正在运行这个数据目录（{dir}）；同一台机器上的一个数据目录只能运行一个 station",
   "station.cli.joined": "已加入 workspace「{workspace}」，这台 station 叫「{name}」（{id}）。",
   "station.cli.noAnswer": "运行中的 station 没有回应（它可能还在启动），过一会儿再试",

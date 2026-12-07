@@ -10,6 +10,8 @@ import "comma_app_state"
 import "comma_core"
 import "comma_i18n"
 import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
 import "json"
 import "signals"
 
@@ -56,6 +58,8 @@ struct MiniRuns {
   calls : Map[String, (String, String)]
   // Apps running in a window of their own.
   windowed : signals::Signal[Array[String]]
+  // App ids whose detail/versions have been requested from the core.
+  detail_asked : Map[String, Bool]
 }
 
 fn new_mini_runs() -> MiniRuns {
@@ -77,6 +81,7 @@ fn new_mini_runs() -> MiniRuns {
     close_window: None,
     calls: Map::new(),
     windowed: signals::signal([]),
+    detail_asked: Map::new(),
   }
 }
 
@@ -93,6 +98,7 @@ fn Bridge::forget_mini(self : Bridge) -> Unit {
   r.held.clear()
   r.reloads.clear()
   r.calls.clear()
+  r.detail_asked.clear()
   r.windowed.set([])
   r.prompt.set(None)
   r.rev.set(r.rev.untracked() + 1)
@@ -160,6 +166,8 @@ fn Bridge::install_apps_host(self : Bridge) -> Unit {
   comma_app::set_apps_host(Some(comma_app::AppsHost::{
     status: fn(id : String) { self.mini_status_words(id) },
     details: fn(id : String) { self.mini_details(id) },
+    versions: fn(id : String) { self.mini_versions(id) },
+    rollback: fn(id : String, version : Int64) { self.mini_app_rollback(id, version) },
     prompt: fn() { self.mini_prompt_words() },
     answer: fn(allow : Bool) { self.mini_app_answer_prompt(allow) },
     reload: fn(id : String) { self.mini_app_reload(id) },
@@ -178,6 +186,23 @@ fn Bridge::install_apps_host(self : Bridge) -> Unit {
       }
     },
   }))
+  comma_app::set_apps_source(Some(comma_app::AppsSource::{
+    listed: fn() { self.mini_listed() },
+    refresh: fn() {
+      send_mini(self, comma_core::MiniAppCmd::OpenApps)
+      self.sync()
+    },
+    image: fn(id : String, cover : Bool) { self.mini_image(id, cover) },
+    want_image: fn(id : String, cover : Bool) { self.mini_want_image(id, cover) },
+    run: fn(id : String) { self.mini_run(id) },
+    confirm_detail: fn() { self.mini_confirm_detail() },
+    open_settings: fn(id : String) {
+      if self.mini.links.get(id).is_none() {
+        send_mini(self, comma_core::MiniAppCmd::OpenApp(id))
+      }
+    },
+    settings: fn(id : String) { self.mini_settings(id) },
+  }))
 }
 
 fn send_mini(b : Bridge, c : comma_core::MiniAppCmd) -> Unit {
@@ -186,22 +211,25 @@ fn send_mini(b : Bridge, c : comma_core::MiniAppCmd) -> Unit {
 
 // --- Core → model --------------------------------------------------------------------------------------------------
 
-// An app as the page lists it (MiniAppEntry): its state words and what it is about.
-pub fn mini_app_row(a : comma_protocol::MiniApp) -> comma_app_state::MiniApp {
+// An app as the page lists it (AppsRoute's AppEntry): its state (disabled, not published, added) and what it is
+// about (its description, else who made it); it runs where it is active and published, or, in its own Workspace
+// (`workspace`), while its latest Version is a preview (the server runs that for its Workspace alone).
+pub fn mini_app_row(a : comma_protocol::MiniApp, workspace : String) -> comma_app_state::MiniApp {
   let state = if a.status == "disabled" {
     comma_app::msg("mini_apps_disabled_badge")
+  } else if a.live_version.is_none() {
+    comma_app::msg("mini_apps_no_live_version")
+  } else if a.installed {
+    comma_app::msg("mini_apps_installed_badge")
   } else {
-    match a.live_version {
-      Some(v) => comma_app::msg("mini_app_live_badge") + " · " + comma_app::msg("mini_app_version", args=[("version", v.to_string())])
-      None => comma_app::msg("mini_apps_no_live_version")
-    }
+    ""
   }
   comma_app_state::MiniApp::{
     id: a.id,
     name: a.name,
     state,
-    about: a.description,
-    runnable: a.status == "active" && (a.live_version.is_some() || a.pinned_version.is_some()),
+    about: if a.description != "" { a.description } else { comma_app::msg("mini_app_by_author", args=[("author", a.author)]) },
+    runnable: a.status == "active" && (a.live_version.is_some() || (a.workspace_id == workspace && a.latest_version.is_some())),
   }
 }
 
@@ -263,13 +291,15 @@ fn Bridge::mini_from_core(self : Bridge) -> Unit {
 fn Bridge::mini_rows(self : Bridge) -> Array[comma_app_state::MiniApp] {
   let out : Array[comma_app_state::MiniApp] = []
   let seen : Array[String] = []
-  for a in self.ports.core.mini_apps().apps {
-    out.push(mini_app_row(a))
+  let v = self.ports.core.mini_apps()
+  let ws = v.workspace_id.unwrap_or("")
+  for a in v.apps {
+    out.push(mini_app_row(a, ws))
     seen.push(a.id)
   }
   for a in self.mini.extra {
     if !seen.contains(a.id) {
-      out.push(mini_app_row(a))
+      out.push(mini_app_row(a, ws))
     }
   }
   out
@@ -316,6 +346,10 @@ fn Bridge::mini_open(self : Bridge, id : String) -> Unit {
   }
   r.runs.set(id, key)
   send_mini(self, comma_core::MiniAppCmd::OpenSession(key, "main", id, via, r.platform, None))
+  if r.links.get(id).is_none() && r.detail_asked.get(id).is_none() {
+    r.detail_asked.set(id, true)
+    send_mini(self, comma_core::MiniAppCmd::OpenApp(id))
+  }
   r.rev.set(r.rev.untracked() + 1)
 }
 
@@ -396,6 +430,7 @@ pub fn Bridge::mini_app_init(self : Bridge, key : String, dark : Bool, host_runs
         _ => ()
       }
       pairs.push(("theme", comma_protocol::jstr(if dark { "dark" } else { "light" })))
+      pairs.push(("tokens", mini_app_tokens()))
       pairs.push(("locale", comma_protocol::jstr(if comma_app::locale() == comma_i18n_zh() { "zh-CN" } else { "en" })))
       comma_protocol::encode(comma_protocol::jobj(pairs))
     }
@@ -495,7 +530,14 @@ pub fn Bridge::mini_app_answer_prompt(self : Bridge, allow : Bool) -> Unit {
       r.prompt.set(None)
       if !allow {
         r.calls.remove(p.key + "\u{0}" + p.call)
-        r.held.push((p.key, p.call, comma_protocol::mini_app_answer_json(comma_protocol::MiniAppAnswer::Refused("denied", "The viewer said no."))))
+        // (a confirm cancelled answers as the op does when nothing was done (MiniAppFrame `declined`); a grant
+        // refused is `denied`)
+        let no = if p.kind == "confirm" {
+          comma_protocol::MiniAppAnswer::Done(declined(p.op))
+        } else {
+          comma_protocol::MiniAppAnswer::Refused("denied", "The viewer said no.")
+        }
+        r.held.push((p.key, p.call, comma_protocol::mini_app_answer_json(no)))
       } else if p.kind == "grant" {
         // (the call that asked made again once granted: its op and args were the frame's)
         match self.pending_call(p.key, p.call) {
@@ -641,7 +683,26 @@ fn Bridge::mini_details(self : Bridge, id : String) -> Array[(String, String)] {
   let _ = self.mini.rev.get()
   let s = match self.mini_app_session(id) {
     Some(s) => s
-    None => return []
+    // (an app not run here: its settings as read (`OpenApp`))
+    None =>
+    match self.ports.core.mini_app_detail(id) {
+      Some(d) =>
+      match d.app {
+        Some(a) => {
+          let rows : Array[(String, String)] = [
+            (comma_app::msg("mini_app_name_label"), a.name),
+            (comma_app::msg("mini_app_visibility"), comma_app::msg("mini_app_visibility_" + a.visibility)),
+            (comma_app::msg("mini_app_made_by"), a.author),
+          ]
+          if a.description != "" {
+            rows.push((comma_app::msg("mini_app_description_label"), a.description))
+          }
+          return rows
+        }
+        None => return []
+      }
+      None => return []
+    }
   }
   let a = match s.app {
     Some(a) => a
@@ -664,6 +725,31 @@ fn Bridge::mini_details(self : Bridge, id : String) -> Array[(String, String)] {
   rows
 }
 
+// The running app's versions as read from core detail: (number, state, live).
+fn Bridge::mini_versions(self : Bridge, id : String) -> Array[(Int64, String, Bool)] {
+  let _ = self.mini.rev.get()
+  match self.ports.core.mini_app_detail(id) {
+    None => []
+    Some(d) => {
+      let out : Array[(Int64, String, Bool)] = []
+      for v in d.versions {
+        out.push((v.number, v.state, v.live))
+      }
+      out
+    }
+  }
+}
+
+///|
+/// Rolls the app `id`'s live version back to `version` via `MiniAppCmd::Rollback` (ignored while busy).
+pub fn Bridge::mini_app_rollback(self : Bridge, id : String, version : Int64) -> Unit {
+  if version <= 0L || self.ports.core.mini_apps().busy.contains(id) {
+    return
+  }
+  send_mini(self, comma_core::MiniAppCmd::Rollback(id, version))
+  self.sync()
+}
+
 // The prompt as the page shows it: (title, words, allow).
 fn Bridge::mini_prompt_words(self : Bridge) -> Option[(String, String, String)] {
   match self.mini.prompt.get() {
@@ -675,7 +761,7 @@ fn Bridge::mini_prompt_words(self : Bridge) -> Option[(String, String, String)] 
       } else if p.capability == "links.open" {
         Some((comma_app::msg("mini_app_confirm_link_title", args=name), comma_app::msg("mini_app_confirm_link_description"), comma_app::msg("mini_app_confirm_link_action")))
       } else if p.capability == "tasks.create" {
-        Some((comma_app::msg("mini_app_confirm_task_title", args=name), p.args, comma_app::msg("mini_app_confirm_task_action")))
+        Some((comma_app::msg("mini_app_confirm_task_title", args=name), "", comma_app::msg("mini_app_confirm_task_action")))
       } else if p.capability == "files.pick" {
         Some((comma_app::msg("mini_app_confirm_files_title", args=name), comma_app::msg("mini_app_confirm_files_description"), comma_app::msg("mini_app_confirm_files_action")))
       } else if p.capability == "clipboard.read" {
@@ -685,4 +771,258 @@ fn Bridge::mini_prompt_words(self : Bridge) -> Option[(String, String, String)] 
       }
     }
   }
+}
+
+// What a confirm the viewer cancelled answers (MiniAppFrame `declined`): nothing made, opened or picked.
+fn declined(op : String) -> json::Json {
+  if op == "tasks.propose" {
+    comma_protocol::jobj([("created", json::Json::Bool(false))])
+  } else if op == "links.open" {
+    comma_protocol::jobj([("opened", json::Json::Bool(false))])
+  } else if op == "files.pick" {
+    json::Json::Array([])
+  } else {
+    json::Json::Null
+  }
+}
+
+// The detail of the confirm the page shows (MiniAppFrame `confirmCopy`): the whole link it opens, the Task's words;
+// None for a grant.
+fn Bridge::mini_confirm_detail(self : Bridge) -> Option[String] {
+  match self.mini.prompt.get() {
+    None => None
+    Some(p) =>
+    if p.kind != "confirm" {
+      None
+    } else {
+      let args = match json::parse(p.args) {
+        Ok(v) => v
+        Err(_) => json::Json::Null
+      }
+      if p.capability == "links.open" {
+        Some(args.get_str("url").unwrap_or(""))
+      } else if p.capability == "tasks.create" {
+        Some(args.get_str("text").unwrap_or(""))
+      } else {
+        Some("")
+      }
+    }
+  }
+}
+
+// --- The Apps page's reads (comma_app `AppsSource`) ----------------------------------------------------------------
+
+// How far the list is read: nothing yet while it is read (or before it is asked for), not read, else read.
+fn Bridge::mini_listed(self : Bridge) -> comma_app::AppsListed {
+  let _ = self.mini.rev.get()
+  let v = self.ports.core.mini_apps()
+  if v.apps.length() > 0 || self.mini.extra.length() > 0 {
+    comma_app::AppsListed::Listed
+  } else if v.loading || (!v.loaded && v.error.is_none()) {
+    comma_app::AppsListed::Listing
+  } else if v.error.is_some() {
+    comma_app::AppsListed::ListFailed
+  } else {
+    comma_app::AppsListed::Listed
+  }
+}
+
+// The app `id` as the server sent it: the Workspace's, or one reached through a link.
+fn Bridge::mini_listed_app(self : Bridge, id : String) -> Option[comma_protocol::MiniApp] {
+  for a in self.ports.core.mini_apps().apps {
+    if a.id == id {
+      return Some(a)
+    }
+  }
+  for a in self.mini.extra {
+    if a.id == id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+// The app `id`'s icon or cover URL and its access path (its link's, else the Workspace's); None: it has none.
+fn Bridge::mini_image_at(self : Bridge, id : String, cover : Bool) -> Option[(String, comma_protocol::MiniAppVia)] {
+  let a = match self.mini_listed_app(id) {
+    Some(a) => a
+    None => return None
+  }
+  let url = if cover { a.cover_url } else { a.icon_url }
+  match url {
+    Some(u) => {
+      let via = match self.mini.links.get(id) {
+        Some(token) => comma_protocol::MiniAppVia::ViaLink(token)
+        None => comma_protocol::MiniAppVia::ViaWorkspace(self.workspace_seen)
+      }
+      Some((u, via))
+    }
+    None => None
+  }
+}
+
+// The app's icon or cover as read: None while it is read or not asked for; Some(None) none to show.
+fn Bridge::mini_image(self : Bridge, id : String, cover : Bool) -> Option[Option[(String, Bytes)]] {
+  let _ = self.mini.rev.get()
+  match self.mini_image_at(id, cover) {
+    None => Some(None)
+    Some((url, via)) =>
+    match self.ports.core.mini_app_image(url, via) {
+      Some(comma_core::MiniAppImage::ImageReady(b, _)) => Some(Some((url, b)))
+      Some(comma_core::MiniAppImage::ImageNone) => Some(None)
+      _ => None
+    }
+  }
+}
+
+// The app's icon or cover read, once.
+fn Bridge::mini_want_image(self : Bridge, id : String, cover : Bool) -> Unit {
+  match self.mini_image_at(id, cover) {
+    Some((url, via)) => if self.ports.core.mini_app_image(url, via).is_none() { send_mini(self, comma_core::MiniAppCmd::ReadImage(url, via)) }
+    None => ()
+  }
+}
+
+// Where the app `id` the page runs is (MiniAppFrame's state from `miniApps.session.open`): paused (`app_paused`),
+// unavailable (`not_found`), failed; once open, disabled, or running once its bundle is read.
+fn Bridge::mini_run(self : Bridge, id : String) -> comma_app::AppRun {
+  let _ = self.mini.rev.get()
+  match self.mini_app_session(id) {
+    None => comma_app::AppRun::Opening
+    Some(s) =>
+    match s.status {
+      comma_core::MiniAppSessionStatus::SessionOpening => comma_app::AppRun::Opening
+      comma_core::MiniAppSessionStatus::SessionFailed(code) =>
+      if code == "app_paused" {
+        comma_app::AppRun::Paused
+      } else if code == "not_found" || code == "http_404" {
+        comma_app::AppRun::Unavailable
+      } else {
+        comma_app::AppRun::Failed("")
+      }
+      comma_core::MiniAppSessionStatus::SessionOpen =>
+      match s.app {
+        Some(a) if a.status == "disabled" => comma_app::AppRun::Disabled
+        _ =>
+        match s.bundle {
+          comma_core::MiniAppBundleStatus::BundleReady => comma_app::AppRun::Running
+          comma_core::MiniAppBundleStatus::BundleFailed(_) => comma_app::AppRun::Failed("")
+          _ => comma_app::AppRun::Opening
+        }
+      }
+    }
+  }
+}
+
+// The app `id`'s settings as read (`OpenApp`): its name and line (description, by whom), gone, or not read.
+fn Bridge::mini_settings(self : Bridge, id : String) -> comma_app::AppSettingsRead {
+  let _ = self.mini.rev.get()
+  match self.ports.core.mini_app_detail(id) {
+    None => comma_app::AppSettingsRead::SettingsLoading
+    Some(d) =>
+    match (d.status, d.app) {
+      ("ready", Some(a)) => {
+        let parts : Array[String] = []
+        if a.description != "" {
+          parts.push(a.description)
+        }
+        if a.author != "" {
+          parts.push(comma_app::msg("mini_app_by_author", args=[("author", a.author)]))
+        }
+        comma_app::AppSettingsRead::SettingsReady(a.name, mini_joined(parts, " · "))
+      }
+      ("missing", _) => comma_app::AppSettingsRead::SettingsMissing
+      ("failed", _) => comma_app::AppSettingsRead::SettingsFailed
+      _ => comma_app::AppSettingsRead::SettingsLoading
+    }
+  }
+}
+
+fn mini_joined(xs : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i, x in xs {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(x)
+  }
+  sb.to_string()
+}
+
+// --- Comma's design tokens for an app's styles ----------------------------------------------------------------------
+
+// (a whole number of px as CSS writes it)
+fn css_px(d : Double) -> String {
+  if d == d.floor() { d.to_int().to_string() + "px" } else { d.to_string() + "px" }
+}
+
+///|
+/// A colour (`0xRRGGBBAA`) as a computed style gives it: `rgb(r, g, b)`, or `rgba(r, g, b, a)` with `a` to three places.
+pub fn mini_app_css_color(c : Int64) -> String {
+  let r = ((c >> 24) & 255L).to_int()
+  let g = ((c >> 16) & 255L).to_int()
+  let b = ((c >> 8) & 255L).to_int()
+  let a = (c & 255L).to_int()
+  let rgb = r.to_string() + ", " + g.to_string() + ", " + b.to_string()
+  if a == 255 {
+    return "rgb(" + rgb + ")"
+  }
+  let t = (a * 1000 + 127) / 255
+  let mut frac = (1000 + t).to_string().slice(1, 4)
+  while frac.length() > 0 && frac.ends_with("0") {
+    frac = frac.slice(0, frac.length() - 1)
+  }
+  "rgba(" + rgb + ", " + (if frac == "" { "0" } else { "0." + frac }) + ")"
+}
+
+fn css_shadow(layers : Array[comma_tokens::ShadowLayer]) -> String {
+  let parts : Array[String] = []
+  for l in layers {
+    parts.push(mini_app_css_color(l.color) + " " + css_px(l.x) + " " + css_px(l.y) + " " + css_px(l.blur) + " " + css_px(l.spread))
+  }
+  mini_joined(parts, ", ")
+}
+
+///|
+/// The design tokens an app's styles read (MiniAppFrame TOKEN_SOURCES), under `--comma-*` so they never override an
+/// app's own, resolved for the theme now: colours, radii, type sizes and their lines, shadows and the font. Set on the
+/// page's `<html>` with its init and again with each change of theme (`onTheme`).
+pub fn mini_app_tokens() -> json::Json {
+  let c = comma_ui::colors()
+  let pairs : Array[(String, json::Json)] = []
+  let color = fn(name : String, v : Int64) { pairs.push(("--comma-" + name, comma_protocol::jstr(mini_app_css_color(v)))) }
+  color("background", c.bg_primary)
+  color("surface", c.bg_secondary)
+  color("surface-strong", c.bg_tertiary)
+  color("foreground", c.text_primary)
+  color("muted", c.text_secondary)
+  color("subtle", c.text_tertiary)
+  color("faint", c.text_quaternary)
+  color("border", c.border_primary)
+  color("border-subtle", c.border_secondary)
+  color("primary", c.button_primary_bg)
+  color("primary-foreground", c.button_primary_fg)
+  color("accent", c.text_brand_primary)
+  color("danger", c.text_error_primary)
+  color("success", c.text_success_primary)
+  color("warning", c.text_warning_primary)
+  for r in [("sm", comma_tokens::radius_sm), ("md", comma_tokens::radius_md), ("lg", comma_tokens::radius_lg), ("xl", comma_tokens::radius_xl), ("2xl", comma_tokens::radius_2xl)] {
+    pairs.push(("--comma-radius-" + r.0, comma_protocol::jstr(css_px(r.1))))
+  }
+  // (Comma's smallest display size is an app's 2xl: a hero value or a result title)
+  for t in [("xs", comma_tokens::type_scale_text_xs), ("sm", comma_tokens::type_scale_text_sm), ("md", comma_tokens::type_scale_text_md), ("lg", comma_tokens::type_scale_text_lg), ("xl", comma_tokens::type_scale_text_xl), ("2xl", comma_tokens::type_scale_display_xs)] {
+    pairs.push(("--comma-text-" + t.0, comma_protocol::jstr(css_px(t.1.size))))
+    pairs.push(("--comma-text-" + t.0 + "-leading", comma_protocol::jstr(css_px(t.1.line))))
+  }
+  let shadows = [
+    ("xs", comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)),
+    ("sm", comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)),
+    ("md", comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md)),
+    ("lg", comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg)),
+  ]
+  for sh in shadows {
+    pairs.push(("--comma-shadow-" + sh.0, comma_protocol::jstr(css_shadow(sh.1))))
+  }
+  pairs.push(("--comma-font", comma_protocol::jstr(comma_tokens::font_family_sans)))
+  comma_protocol::jobj(pairs)
 }

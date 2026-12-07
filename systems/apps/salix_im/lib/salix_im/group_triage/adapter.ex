@@ -30,7 +30,13 @@ defmodule SalixIM.GroupTriage.Adapter do
   @doc "Earlier messages of the chat or thread, for background only (may be `[]`)."
   @callback recent_context(batch(), connect(), keyword()) :: [map()]
 
-  @doc "Sets one emoji (an evaluator name: THUMBSUP, OK, DONE, SMILE) on the newest message."
+  @doc "Bounded expression context (allowed standard/custom emojis, observed reactions, guidance)."
+  @callback expression_context(batch(), connect(), [map()], keyword()) :: map()
+
+  @doc "Validates and canonicalizes a model's `emoji_type` against `expression_context`."
+  @callback resolve_emoji(map(), String.t()) :: {:ok, String.t()} | :error
+
+  @doc "Sets one resolved emoji (standard or platform custom token) on the newest message."
   @callback react(batch(), connect(), String.t(), keyword()) :: {:ok, term()} | {:error, term()}
 
   @doc "Answers the newest message."

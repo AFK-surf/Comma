@@ -58,6 +58,52 @@ defmodule SalixIM.Provider.LarkSuite.Directory do
     "n" => 0
   }
 
+  @doc """
+  Finds the unique `open_id` in the app's Contacts data range whose `email`
+  or `enterprise_email` equals `email` (case-insensitive). Returns `:none`
+  when nobody matches, several people match, or the directory cannot be read.
+  """
+  @spec find_open_id_by_email(map(), String.t(), SalixIM.Provider.LarkSuite.Region.t()) ::
+          {:ok, String.t()} | :none
+  def find_open_id_by_email(connect, email, region) when is_binary(email) do
+    needle = email |> String.trim() |> String.downcase()
+
+    if needle == "" do
+      :none
+    else
+      case search(connect, needle, 10, region) do
+        {:ok, %{"users" => users}} ->
+          matches =
+            for user <- List.wrap(users),
+                open_id = str(user["open_id"]),
+                String.starts_with?(open_id, "ou_"),
+                exact_email_match?(user, needle),
+                do: open_id
+
+          case Enum.uniq(matches) do
+            [open_id] -> {:ok, open_id}
+            _ -> :none
+          end
+
+        _ ->
+          :none
+      end
+    end
+  end
+
+  def find_open_id_by_email(_connect, _email, _region), do: :none
+
+  defp exact_email_match?(user, needle) when is_map(user) do
+    Enum.any?(["email", "enterprise_email"], fn key ->
+      case user[key] do
+        value when is_binary(value) -> String.downcase(String.trim(value)) == needle
+        _ -> false
+      end
+    end)
+  end
+
+  defp exact_email_match?(_user, _needle), do: false
+
   def lookup(connect, observed, query, limit, region) do
     limit = limit(limit)
     observed = Enum.map(observed, &Map.put(&1, "source", "observed"))
@@ -523,6 +569,144 @@ defmodule SalixIM.Provider.LarkSuite.Directory do
          :ok <- same_range(at, roots) do
       acc = %{state: state, people: %{}, order: [], read: 0, users_read: 0, unread: []}
       {:ok, list_from(connect, roots, at, acc, region)}
+    end
+  end
+
+  @doc """
+  Departments visible in the connect's Contacts data range, for the CFT Data
+  policy department picker. Bounded by `@max_requests`.
+  """
+  @spec list_departments(map(), map()) :: {:ok, map()} | {:error, String.t()}
+  def list_departments(connect, region) do
+    with {:ok, roots, state} <- roots(connect, new_state(), region) do
+      {ids, state} =
+        roots.departments
+        |> ids()
+        |> Enum.reduce_while({[], state}, fn root_id, {acc, state} ->
+          if not state.complete or state.error != nil do
+            {:halt, {acc, state}}
+          else
+            state = root_name(connect, root_id, state, region)
+
+            case descendants(connect, root_id, state, region) do
+              {:ok, deps, state} -> {:cont, {acc ++ deps, state}}
+              {:error, reason, state} -> {:halt, {acc, %{state | complete: false, error: reason}}}
+            end
+          end
+        end)
+
+      departments =
+        ids
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 == "0"))
+        |> Enum.map(fn id ->
+          %{
+            "id" => id,
+            "name" => state.department_names[id] || id,
+            "path" => path(id, state) |> then(&if(&1 == "", do: id, else: &1)),
+            "parent_id" => state.department_parents[id] || ""
+          }
+        end)
+
+      {:ok,
+       %{
+         "departments" => departments,
+         "complete" => state.complete and state.error == nil
+       }}
+    end
+  end
+
+  @doc """
+  Deduplicated sorted `open_id`s of members in the given department rules
+  (`%{"department_id" => id, "include_children" => boolean}`). Fails closed
+  when any department expansion or member page fails or exhausts `@max_requests`,
+  so a sync never truncates a department whitelist.
+  """
+  @spec department_member_open_ids(map(), [map()], map()) ::
+          {:ok, [String.t()]} | {:error, String.t()}
+  def department_member_open_ids(_connect, [], _region), do: {:ok, []}
+
+  def department_member_open_ids(connect, rules, region) when is_list(rules) do
+    with {:ok, target_ids, state} <- expand_department_rules(connect, rules, new_state(), region),
+         {:ok, open_ids} <- collect_department_open_ids(connect, target_ids, state, region) do
+      {:ok, open_ids}
+    end
+  end
+
+  defp expand_department_rules(connect, rules, state, region) do
+    Enum.reduce_while(rules, {:ok, [], state}, fn rule, {:ok, acc, state} ->
+      dept_id = str(rule["department_id"])
+      include_children = rule["include_children"] != false
+
+      cond do
+        dept_id == "" ->
+          {:cont, {:ok, acc, state}}
+
+        not include_children ->
+          {:cont, {:ok, acc ++ [dept_id], state}}
+
+        true ->
+          case descendants(connect, dept_id, state, region) do
+            {:ok, deps, %{complete: true, error: nil} = state} ->
+              {:cont, {:ok, acc ++ deps, state}}
+
+            {:ok, _deps, state} ->
+              {:halt, {:error, state.error || "department expansion exceeded request budget"}}
+
+            {:error, reason, _state} ->
+              {:halt, {:error, reason}}
+          end
+      end
+    end)
+    |> case do
+      {:ok, ids, state} -> {:ok, Enum.uniq(ids), state}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp collect_department_open_ids(connect, departments, state, region) do
+    read_department_open_ids(connect, departments, MapSet.new(), state, region)
+  end
+
+  defp read_department_open_ids(_connect, [], acc, _state, _region),
+    do: {:ok, acc |> MapSet.to_list() |> Enum.sort()}
+
+  defp read_department_open_ids(_connect, _departments, _acc, %{requests: requests}, _region)
+       when requests >= @max_requests,
+       do: {:error, "department member read exceeded request budget"}
+
+  defp read_department_open_ids(connect, departments, acc, state, region) do
+    {chunk, rest} = Enum.split(departments, min(@concurrency, @max_requests - state.requests))
+    firsts = first_pages(connect, chunk, region)
+    state = %{state | requests: state.requests + length(chunk)}
+
+    Enum.zip(chunk, firsts)
+    |> Enum.reduce_while({:ok, acc, state}, fn {department_id, first}, {:ok, acc, state} ->
+      case members_after(connect, department_id, first, state, region) do
+        {:ok, users, %{complete: true, error: nil} = state} ->
+          next_acc =
+            Enum.reduce(users, acc, fn user, set ->
+              case str(user["open_id"]) do
+                "" -> set
+                open_id -> MapSet.put(set, open_id)
+              end
+            end)
+
+          {:cont, {:ok, next_acc, state}}
+
+        {:ok, _users, state} ->
+          {:halt, {:error, state.error || "department member read exceeded request budget"}}
+
+        {:error, reason, _state} ->
+          {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, next_acc, next_state} ->
+        read_department_open_ids(connect, rest, next_acc, next_state, region)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

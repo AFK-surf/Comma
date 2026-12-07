@@ -70,7 +70,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
 
     with true <-
            Keyword.keyword?(opts) and length(keys) == length(Enum.uniq(keys)) and
-             Enum.sort(keys) in [[], [:reader]],
+             Enum.all?(keys, &(&1 in [:reader, :source_window])),
          true <- is_atom(reader),
          {:ok, snapshot} <- read_snapshot(authority, connect, reader, opts) do
       {:ok, thread(snapshot)}
@@ -102,12 +102,14 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
          true <- current_origin == opts[:source_origin_sha256],
          :ok <- IdentityFence.claim_observation(handle, claim),
          :proceed <- IdentityFence.mark_transport_started(handle) do
+      operation = snapshot_operation(authority, opts)
+
       case read_snapshot(authority, connect, reader, opts) do
         {:ok, snapshot} ->
-          commit_observed_success(handle, claim, snapshot, ChannelBatch.operation(authority))
+          commit_observed_success(handle, claim, snapshot, operation)
 
         {:error, reason} ->
-          commit_observed_error(handle, claim, reason, ChannelBatch.operation(authority))
+          commit_observed_error(handle, claim, reason, operation)
       end
     else
       {:error, :invalid_identity_thread_reader_options} = error -> error
@@ -136,10 +138,12 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
          true <- page.complete? == true do
       reactions = Enum.group_by(page.reactions, & &1["message_ts_us"])
 
+      channel? = channel_snapshot?(authority, opts)
+
       {:ok,
        %{
          "schema" =>
-           if(ChannelBatch.channel?(authority),
+           if(channel?,
              do: "comma.triage-clickhouse-channel-snapshot.v1",
              else: "comma.triage-clickhouse-thread-snapshot.v2"
            ),
@@ -147,7 +151,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
          "messages" =>
            Enum.map(
              page.messages,
-             &project_message(&1, reactions[&1["message_ts_us"]] || [], connect, authority)
+             &project_message(&1, reactions[&1["message_ts_us"]] || [], connect, channel?)
            )
        }}
     else
@@ -157,12 +161,28 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
     end
   end
 
-  defp read_page(reader, scope, %{"scope_kind" => "channel"}, opts) do
-    reader.read_channel(scope, opts[:source_window], limit: @limit, max_bytes: @max_bytes)
+  defp channel_snapshot?(authority, opts),
+    do: ChannelBatch.channel?(authority) or is_map(opts[:source_window])
+
+  defp snapshot_operation(authority, opts) do
+    if channel_snapshot?(authority, opts),
+      do: "clickhouse.channel_current",
+      else: "clickhouse.thread_current"
   end
 
-  defp read_page(reader, scope, authority, _opts) do
-    reader.read_thread(scope, authority["thread_ts"], limit: @limit, max_bytes: @max_bytes)
+  defp read_page(reader, scope, authority, opts) do
+    if channel_snapshot?(authority, opts) do
+      read_opts =
+        if ChannelBatch.channel?(authority) do
+          [limit: @limit, max_bytes: @max_bytes]
+        else
+          [limit: @limit, max_bytes: @max_bytes, trim_background: true]
+        end
+
+      reader.read_channel(scope, opts[:source_window], read_opts)
+    else
+      reader.read_thread(scope, authority["thread_ts"], limit: @limit, max_bytes: @max_bytes)
+    end
   end
 
   defp thread(snapshot) do
@@ -276,7 +296,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
 
   # IdentityContract requires this exact classified key set. Payload may overlay
   # existing Slack fields and must not introduce extra snapshot keys.
-  defp project_message(row, reactions, connect, authority) do
+  defp project_message(row, reactions, connect, channel?) do
     message = slack_payload(row)
 
     raw = %{
@@ -322,7 +342,7 @@ defmodule Salix.Bindings.ClickHouseTriageThreadReader do
     }
 
     raw =
-      if ChannelBatch.channel?(authority) do
+      if channel? do
         root = if trim(row["thread_ts"]) == "", do: row["message_ts"], else: row["thread_ts"]
         Map.put(raw, "root_thread_ts", root)
       else

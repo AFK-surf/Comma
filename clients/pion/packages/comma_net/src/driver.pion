@@ -9,6 +9,8 @@
 // The host:
 // - Each HTTP request and event stream runs on its own thread (`exchange`), with an `Interrupt` the core's `Abort` /
 //   `CloseStream` fires: the socket is shut down, so a stream blocked in a read ends at once.
+// - A download (`Effect::Download`) runs as a request does, its body written where downloads go as it arrives (at
+//   most `DOWNLOAD_FLUSH_BYTES` held at once) under a `.part` name, then given a free name; never held whole.
 // - Timers: one clock thread wakes every `TICK_MS` and reports due timers (the core's own deadlines; a cancelled one is
 //   ignored by the core).
 // - The credential vault (vault.pion) and the cache store run on the host's thread; the vault attaches bearers and
@@ -22,6 +24,12 @@ import "comma_store"
 import "comma_tls"
 
 pub let TICK_MS : Int = 10
+
+// A download's bytes are written out each time this many have come (and at its end).
+pub let DOWNLOAD_FLUSH_BYTES : Int = 1048576
+
+// A refused download's body is read at most this far (its error code is in it).
+let DOWNLOAD_ERROR_BODY_MAX : Int = 65536
 
 // A request as it crosses to the host's thread: everything immutable. `base` is the API origin the core was
 // configured with (its audience).
@@ -39,6 +47,8 @@ pub struct WireRequest {
 pub enum HostCall {
   // id, request, whether it is an event stream
   Http(Int, WireRequest, Bool)
+  // id, request, the file's name (`Effect::Download`)
+  Download(Int, WireRequest, String)
   // `Abort` and `CloseStream`: stop it now.
   Cancel(Int)
   SetTimer(Int, Int64)
@@ -59,6 +69,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::Http(id, r, _) => HostCall::Http(id, wire(base, r), false)
     comma_core::Effect::OpenStream(id, r) => HostCall::Http(id, wire(base, r), true)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
+    comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
     comma_core::Effect::CloseStream(id) => HostCall::Cancel(id)
     comma_core::Effect::SetTimer(id, at) => HostCall::SetTimer(id, at)
     comma_core::Effect::CancelTimer(id) => HostCall::CancelTimer(id)
@@ -149,6 +160,9 @@ pub enum NetEvent {
   StreamHead(Int, Int, String)
   StreamData(Int, String)
   StreamEnd(Int, String, Bool)
+  // A download written (where, its bytes), or why not.
+  Downloaded(Int, String, Int64)
+  DownloadFailed(Int, String)
   Timer(Int)
   // window id, code, verifier, redirect uri, the held browser connection
   GoogleGrant(Int, String, String, String, Int)
@@ -175,11 +189,14 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::StreamData(id, data) => Some(comma_core::Input::StreamChunk(id, data.to_bytes()))
     NetEvent::StreamEnd(id, why, failed) => Some(comma_core::Input::StreamEnded(id, if failed { Some(why) } else { None }))
     NetEvent::Timer(id) => Some(comma_core::Input::TimerFired(id))
+    NetEvent::Downloaded(id, path, size) => Some(comma_core::Input::DownloadDone(id, Ok((path, size))))
+    NetEvent::DownloadFailed(id, why) => Some(comma_core::Input::DownloadDone(id, Err(why)))
     NetEvent::GoogleGrant(id, code, verifier, redirect, _conn) =>
     Some(comma_core::Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::{
       authorization_code: code,
       code_verifier: verifier,
       redirect_uri: redirect,
+      id_token: "",
       grant: "g" + id.to_string(),
     })))
     NetEvent::GoogleFailed(id, why) => Some(comma_core::Input::GoogleGranted(id, Err(why)))
@@ -207,6 +224,8 @@ pub struct NetHost {
   auth_requests : Map[Int, String]
   timers : Timers
   quit : AtomicInt
+  // Where downloads go ("": this host keeps none).
+  mut downloads : String
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
@@ -222,7 +241,14 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     auth_requests: Map::new(),
     timers: Timers::{ due: Mutex::new(empty) },
     quit: AtomicInt::new(0),
+    downloads: "",
   }
+}
+
+///|
+/// Where downloads go (the desktop's Downloads folder); "" keeps none (a download is refused `unsupported`).
+pub fn NetHost::set_downloads(self : NetHost, dir : String) -> Unit {
+  self.downloads = dir
 }
 
 // Runs until `Quit` (or `deliver` answers false): carries out each `Call`, and hands every result to `deliver` (on
@@ -308,6 +334,8 @@ fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
     NetEvent::Http(id, _, _, _) => self.cancels.remove(id)
     NetEvent::HttpFailed(id, _) => self.cancels.remove(id)
     NetEvent::StreamEnd(id, _, _) => self.cancels.remove(id)
+    NetEvent::Downloaded(id, _, _) => self.cancels.remove(id)
+    NetEvent::DownloadFailed(id, _) => self.cancels.remove(id)
     NetEvent::StreamHead(id, status, _) => if status < 200 || status >= 300 { self.cancels.remove(id) }
     NetEvent::GoogleGrant(id, _, _, _, _) => self.google_listeners.remove(id)
     NetEvent::GoogleFailed(id, _) => self.google_listeners.remove(id)
@@ -341,6 +369,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
   let events = self.events
   match c {
     HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
+    HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
     HostCall::Cancel(id) => self.cancel(id)
     HostCall::SetTimer(id, at) => {
       let item = (id, at)
@@ -500,6 +529,150 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
   })
 }
 
+// A file's name as it may be written: no directory in it, no character a system refuses, never empty or a dot name.
+pub fn download_file_name(name : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c < 0x20 || c == 0x2F || c == 0x5C || c == 0x3A || c == 0x2A || c == 0x3F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x7C || c == 0x7F {
+      sb.write_string("_")
+    } else {
+      sb.write_string(name.slice(i, i + 1))
+    }
+  }
+  let t = sb.to_string().trim(" .").to_string()
+  if t == "" { "download" } else if t.length() > 200 { t.slice(t.length() - 200, t.length()) } else { t }
+}
+
+// The `n`th other name for `name` ("notes (1).md"): the number before its extension.
+pub fn download_other_name(name : String, n : Int) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot > 0 {
+    name.slice(0, dot) + " (" + n.to_string() + ")" + name.slice(dot, name.length())
+  } else {
+    name + " (" + n.to_string() + ")"
+  }
+}
+
+fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, name : String) -> Unit {
+  let events = self.events
+  let dir = self.downloads
+  if dir == "" {
+    events.send(NetEvent::DownloadFailed(id, "unsupported"))
+    return
+  }
+  let origin = match parse_origin(wr.base) {
+    Ok(o) => o
+    Err(why) => {
+      events.send(NetEvent::DownloadFailed(id, comma_protocol::api_network_error(why).code))
+      return
+    }
+  }
+  let req = unwire(wr)
+  let auth = match self.vault.authorization(req) {
+    Ok(a) => a
+    Err(why) => {
+      // The gate refused it: never sent.
+      events.send(NetEvent::DownloadFailed(id, comma_protocol::api_network_error(why).code))
+      return
+    }
+  }
+  let encoded = match encode_request(origin, req.method, req.path, req.headers, auth, req.body) {
+    Ok(b) => b.to_string()
+    Err(why) => {
+      events.send(NetEvent::DownloadFailed(id, comma_protocol::api_network_error(why).code))
+      return
+    }
+  }
+  let sep = if on_windows() { "\\" } else { "/" }
+  let file = download_file_name(name)
+  let part = dir + sep + file + "." + id.to_string() + ".part"
+  let intr = comma_tls::Interrupt::new()
+  self.cancels.set(id, intr)
+  spawn(s, fn() -> Unit {
+    let _ = fs_mkdir_p(w, dir)
+    let _ = fs_remove(w, part)
+    let mut status = 0
+    let held = StringBuilder::new()
+    let mut held_len = 0
+    let mut written = 0L
+    let mut wrote_err = ""
+    let refusal = StringBuilder::new()
+    let mut refusal_len = 0
+    let flush = fn() -> Unit {
+      if held_len > 0 && wrote_err == "" {
+        match fs_append(w, part, held.to_string()) {
+          Ok(_) => written = written + held_len.to_int64()
+          Err(e) => wrote_err = e
+        }
+      }
+      held.reset()
+      held_len = 0
+    }
+    let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, _) => status = st
+        ResponseEvent::Body(b) =>
+          if status >= 200 && status < 300 {
+            held.write_bytes(b)
+            held_len = held_len + b.length()
+            if held_len >= DOWNLOAD_FLUSH_BYTES {
+              flush()
+            }
+          } else if refusal_len < DOWNLOAD_ERROR_BODY_MAX {
+            refusal_len = refusal_len + b.length()
+            refusal.write_string(b.to_string())
+          }
+        ResponseEvent::End => ()
+      }
+      !intr.fired() && wrote_err == ""
+    })
+    if status >= 200 && status < 300 {
+      flush()
+    }
+    let fail = fn(why : String) -> Unit {
+      let _ = fs_remove(w, part)
+      events.send(NetEvent::DownloadFailed(id, why))
+    }
+    // Given up by the core: it expects nothing more of this download.
+    if intr.fired() {
+      let _ = fs_remove(w, part)
+      return
+    }
+    if wrote_err != "" {
+      return fail("write_failed")
+    }
+    match r {
+      Err(why) => fail(comma_protocol::api_network_error(why).code)
+      Ok(_) =>
+        if status < 200 || status >= 300 {
+          fail(comma_protocol::download_refusal(status, refusal.to_string().to_bytes()))
+        } else {
+          if written == 0L {
+            // (an empty file is still written: the part was never made)
+            let _ = fs_append(w, part, "")
+          }
+          let mut target = dir + sep + file
+          let mut n = 1
+          while fs_exists(w, target) && n < 1000 {
+            target = dir + sep + download_other_name(file, n)
+            n = n + 1
+          }
+          if fs_exists(w, target) || !fs_rename(w, part, target) {
+            fail("write_failed")
+          } else {
+            events.send(NetEvent::Downloaded(id, target, written))
+          }
+        }
+    }
+  })
+}
+
 fn NetHost::start_google(self : NetHost, w : World, s : Scope, id : Int, client_id : String, nonce : String) -> Unit {
   let events = self.events
   let l = match loopback_listen(w, GOOGLE_CALLBACK_PATH) {
@@ -555,6 +728,11 @@ pub fn NetDriver::sender(self : NetDriver) -> Channel[NetEvent] {
 
 pub fn NetDriver::core(self : NetDriver) -> comma_core::Core {
   self.core
+}
+
+// Where its host writes downloads (`NetHost::set_downloads`).
+pub fn NetDriver::set_downloads(self : NetDriver, dir : String) -> Unit {
+  self.host.set_downloads(dir)
 }
 
 // Runs the core until `Quit` (or `on_step` answers false). `open_browser` opens a URL in the system browser.

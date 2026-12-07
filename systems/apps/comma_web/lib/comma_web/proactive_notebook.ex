@@ -21,6 +21,7 @@ defmodule CommaWeb.ProactiveNotebook do
   @judged_limit 24
   @recent_ms 7 * 24 * 60 * 60 * 1000
   @needs_you_ms 3 * 24 * 60 * 60 * 1000
+  @open_thread_fresh_ms 7 * 24 * 60 * 60 * 1000
   @threads_shown 5
   @context_bytes 10_000
 
@@ -118,6 +119,28 @@ defmodule CommaWeb.ProactiveNotebook do
         nil
     end
   end
+
+  @doc """
+  Removes the `open_threads` section from a rendered notebook string so
+  triggers that cannot verify unconfirmed open-thread state (such as
+  `meeting_prep`) do not assert stale promises from it.
+  """
+  def strip_open_threads(notebook) when is_binary(notebook) and notebook != "" do
+    prefixes =
+      for locale <- ["zh-CN", "en"], do: "## " <> text(locale).open_threads
+
+    short_prefixes = ["## What you may have left open", "## 你可能还没结的事"]
+
+    notebook
+    |> String.split(~r/\n(?=## )/)
+    |> Enum.reject(fn section ->
+      heading = hd(String.split(section, "\n", parts: 2))
+      heading in prefixes or String.starts_with?(heading, short_prefixes)
+    end)
+    |> Enum.join("\n")
+  end
+
+  def strip_open_threads(other), do: other
 
   defp resolve_home(_workspace, _owner, %{ctx: ctx, home: home})
        when is_map(ctx) and is_binary(home),
@@ -305,11 +328,18 @@ defmodule CommaWeb.ProactiveNotebook do
 
   # What the owner left open in their own messages, at most five by
   # priority: a due date first (soonest first), then what the owner promised
-  # someone, then the newest. The rest are counted.
+  # someone, then the newest. Threads without news for a week leave the
+  # notebook unless they carry an upcoming due date. The rest are counted.
   defp open_threads(facts, t) do
+    today =
+      facts.now
+      |> DateTime.from_unix!(:millisecond)
+      |> local(facts)
+      |> DateTime.to_date()
+
     {shown, rest} =
       (Map.get(facts, :open_threads) || [])
-      |> Enum.filter(&(&1.status == "open"))
+      |> Enum.filter(&(&1.status == "open" and fresh_open_thread?(&1, facts.now, today)))
       |> Enum.sort_by(
         &{is_nil(&1.due_on), &1.due_on && Date.to_iso8601(&1.due_on), &1.kind != "promised",
          -DateTime.to_unix(&1.evidence_at)}
@@ -322,7 +352,9 @@ defmodule CommaWeb.ProactiveNotebook do
           [
             t.thread_kind.(thread.kind),
             clean(thread.counterpart) && t.thread_counterpart.(clean(thread.counterpart)),
-            thread.due_on && t.thread_due.(Calendar.strftime(thread.due_on, "%m-%d"))
+            thread.due_on && t.thread_due.(Calendar.strftime(thread.due_on, "%m-%d")),
+            match?(%DateTime{}, thread.evidence_at) &&
+              t.thread_date.(date(thread.evidence_at, facts))
           ]
           |> Enum.filter(&is_binary/1)
 
@@ -333,6 +365,17 @@ defmodule CommaWeb.ProactiveNotebook do
       0 -> rows
       more -> rows ++ ["- " <> t.thread_more.(more)]
     end
+  end
+
+  defp fresh_open_thread?(thread, now_ms, today) do
+    evidence_fresh? =
+      match?(%DateTime{}, thread.evidence_at) and
+        now_ms - DateTime.to_unix(thread.evidence_at, :millisecond) <= @open_thread_fresh_ms
+
+    upcoming_due? =
+      match?(%Date{}, thread.due_on) and Date.compare(thread.due_on, today) != :lt
+
+    evidence_fresh? or upcoming_due?
   end
 
   defp section(_heading, [], nil), do: []
@@ -589,6 +632,9 @@ defmodule CommaWeb.ProactiveNotebook do
   defp hour(%DateTime{} = at, facts),
     do: at |> local(facts) |> Calendar.strftime("%m-%d %H:00")
 
+  defp date(%DateTime{} = at, facts),
+    do: at |> local(facts) |> Calendar.strftime("%m-%d")
+
   defp local(at, facts) do
     case DateTime.shift_zone(at, facts.timezone) do
       {:ok, shifted} -> shifted
@@ -615,6 +661,7 @@ defmodule CommaWeb.ProactiveNotebook do
       thread_kind: &%{"promised" => "你答应的", "asked" => "你问了还没人回", "blocked" => "你提过的问题"}[&1],
       thread_counterpart: &"对方：#{&1}",
       thread_due: &"#{&1} 前",
+      thread_date: &"记录于 #{&1}",
       thread_more: &"还有 #{&1} 件没列出，问 Comma 可以看全部",
       empty_watching: "还没有连接的来源或盯着的事项。",
       quiet: "没打扰你的",
@@ -690,6 +737,7 @@ defmodule CommaWeb.ProactiveNotebook do
         }[&1],
       thread_counterpart: &"with #{&1}",
       thread_due: &"by #{&1}",
+      thread_date: &"from #{&1}",
       thread_more: &"#{&1} more not listed; ask Comma to see them all",
       empty_watching: "No connected sources or watches yet.",
       quiet: "Did not interrupt you",

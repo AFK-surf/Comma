@@ -27,7 +27,7 @@ defmodule BridgeForTeams.PeriodicConvergenceTest do
 
     def list_group_meetings(_group_id), do: {:ok, []}
     def list_group_oauth_bindings(_group_id), do: []
-    def billing_history(_agent_id, _tenant_id, _opts), do: {:ok, []}
+    def llm_usage_totals(_tenant_id, _group_id, _from), do: {:ok, %{}}
     def session_trace(_agent_id, _session_id, _opts), do: {:error, :not_found}
 
     defp call(operation, default) do

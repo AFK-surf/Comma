@@ -100,6 +100,14 @@ defmodule SystemsRuntime.NetworkGuard do
     ]
   end
 
+  @doc "Reads the original proxy settings in live-only runs, keeping child processes offline."
+  def proxy_env(name) do
+    case config() do
+      %{live_proxy_env: proxy_env} when is_map(proxy_env) -> Map.get(proxy_env, name)
+      _ -> System.get_env(name)
+    end
+  end
+
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
@@ -121,15 +129,21 @@ defmodule SystemsRuntime.NetworkGuard do
     for ip <- allowed_addresses(allow), do: :ets.insert(@table, {{:ip, ip}})
 
     mode = if System.get_env("COMMA_TEST_NETWORK") == "report", do: :report, else: :enforce
+    live? = live_arguments?()
+
+    live_proxy_env =
+      if live_only_arguments?(),
+        do: System.get_env() |> Map.take(~w(HTTPS_PROXY https_proxy NO_PROXY no_proxy))
 
     :persistent_term.put(@config, %{
       mode: mode,
       names: names,
+      live_proxy_env: live_proxy_env,
       report: System.get_env("COMMA_TEST_NETWORK_REPORT")
     })
 
     for {key, value} <- offline_env(allow), do: System.put_env(key, value)
-    if mode == :enforce and not live_arguments?(), do: resolve_from_hosts_file()
+    if mode == :enforce and not live?, do: resolve_from_hosts_file()
     trace_lookups()
     :ok = :inet_db.set_tcp_module(SystemsRuntime.NetworkGuard.TCP)
     System.at_exit(&at_exit/1)
@@ -506,12 +520,31 @@ defmodule SystemsRuntime.NetworkGuard do
   defp live_arguments? do
     live = Enum.map(@live_tags, &Atom.to_string/1)
 
-    :init.get_plain_arguments()
-    |> Enum.map(&List.to_string/1)
-    |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.any?(fn [flag, tag] ->
-      flag in ["--include", "--only"] and hd(String.split(tag, ":")) in live
+    Enum.any?(include_arguments(), fn [_flag, tag] ->
+      hd(String.split(tag, ":")) in live
     end)
+  end
+
+  # ExUnit combines inclusion filters with OR. The original proxy belongs
+  # only to runs that exclude ordinary tests with --only.
+  defp live_only_arguments? do
+    filters = include_arguments()
+    live = Enum.flat_map(@live_tags, &[Atom.to_string(&1), "#{&1}:true"])
+
+    Enum.any?(filters, fn [flag, _tag] -> flag == "--only" end) and
+      Enum.all?(filters, fn [_flag, tag] -> tag in live end)
+  end
+
+  defp include_arguments do
+    System.argv()
+    |> Enum.take_while(&(&1 != "--"))
+    |> Enum.flat_map(fn
+      "--include=" <> value -> ["--include", value]
+      "--only=" <> value -> ["--only", value]
+      value -> [value]
+    end)
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.filter(fn [flag, _tag] -> flag in ["--include", "--only"] end)
   end
 
   defp allowed_from_env do

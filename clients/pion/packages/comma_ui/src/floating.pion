@@ -6,8 +6,8 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
-import "mbt_compat"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -35,7 +35,7 @@ fn panel_look(p : view::View, e : Eased, corner : Double, ground : () -> Int64, 
 /// leaving over tooltip-exit on sharp-in.
 pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Top, delay~ : Double = 300.0, shown~ : () -> Bool = fn() { false }) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
-  let pending : mbt_compat::Ref[() -> Unit] = mbt_compat::ref_new(fn() { () })
+  let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && anchor.pointed(), anchor.focus_shown(), shown()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
     let (over, focused, said) = w
     (pending.v)()
@@ -70,7 +70,9 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
 
 ///|
 /// A row of a menu: its words, what it does, whether it destroys (`text-error-primary`), whether it is chosen (a tick at
-/// its end), whether a separator comes before it, its leading icon.
+/// its end), whether a separator comes before it, its leading icon, what is drawn before its words instead (a
+/// DropdownItem's `leading`: a theme's swatch), and the face its words are set in (a DropdownItem's `fontFamily`: a
+/// font family's own, a face slot given it, @ui.face_add_family).
 pub struct MenuRow {
   label : String
   press : () -> Unit
@@ -79,12 +81,14 @@ pub struct MenuRow {
   divided : Bool
   disabled : Bool
   icon : Option[comma_icons::Icon]
+  leading : Option[(view::View) -> Unit]
+  face : Option[Int]
 }
 
 ///|
 /// A row of a menu.
-pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon) -> MenuRow {
-  MenuRow::{ label, press, danger, checked, divided, disabled, icon }
+pub fn menu_item(label : String, press : () -> Unit, danger~ : Bool = false, checked~ : Bool = false, divided~ : Bool = false, disabled~ : Bool = false, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, face? : Int) -> MenuRow {
+  MenuRow::{ label, press, danger, checked, divided, disabled, icon, leading, face }
 }
 
 ///|
@@ -102,6 +106,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   .gap(view::Live::Is(comma_tokens::space_lg))
   .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
   .radius(view::Live::Is(comma_tokens::radius_sm))
+  .cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
   .ground(view::Live::By(fn() {
     let c = colors()
     alpha(if item.danger { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
@@ -111,12 +116,22 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
     Some(i) => { let _ = icon_node(r, i, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else if on() { c.fg_secondary } else { c.fg_quaternary } }) }
     None => ()
   }
+  match item.leading {
+    Some(draw) => draw(r)
+    None => ()
+  }
+  let ink = fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }
   let _ = r.box(fn(w : view::View) -> Unit {
-    let _ = w
-    .grow(view::Live::Is(1.0))
-    .min_width(view::Live::Is(Some(0.0)))
-    .words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
-    .ink(view::Live::By(fn() { let c = colors(); if item.disabled { c.text_disabled } else if item.danger { c.text_error_primary } else { c.text_secondary } }))
+    let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    match item.face {
+      // (its words in the face given for them: one run of them, as a font's own name is previewed)
+      Some(face) => {
+        let _ = w.words_runs(view::Live::By(fn() { [text::span(item.label, weight=comma_tokens::weight_medium, face=Some(face), color=ink())] }), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+      }
+      None => {
+        let _ = w.words(view::Live::Is(item.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(ink))
+      }
+    }
   })
   if item.checked {
     let _ = icon_node(r, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
@@ -129,9 +144,9 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`)
-fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : () -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false) -> Unit {
-  let first_row : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
-  let checked_row : mbt_compat::Ref[Option[view::View]] = mbt_compat::ref_new(None)
+fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close : () -> Unit, radios~ : Bool = false, first~ : Bool = false, keys_first~ : Bool = false, words? : () -> Double) -> Unit {
+  let first_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let checked_row : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
     let all = signals::untracked(items)
     for it0 in all {
@@ -141,6 +156,10 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
       }
       let _ = m.box(fn(g : view::View) -> Unit {
         let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+        match words {
+          Some(w) => { let _ = g.alpha(view::Live::By(w)) }
+          None => ()
+        }
         let act = fn(_v : view::View) {
           if item.disabled {
             return
@@ -187,9 +206,11 @@ fn menu_rows(m : view::View, items : () -> Array[MenuRow], label : String, close
 /// border-0-5 border-primary bg-popup-secondary shadow-lg`), under it at its start; entering over menu-enter from
 /// `--motion-scale-menu-enter`, `--motion-distance-menu-enter` along its side; leaving over menu-exit on sharp-in to
 /// `--motion-scale-menu-exit`. Gone at a press outside, Escape, or a row done. Read out a menu named `label`.
-pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom) -> Unit {
+/// `ground_first`: its ground whole before its rows' words show (`ground_share`, `words_share`), for a menu that opens
+/// over a page's words (one wider than its trigger reaches back over a row's description).
+pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, ground_first~ : Bool = false) -> Unit {
   // (opened from the keys, the keys go back to its trigger as it closes: MenuKeyboard.test.tsx)
-  let keyed : mbt_compat::Ref[Bool] = mbt_compat::ref_new(false)
+  let keyed : signals::Ref[Bool] = signals::ref_new(false)
   let close = fn() {
     cause(fn() { open.set(false) })
     if keyed.v {
@@ -206,7 +227,12 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter)
     keyed.v = signals::untracked(fn() { anchor.focus_shown() })
-    menu_rows(m, items, label, close, keys_first=keyed.v)
+    if ground_first {
+      let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
+      menu_rows(m, items, label, close, keys_first=keyed.v, words=fn() { words_share(e.shown(m)) })
+    } else {
+      menu_rows(m, items, label, close, keys_first=keyed.v)
+    }
   })
 }
 
@@ -230,6 +256,7 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     // Dropdown.tsx's trigger `px-[calc(var(--spacing-lg)+var(--spacing-xxs))]` on both sides)
     .height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * (if size == ControlSize::ControlSm { comma_tokens::space_md } else { comma_tokens::space_md + comma_tokens::space_xxs }))))
     .padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
+    .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     match width {
       Some(w) => { let _ = t.width(view::Live::Is(Some(w))) }
       None => ()
@@ -253,7 +280,7 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
     ring_node(t)
   })
   // (opened from the keys, its chosen option has them, and they go back to the trigger as it closes)
-  let keyed : mbt_compat::Ref[Bool] = mbt_compat::ref_new(false)
+  let keyed : signals::Ref[Bool] = signals::ref_new(false)
   let close = fn() {
     cause(fn() { open.set(false) })
     if keyed.v {
@@ -338,7 +365,7 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
     h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
       // (Escape closes it; Enter runs the action wearing the return keycap (Dialog.tsx useDialogEnterShortcut), unless
       // what has the focus took the key first, or that action is disabled)
-      let enter : mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]] = mbt_compat::ref_new(None)
+      let enter : signals::Ref[Option[(() -> Unit, () -> Bool)]] = signals::ref_new(None)
       let _ = s.on_key(fn(k : view::Key) -> Bool {
         if !signals::untracked(fn() { open.get() }) {
           false
@@ -393,7 +420,11 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
         .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
         .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=title())) }))
         panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_primary }, fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) }, from=0.97)
+        // (its ground whole before its words come, going after them: never its words over the page's)
+        let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
+        let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { words_share(e.shown(p)) })) }
         let _ = p.box(fn(group : view::View) -> Unit {
+          words(group)
           let _ = group.gap(view::Live::Is(comma_tokens::space_lg))
           let _ = group.box(fn(head : view::View) -> Unit {
             let _ = head.gap(view::Live::Is(comma_tokens::space_xxs))
@@ -410,6 +441,7 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
           dialog_body_making.v = body_before
         })
         let _ = p.box(fn(f : view::View) -> Unit {
+          words(f)
           let _ = f.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
           let before = dialog_making.v
           dialog_making.v = Some(enter)
@@ -422,11 +454,11 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
 }
 
 // The footer of the dialog being made: the first action wearing the return keycap is the one its Enter runs.
-let dialog_making : mbt_compat::Ref[Option[mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]]]] = mbt_compat::ref_new(None)
+let dialog_making : signals::Ref[Option[signals::Ref[Option[(() -> Unit, () -> Bool)]]]] = signals::ref_new(None)
 
 // The body of the dialog being made: a single-line input in it with no Enter of its own runs that action
 // (Dialog.test.tsx "retains ordinary Enter" in a dialog's input).
-let dialog_body_making : mbt_compat::Ref[Option[mbt_compat::Ref[Option[(() -> Unit, () -> Bool)]]]] = mbt_compat::ref_new(None)
+let dialog_body_making : signals::Ref[Option[signals::Ref[Option[(() -> Unit, () -> Bool)]]]] = signals::ref_new(None)
 
 ///|
 /// A dialog footer shortcut (types.ts DialogShortcut): Escape or Enter.

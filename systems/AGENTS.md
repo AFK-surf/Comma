@@ -35,6 +35,21 @@ Backups and restore evidence are required only for durable data the cutover can 
 Resolve destructive scope with a bounded read before execution. Never infer that a cache, VM disk, workload volume, credential store, or projection is disposable. The owning product decision must name it.
 Preserve unrelated data, use only approved mainline artifacts, and report required re-enrollment or reauthentication in the convergence result.
 
+## Database indexes and migrations
+
+`Comma.ReleaseMigrationLint` checks the index rules below in new migrations. `release_manifest_v2_test.exs` runs it.
+
+- A multi-column GIN index is not a B-tree. It has no leading-column order: each column has its own posting tree.
+  Build and write cost is rows × terms per row. Production Postgres 17 has 2 vCPUs and builds GIN indexes without parallel workers.
+- Keep at most one GIN index for each array or text column of a table. Never put a low-cardinality or deployment-constant column (`writer_generation`) or a `split_part(...)` expression in a GIN index.
+- Write `WITH (fastupdate = off)` or `WITH (fastupdate = on)` on each new GIN index.
+- On an existing table, create and drop an index `CONCURRENTLY` with `@disable_ddl_transaction true`. First drop an invalid index of the same name that a failed build left.
+- Keep the column alone on the left of a predicate (`col >= $1`, not `col * 1000 >= $1`).
+- Staging duration is not production capacity. Get production row counts and fan-out, and run `EXPLAIN (ANALYZE, BUFFERS)` at the same scale.
+- `execution.timeoutSeconds` is the step's Postgres `statement_timeout`, at most 1800 s in a 2100 s release Job.
+  `lockBudgetSeconds` is the `lock_timeout` of a transactional step only. Recovery: [release operations](../docs/release-operations.md#long-running-concurrent-index-steps).
+- Waive a rule only with `# migration-lint:allow(<rule>): <reason>` in the migration file.
+
 ## Cloud VM data policy
 
 Cloudflare Group VMs are volatile Agent execution environments. Their disks, local repositories, dependencies, harness state, native history, credentials, and output not yet in Salix are disposable.

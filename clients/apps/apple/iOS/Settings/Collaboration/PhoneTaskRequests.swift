@@ -893,7 +893,7 @@ struct PhoneRequestDetail: View {
                 ZStack(alignment: .bottomLeading) {
                     Color.clear
                     if isComma {
-                        AgentAvatar(role: .router).padding(4)
+                        AgentAvatar(role: .router)
                     } else {
                         PersonAvatar(store: model.scope.store, name: counterparty, source: avatarSource, size: 24)
                     }

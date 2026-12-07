@@ -364,6 +364,140 @@ defmodule Comma.ReleaseManifestV2Test do
              )
   end
 
+  test "a new step's timeout fits the release Job step budget" do
+    manifest = Manifest.manifest()
+    guarded = Manifest.guarded_since_version()
+    over = put_in(manifest, ["steps", Access.at(0), "version"], guarded)
+
+    assert {:error, {"comma-20260722000001", :timeout_exceeds_release_job_step_budget}} =
+             over
+             |> put_in(["steps", Access.at(0), "execution", "timeoutSeconds"], 1_801)
+             |> Manifest.validate(Manifest.source_inventory())
+
+    refute match?(
+             {:error, {_id, :timeout_exceeds_release_job_step_budget}},
+             over
+             |> put_in(["steps", Access.at(0), "execution", "timeoutSeconds"], 1_800)
+             |> Manifest.validate(Manifest.source_inventory())
+           )
+  end
+
+  describe "migration index rules" do
+    alias Comma.ReleaseMigrationLint, as: Lint
+
+    @history %{
+      "id" => "salix-20260902000301",
+      "version" => 20_260_902_000_301,
+      "text" => """
+      defmodule History do
+        use Ecto.Migration
+
+        def up do
+          execute("CREATE TABLE conversation_search_documents (writer_generation bigint, agent_group_id text, short_grams text[])")
+
+          execute(\"""
+          CREATE INDEX conversation_search_documents_group_short_grams_idx
+            ON conversation_search_documents USING gin
+              (writer_generation, agent_group_id, short_grams)
+          \""")
+        end
+      end
+      """
+    }
+
+    defp new_migration(body, version_offset \\ 1) do
+      %{
+        "id" => "salix-#{Manifest.guarded_since_version() + version_offset}",
+        "version" => Manifest.guarded_since_version() + version_offset,
+        "text" => """
+        defmodule New do
+          use Ecto.Migration
+          @disable_ddl_transaction true
+          @disable_migration_lock true
+        #{body}
+        end
+        """
+      }
+    end
+
+    defp rules(migrations), do: migrations |> Lint.violations() |> Enum.map(& &1.rule)
+
+    test "repository migrations satisfy the rules" do
+      assert Lint.violations() == []
+    end
+
+    test "the tenant_short_grams_idx index shape fails every GIN rule" do
+      incident =
+        new_migration("""
+          @grams_index "conversation_search_documents_tenant_short_grams_idx"
+
+          def up do
+            repo().query!(\"""
+            CREATE INDEX CONCURRENTLY IF NOT EXISTS \#{@grams_index}
+              ON conversation_search_documents USING gin
+                (writer_generation, (split_part(agent_group_id, '_', 2)), short_grams)
+            \""", [])
+          end
+
+          def down do
+            repo().query!("DROP INDEX CONCURRENTLY IF EXISTS \#{@grams_index}", [])
+          end
+        """)
+
+      assert rules([@history, incident]) == [
+               "gin_explicit_fastupdate",
+               "no_duplicate_gin_column",
+               "no_gin_low_cardinality_or_split_part"
+             ]
+    end
+
+    test "concurrent B-tree indexes and a GIN replacement pass" do
+      btree =
+        new_migration("""
+          def change do
+            create index(:conversation_search_documents, [:agent_group_id], concurrently: true)
+            execute("CREATE UNIQUE INDEX CONCURRENTLY documents_writer_idx ON conversation_search_documents (writer_generation)")
+            create table(:fresh_rows) do
+              add :value, :text
+            end
+            create index(:fresh_rows, [:value])
+          end
+        """)
+
+      replacement =
+        new_migration(
+          """
+            def up do
+              execute(\"""
+              CREATE INDEX CONCURRENTLY documents_short_grams_idx
+                ON conversation_search_documents USING gin (short_grams) WITH (fastupdate = off)
+              \""")
+              execute("DROP INDEX CONCURRENTLY IF EXISTS conversation_search_documents_group_short_grams_idx")
+            end
+          """,
+          2
+        )
+
+      assert rules([@history, btree, replacement]) == []
+    end
+
+    test "a blocking index on an existing table fails unless a reasoned waiver names the rule" do
+      blocking =
+        "  def change, do: create(index(:conversation_search_documents, [:agent_group_id]))"
+
+      assert rules([@history, new_migration(blocking)]) == ["concurrent_index_required"]
+
+      unreasoned = "  # migration-lint:allow(concurrent_index_required):\n" <> blocking
+      assert rules([@history, new_migration(unreasoned)]) == ["concurrent_index_required"]
+
+      waived =
+        "  # migration-lint:allow(concurrent_index_required): table is empty until this release\n" <>
+          blocking
+
+      assert rules([@history, new_migration(waived)]) == []
+    end
+  end
+
   defp assert_invalid(manifest, path, value) do
     changed = put_in(manifest, path, value)
     assert {:error, _reason} = Manifest.validate(changed, Manifest.source_inventory())

@@ -13,8 +13,6 @@ fn dp_drive() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui:
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   (m, fx, t)
 }
@@ -149,8 +147,6 @@ fn dp_plugins() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], u
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(300.0)
   (m, fx, t)
 }
@@ -263,8 +259,6 @@ fn dp_inbox(rows : Array[comma_app_state::TaskItem], unread : Array[String]) -> 
   m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows, unread, has_more: false, loading_more: false }))
   let fx = effects_of(m)
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(400.0)
   (m, fx, t)
 }

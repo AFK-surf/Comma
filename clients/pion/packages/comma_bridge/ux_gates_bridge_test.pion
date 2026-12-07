@@ -1,0 +1,209 @@
+// End-to-end protocol + core + bridge gates for:
+// 1. `latest_agent_text` decoding (including >2048 truncation) into `TaskItem.report`
+// 2. Plugin detail protocol (stations + legacy split, tool groups, personal sources, snake_case reauthorize body)
+// 3. Canonical per-group TaskOrder protocol (`GET/PUT /v1/comma/groups/{group}/task-order`) + `placed`
+// 4. Bridge live clock sync from `Core::now_ms()` (unfreezing from `fixture_now_ms`, minute-granularity throttle)
+// 5. `+ Connect another` (`SetPluginEnabled` on installed `stations=true` plugin) + People unique random `client_request_id`
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "signals"
+
+test "UX Bridge Gate: latest_agent_text (with >2048 truncation), plugin detail wire contracts, and task-order protocol" {
+  let raw = match json::parse("{\"group_id\":\"g1\",\"id\":\"t-rev\",\"kind\":\"agent_task\",\"status\":\"needs_review\",\"title\":\"Ship v2\",\"latest_agent_text\":\"Ready to ship **v2.0**.\"}") {
+    Ok(v) => v
+    Err(_) => { debug_assert(false, "valid json"); json::Json::Null }
+  }
+  let tc = match comma_protocol::decode_task(raw, "$") {
+    Ok(x) => x
+    Err(_) => { debug_assert(false, "decode_task failed"); return }
+  }
+  debug_assert(tc.latest_agent_text == Some("Ready to ship **v2.0**."), "decoded latest_agent_text")
+  let items = task_items([tc])
+  debug_assert(items.length() == 1 && items[0].report == "Ready to ship **v2.0**.", "task_items projects latest_agent_text into report")
+
+  // >2048 byte latest_agent_text truncates cleanly instead of discarding to None
+  let mut long_s = ""
+  let mut k = 0
+  while k < 220 {
+    long_s = long_s + "0123456789"
+    k += 1
+  }
+  let raw_long = match json::parse("{\"group_id\":\"g1\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"needs_review\",\"title\":\"Long\",\"latest_agent_text\":\"" + long_s + "\"}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let tc_long = match comma_protocol::decode_task(raw_long, "$") {
+    Ok(x) => x
+    Err(_) => { debug_assert(false, "decode_task long failed"); return }
+  }
+  match tc_long.latest_agent_text {
+    Some(s) => debug_assert(s.length() == 2048, "long latest_agent_text truncated to 2048, got \{s.length()}")
+    None => debug_assert(false, "long latest_agent_text must be truncated, not dropped")
+  }
+
+  // Reauthorize wire body MUST use snake_case `connection_id` / `binding_id` (`plugin_connections.ex:579-631`)
+  let reauth = comma_protocol::plugin_reauthorize_body("conn-42", Some("bind-9"))
+  debug_assert(reauth.get_str("connection_id") == Some("conn-42") && reauth.get_str("binding_id") == Some("bind-9"), "plugin_reauthorize_body encodes snake_case connection_id/binding_id")
+  debug_assert(reauth.get_str("connectionId") is None && reauth.get_str("bindingId") is None, "plugin_reauthorize_body must not emit camelCase keys")
+
+  // Canonical task-order path, body, decode, and `placed` helper
+  debug_assert(comma_protocol::task_order_path("g1") == "/v1/comma/groups/g1/task-order", "task_order_path")
+  debug_assert(comma_protocol::task_order_bucket_path("g1", "in_progress") == "/v1/comma/groups/g1/task-order/in_progress", "task_order_bucket_path")
+  let to_json = match json::parse("{\"orders\":{\"in_progress\":[\"t2\",\"t1\"]}}") { Ok(v) => v; Err(_) => json::Json::Null }
+  let to_dec = match comma_protocol::decode_task_order(to_json, "$") { Ok(o) => o; Err(_) => [] }
+  debug_assert(to_dec.length() == 1 && to_dec[0].0 == "in_progress" && to_dec[0].1 == ["t2", "t1"], "decode_task_order decodes server orders map")
+  let placed = comma_core::task_order_placed(["t-hidden", "t1", "t2"], ["t2", "t1"])
+  debug_assert(placed == ["t-hidden", "t2", "t1"], "task_order_placed preserves hidden cards in their slots")
+
+  // Verify plugin detail protocol decoders (stations with connected_at/emoji/station_count + legacy split, tool groups, personal sources)
+  let st_json = match json::parse("{\"stations\":[{\"id\":\"s1\",\"name\":\"Lab\",\"connected\":true,\"connected_at\":1760000000000,\"workspace\":{\"name\":\"Lab Alpha\",\"emoji\":\"🧪\",\"station\":\"gt1\",\"station_count\":3,\"stations\":[]}},{\"id\":\"s2\",\"name\":\"OldWs · mac-0\",\"connected\":false,\"connected_at\":\"2026-12-06T00:00:00Z\"}]}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let devs = match comma_protocol::decode_task_devices(st_json, "$") {
+    Ok(d) => d
+    Err(_) => { debug_assert(false, "decode_task_devices failed"); [] }
+  }
+  debug_assert(devs.length() == 2 && devs[0].workspace_emoji == Some("🧪") && devs[0].station_count == Some(3) && devs[0].connected_at == Some("1760000000000"), "decoded rich station metadata")
+  debug_assert(devs[1].workspace_name == Some("OldWs") && devs[1].own_station == "mac-0", "decoded legacy `<ws> · <station>` fallback")
+
+  let tg_json = match json::parse("{\"groups\":[{\"id\":\"g-sh\",\"name\":\"Shell\",\"category\":\"Compute\",\"enabled\":true}]}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let tgs = match comma_protocol::decode_plugin_tool_groups(tg_json, "$") {
+    Ok(g) => g
+    Err(_) => []
+  }
+  debug_assert(tgs.length() == 1 && tgs[0].category == Some("Compute") && tgs[0].enabled, "decoded plugin tool groups")
+
+  let ps_json = match json::parse("{\"pluginId\":\"monoid\",\"sources\":[{\"connectionId\":\"c1\",\"bindingId\":\"b1\",\"toolkit\":\"monoid\",\"kind\":\"managed_oauth\",\"state\":\"needs_reauthorization\",\"candidates\":[],\"missingScopes\":[\"read\"]}]}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let pss = match comma_protocol::decode_plugin_personal_sources(ps_json, "$") {
+    Ok(s) => s
+    Err(_) => []
+  }
+  debug_assert(pss.length() == 1 && pss[0].binding_id == Some("b1") && pss[0].missing_scopes.length() == 1, "decoded plugin personal sources")
+}
+
+test "UX Bridge Gate: Bridge unfreezes m.clock on startup, throttles sub-minute ticks, and People sends distinct client_request_id values" {
+  let run = signed_in()
+  let m = run.b.model
+  // Bridge must have synced m.clock away from fixture_now_ms (2024-07-03) to Core's real clock.
+  let clk0 = signals::untracked(fn() { m.clock.get() })
+  debug_assert(clk0 != comma_app_state::fixture_now_ms && clk0 == run.app.host.core.now_ms(), "Bridge syncs m.clock from Core::now_ms (got \{clk0})")
+  // Sub-minute tick (+2s) must NOT churn m.clock (prevents per-second Sidebar rebuilds).
+  let _ = run.app.host.core.step(clk0 + 2000L, comma_core::Input::TimerFired(999999))
+  run.b.sync()
+  let clk1 = signals::untracked(fn() { m.clock.get() })
+  debug_assert(clk1 == clk0, "sub-minute tick does not churn m.clock (was \{clk0}, now \{clk1})")
+  // Minute tick (+61s) advances m.clock.
+  let _ = run.app.host.core.step(clk0 + 61000L, comma_core::Input::TimerFired(999999))
+  run.b.sync()
+  let clk2 = signals::untracked(fn() { m.clock.get() })
+  debug_assert(clk2 == clk0 + 61000L, "minute tick advances m.clock to \{clk0 + 61000L}, got \{clk2}")
+
+  // Consecutive People SendRequest with empty key ("") must draw two DISTINCT random client_request_id values.
+  settle_do(run, comma_app_state::SettingsCmd::SendRequest("gt-mia", "", "first request"))
+  settle_do(run, comma_app_state::SettingsCmd::SendRequest("gt-mia", "", "second request"))
+  let seen_req_ids : Array[String] = []
+  for s in run.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/task-request-targets/gt-mia/requests" {
+      match s.req.body {
+        Some(raw) =>
+          match json::parse(raw) {
+            Ok(v) =>
+              match v.get_str("client_request_id") {
+                Some(rid) => seen_req_ids.push(rid)
+                None => ()
+              }
+            Err(_) => ()
+          }
+        None => ()
+      }
+    }
+  }
+  debug_assert(seen_req_ids.length() == 2 && seen_req_ids[0] != "" && seen_req_ids[0] != seen_req_ids[1], "consecutive People SendRequest draws distinct client_request_id values (count=\{seen_req_ids.length()})")
+}
+
+test "UX Bridge Gate: Stations polling caps at 300 polls, stops on close, + Connect another posts /install, and TaskOrder discards stale GET/PUT" {
+  let h = comma_core::FakeHost::new(test_info())
+  h.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+
+  // Seed catalog with installed stations-capable plugin `monoid`.
+  h.cmd(comma_core::CoreCmd::OpenPlugins)
+  let monoid_row = "{\"id\":\"monoid\",\"name\":\"Monoid\",\"summary\":\"Stations\",\"category\":\"plugins_category_integrations\",\"installed\":true,\"locked\":false,\"stations\":true,\"toolGroups\":false,\"mcps\":[],\"skills\":[]}"
+  let cat_json = "{\"data\":[" + monoid_row + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, cat_json), "catalog answered")
+
+  // 1. `+ Connect another`: SetPluginEnabled("monoid", true) on an already-installed stations=true plugin MUST send POST .../install.
+  h.cmd(comma_core::CoreCmd::SetPluginEnabled("monoid", true))
+  debug_assert(h.has_request("POST", "/v1/comma/workspaces/ws_1/plugins/monoid/install"), "+ Connect another sends POST .../plugins/monoid/install even when already installed")
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/plugins/monoid/install", 200, "{\"plugin\":" + monoid_row + ",\"authorization\":null}")
+
+  // 2. Bounded Stations polling: pending station (`connected_at: null`) caps at <= 300 polls over 10+ min and never stacks.
+  let pending_stations = "{\"stations\":[{\"id\":\"st-1\",\"name\":\"Lab\",\"connected\":false,\"connected_at\":null}]}"
+  let st_path = "/v1/comma/workspaces/ws_1/plugins/monoid/stillfail-stations"
+  let count_st_gets = fn() -> Int {
+    let mut n = 0
+    for s in h.sent {
+      if s.req.method == "GET" && s.req.path == st_path {
+        n += 1
+      }
+    }
+    n
+  }
+  h.cmd(comma_core::CoreCmd::LoadPluginDetail("monoid"))
+  debug_assert(h.respond("GET", st_path, 200, pending_stations), "initial stations GET answered")
+  let mut step = 0
+  while step < 310 {
+    h.advance(2000L)
+    let _ = h.respond("GET", st_path, 200, pending_stations)
+    step += 1
+  }
+  let gets_after_10m = count_st_gets()
+  debug_assert(gets_after_10m == 301, "stations polling stops after initial GET + 300 polls (got \{gets_after_10m})")
+  h.advance(60000L)
+  debug_assert(count_st_gets() == 301, "no further stations polls after cap reached")
+
+  // 3. Closing plugin detail stops pending stations polling immediately.
+  h.cmd(comma_core::CoreCmd::LoadPluginDetail("monoid"))
+  debug_assert(h.respond("GET", st_path, 200, pending_stations), "re-opened stations GET answered")
+  let gets_before_close = count_st_gets()
+  h.cmd(comma_core::CoreCmd::ClosePluginDetail)
+  h.advance(60000L)
+  debug_assert(count_st_gets() == gets_before_close, "closing plugin detail stops stations polling immediately")
+
+  // 4. TaskOrder end-to-end: LoadTaskOrder -> GET, SetTaskOrder -> PUT {ids}, stale GET and stale PUT replies discarded.
+  h.cmd(comma_core::CoreCmd::LoadTaskOrder("g_1"))
+  let stale_get_id = match h.find("GET", "/v1/comma/groups/g_1/task-order") {
+    Some(r) => r.id
+    None => { debug_assert(false, "LoadTaskOrder sends GET /task-order"); -1 }
+  }
+  // Drag #1 while GET is still in flight
+  h.cmd(comma_core::CoreCmd::SetTaskOrder("g_1", "in_progress", ["t2", "t1"].to_imm()))
+  let put1 = match h.find("PUT", "/v1/comma/groups/g_1/task-order/in_progress") {
+    Some(r) => r
+    None => { debug_assert(false, "SetTaskOrder sends PUT /task-order/in_progress"); return }
+  }
+  debug_assert(put1.req.body.unwrap_or("").contains("\"ids\":[\"t2\",\"t1\"]"), "PUT body carries {ids:[t2,t1]}")
+  // Late GET reply must be discarded because a local drop happened since GET started
+  h.answer_id(stale_get_id, 200, [], "{\"orders\":{\"in_progress\":[\"t1\",\"t2\"]}}".to_bytes())
+  let after_stale_get = h.core.task_order("g_1")
+  debug_assert(after_stale_get.length() == 1 && after_stale_get[0].1 == ["t2", "t1"], "stale GET reply discarded after drag #1")
+  // Drag #2 while PUT #1 is still in flight
+  h.cmd(comma_core::CoreCmd::SetTaskOrder("g_1", "in_progress", ["t3", "t2", "t1"].to_imm()))
+  // Late PUT #1 reply arrives out of order and MUST NOT clobber drag #2
+  h.answer_id(put1.id, 200, [], "{\"orders\":{\"in_progress\":[\"t2\",\"t1\"]}}".to_bytes())
+  let after_stale_put = h.core.task_order("g_1")
+  debug_assert(after_stale_put.length() == 1 && after_stale_put[0].1 == ["t3", "t2", "t1"], "stale PUT #1 reply discarded after drag #2")
+}

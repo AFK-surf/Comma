@@ -139,7 +139,7 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
   })
   // (Status's options, a second sheet stacked on the filters)
   large_sheet(parent, m, fn() { f.open.get() && f.status_open.get() }, status_title(), fn() { comma_ui::cause(fn() { f.close_status_now() }) }, fn(sh : view::View) {
-    let _ = search_field(sh, comma_app::en_zh("Filter…", "筛选…"), f.option_query)
+    let _ = search_field(sh, comma_app::msg("tasks_filter_search_placeholder"), f.option_query)
     let _ = sh.box(fn(body : view::View) -> Unit {
       let _ = body.padding(view::Live::Is((filter_margin, 0.0, filter_margin, comma_tokens::space_2xl)))
       caption(body, status_title())
@@ -156,7 +156,7 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
 }
 
 fn status_title() -> String {
-  comma_app::en_zh("Status", "状态")
+  comma_app::msg("tasks_filter_status")
 }
 
 fn matching_states(needle : String) -> Array[comma_app_state::TaskState] {
@@ -175,7 +175,7 @@ fn matching_states(needle : String) -> Array[comma_app_state::TaskState] {
 fn large_sheet(parent : view::View, m : comma_app_state::AppModel, open : () -> Bool, label : String, close : () -> Unit, body : (view::View) -> Unit, dim~ : Bool = true, shown~ : Option[signals::Signal[Bool]] = None) -> Unit {
   sheet_node(parent, open, signals::signal(false), fn() { m.window.get().1 }, dim=fn() { if dim { sheet_scrim() } else { 0L } }, shown~, fn(s : view::View) {
     let _ = s.over(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
-    let _ = comma_app::plain_button(s, fn() { comma_app::en_zh("Close", "关闭") }, close, fn(b : view::View) {
+    let _ = comma_app::plain_button(s, fn() { comma_app::msg("common_close") }, close, fn(b : view::View) {
       let _ = b.fill()
     })
     let _ = s.box(fn(sh : view::View) -> Unit {

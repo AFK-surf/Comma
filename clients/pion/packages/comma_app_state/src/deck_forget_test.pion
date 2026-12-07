@@ -1,0 +1,48 @@
+// The deck's transient state belongs to one account in one workspace: a dismiss still in its Undo window, its note,
+// the rows it hid, an accept under way and what was done here are dropped on a workspace switch or a sign-out, and
+// the dismiss is never sent to the context that follows.
+
+fn df_model() -> AppModel {
+  let m = AppModel::new(tasks=[])
+  let row = RoutineItem::{ id: "r1", title: "Reply to Dana", text: "", action: None, source_id: "s1", source_url: "https://example.com/r1", image_url: "", detail: routine_detail_none }
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(RoutinesFeed::{
+    ..routines_none,
+    workspace: "ws_a",
+    state: "fresh",
+    cards: [RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [row] }],
+  }))
+  m
+}
+
+fn df_sends_dismiss(fx : Array[Effect]) -> Bool {
+  for e in fx {
+    match e {
+      Effect::DismissRecommendation(_, _) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+test "deck: a workspace switch drops the pending dismiss, its note, the hidden rows and the accepts under way" {
+  let m = df_model()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DismissDeck("r1", "Reply to Dana")))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::AcceptReview("t-1")))
+  let serial = match m.ui.settled.get() { Some(s) => s.serial; None => -1 }
+  debug_assert(serial > 0 && m.ui.deck_hidden.get() == ["r1"] && m.ui.pending_dismiss.length() == 1, "waiting in A")
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(m.ui.settled.get() == None && m.ui.deck_hidden.get().length() == 0 && m.ui.pending_dismiss.length() == 0 && m.ui.accepting.get().length() == 0, "dropped on the switch")
+  debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::DeckExpired(serial)))), "A's window ending sends nothing in B")
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::ReviewAccepted("t-1", true))) == [] && m.ui.review_done.get().length() == 0, "A's late answer marks nothing in B")
+}
+
+test "deck: a sign-out drops the pending dismiss and its note; nothing is sent after it" {
+  let m = df_model()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DismissDeck("r1", "Reply to Dana")))
+  let serial = match m.ui.settled.get() { Some(s) => s.serial; None => -1 }
+  let _ = m.dispatch(AppAction::SignOut)
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.ui.settled.get() == None && m.ui.pending_dismiss.length() == 0 && m.ui.deck_hidden.get().length() == 0, "dropped on sign-out")
+  debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::DeckExpired(serial)))), "nothing sent after it")
+  debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::FlushDeck))), "nor when Home is left")
+}

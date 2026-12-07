@@ -45,7 +45,7 @@ test "reply target: the next send of its thread goes as the reply, once; another
 }
 
 fn routine(id : String, src : String) -> RoutineItem {
-  RoutineItem::{ id, title: "T " + id, text: "", action: None, source_id: src, source_url: if src == "" { "" } else { "https://example.com/" + id }, image_url: "" }
+  RoutineItem::{ id, title: "T " + id, text: "", action: None, source_id: src, source_url: if src == "" { "" } else { "https://example.com/" + id }, image_url: "", detail: routine_detail_none }
 }
 
 test "routines: refresh once at a time; handled and dismissed rows leave at once and are marked by their source" {

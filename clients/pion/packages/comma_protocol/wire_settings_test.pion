@@ -141,7 +141,7 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
   match decode_agent_models(am_json, "$") {
     Ok(m) => {
       debug_assert(m.router_agent == "ag_r" && m.reply_style == "concise" && m.place == "salix", "router & default place")
-      debug_assert(m.router == ModelChoice::Runtime("rt-1") && m.task == ModelChoice::Catalog("m-1", Some("p-1")), "choices")
+      debug_assert(m.router == ModelChoice::Runtime("rt-1") && m.task == ModelChoice::Catalog("m-1", None, Some("p-1"), false), "choices")
     }
     Err(e) => debug_assert(false, e.to_string())
   }
@@ -175,4 +175,56 @@ test "api and models: path_shape, message parts, metadata.seq fallback and route
   }
   // Empty optional id fields rejected.
   debug_assert(decode_message(wj("{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"\",\"content\":[]}"), "$").is_err(), "empty user_id rejected")
+}
+
+test "incoming task requests wire contracts" {
+  debug_assert(incoming_task_requests_path("ws_1", None) == "/v1/comma/workspaces/ws_1/task-requests?status=all", "incoming path")
+  debug_assert(incoming_task_requests_path("ws_1", Some("cur_2")) == "/v1/comma/workspaces/ws_1/task-requests?status=all&cursor=cur_2", "incoming path with cursor")
+  debug_assert(incoming_task_request_accept_path("ws_1", "req_9") == "/v1/comma/workspaces/ws_1/task-requests/req_9/accept", "accept path")
+  debug_assert(incoming_task_request_decline_path("ws_1", "req_9") == "/v1/comma/workspaces/ws_1/task-requests/req_9/decline", "decline path")
+  debug_assert(encode(accept_task_request_body()) == "{\"to\":\"task\"}", "accept body")
+  debug_assert(encode(decline_task_request_body("   ")) == "{}", "empty decline reason")
+  debug_assert(encode(decline_task_request_body("busy")) == "{\"reason\":\"busy\"}", "decline reason")
+  let payload = wj("{\"data\":[{\"id\":\"r1\",\"sender\":{\"id\":\"u1\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Review PR\",\"content\":\"Please review #42\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000},{\"id\":\"r2\",\"sender\":null,\"title\":\"Done\",\"content\":\"Shipped\",\"status\":\"accepted\",\"task\":{\"id\":\"t9\",\"group_id\":\"g1\"},\"created_at\":null}]}")
+  match decode_incoming_task_requests(payload, "$") {
+    Ok(rows) => {
+      debug_assert(rows.length() == 2, "two requests")
+      debug_assert(rows[0].id == "r1" && rows[0].sender_name == "Lin" && rows[0].status == "pending" && rows[0].task_id.is_none(), "pending row")
+      debug_assert(rows[1].id == "r2" && rows[1].status == "accepted" && rows[1].task_id == Some("t9") && rows[1].task_group_id == Some("g1"), "accepted row")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_incoming_task_requests(wj("{\"data\":[{\"id\":\"r3\",\"sender\":null,\"title\":\"X\",\"content\":\"Y\",\"status\":\"bogus\",\"task\":null}]}"), "$").is_err(), "unknown status rejected")
+}
+
+test "voice full integration, preferences, custom voice, preview, verification, PIN and key creation contracts" {
+  debug_assert(voice_verify_start_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/numbers/verify-start", "verify-start path")
+  debug_assert(voice_verify_check_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/numbers/verify-check", "verify-check path")
+  debug_assert(voice_pin_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/pin", "pin path")
+  debug_assert(voice_preferences_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/preferences", "prefs path")
+  debug_assert(voice_custom_voice_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/custom-voice", "custom voice path")
+  debug_assert(voice_preview_path("ws_1") == "/v1/comma/workspaces/ws_1/integrations/voice/preview", "preview path")
+  debug_assert(encode(voice_verify_start_body("+14155550199", None)) == "{\"e164\":\"+14155550199\"}", "verify start body")
+  debug_assert(encode(voice_verify_check_body("+14155550199", "654321", None)) == "{\"e164\":\"+14155550199\",\"code\":\"654321\"}", "verify check body")
+  debug_assert(encode(voice_pin_body("+14155550199", "1234")) == "{\"e164\":\"+14155550199\",\"pin\":\"1234\"}", "pin body")
+  debug_assert(encode(voice_preferences_body(Some(("preset", "nova")), Some(false))) == "{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"router_calls\":false}", "prefs body preset")
+  debug_assert(encode(voice_preferences_body(Some(("", "")), None)) == "{\"voice\":null}", "prefs body default")
+  debug_assert(encode(voice_preferences_body(Some(("custom", "")), None)) == "{\"voice\":{\"kind\":\"custom\"}}", "prefs body custom")
+  debug_assert(encode(voice_custom_voice_body("Calm warm tone", Some("Warm"))) == "{\"description\":\"Calm warm tone\",\"name\":\"Warm\"}", "custom voice body")
+  debug_assert(encode(voice_preview_body("preset", "nova", Some("en"))) == "{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"language\":\"en\"}", "preview body")
+  debug_assert(encode(voice_create_key_body("Studio")) == "{\"name\":\"Studio\"}", "create key body")
+  debug_assert(encode(voice_update_key_body(None, Some(false))) == "{\"status\":\"disabled\"}", "update key body")
+  let full = wj("{\"lines\":[\"+14155550100\"],\"numbers\":[{\"e164\":\"+14155550199\",\"status\":\"verified\",\"pin_set\":true}],\"readiness\":{\"ready\":true,\"reason\":null},\"call_readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"custom_voice\":{\"name\":\"Warm\",\"description\":\"Calm\"},\"router_calls\":false},\"voices\":[\"alloy\",\"nova\"]}")
+  match decode_voice_line(full, "$") {
+    Ok(vl) => debug_assert(vl.ready && vl.call_ready && vl.voice_kind == "preset" && vl.voice_name == "nova" && vl.custom_voice_name == "Warm" && !vl.router_calls && vl.voices == ["alloy", "nova"], "full voice integration decoded")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_voice_preview(wj("{\"content_type\":\"audio/mpeg\",\"audio\":\"SUQz\"}"), "$") {
+    Ok(vp) => debug_assert(vp.content_type == "audio/mpeg" && vp.audio == "SUQz", "voice preview decoded")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_voice_key_created(wj("{\"key_id\":\"vk1\",\"name\":\"Studio\",\"prefix\":\"cvk_\",\"key\":\"cvk_secret\",\"sessions_url\":\"https://api.comma.surf/v1/voice/sessions\",\"readiness_url\":\"https://api.comma.surf/v1/agent-groups/g_1/voice\"}"), "$") {
+    Ok(vk) => debug_assert(vk.key_id == "vk1" && vk.key == "cvk_secret" && vk.readiness_url == "https://api.comma.surf/v1/agent-groups/g_1/voice", "voice key created decoded with readiness_url")
+    Err(e) => debug_assert(false, e.to_string())
+  }
 }

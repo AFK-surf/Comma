@@ -6,7 +6,6 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
-import "mbt_compat"
 import "signals"
 import "view"
 
@@ -40,12 +39,12 @@ pub fn collapse_node(parent : view::View, title : () -> String, open : signals::
       let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(h) }))
       ring_node(h, ink=focus_ink_gray())
     })
-    let skip_initial_enter = mbt_compat::ref_new(signals::untracked(fn() { open.get() }))
+    let skip_initial_enter = signals::ref_new(signals::untracked(fn() { open.get() }))
     c.show(fn() { open.get() }, leave=comma_tokens::css_collapse_content_duration, fn(body_box : view::View) -> Unit {
       let skip = skip_initial_enter.v
       skip_initial_enter.v = false
       let e = Eased::new(if skip { 1.0 } else { 0.0 })
-      let first_fire = mbt_compat::ref_new(true)
+      let first_fire = signals::ref_new(true)
       body_box.reacts(fn() { open.get() }, fn(now : Bool) -> Unit {
         let initial = first_fire.v
         first_fire.v = false

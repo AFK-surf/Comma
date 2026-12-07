@@ -206,7 +206,9 @@ pub fn install_quick_chat(bridge : comma_bridge::Bridge, book : comma_host::Wind
 /// was Quick Chat's (then it opened).
 pub fn QuickChat::hotkey_said(self : QuickChat, json : String) -> Bool {
   if json.contains("\"" + quick_chat_hotkey + "\"") {
-    self.open()
+    if signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
+      self.open()
+    }
     true
   } else {
     false
@@ -232,6 +234,9 @@ pub fn QuickChat::follow(self : QuickChat, root : view::View) -> Unit {
 pub fn QuickChat::modifiers_now(self : QuickChat, now : Int, t : Double, modifier : Int) -> Unit {
   let prev = self.mods
   self.mods = now
+  if !signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
+    return
+  }
   match tap_event_of(prev, now, modifier) {
     None => ()
     Some(ev) =>
@@ -281,7 +286,7 @@ pub fn QuickChat::send(self : QuickChat, words : String) -> Unit {
 fn QuickChat::window_tree(self : QuickChat, root : view::View) -> Unit {
   let field = ui::Field::new()
   let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
-  let _ = comma_app::compact_composer(root, field, fn(words : String) { self.send(words) }, placeholder=comma_app::en_zh("Ask Comma anything", "向 Comma 提问"), model=self.bridge.model)
+  let _ = comma_app::compact_composer(root, field, fn(words : String) { self.send(words) }, placeholder=comma_app::en_zh("Ask Comma anything", "向 Comma 提问"), model=self.bridge.model, keeps_draft=false)
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.code == ui::key_escape {
       self.book.close(quick_chat_what)

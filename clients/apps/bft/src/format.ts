@@ -17,6 +17,13 @@ const dateTimeFormat = new Intl.DateTimeFormat(locale, {
   hour: "numeric",
   minute: "2-digit",
 });
+const zonedDateTimeFormat = new Intl.DateTimeFormat(locale, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
 const relativeFormat = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
 const utcDayFormat = new Intl.DateTimeFormat(locale, {
   year: "numeric",
@@ -46,6 +53,19 @@ export function formatTime(iso: string) {
 /** Local date and time of a unix-millisecond instant (`Oct 1, 3:45 PM`). */
 export const formatDateTime = (ms: number | null) =>
   ms === null ? "—" : dateTimeFormat.format(ms);
+
+/**
+ * Local date and time of an instant and, apart, the viewer's time zone it is
+ * shown in (`{ at: "Dec 5, 9:00 AM", zone: "GMT+8" }`), or `undefined`.
+ */
+export function formatZonedDateTime(iso: string) {
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return undefined;
+  const zone = zonedDateTimeFormat
+    .formatToParts(time)
+    .find((part) => part.type === "timeZoneName")?.value;
+  return { at: dateTimeFormat.format(time), zone };
+}
 
 const relativeUnits: [Intl.RelativeTimeFormatUnit, number][] = [
   ["year", 365 * 24 * 3600],

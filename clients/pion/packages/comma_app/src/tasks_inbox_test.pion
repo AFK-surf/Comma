@@ -131,8 +131,6 @@ test "Inbox journey: day groups, unread-only filter, live M/K/stepper conversati
     loading_more: false,
   }))
   let t = page(m)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(600.0)
   // Day group headers & rows rendered
   debug_assert(shows(t, msg("inbox_today")) && shows(t, msg("inbox_yesterday")), "Today and Yesterday groups rendered")

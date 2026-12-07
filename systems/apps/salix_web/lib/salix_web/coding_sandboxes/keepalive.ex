@@ -24,8 +24,10 @@ defmodule SalixWeb.CodingSandboxes.Keepalive do
   use leave room under its limit), a manager of the Group's stations who
   asks, and time charged to credits (`require_metered`); the count and the
   write are one transaction under the seats' lock
-  (`SalixStore.CodingSandboxes.grant_keepalive/3`). Personal and guest
-  Workspaces, privacy Swarms and Collaborative Task Groups hold no lease.
+  (`SalixStore.CodingSandboxes.grant_keepalive/3`). Guest Workspaces,
+  privacy Swarms and Collaborative Task Groups hold no lease; active
+  personal `standard` Workspaces use their own tenant (default limit 0
+  until an admin grants seats).
   Releases, expiries and stops give a seat back under the Workload's row
   lock only. A lower limit stops nothing: grants and renewals wait until the
   seats in use fit it. An operator sees the seats in use (`usage/1`) and

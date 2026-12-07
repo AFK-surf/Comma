@@ -18,10 +18,10 @@ import {
 import type { CodingPanelTarget, SandboxPlace } from "./CodingSession";
 
 /**
- * Team Workspace Always-On sandbox toggle, confirmation dialog, and renewal/release controls for `TaskDetailsPanel`.
+ * Always-On sandbox toggle, confirmation dialog, and renewal/release controls for `TaskDetailsPanel`.
  * Reads `coding.taskKeepalive` for the exact Task (supporting both shared `member_coding_sandbox` and isolated
  * `coding_sandbox`), refreshes on sandbox state changes / window focus / workspace keepalive mutations, and is
- * completely hidden for Personal Workspaces, Guest Workspaces, and Viewers (`eligible !== true`).
+ * hidden for Guest Workspaces, unenabled Personal Workspaces, and Viewers (`eligible !== true`).
  */
 export function CodingKeepaliveSection({
   coding,
@@ -49,8 +49,8 @@ export function CodingKeepaliveSection({
         ? activeWorkspace.workspace
         : undefined;
 
-  const definitelyNonTeam =
-    knownWorkspace !== undefined && knownWorkspace.kind !== "team";
+  const definitelyGuest =
+    knownWorkspace !== undefined && knownWorkspace.kind === "guest";
 
   const [status, setStatus] = useState<CodingTaskKeepalive | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
@@ -61,7 +61,7 @@ export function CodingKeepaliveSection({
   const syncId = useId();
 
   const refresh = useCallback(() => {
-    if (definitelyNonTeam || !shown) return;
+    if (definitelyGuest || !shown) return;
     let active = true;
     void call("coding.taskKeepalive", {
       workspaceId: coding.workspaceId,
@@ -77,18 +77,18 @@ export function CodingKeepaliveSection({
     return () => {
       active = false;
     };
-  }, [call, coding.taskId, coding.workspaceId, definitelyNonTeam, scopeKey, shown]);
+  }, [call, coding.taskId, coding.workspaceId, definitelyGuest, scopeKey, shown]);
 
   useEffect(() => refresh(), [refresh, place.state, working, attended]);
 
   useEffect(() => {
-    if (definitelyNonTeam) return;
+    if (definitelyGuest) return;
     return subscribeWorkspaceKeepaliveChanged(coding.workspaceId, syncId, () => {
       refresh();
     });
-  }, [coding.workspaceId, definitelyNonTeam, refresh, syncId]);
+  }, [coding.workspaceId, definitelyGuest, refresh, syncId]);
 
-  if (definitelyNonTeam) return null;
+  if (definitelyGuest) return null;
   if (loadedKey !== scopeKey || !status?.eligible) return null;
 
   const running = place.state === "ready" || place.state === "starting";

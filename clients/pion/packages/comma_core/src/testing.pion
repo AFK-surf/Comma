@@ -37,6 +37,9 @@ pub struct FakeHost {
   // Every answer body the core was given (to prove no bearer ever reached it).
   pub core_saw : Array[String]
   mut effects_seen : Int
+  // Downloads under way (request id -> the file's name), and the files they wrote where downloads go (path -> bytes).
+  downloads_asked : Map[Int, String]
+  pub saved : Map[String, Bytes]
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -67,6 +70,8 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     google_done: [],
     core_saw: [],
     effects_seen: 0,
+    downloads_asked: Map::new(),
+    saved: Map::new(),
   }
 }
 
@@ -162,7 +167,14 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
   match e {
     Effect::Http(id, req, _timeout) => self.send(id, req, false)
     Effect::OpenStream(id, req) => self.send(id, req, true)
-    Effect::Abort(id) => self.take(id)
+    Effect::Abort(id) => {
+      self.take(id)
+      self.downloads_asked.remove(id)
+    }
+    Effect::Download(id, req, name) => {
+      self.downloads_asked.set(id, name)
+      self.send(id, req, false)
+    }
     Effect::CloseStream(id) => {
       self.streams.remove(id)
       self.closed_streams.push(id)
@@ -206,7 +218,7 @@ fn FakeHost::send(self : FakeHost, id : Int, req : HttpRequest, stream : Bool) -
     if stream {
       self.inputs.push(Input::StreamEnded(id, Some("Session lease changed")))
     } else {
-      self.inputs.push(Input::HttpDone(id, HttpResult::Failed("Session lease changed")))
+      self.inputs.push(self.answered(id, HttpResult::Failed("Session lease changed")))
     }
     return
   }
@@ -214,6 +226,28 @@ fn FakeHost::send(self : FakeHost, id : Int, req : HttpRequest, stream : Bool) -
     self.streams.set(id, req.path)
   }
   self.inbox.push(s)
+}
+
+// What the core is told of request `id`'s answer: a download's end (its bytes written under `/Downloads/<name>`), or
+// the answer itself.
+fn FakeHost::answered(self : FakeHost, id : Int, r : HttpResult) -> Input {
+  match self.downloads_asked.get(id) {
+    None => Input::HttpDone(id, r)
+    Some(name) => {
+      self.downloads_asked.remove(id)
+      match r {
+        HttpResult::Answered(st, _, body) =>
+          if st >= 200 && st < 300 {
+            let path = "/Downloads/" + name
+            self.saved.set(path, body)
+            Input::DownloadDone(id, Ok((path, body.length().to_int64())))
+          } else {
+            Input::DownloadDone(id, Err(comma_protocol::download_refusal(st, body)))
+          }
+        HttpResult::Failed(why) => Input::DownloadDone(id, Err(comma_protocol::api_network_error(why).code))
+      }
+    }
+  }
 }
 
 // The oldest unanswered request whose method and path start as given.
@@ -259,7 +293,7 @@ pub fn FakeHost::respond_with(
       self.take(r.id)
       let core_body = if r.req.lease.is_none() { self.book.strip_issued(self.core.config().api_base_url, body) } else { body }
       self.core_saw.push(core_body)
-      self.inputs.push(Input::HttpDone(r.id, HttpResult::Answered(status, headers, core_body.to_bytes())))
+      self.inputs.push(self.answered(r.id, HttpResult::Answered(status, headers, core_body.to_bytes())))
       self.pump()
       true
     }
@@ -278,7 +312,7 @@ pub fn FakeHost::waiting(self : FakeHost) -> Array[SentRequest] {
 // The waiting request `id` answered (a scripted API that matches paths itself).
 pub fn FakeHost::answer_id(self : FakeHost, id : Int, status : Int, headers : Array[(String, String)], body : Bytes) -> Unit {
   self.take(id)
-  self.inputs.push(Input::HttpDone(id, HttpResult::Answered(status, headers, body)))
+  self.inputs.push(self.answered(id, HttpResult::Answered(status, headers, body)))
   self.pump()
 }
 
@@ -288,7 +322,7 @@ pub fn FakeHost::respond_bytes(self : FakeHost, method : String, path_prefix : S
     None => false
     Some(r) => {
       self.take(r.id)
-      self.inputs.push(Input::HttpDone(r.id, HttpResult::Answered(status, [], body)))
+      self.inputs.push(self.answered(r.id, HttpResult::Answered(status, [], body)))
       self.pump()
       true
     }
@@ -301,7 +335,7 @@ pub fn FakeHost::fail(self : FakeHost, method : String, path_prefix : String, wh
     None => false
     Some(r) => {
       self.take(r.id)
-      self.inputs.push(Input::HttpDone(r.id, HttpResult::Failed(why)))
+      self.inputs.push(self.answered(r.id, HttpResult::Failed(why)))
       self.pump()
       true
     }
@@ -373,8 +407,19 @@ pub fn FakeHost::grant_google(self : FakeHost, code : String) -> Bool {
     authorization_code: code,
     code_verifier: "verifier-1",
     redirect_uri: "http://127.0.0.1:53682/callback",
+    id_token: "",
     grant: "grant-1",
   })))
+  self.pump()
+  true
+}
+
+pub fn FakeHost::grant_google_id_token(self : FakeHost, id_token : String) -> Bool {
+  if self.google_windows.length() == 0 {
+    return false
+  }
+  let (id, _, _) = self.google_windows[self.google_windows.length() - 1]
+  self.inputs.push(Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::from_id_token(id_token, grant="gis-1"))))
   self.pump()
   true
 }

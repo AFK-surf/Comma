@@ -222,8 +222,10 @@ defmodule BridgeForTeams.TriageEngineFixture do
     def read_channel(scope, window, opts) do
       report("clickhouse.channel_current", scope, window)
       roots = window["thread_roots"]
+      limit = Keyword.fetch!(opts, :limit)
+      trim_background? = Keyword.get(opts, :trim_background, false)
 
-      messages =
+      all_matching =
         scope
         |> live_rows()
         |> Enum.filter(fn row ->
@@ -231,15 +233,50 @@ defmodule BridgeForTeams.TriageEngineFixture do
             row["thread_ts"] in roots or row["message_ts"] in roots
         end)
 
-      limit = Keyword.fetch!(opts, :limit)
+      if not trim_background? do
+        {:ok,
+         %{
+           messages: Enum.take(all_matching, limit),
+           reactions: [],
+           complete?: length(all_matching) <= limit,
+           truncated_reason: if(length(all_matching) > limit, do: :count)
+         }}
+      else
+        {target_rows, bg_rows} =
+          Enum.split_with(all_matching, fn row ->
+            row["thread_ts"] in roots or row["message_ts"] in roots
+          end)
 
-      {:ok,
-       %{
-         messages: Enum.take(messages, limit),
-         reactions: [],
-         complete?: length(messages) <= limit,
-         truncated_reason: if(length(messages) > limit, do: :count)
-       }}
+        if length(target_rows) > limit do
+          {:ok,
+           %{
+             messages: Enum.take(target_rows, limit),
+             reactions: [],
+             complete?: false,
+             truncated_reason: :count
+           }}
+        else
+          remaining = max(0, limit - length(target_rows))
+          latest = window["latest_ts_us"]
+
+          bg_selected =
+            bg_rows
+            |> Enum.sort_by(fn row ->
+              {abs(row["message_ts_us"] - latest), -row["message_ts_us"]}
+            end)
+            |> Enum.take(remaining)
+
+          messages = Enum.sort_by(target_rows ++ bg_selected, & &1["message_ts_us"])
+
+          {:ok,
+           %{
+             messages: messages,
+             reactions: [],
+             complete?: true,
+             truncated_reason: nil
+           }}
+        end
+      end
     end
 
     # Current-state reads omit deleted rows; `latest_states/2` still returns them.

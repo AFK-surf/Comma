@@ -136,4 +136,49 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
                trusted_triage_handoff: handoff
              )
   end
+
+  test "an iMessage SMS fallback source exposes message_transport and short-SMS guidance" do
+    group_id = Ids.new_group_id(Ids.new_tenant_id())
+    router_id = Ids.new_agent_id(group_id)
+    group = %{"group_id" => group_id, "router_agent_id" => router_id}
+
+    router = %{
+      "agent_id" => router_id,
+      "role" => "router",
+      "router_session_id" => Ids.new_session_id()
+    }
+
+    base = %{
+      "provider" => "imessage",
+      "connect_id" => "imc1_test",
+      "chat_id" => "pho_spc_test",
+      "chat_type" => "private",
+      "message_id" => "pho_msg_1"
+    }
+
+    assert {:ok, sms} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "Hi",
+               Map.put(base, "message_transport", "sms"),
+               source_message_id: "im_provider:imessage:imc1_test:pho_msg_1"
+             )
+
+    assert sms["content"] =~ "\nmessage_transport=sms\n"
+    assert sms["content"] =~ "SMS fallback"
+    assert sms["content"] =~ "under 300 plain ASCII characters"
+
+    assert {:ok, imsg} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "Hi",
+               Map.put(base, "message_transport", "imessage"),
+               source_message_id: "im_provider:imessage:imc1_test:pho_msg_2"
+             )
+
+    assert imsg["content"] =~ "\nmessage_transport=imessage\n"
+    refute imsg["content"] =~ "SMS fallback"
+  end
 end

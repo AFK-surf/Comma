@@ -61,6 +61,14 @@ defmodule SalixStore.TriageRecordStore do
       else: {:error, :unsupported}
   end
 
+  def settled_receipt_refs(namespace, receipt_refs) do
+    backend = backend()
+
+    if supports?(backend, :settled_receipt_refs, 2),
+      do: backend.settled_receipt_refs(namespace, receipt_refs),
+      else: {:error, :unsupported}
+  end
+
   def record_intent_settlement(settlement) do
     backend = backend()
 

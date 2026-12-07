@@ -2,6 +2,7 @@
 name: onvif-cameras
 description: "Read and control ONVIF IP cameras on the user's local network through a gateway (TP-LINK, Hikvision, Dahua and most other brands): device information, media profiles, PTZ pan/tilt/zoom, and taking a look through one frame of the video stream. Use with the home-gateway skill when the user asks about a network camera or what it sees."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # ONVIF Cameras

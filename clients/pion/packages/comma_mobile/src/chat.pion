@@ -48,7 +48,7 @@ pub fn mine_bubble(parent : view::View, words : String) -> view::View {
       let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(bubble_radius)).ground(view::Live::By(brand)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
       let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, brand)
       let _ = b.box(fn(w : view::View) -> Unit {
-        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_body, wrap=true)).ink(view::Live::Is(0xFFFFFFFFL))
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_body, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
       })
     })
   })
@@ -165,6 +165,8 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
             }
           })
         comma_app_state::Part::Said(words) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { words }, md_role(), ink_primary, wrap=true) }) }
+        comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
+        comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Card(c) => chat_card(col, model, c)
       }
     }
@@ -253,16 +255,43 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
     for p in m.parts {
       match p {
         comma_app_state::Part::Said(w) => { let _ = mine_bubble(slot, w) }
+        comma_app_state::Part::Quote(q) => {
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+            let _ = row.box(fn(b : view::View) -> Unit {
+              let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              let _ = comma_app::words_node(b, fn() { q }, comma_tokens::type_mini, ink_tertiary, wrap=true)
+            })
+          })
+        }
+        comma_app_state::Part::AttachedText(src, txt) => {
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+            let _ = row.box(fn(b : view::View) -> Unit {
+              let _ = b.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              if src != "" {
+                let _ = comma_app::words_node(b, fn() { src }, comma_tokens::type_mini, ink_tertiary, weight=comma_tokens::weight_medium)
+              }
+              let _ = comma_app::words_node(b, fn() { txt }, comma_tokens::type_mini, ink_primary, wrap=true)
+            })
+          })
+        }
+        comma_app_state::Part::TaskMention(before, id, after) => {
+          slot.switch_by(fn() { comma_app_state::find_task(model.tasks.get(), id) }, fn(sv : view::View, found : Option[comma_app_state::TaskItem]) -> Unit {
+            let label = match found { Some(t) => t.title; None => id }
+            let _ = mine_bubble(sv, before + label + after)
+          })
+        }
         _ => ()
       }
     }
   } else {
     let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End)))
-    // (in a Task the agent's gutter, 32, its avatar at the foot of a run's last message: AgentAvatar 16 with 4
-    // round it; the router chat has none, its bubbles start at the transcript's edge)
+    // (in a Task the agent's gutter, 32, its avatar at the foot of a run's last message: AgentAvatar 24 matching
+    // PersonAvatar 24; the router chat has none, its bubbles start at the transcript's edge)
     if task {
       let _ = slot.box(fn(g : view::View) -> Unit {
-        let _ = g.width(view::Live::Is(Some(avatar_gutter))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, 0.0, comma_tokens::space_xs)))
+        let _ = g.width(view::Live::Is(Some(avatar_gutter))).shrink(view::Live::Is(0.0))
         if run_last {
           let _ = agent_avatar(g, m.from)
         }
@@ -279,18 +308,19 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
 }
 
 ///|
-/// An agent's avatar in `parent` (ChatBubbles.swift AgentAvatar, 16): the Router's is the Comma mark in textPrimary; a
-/// Worker's the sparkles (11) in white on an agentAvatar disc rimmed by borderPrimary at 0.5. `role_label` the
+/// An agent's avatar in `parent` (ChatBubbles.swift AgentAvatar, 24): the Router's is the Comma mark in textPrimary; a
+/// Worker's the sparkles in white on an agentAvatar disc rimmed by borderPrimary at 0.5. `role_label` the
 /// message's sender as `actor_name` reads it. The node.
 pub fn agent_avatar(parent : view::View, role_label : String) -> view::View {
   parent.box(fn(a : view::View) -> Unit {
-    let side = comma_tokens::space_xl
+    let side = comma_tokens::space_3xl
     let _ = a.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
     if role_label == "delegator" {
-      let _ = comma_ui::product_mark_node(a, side~, ink=ink_primary)
+      // (`comma_product_mark` draws an r=8 disc in a 20×20 view: scale by 20/16 so its circle fills `side`.)
+      let _ = comma_ui::product_mark_node(a, side=side * 1.25, ink=ink_primary)
     } else {
       let _ = a.radius(view::Live::Is(side / 2.0)).ground(view::Live::By(agent_avatar_ground)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, border()) }))
-      let _ = comma_ui::icon_node(a, comma_icons::outlined_sparkles_two, side * 0.7, fn() { 0xFFFFFFFFL })
+      let _ = comma_ui::icon_node(a, comma_icons::outlined_sparkles_two, side * 0.7, fn() { comma_ui::colors().text_white })
     }
   })
 }
@@ -401,7 +431,7 @@ pub fn composer(parent : view::View, m : comma_app_state::AppModel, placeholder 
         let _ = b.box(fn(c : view::View) -> Unit {
           let _ = c.width(view::Live::Is(Some(send_side))).height(view::Live::Is(Some(send_side))).radius(view::Live::Is(send_side / 2.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
           .ground(view::Live::By(fn() { if ready() { brand() } else { ink_placeholder() } }))
-          let _ = comma_ui::icon_node(c, comma_icons::outlined_arrow_up, 18.0, fn() { 0xFFFFFFFFL })
+          let _ = comma_ui::icon_node(c, comma_icons::outlined_arrow_up, 18.0, fn() { comma_ui::colors().text_white })
         })
       })
     }, height=touch, pad=0.0, gap=0.0, floating=true, sharing=true)
@@ -446,7 +476,7 @@ fn attachment_strip(parent : view::View, m : comma_app_state::AppModel, fs : Arr
 /// What an attachment's chip says under its name: uploading, ready, or why it was refused.
 pub fn attach_stage_words(s : comma_app_state::AttachStage) -> String {
   match s {
-    comma_app_state::AttachStage::Attaching => comma_app::en_zh("Uploading…", "上传中…")
+    comma_app_state::AttachStage::Attaching => comma_app::msg("chat_uploading")
     comma_app_state::AttachStage::Attached(_) => comma_app::en_zh("Ready", "已就绪")
     comma_app_state::AttachStage::AttachRefused(why) => why
   }
@@ -518,7 +548,7 @@ pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
   let _ = parent.box(fn(p : view::View) -> Unit {
     // (round the sheet: `task_gap`, the dim its sheet_node lays over the page as it rises)
     let _ = p.fill().padding(view::Live::By(fn() { (0.0, safe_top() + sheet_top_gap, 0.0, 0.0) }))
-    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::en_zh("Task", "任务")))))
+    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=comma_app::msg("chat_task")))))
     let _ = p.box(fn(sh : view::View) -> Unit {
       let _ = sh.fill().clips(view::Live::Is(true)).ground(view::Live::By(page))
       let _ = sh.corners(view::Live::Is(Some((sheet_radius, sheet_radius, 0.0, 0.0))))
@@ -541,7 +571,7 @@ pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
           let _ = lg::liquid_bar_pill_group_node(mid, fn(t : view::View) -> Unit {
             let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(None)).min_height(view::Live::Is(Some(touch))).row(view::Live::Is(false)).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_tokens::space_xl, comma_tokens::space_xs)))
             let _ = t.box(fn(w : view::View) -> Unit {
-              let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() { match task() { Some(x) => x.title; None => comma_app::en_zh("Task", "任务") } }), look=look(type_body, weight=weight_medium, max_lines=1)).ink(view::Live::By(ink_primary))
+              let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() { match task() { Some(x) => x.title; None => { let tt = m.thread_title(id); if tt != "" { tt } else { comma_app::msg("chat_task") } } } }), look=look(type_body, weight=weight_medium, max_lines=1)).ink(view::Live::By(ink_primary))
             })
             t.show(fn() { match task() { Some(_) => true; None => false } }, fn(st : view::View) -> Unit {
               let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))

@@ -43,6 +43,71 @@ pub struct RoutineAction {
 }
 
 ///|
+/// Where a row's words came from (`recommendationOriginSchema`); "" (and `occurred_at` -1) what is not said.
+#derive(Eq, Debug)
+pub struct RoutineOrigin {
+  author : String
+  avatar_ref : String
+  channel : String
+  // mentioned_you | direct_message_to_you | awaiting_your_reply | …
+  relationship : String
+  subject : String
+  occurred_at : Int64
+}
+
+///|
+/// Nothing said of where a row came from.
+pub let routine_origin_none : RoutineOrigin = RoutineOrigin::{ author: "", avatar_ref: "", channel: "", relationship: "", subject: "", occurred_at: -1L }
+
+///|
+/// One way to decide a briefed row: its words, the reply or note it proposes ("" none) and its effect (reply | task).
+#derive(Eq, Debug)
+pub struct RoutineBriefOption {
+  label : String
+  draft : String
+  effect : String
+}
+
+///|
+/// A row's decision brief (`recommendationBriefSchema`): how a reply goes out (send | send_as_bot | draft | prepare),
+/// what Comma understood, and its options (1 to 3).
+#derive(Eq, Debug)
+pub struct RoutineBrief {
+  delivery_mode : String
+  understanding : String
+  options : Array[RoutineBriefOption]
+}
+
+///|
+/// What a row's first link says beyond its words: the app it comes from (`appId`: its brand colour and mark; "" none)
+/// and that app's name ("" none: the card's title names it), the exact connection it names ("" none), its address and
+/// label, the words it quotes as plain text (the quote's lines), where those words came from, and its brief.
+#derive(Eq, Debug)
+pub struct RoutineDetail {
+  app_id : String
+  source_name : String
+  connection_id : String
+  link_href : String
+  link_label : String
+  quote : String
+  origin : RoutineOrigin
+  brief : Option[RoutineBrief]
+}
+
+///|
+/// A row with no link of its own.
+pub let routine_detail_none : RoutineDetail = RoutineDetail::{
+  app_id: "",
+  source_name: "",
+  connection_id: "",
+  link_href: "",
+  link_label: "",
+  quote: "",
+  origin: routine_origin_none,
+  brief: None,
+}
+
+///|
 /// One row of a Routines card; `source_id` and `source_url` ("" none) are what it is marked handled or dismissed by.
 #derive(Eq, Debug)
 pub struct RoutineItem {
@@ -53,6 +118,7 @@ pub struct RoutineItem {
   source_id : String
   source_url : String
   image_url : String
+  detail : RoutineDetail
 }
 
 ///|
@@ -418,8 +484,10 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
               NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
               _ => ()
             }
-            self.new_task.set(Some(NewTaskDraft::{ ..d, target: t, stage: NewTaskStage::NewTaskEditing }))
-            none
+            let next = NewTaskDraft::{ ..d, target: t, stage: NewTaskStage::NewTaskEditing }
+            self.new_task.set(Some(next))
+            // (kept for the workspace: the window opens on it next time, newTaskChoice.ts `updateNewTaskChoice`)
+            self.keep_new_task_choice(next)
           } else {
             none
           }
@@ -523,5 +591,1553 @@ fn AppModel::take_oauth(self : AppModel) -> Array[Effect] {
       [Effect::OauthResume(h)]
     }
     None => []
+  }
+}
+
+// --- Home's decision cards (homeReviewModels.ts, homeReviewProse.ts) -------------------------------------------------
+//
+// The text helpers read words as the TypeScript regular expressions do, over UTF-8: a "character" is a Unicode scalar,
+// `\s` is JavaScript's white space, and a letter is any scalar outside ASCII's and Unicode's punctuation and symbols.
+
+// (the scalar at byte `i` of `s` and its length in bytes)
+fn scalar_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b = s.code_unit_at(i)
+  let (len, first) = if b < 0x80 { (1, b) } else if b < 0xE0 { (2, b & 0x1F) } else if b < 0xF0 { (3, b & 0x0F) } else { (4, b & 0x07) }
+  let mut cp = first
+  let mut k = 1
+  while k < len && i + k < n {
+    cp = (cp << 6) | (s.code_unit_at(i + k) & 0x3F)
+    k += 1
+  }
+  (cp, if i + len > n { n - i } else { len })
+}
+
+// (the start of the scalar that ends just before byte `i`)
+fn scalar_before(s : String, i : Int) -> Int {
+  let mut j = i - 1
+  while j > 0 && (s.code_unit_at(j) & 0xC0) == 0x80 {
+    j -= 1
+  }
+  j
+}
+
+// (how many scalars `s` holds: JavaScript's `length` for text in the Basic Multilingual Plane)
+fn ulen(s : String) -> Int {
+  let mut n = 0
+  for i in 0..<s.length() {
+    if (s.code_unit_at(i) & 0xC0) != 0x80 {
+      n += 1
+    }
+  }
+  n
+}
+
+// (JavaScript's `\s`)
+fn js_space(cp : Int) -> Bool {
+  cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
+  cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
+}
+
+// (`\p{Script=Han}`)
+fn han(cp : Int) -> Bool {
+  (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x20000 && cp <= 0x323AF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+  (cp >= 0x2E80 && cp <= 0x2FDF) || cp == 0x3005 || cp == 0x3007 || (cp >= 0x3021 && cp <= 0x3029) || (cp >= 0x3038 && cp <= 0x303B)
+}
+
+// (`[\p{L}\p{N}]`: ASCII letters and digits, and any other scalar that is not punctuation, a symbol or a space)
+fn letter_or_number(cp : Int) -> Bool {
+  if cp < 0x80 {
+    return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+  }
+  !(js_space(cp) || (cp >= 0x80 && cp <= 0xBF) || cp == 0xD7 || cp == 0xF7 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x3004) ||
+    (cp >= 0x3008 && cp <= 0x3020) || cp == 0x3030 || cp == 0x303D || (cp >= 0xFE10 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF0F) ||
+    (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) || cp >= 0x1F000)
+}
+
+// (`String.prototype.trim`)
+fn js_trim(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n {
+    let (cp, w) = scalar_at(s, a)
+    if !js_space(cp) {
+      break
+    }
+    a += w
+  }
+  let mut b = n
+  while b > a {
+    let j = scalar_before(s, b)
+    let (cp, _) = scalar_at(s, j)
+    if !js_space(cp) {
+      break
+    }
+    b = j
+  }
+  s.slice(a, b)
+}
+
+fn js_trim_start(s : String) -> String {
+  let n = s.length()
+  let mut a = 0
+  while a < n {
+    let (cp, w) = scalar_at(s, a)
+    if !js_space(cp) {
+      break
+    }
+    a += w
+  }
+  s.slice(a, n)
+}
+
+fn ascii_lower_of(s : String) -> String {
+  lower_ascii(s)
+}
+
+fn split_on_newlines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 0x0A {
+      out.push(s.slice(from, i))
+      from = i + 1
+    }
+  }
+  out.push(s.slice(from, s.length()))
+  out
+}
+
+fn join_lines(xs : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i, x in xs {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(x)
+  }
+  sb.to_string()
+}
+
+// (white space runs one space, trimmed, lower case: `normalizeComparable`)
+fn normalize_comparable(t : String) -> String {
+  let sb = StringBuilder::new()
+  let mut space = false
+  let mut i = 0
+  while i < t.length() {
+    let (cp, w) = scalar_at(t, i)
+    if js_space(cp) {
+      space = true
+    } else {
+      if space {
+        sb.write_string(" ")
+      }
+      space = false
+      sb.write_substring(t, i, i + w)
+    }
+    i += w
+  }
+  ascii_lower_of(js_trim(sb.to_string()))
+}
+
+fn starts_with_ci(s : String, at : Int, word : String) -> Bool {
+  at + word.length() <= s.length() && ascii_lower_of(s.slice(at, at + word.length())) == word
+}
+
+// (each match of `find(s, i)` (its end, or -1) at the leftmost place on, taken out)
+fn cut_matches(s : String, find : (String, Int) -> Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let mut copied = 0
+  while i < s.length() {
+    let end = find(s, i)
+    if end > i {
+      sb.write_substring(s, copied, i)
+      copied = end
+      i = end
+    } else {
+      i += 1
+    }
+  }
+  sb.write_substring(s, copied, s.length())
+  sb.to_string()
+}
+
+// (`<mailto:[^>]+>` and `<https?://[^>]+>`, any case)
+fn angle_url_end(s : String, i : Int, schemes : Array[String]) -> Int {
+  if s.code_unit_at(i) != 0x3C {
+    return -1
+  }
+  for sch in schemes {
+    if starts_with_ci(s, i + 1, sch) {
+      let mut k = i + 1 + sch.length()
+      let from = k
+      while k < s.length() && s.code_unit_at(k) != 0x3E {
+        k += 1
+      }
+      if k > from && k < s.length() {
+        return k + 1
+      }
+    }
+  }
+  -1
+}
+
+// (`<[a-z0-9.-]+\.[a-z]{2,}(?:/[^>\s]*)?>`, any case: an address in angle brackets with no scheme)
+fn angle_domain_end(s : String, i : Int) -> Int {
+  if s.code_unit_at(i) != 0x3C {
+    return -1
+  }
+  let n = s.length()
+  let mut j = i + 1
+  while j < n {
+    let c = s.code_unit_at(j)
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x2D {
+      j += 1
+    } else {
+      break
+    }
+  }
+  let host = s.slice(i + 1, j)
+  let mut dot = -1
+  for k in 0..<host.length() {
+    if host.code_unit_at(k) == 0x2E {
+      dot = k
+    }
+  }
+  if dot < 1 || host.length() - dot - 1 < 2 {
+    return -1
+  }
+  for k in (dot + 1)..<host.length() {
+    let c = host.code_unit_at(k)
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) {
+      return -1
+    }
+  }
+  if j < n && s.code_unit_at(j) == 0x2F {
+    let mut k = j + 1
+    while k < n {
+      let (cp, w) = scalar_at(s, k)
+      if cp == 0x3E || js_space(cp) {
+        break
+      }
+      k += w
+    }
+    if k < n && s.code_unit_at(k) == 0x3E {
+      return k + 1
+    }
+    return -1
+  }
+  if j < n && s.code_unit_at(j) == 0x3E { j + 1 } else { -1 }
+}
+
+// (`(?:\[[^\]]{1,24}\]\s*){2,}`: two or more short bracketed tokens in a row, as an end, or -1)
+fn bracket_run_end(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut at = i
+  let mut count = 0
+  while at < n && s.code_unit_at(at) == 0x5B {
+    let mut k = at + 1
+    let mut chars = 0
+    while k < n && s.code_unit_at(k) != 0x5D && chars <= 24 {
+      let (_, w) = scalar_at(s, k)
+      k += w
+      chars += 1
+    }
+    if k >= n || chars < 1 || chars > 24 {
+      break
+    }
+    k += 1
+    while k < n {
+      let (cp, w) = scalar_at(s, k)
+      if !js_space(cp) {
+        break
+      }
+      k += w
+    }
+    at = k
+    count += 1
+  }
+  if count >= 2 { at } else { -1 }
+}
+
+fn replace_bracket_runs(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let mut copied = 0
+  while i < s.length() {
+    let end = if s.code_unit_at(i) == 0x5B { bracket_run_end(s, i) } else { -1 }
+    if end > i {
+      sb.write_substring(s, copied, i)
+      sb.write_string(" ")
+      copied = end
+      i = end
+    } else {
+      i += 1
+    }
+  }
+  sb.write_substring(s, copied, s.length())
+  sb.to_string()
+}
+
+// (`[•·|]?\s*[^\s<]*<(?:\.{3}|…)?\s*$` then `<[^>]*$`: an angle-bracketed address cut off at the end)
+fn cut_truncated_tail(s : String) -> String {
+  let n = s.length()
+  let mut lt = -1
+  for i in 0..<n {
+    if s.code_unit_at(i) == 0x3C {
+      lt = i
+    }
+  }
+  let mut out = s
+  if lt >= 0 {
+    let mut k = lt + 1
+    if s.slice(k, n).starts_with("...") {
+      k += 3
+    } else if s.slice(k, n).starts_with("…") {
+      k += "…".length()
+    }
+    let mut only_space = true
+    while k < n {
+      let (cp, w) = scalar_at(s, k)
+      if !js_space(cp) {
+        only_space = false
+        break
+      }
+      k += w
+    }
+    if only_space {
+      // (back over the word glued to it, the space before that, and a bullet or bar before the space)
+      let mut r = lt
+      while r > 0 {
+        let j = scalar_before(s, r)
+        let (cp, _) = scalar_at(s, j)
+        if js_space(cp) || cp == 0x3C {
+          break
+        }
+        r = j
+      }
+      let mut w0 = r
+      while w0 > 0 {
+        let j = scalar_before(s, w0)
+        let (cp, _) = scalar_at(s, j)
+        if !js_space(cp) {
+          break
+        }
+        w0 = j
+      }
+      if w0 < r && w0 > 0 {
+        let j = scalar_before(s, w0)
+        let (cp, _) = scalar_at(s, j)
+        if cp == 0x2022 || cp == 0xB7 || cp == 0x7C {
+          w0 = j
+        }
+      }
+      out = s.slice(0, w0)
+    }
+  }
+  // (`<[^>]*$`: the first `<` after the last `>`)
+  let m = out.length()
+  let mut gt = -1
+  for i in 0..<m {
+    if out.code_unit_at(i) == 0x3E {
+      gt = i
+    }
+  }
+  for i in (gt + 1)..<m {
+    if out.code_unit_at(i) == 0x3C {
+      return out.slice(0, i)
+    }
+  }
+  out
+}
+
+// (a line's `[ \t]{2,}` runs as one space)
+fn squeeze_blanks(line : String) -> String {
+  let sb = StringBuilder::new()
+  let n = line.length()
+  let mut i = 0
+  while i < n {
+    let c = line.code_unit_at(i)
+    if c == 0x20 || c == 0x09 {
+      let mut k = i
+      while k < n && (line.code_unit_at(k) == 0x20 || line.code_unit_at(k) == 0x09) {
+        k += 1
+      }
+      if k - i >= 2 {
+        sb.write_string(" ")
+      } else {
+        sb.write_substring(line, i, k)
+      }
+      i = k
+    } else {
+      sb.write_substring(line, i, i + 1)
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+// (`^https?://\S+$`, any case)
+fn lone_url_line(line : String) -> Bool {
+  let at = if starts_with_ci(line, 0, "https://") { 8 } else if starts_with_ci(line, 0, "http://") { 7 } else { return false }
+  if at >= line.length() {
+    return false
+  }
+  let mut i = at
+  while i < line.length() {
+    let (cp, w) = scalar_at(line, i)
+    if js_space(cp) {
+      return false
+    }
+    i += w
+  }
+  true
+}
+
+// (`\n{3,}` as two, `\(\s+` as `(`, `\s+\)` as `)`)
+fn tidy_breaks(t : String) -> String {
+  let sb = StringBuilder::new()
+  let n = t.length()
+  let mut i = 0
+  while i < n {
+    let c = t.code_unit_at(i)
+    if c == 0x0A {
+      let mut k = i
+      while k < n && t.code_unit_at(k) == 0x0A {
+        k += 1
+      }
+      sb.write_string(if k - i >= 3 { "\n\n" } else { t.slice(i, k) })
+      i = k
+      continue
+    }
+    if c == 0x28 {
+      sb.write_string("(")
+      let mut k = i + 1
+      while k < n {
+        let (cp, w) = scalar_at(t, k)
+        if !js_space(cp) {
+          break
+        }
+        k += w
+      }
+      i = k
+      continue
+    }
+    let (cp, w) = scalar_at(t, i)
+    if js_space(cp) {
+      let mut k = i
+      while k < n {
+        let (cq, wq) = scalar_at(t, k)
+        if !js_space(cq) {
+          break
+        }
+        k += wq
+      }
+      if k < n && t.code_unit_at(k) == 0x29 {
+        i = k
+        continue
+      }
+      sb.write_substring(t, i, k)
+      i = k
+      continue
+    }
+    sb.write_substring(t, i, i + w)
+    i += w
+  }
+  sb.to_string()
+}
+
+///|
+/// A snippet's words cleaned for a card (`cleanRecommendationText`): mail addresses and URLs in angle brackets out, a
+/// cut-off address at its end out, logo tokens out, a line that is only a URL out, and the leading lines that repeat
+/// `title` out ("" when nothing else is left).
+pub fn clean_recommendation_text(raw : String, title : String) -> String {
+  if raw == "" {
+    return ""
+  }
+  let mut t = cut_matches(raw, fn(s : String, i : Int) { angle_url_end(s, i, ["mailto:"]) })
+  t = cut_matches(t, fn(s : String, i : Int) { angle_url_end(s, i, ["http://", "https://"]) })
+  t = cut_matches(t, angle_domain_end)
+  t = cut_truncated_tail(t)
+  t = replace_bracket_runs(t)
+  let lines : Array[String] = []
+  for line in split_on_newlines(t) {
+    let l = js_trim(squeeze_blanks(line))
+    if l != "" && lone_url_line(l) {
+      continue
+    }
+    lines.push(l)
+  }
+  let want = if title != "" { normalize_comparable(title) } else { "" }
+  let mut first = 0
+  while first < lines.length() && (lines[first] == "" || normalize_comparable(lines[first]) == want) {
+    first += 1
+  }
+  let kept : Array[String] = []
+  for i in first..<lines.length() {
+    kept.push(lines[i])
+  }
+  let cleaned = js_trim(tidy_breaks(join_lines(kept, "\n")))
+  if want != "" && normalize_comparable(cleaned) == want {
+    return ""
+  }
+  cleaned
+}
+
+// (the prefix of `t` among `words` (lower case) at its start, its end, or -1)
+fn lead_word(t : String, words : Array[String]) -> Int {
+  for w in words {
+    if starts_with_ci(t, 0, w) {
+      return w.length()
+    }
+  }
+  -1
+}
+
+fn word_char(cp : Int) -> Bool {
+  (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) || cp == 0x5F
+}
+
+///|
+/// Whether a row's prompt is a reply already written (`isDraftedReplyPrompt`), not a task's instructions repeating
+/// its title and its source's URL.
+pub fn is_drafted_reply_prompt(prompt : String, title : String) -> Bool {
+  let stripped = clean_recommendation_text(prompt, title)
+  if ulen(stripped) < 24 {
+    return false
+  }
+  let has_reply_structure = stripped.contains("\n") ||
+    lead_word(stripped, ["thank you", "thanks", "hello", "hey", "hi", "dear", "你好", "您好", "感谢", "收到", "好的", "目前进展", "关于"]) >= 0
+  // (`^(核查|…|look into|audit)\b`: a boundary after the verb, a word character on one side of it only)
+  let verbs = ["核查", "检查", "查看", "确认", "跟进", "处理", "排查", "审阅", "整理", "汇总", "review", "check", "inspect", "verify", "investigate", "follow up", "look into", "audit"]
+  let mut instruction = false
+  for v in verbs {
+    if starts_with_ci(stripped, 0, v) {
+      let (last, _) = scalar_at(v, scalar_before(v, v.length()))
+      let next_word = if v.length() < stripped.length() {
+        let (cp, _) = scalar_at(stripped, v.length())
+        word_char(cp)
+      } else {
+        false
+      }
+      if word_char(last) != next_word {
+        instruction = true
+        break
+      }
+    }
+  }
+  if instruction && !has_reply_structure {
+    return false
+  }
+  has_reply_structure
+}
+
+///|
+/// One proposed change: its field, its value now, the value proposed.
+#derive(Eq, Debug)
+pub struct FieldDiff {
+  field : String
+  from : String
+  to : String
+}
+
+// (the first of ":" and "：" in `s`, its start and length, or (-1, 0))
+fn first_colon(s : String) -> (Int, Int) {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x3A {
+      return (i, 1)
+    }
+    if s.slice(i, s.length()).starts_with("：") {
+      return (i, "：".length())
+    }
+    let (_, w) = scalar_at(s, i)
+    i += w
+  }
+  (-1, 0)
+}
+
+///|
+/// The `Field: Old -> New` (or `→`) lines of a result as diff rows (`parseFieldDiffLines`).
+pub fn parse_field_diff_lines(text : String) -> Array[FieldDiff] {
+  let out : Array[FieldDiff] = []
+  for raw in split_on_newlines(text) {
+    // (`^[-•*]\s*` off, then trimmed)
+    let mut line = raw
+    if line.starts_with("-") || line.starts_with("*") {
+      line = js_trim_start(line.slice(1, line.length()))
+    } else if line.starts_with("•") {
+      line = js_trim_start(line.slice("•".length(), line.length()))
+    }
+    line = js_trim(line)
+    let (c, cw) = first_colon(line)
+    if c < 1 || ulen(line.slice(0, c)) > 28 {
+      continue
+    }
+    let field = js_trim(line.slice(0, c))
+    let rest = js_trim_start(line.slice(c + cw, line.length()))
+    // (the first arrow after at least one character with words after it)
+    let mut i = 1
+    let mut found : Option[FieldDiff] = None
+    while i < rest.length() && found.is_none() {
+      let arrow = if rest.slice(i, rest.length()).starts_with("->") { 2 } else if rest.slice(i, rest.length()).starts_with("→") { "→".length() } else { 0 }
+      if arrow > 0 {
+        let from = js_trim(rest.slice(0, i))
+        let to = js_trim(rest.slice(i + arrow, rest.length()))
+        if from != "" && to != "" && field != "" {
+          found = Some(FieldDiff::{ field, from, to })
+        }
+      }
+      i += 1
+    }
+    match found {
+      Some(d) => out.push(d)
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// `text` without a leading `author:` (or `author：`) the card's origin already names (`stripDuplicateAuthorPrefix`).
+pub fn strip_duplicate_author_prefix(text : String, author : String) -> String {
+  let a = js_trim(author)
+  if text == "" || a == "" {
+    return text
+  }
+  if !starts_with_ci(text, 0, ascii_lower_of(a)) && !text.starts_with(a) {
+    return text
+  }
+  let mut k = a.length()
+  while k < text.length() {
+    let (cp, w) = scalar_at(text, k)
+    if !js_space(cp) {
+      break
+    }
+    k += w
+  }
+  let rest = text.slice(k, text.length())
+  if rest.starts_with(":") {
+    return js_trim_start(rest.slice(1, rest.length()))
+  }
+  if rest.starts_with("：") {
+    return js_trim_start(rest.slice("：".length(), rest.length()))
+  }
+  text
+}
+
+///|
+/// A semantic tone of an origin's relationship (`originRelationshipTone`).
+pub fn origin_relationship_tone(relationship : String) -> String {
+  match relationship {
+    "mentioned_you" => "mention"
+    "direct_message_to_you" => "dm"
+    "awaiting_your_reply" | "replied_in_your_thread" => "awaiting"
+    "review_requested" | "assigned_to_you" | "assigned_or_mentioned_you" => "review"
+    "authored_by_you_check_failed" => "alert"
+    "invited_you" => "invite"
+    _ => "muted"
+  }
+}
+
+///|
+/// The catalog key naming an origin's relationship (`formatOriginRelationship`), "" for one it does not name.
+pub fn origin_relationship_key(relationship : String) -> String {
+  match relationship {
+    "mentioned_you" => "home_review_rel_mentioned"
+    "direct_message_to_you" => "home_review_rel_dm"
+    "replied_in_your_thread" => "home_review_rel_thread_reply"
+    "awaiting_your_reply" => "home_review_rel_awaiting_reply"
+    "assigned_to_you" => "home_review_rel_assigned"
+    "review_requested_from_you" => "home_review_rel_review_requested"
+    "failed_in_your_repo" => "home_review_rel_check_failed"
+    "invited_you" => "home_review_rel_invited"
+    "in_your_junk_folder" => "home_review_rel_junk"
+    _ => ""
+  }
+}
+
+fn mail_app(app : String) -> Bool {
+  let a = ascii_lower_of(app)
+  a.contains("mail") || a == "gmail" || a == "outlook"
+}
+
+fn chat_app(app : String) -> Bool {
+  let a = ascii_lower_of(app)
+  a.contains("slack") || a.contains("feishu") || a.contains("lark") || a.contains("telegram") || a.contains("wechat") || a.contains("imessage")
+}
+
+///|
+/// A reply Comma drafted (`HomeReviewDraftReply`): its words, and where it goes and what it answers ("" unsaid).
+#derive(Eq, Debug)
+pub struct DraftReply {
+  body : String
+  recipient : String
+  cc : String
+  subject : String
+  channel_label : String
+  context_excerpt : String
+  context_sender : String
+  original_label : String
+  original_url : String
+}
+
+///|
+/// An automation Comma proposes (`HomeReviewAutomationSpec`).
+#derive(Eq, Debug)
+pub struct AutomationSpec {
+  name : String
+  // Where it acts ("" unsaid).
+  reach : String
+  schedule : String
+  prompt : String
+}
+
+///|
+/// What a decision card shows (`HomeReviewBody`): a drafted reply, proposed field changes (with a comment to send,
+/// None: none offered), a proposed automation, or the card's words (its source's, or the summary).
+#derive(Eq, Debug)
+pub enum ReviewBody {
+  BodyDraftReply(DraftReply)
+  BodyFieldDiff(Array[FieldDiff], Option[String])
+  BodyAutomation(AutomationSpec)
+  BodyTaskAction(String)
+}
+
+///|
+/// A decision card's main action (`HomeReviewPrimaryAction`).
+#derive(Eq, Debug)
+pub enum ReviewPrimary {
+  // (a send's label: true Post reply (a chat), false Send reply (mail))
+  PrimarySendReply(Bool)
+  PrimaryApplyChanges
+  PrimaryCreateAutomation
+  PrimaryApproveTask
+  PrimaryStartTask(String)
+  PrimaryOpenUrl(String)
+}
+
+///|
+/// A briefing row as Home's deck decides it (`HomeReviewItem` of kind `routine`, buildHomeReviewItems).
+#derive(Eq, Debug)
+pub struct RoutineReview {
+  id : String
+  title : String
+  // The source's app name (`sourceLabel`), the card's title where the row names no source.
+  source_label : String
+  // Its first link's address ("" none): the header's source link.
+  source_url : String
+  // The app it comes from ("" none): the header's brand colour and the badge's mark.
+  app_id : String
+  origin : RoutineOrigin
+  brief : Option[RoutineBrief]
+  body : ReviewBody
+  primary : ReviewPrimary
+  // The action's own label ("" none): it names the main button where it says more than the card's verb.
+  own_label : String
+  // What Edit in chat stages (`discussPrompt`: the action's prompt, the title for a link).
+  discuss_prompt : String
+  // Where a snooze is kept (`snoozeKey`: the link's address, else the row's id).
+  snooze_key : String
+}
+
+///|
+/// The review of a briefing row of a card titled `card_title`.
+pub fn routine_review(card_title : String, it : RoutineItem) -> RoutineReview {
+  let d = it.detail
+  let title = it.title
+  let source_label = if d.source_name != "" { d.source_name } else { card_title }
+  let quote_clean = clean_recommendation_text(d.quote, title)
+  let (open_href, own_label, action_prompt) = match it.action {
+    Some(a) => if a.kind == "open_url" { (Some(a.href), a.label, title) } else { (None, a.label, a.prompt) }
+    None => (None, "", title)
+  }
+  let cleaned_prompt = clean_recommendation_text(action_prompt, title)
+  let distinct_label = if d.link_label != "" && normalize_comparable(d.link_label) != normalize_comparable(title) { d.link_label } else { "" }
+  let (body, primary) = if d.brief.is_some() {
+    (ReviewBody::BodyTaskAction(quote_clean), ReviewPrimary::PrimaryStartTask(action_prompt))
+  } else if mail_app(d.app_id) && open_href.is_none() && is_drafted_reply_prompt(action_prompt, title) {
+    (
+      ReviewBody::BodyDraftReply(DraftReply::{
+        body: cleaned_prompt,
+        recipient: "",
+        cc: "",
+        subject: if d.origin.subject != "" { d.origin.subject } else { distinct_label },
+        channel_label: "",
+        context_excerpt: quote_clean,
+        context_sender: d.origin.author,
+        original_label: if distinct_label != "" { distinct_label } else { source_label },
+        original_url: d.link_href,
+      }),
+      ReviewPrimary::PrimarySendReply(false),
+    )
+  } else if chat_app(d.app_id) && open_href.is_none() && is_drafted_reply_prompt(action_prompt, title) {
+    (
+      ReviewBody::BodyDraftReply(DraftReply::{
+        body: cleaned_prompt,
+        recipient: "",
+        cc: "",
+        subject: "",
+        channel_label: if d.origin.channel != "" { d.origin.channel } else { distinct_label },
+        context_excerpt: quote_clean,
+        context_sender: d.origin.author,
+        original_label: "",
+        original_url: d.link_href,
+      }),
+      ReviewPrimary::PrimarySendReply(true),
+    )
+  } else {
+    match open_href {
+      Some(h) => (ReviewBody::BodyTaskAction(quote_clean), ReviewPrimary::PrimaryOpenUrl(h))
+      None => (ReviewBody::BodyTaskAction(if quote_clean != "" { quote_clean } else { cleaned_prompt }), ReviewPrimary::PrimaryStartTask(action_prompt))
+    }
+  }
+  RoutineReview::{
+    id: it.id,
+    title,
+    source_label,
+    source_url: d.link_href,
+    app_id: d.app_id,
+    origin: d.origin,
+    brief: d.brief,
+    body,
+    primary,
+    own_label,
+    discuss_prompt: action_prompt,
+    snooze_key: if d.link_href != "" { d.link_href } else { it.id },
+  }
+}
+
+///|
+/// The brand a card's header wears for its source's app (home-desk.css `[data-brand]`, CARD_HEADER_BRANDS over
+/// normalizeProviderBrandName): gmail, outlook, linear, slack, github, calendar, discord, atlassian, feishu,
+/// telegram, whatsapp; "" the neutral grey.
+pub fn card_header_brand(app_id : String) -> String {
+  // (the app's name as a brand: lower case, its letters and digits only)
+  let sb = StringBuilder::new()
+  let a = ascii_lower_of(app_id)
+  for i in 0..<a.length() {
+    let c = a.code_unit_at(i)
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x7A) {
+      sb.write_substring(a, i, i + 1)
+    }
+  }
+  match sb.to_string() {
+    "gmail" | "googlemail" => "gmail"
+    "outlook" | "microsoft" | "microsoftoutlook" => "outlook"
+    "linear" => "linear"
+    "slack" => "slack"
+    "github" => "github"
+    "googlecalendar" | "calendar" => "calendar"
+    "discord" => "discord"
+    "jira" | "confluence" => "atlassian"
+    "feishu" | "lark" => "feishu"
+    "telegram" => "telegram"
+    "whatsapp" => "whatsapp"
+    _ => ""
+  }
+}
+
+///|
+/// A brand's colour (home-desk.css `--fp-card-brand`), as RGBA.
+pub fn card_brand_color(brand : String) -> Option[Int64] {
+  match brand {
+    "gmail" => Some(0xEA4335FFL)
+    "outlook" => Some(0x0078D4FFL)
+    "linear" => Some(0x5E6AD2FFL)
+    "slack" => Some(0x7C3AEDFFL)
+    "github" => Some(0x64748BFFL)
+    "calendar" => Some(0x1A73E8FFL)
+    "discord" => Some(0x5865F2FFL)
+    "atlassian" => Some(0x0052CCFFL)
+    "feishu" => Some(0x3370FFFFL)
+    "telegram" => Some(0x229ED9FFL)
+    "whatsapp" => Some(0x25D366FFL)
+    _ => None
+  }
+}
+
+///|
+/// The main button's words of a briefed card (`resolveBriefPrimaryLabel`) as a catalog key and its argument (`channel`
+/// or `source`, "" none): Ask Comma for a task; else by how the reply goes out.
+pub fn brief_primary_label(brief : RoutineBrief, origin : RoutineOrigin, source_label : String, option : RoutineBriefOption) -> (String, String, String) {
+  if option.effect == "task" {
+    return ("home_review_brief_ask_comma", "", "")
+  }
+  let channel = js_trim(origin.channel)
+  let short = js_trim(short_source_name(source_label))
+  match brief.delivery_mode {
+    "send_as_bot" => if channel != "" { ("home_review_brief_reply_as_bot_channel", "channel", channel) } else { ("home_review_brief_reply_as_bot", "", "") }
+    "send" => if channel != "" { ("home_review_brief_reply_in_channel", "channel", channel) } else { ("home_review_brief_send_reply", "", "") }
+    "draft" => if short != "" { ("home_review_brief_save_source_draft", "source", short) } else { ("home_review_brief_save_draft", "", "") }
+    _ => ("home_review_brief_prepare_reply", "", "")
+  }
+}
+
+///|
+/// A source's everyday name: `Microsoft Outlook` reads `Outlook` (`shortSourceName`).
+pub fn short_source_name(name : String) -> String {
+  if name.starts_with("Microsoft ") && name.length() > "Microsoft ".length() {
+    let rest = name.slice("Microsoft ".length(), name.length())
+    let (cp, _) = scalar_at(rest, 0)
+    if !js_space(cp) {
+      return rest
+    }
+  }
+  name
+}
+
+fn append_url_once(text : String, u : String) -> String {
+  if u == "" || text.contains(u) {
+    text
+  } else {
+    text + "\n\n" + u
+  }
+}
+
+// (where a card's words came from: its source's name and channel, `formatOriginWhere`)
+fn origin_where(r : RoutineReview) -> String {
+  if r.source_label != "" && r.origin.channel != "" {
+    r.source_label + " " + r.origin.channel
+  } else if r.source_label != "" {
+    r.source_label
+  } else {
+    r.origin.channel
+  }
+}
+
+fn zh_lead_verb(t : String) -> Bool {
+  for v in ["请", "帮我", "麻烦", "处理", "核查", "检查", "排查", "回复", "确认", "整理", "查看", "审阅", "跟进"] {
+    if t.starts_with(v) {
+      return true
+    }
+  }
+  false
+}
+
+fn en_lead_verb(t : String) -> Bool {
+  for v in ["please", "help me", "reply", "review", "check", "verify", "investigate", "follow up", "handle", "summarize", "update"] {
+    if starts_with_ci(t, 0, v) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The exact message a card's main action sends to Comma (`buildReviewExecutePrompt`): a verb, where it came from,
+/// its source's address once, and the words as edited (`edited`, "" none) or the chosen option's (`option`, an index of
+/// its brief's options) draft; `zh` the app's language.
+pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, zh : Bool) -> String {
+  let trimmed = js_trim(edited)
+  let where_ = origin_where(r)
+  let mut u = r.source_url
+  if u == "" {
+    match r.body {
+      ReviewBody::BodyDraftReply(d) => u = d.original_url
+      _ => ()
+    }
+  }
+  match r.brief {
+    Some(b) =>
+    if b.options.length() > 0 {
+      let opt = if option >= 0 && option < b.options.length() { b.options[option] } else { b.options[0] }
+      let draft = if trimmed != "" { trimmed } else { js_trim(opt.draft) }
+      let short = js_trim(short_source_name(r.source_label))
+      let target = if where_ != "" { where_ } else { r.title }
+      let sections : Array[String] = []
+      if opt.effect == "reply" {
+        let header = match b.delivery_mode {
+          "send_as_bot" => if zh { "请以 Comma 身份回复（" + target + "）：" + r.title } else { "Reply as Comma on " + target + ": " + r.title }
+          "send" => if zh { "请帮我发送回复（" + target + "）：" + r.title } else { "Send reply on " + target + ": " + r.title }
+          "draft" => {
+            let place = if short != "" { short } else { target }
+            if zh { "请帮我在 " + place + " 存为草稿：" + r.title } else { "Save a draft in " + place + ": " + r.title }
+          }
+          _ => if zh { "请帮我准备回复（" + target + "）：" + r.title } else { "Prepare a reply for " + target + ": " + r.title }
+        }
+        sections.push(header)
+        if b.options.length() > 1 {
+          sections.push(if zh { "选择：" + opt.label } else { "Decision: " + opt.label })
+        }
+        if draft != "" {
+          sections.push(draft)
+        }
+        return append_url_once(join_lines(sections, "\n\n"), u)
+      }
+      let suffix = if where_ != "" { if zh { "（" + where_ + "）" } else { " (" + where_ + ")" } } else { "" }
+      sections.push(if zh { "请帮我处理" + suffix + "：" + r.title } else { "Help me handle" + suffix + ": " + r.title })
+      if normalize_comparable(opt.label) != normalize_comparable(r.title) {
+        sections.push(if zh { "方案：" + opt.label } else { "Action: " + opt.label })
+      }
+      if draft != "" {
+        sections.push(draft)
+      }
+      return append_url_once(join_lines(sections, "\n\n"), u)
+    }
+    None => ()
+  }
+  match r.primary {
+    ReviewPrimary::PrimarySendReply(_) => {
+      let draft = if trimmed != "" {
+        trimmed
+      } else {
+        match r.body {
+          ReviewBody::BodyDraftReply(d) => js_trim(d.body)
+          _ => ""
+        }
+      }
+      let target = if where_ != "" { where_ } else { r.title }
+      let header = if zh { "请帮我回复（" + target + "）：" + r.title } else { "Reply on " + target + ": " + r.title }
+      append_url_once(if draft != "" { header + "\n\n" + draft } else { header }, u)
+    }
+    ReviewPrimary::PrimaryApplyChanges =>
+      match r.body {
+        ReviewBody::BodyFieldDiff(rows, _) => {
+          let changes : Array[String] = []
+          for f in rows {
+            changes.push("- " + f.field + ": " + f.from + " -> " + f.to)
+          }
+          let target = if where_ != "" { " (" + where_ + ")" } else { "" }
+          let sections = [if zh { "请帮我应用以下变更" + target + "：" + r.title } else { "Apply these changes" + target + ": " + r.title }, join_lines(changes, "\n")]
+          if trimmed != "" {
+            sections.push(if zh { "备注：" + trimmed } else { "Comment: " + trimmed })
+          }
+          append_url_once(join_lines(sections, "\n\n"), u)
+        }
+        _ => append_url_once(if trimmed != "" { trimmed } else { r.discuss_prompt }, u)
+      }
+    ReviewPrimary::PrimaryStartTask(prompt) => {
+      let base = if trimmed != "" { trimmed } else if js_trim(prompt) != "" { js_trim(prompt) } else { r.title }
+      let c0 = clean_recommendation_text(base, "")
+      let cleaned = if c0 != "" { c0 } else { r.title }
+      let target = if where_ != "" { if zh { "（来源：" + where_ + "）" } else { " (" + where_ + ")" } } else { "" }
+      let lead = if (zh && zh_lead_verb(cleaned)) || (!zh && en_lead_verb(cleaned)) {
+        cleaned + target
+      } else if zh {
+        "帮我处理：" + cleaned + target
+      } else {
+        "Help me with: " + cleaned + target
+      }
+      append_url_once(lead, u)
+    }
+    _ => append_url_once(if trimmed != "" { trimmed } else { r.discuss_prompt }, u)
+  }
+}
+
+// --- An excerpt's structure (homeReviewProse.ts) ----------------------------------------------------------------------
+
+///|
+/// A block of a card's plain-text excerpt (`HomeProseBlock`): a subject, short `Key: value` facts, a paragraph (with
+/// its lead-in label, "" none), a list, or a rule.
+#derive(Eq, Debug)
+pub enum ProseBlock {
+  ProseHeading(String)
+  ProseMeta(Array[(String, String)])
+  ProseParagraph(String, String)
+  ProseList(Bool, Array[String])
+  ProseDivider
+}
+
+///|
+/// An excerpt read (`HomeProse`): its blocks, and what follows its divider (a signature, a footer).
+#derive(Eq, Debug)
+pub struct Prose {
+  blocks : Array[ProseBlock]
+  footnote : Array[ProseBlock]
+}
+
+// (`^\s*([-*_—])(?:\s*\1){2,}\s*$`)
+fn divider_line(line : String) -> Bool {
+  let t = js_trim(line)
+  if t == "" {
+    return false
+  }
+  let (mark, w) = scalar_at(t, 0)
+  if mark != 0x2D && mark != 0x2A && mark != 0x5F && mark != 0x2014 {
+    return false
+  }
+  let mut count = 0
+  let mut i = 0
+  while i < t.length() {
+    let (cp, cw) = scalar_at(t, i)
+    if cp == mark {
+      count += 1
+    } else if !js_space(cp) {
+      return false
+    }
+    i += cw
+  }
+  let _ = w
+  count >= 3
+}
+
+// (`^\s*[-*•·]\s+(.+)$`: the item's words, or None)
+fn bullet_item(line : String) -> Option[String] {
+  let t = js_trim_start(line)
+  if t == "" {
+    return None
+  }
+  let (cp, w) = scalar_at(t, 0)
+  if cp != 0x2D && cp != 0x2A && cp != 0x2022 && cp != 0xB7 {
+    return None
+  }
+  let rest = t.slice(w, t.length())
+  if rest == "" {
+    return None
+  }
+  let (sp, _) = scalar_at(rest, 0)
+  if !js_space(sp) {
+    return None
+  }
+  let words = js_trim(rest)
+  if words == "" { None } else { Some(words) }
+}
+
+// (`^\s*\d{1,2}[.)、]\s+(.+)$`)
+fn numbered_item(line : String) -> Option[String] {
+  let t = js_trim_start(line)
+  let mut i = 0
+  while i < t.length() && i < 3 && t.code_unit_at(i) >= 0x30 && t.code_unit_at(i) <= 0x39 {
+    i += 1
+  }
+  if i < 1 || i > 2 || i >= t.length() {
+    return None
+  }
+  let mark = if t.code_unit_at(i) == 0x2E || t.code_unit_at(i) == 0x29 { 1 } else if t.slice(i, t.length()).starts_with("、") { "、".length() } else { 0 }
+  if mark == 0 {
+    return None
+  }
+  let rest = t.slice(i + mark, t.length())
+  if rest == "" {
+    return None
+  }
+  let (sp, _) = scalar_at(rest, 0)
+  if !js_space(sp) {
+    return None
+  }
+  let words = js_trim(rest)
+  if words == "" { None } else { Some(words) }
+}
+
+fn label_set(cp : Int) -> Bool {
+  letter_or_number(cp) || cp == 0x20 || cp == 0x27 || cp == 0x26 || cp == 0x2F || cp == 0x28 || cp == 0x29 || cp == 0x2E || cp == 0x23 || cp == 0x2D
+}
+
+// (`labelOf`: a few words, or a few CJK characters, before a colon, and what follows it)
+fn label_of(line : String) -> Option[(String, String)] {
+  if line == "" {
+    return None
+  }
+  let (c, cw) = first_colon(line)
+  if c < 1 {
+    return None
+  }
+  let (first, _) = scalar_at(line, 0)
+  if !letter_or_number(first) {
+    return None
+  }
+  // (the key: up to 31 characters of the set; the white space before the colon is the `\s*`)
+  let before = line.slice(0, c)
+  let mut key_end = before.length()
+  while key_end > 0 {
+    let j = scalar_before(before, key_end)
+    let (cp, _) = scalar_at(before, j)
+    if !js_space(cp) {
+      break
+    }
+    key_end = j
+  }
+  let key = before.slice(0, key_end)
+  let mut i = 0
+  while i < key.length() {
+    let (cp, w) = scalar_at(key, i)
+    if !label_set(cp) {
+      return None
+    }
+    i += w
+  }
+  if ulen(key) > 31 {
+    return None
+  }
+  let value = js_trim(line.slice(c + cw, line.length()))
+  if value == "" {
+    return None
+  }
+  let k = js_trim(key)
+  // (a URL's scheme or a clock time is no label; nor is a reply's or a forward's prefix)
+  if value.starts_with("//") {
+    return None
+  }
+  let mut digits = true
+  for x in 0..<k.length() {
+    let d = k.code_unit_at(x)
+    if d < 0x30 || d > 0x39 {
+      digits = false
+    }
+  }
+  if digits {
+    return None
+  }
+  let lk = ascii_lower_of(k)
+  if lk == "re" || lk == "fw" || lk == "fwd" || lk == "aw" || lk == "sv" || k == "回复" || k == "转发" || k == "答复" {
+    return None
+  }
+  if word_count(k) > 4 {
+    return None
+  }
+  Some((k, value))
+}
+
+fn word_count(t : String) -> Int {
+  let mut n = 0
+  let mut inside = false
+  let mut i = 0
+  while i < t.length() {
+    let (cp, w) = scalar_at(t, i)
+    if js_space(cp) {
+      inside = false
+    } else if !inside {
+      inside = true
+      n += 1
+    }
+    i += w
+  }
+  n
+}
+
+// (`isMetaValue`: a short fact, not a sentence)
+fn meta_value(v : String) -> Bool {
+  if ulen(v) > 48 || word_count(v) > 8 {
+    return false
+  }
+  let mut i = 0
+  while i < v.length() {
+    let (cp, w) = scalar_at(v, i)
+    if cp == 0x2C || cp == 0x3B || cp == 0x21 || cp == 0x3F || cp == 0xFF0C || cp == 0x3002 || cp == 0xFF1B || cp == 0xFF01 || cp == 0xFF1F {
+      return false
+    }
+    if cp == 0x2E {
+      if i + 1 >= v.length() {
+        return false
+      }
+      let (nx, _) = scalar_at(v, i + 1)
+      if js_space(nx) {
+        return false
+      }
+    }
+    i += w
+  }
+  true
+}
+
+// (`SENTENCE_END`)
+fn sentence_end(t : String) -> Bool {
+  if t == "" {
+    return false
+  }
+  let (cp, _) = scalar_at(t, scalar_before(t, t.length()))
+  cp == 0x2E || cp == 0x21 || cp == 0x3F || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0x2026 || cp == 0x29 || cp == 0x5D ||
+  cp == 0xFF09 || cp == 0x300D || cp == 0x300F || cp == 0x22 || cp == 0x27 || cp == 0x201D || cp == 0x2019
+}
+
+fn last_han(t : String) -> Bool {
+  if t == "" {
+    return false
+  }
+  let (cp, _) = scalar_at(t, scalar_before(t, t.length()))
+  han(cp)
+}
+
+fn first_han(t : String) -> Bool {
+  if t == "" {
+    return false
+  }
+  let (cp, _) = scalar_at(t, 0)
+  han(cp)
+}
+
+// (`isWrapped`: a long line stopped mid-sentence goes on in the next)
+fn wrapped(previous : String, next : String) -> Bool {
+  if sentence_end(previous) {
+    return false
+  }
+  if last_han(previous) && first_han(next) {
+    return ulen(previous) >= 25
+  }
+  if ulen(previous) < 50 || next == "" {
+    return false
+  }
+  let c = next.code_unit_at(0)
+  (c >= 0x61 && c <= 0x7A) || c == 0x28
+}
+
+// (the blocks read so far and the one being read: a paragraph (its label, its lines), a list, or meta rows)
+struct ProseReader {
+  blocks : Array[ProseBlock]
+  mut para_label : String
+  para : Array[String]
+  mut list_on : Bool
+  mut list_ordered : Bool
+  list : Array[String]
+  mut meta_on : Bool
+  meta : Array[(String, String)]
+}
+
+fn ProseReader::close(self : ProseReader) -> Unit {
+  if self.para.length() > 0 {
+    self.blocks.push(ProseBlock::ProseParagraph(self.para_label, join_lines(self.para, "\n")))
+  }
+  if self.list_on {
+    self.blocks.push(ProseBlock::ProseList(self.list_ordered, self.list.copy()))
+  }
+  if self.meta_on {
+    self.blocks.push(ProseBlock::ProseMeta(self.meta.copy()))
+  }
+  self.para.clear()
+  self.para_label = ""
+  self.list.clear()
+  self.list_on = false
+  self.meta.clear()
+  self.meta_on = false
+}
+
+fn read_blocks(lines : Array[String]) -> Array[ProseBlock] {
+  let r = ProseReader::{ blocks: [], para_label: "", para: [], list_on: false, list_ordered: false, list: [], meta_on: false, meta: [] }
+  for line in lines {
+    if line == "" {
+      r.close()
+      continue
+    }
+    if divider_line(line) {
+      r.close()
+      r.blocks.push(ProseBlock::ProseDivider)
+      continue
+    }
+    let bullet = bullet_item(line)
+    let numbered = if bullet.is_some() { None } else { numbered_item(line) }
+    let item = match bullet {
+      Some(b) => Some((false, b))
+      None =>
+      match numbered {
+        Some(n) => Some((true, n))
+        None => None
+      }
+    }
+    match item {
+      Some((ordered, words)) => {
+        if !r.list_on || r.list_ordered != ordered {
+          r.close()
+          r.list_on = true
+          r.list_ordered = ordered
+        }
+        r.list.push(words)
+        continue
+      }
+      None => ()
+    }
+    match label_of(line) {
+      Some((k, v)) => {
+        if meta_value(v) {
+          if !r.meta_on {
+            r.close()
+            r.meta_on = true
+          }
+          r.meta.push((k, v))
+        } else {
+          r.close()
+          r.para_label = k
+          r.para.push(v)
+        }
+        continue
+      }
+      None => ()
+    }
+    if r.para.length() > 0 && wrapped(r.para[r.para.length() - 1], line) {
+      r.para.push(line)
+      continue
+    }
+    r.close()
+    r.para.push(line)
+  }
+  r.close()
+  r.blocks
+}
+
+// (`unwrap`: a wrapped paragraph's lines as one run of words, CJK running on without a space)
+fn unwrap_block(b : ProseBlock) -> ProseBlock {
+  match b {
+    ProseBlock::ProseParagraph(label, text) => {
+      let ls = split_on_newlines(text)
+      let mut joined = ls[0]
+      for i in 1..<ls.length() {
+        joined = if last_han(joined) && first_han(ls[i]) { joined + ls[i] } else { joined + " " + ls[i] }
+      }
+      ProseBlock::ProseParagraph(label, joined)
+    }
+    _ => b
+  }
+}
+
+///|
+/// A plain-text excerpt read into blocks (`readHomeProse`): its first short line a subject when the rest follows it,
+/// what follows a divider its footnote (cut off mid-sentence, it says so with "…").
+pub fn read_home_prose(raw : String) -> Prose {
+  let lines : Array[String] = []
+  for l in split_on_newlines(no_returns(raw)) {
+    lines.push(js_trim(l))
+  }
+  let mut divider = -1
+  for i, l in lines {
+    if divider < 0 && divider_line(l) {
+      divider = i
+    }
+  }
+  let body : Array[String] = []
+  let tail : Array[String] = []
+  for i, l in lines {
+    if divider < 0 || i < divider {
+      body.push(l)
+    } else if i > divider {
+      tail.push(l)
+    }
+  }
+  let blocks : Array[ProseBlock] = []
+  for b in read_blocks(body) {
+    blocks.push(unwrap_block(b))
+  }
+  if blocks.length() > 1 {
+    match blocks[0] {
+      ProseBlock::ProseParagraph(label, text) =>
+      if label == "" && ulen(text) <= 140 && !text.contains("\n") && !ends_with_any(text, [".", "!", "?", "。", "！", "？", ":", "："]) {
+        blocks[0] = ProseBlock::ProseHeading(text)
+      }
+      _ => ()
+    }
+  }
+  let footnote : Array[ProseBlock] = []
+  for b in read_blocks(tail) {
+    footnote.push(unwrap_block(b))
+  }
+  if footnote.length() > 0 {
+    match footnote[footnote.length() - 1] {
+      ProseBlock::ProseParagraph(label, text) => if !sentence_end(text) { footnote[footnote.length() - 1] = ProseBlock::ProseParagraph(label, text + "…") }
+      _ => ()
+    }
+  }
+  Prose::{ blocks, footnote }
+}
+
+// (`\r\n?` as `\n`)
+fn no_returns(t : String) -> String {
+  if !t.contains("\r") {
+    return t
+  }
+  let sb = StringBuilder::new()
+  let n = t.length()
+  let mut i = 0
+  while i < n {
+    let c = t.code_unit_at(i)
+    if c == 0x0D {
+      sb.write_string("\n")
+      if i + 1 < n && t.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+    } else {
+      sb.write_substring(t, i, i + 1)
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn ends_with_any(t : String, xs : Array[String]) -> Bool {
+  for x in xs {
+    if t.ends_with(x) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether an excerpt is one line of thought (a paragraph, or one `Key: value`) that reads best as written
+/// (`isPlainProse`).
+pub fn is_plain_prose(p : Prose) -> Bool {
+  if p.footnote.length() > 0 || p.blocks.length() > 1 {
+    return false
+  }
+  if p.blocks.length() == 0 {
+    return true
+  }
+  match p.blocks[0] {
+    ProseBlock::ProseParagraph(_, _) => true
+    ProseBlock::ProseMeta(rows) => rows.length() == 1
+    _ => false
+  }
+}
+
+// (a dotted IPv4 address's four parts, None when the host is not one)
+fn ipv4_parts(host : String) -> Option[Array[Int]] {
+  let parts : Array[Int] = []
+  let mut v = 0
+  let mut digits = 0
+  for i in 0..<(host.length() + 1) {
+    if i == host.length() || host.code_unit_at(i) == 0x2E {
+      if digits == 0 || v > 255 {
+        return None
+      }
+      parts.push(v)
+      v = 0
+      digits = 0
+    } else {
+      let c = host.code_unit_at(i)
+      if c < 0x30 || c > 0x39 || digits >= 3 {
+        return None
+      }
+      v = v * 10 + (c - 0x30)
+      digits += 1
+    }
+  }
+  if parts.length() == 4 { Some(parts) } else { None }
+}
+
+///|
+/// Whether a media row's picture may be fetched for its thumbnail (P2-040, over the contract's credential-free
+/// `https`): https only, no user in its address, and no host of this machine or its network (localhost, a `.local`,
+/// `.internal` or `.lan` name, a name without a dot, a loopback, private, link-local or carrier-grade IPv4 address, an
+/// IPv6 literal).
+pub fn safe_thumbnail_url(u : String) -> Bool {
+  if !starts_with_ci(u, 0, "https://") {
+    return false
+  }
+  let rest = u.slice(8, u.length())
+  let mut end = 0
+  while end < rest.length() {
+    let c = rest.code_unit_at(end)
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C {
+      break
+    }
+    end += 1
+  }
+  let authority = rest.slice(0, end)
+  if authority == "" || authority.contains("@") || authority.starts_with("[") {
+    return false
+  }
+  let mut colon = -1
+  for i in 0..<authority.length() {
+    if authority.code_unit_at(i) == 0x3A {
+      colon = i
+    }
+  }
+  let named = ascii_lower_of(if colon >= 0 { authority.slice(0, colon) } else { authority })
+  let host = if named.ends_with(".") { named.slice(0, named.length() - 1) } else { named }
+  if host == "" || !host.contains(".") || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
+    return false
+  }
+  match ipv4_parts(host) {
+    Some(p) => !(p[0] == 0 || p[0] == 10 || p[0] == 127 || (p[0] == 169 && p[1] == 254) || (p[0] == 172 && p[1] >= 16 && p[1] <= 31) || (p[0] == 192 && p[1] == 168) || (p[0] == 100 && p[1] >= 64 && p[1] <= 127))
+    None => true
   }
 }

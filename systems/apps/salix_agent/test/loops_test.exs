@@ -1356,6 +1356,33 @@ defmodule SalixAgent.LoopsTest do
       end
     end
 
+    # `Loops.Host` runs a tool capability inside a `:tool` dependency job that
+    # holds one of the Tenant's slots. The tool must run under that slot: at
+    # a per-Tenant limit of one it would otherwise wait on itself until the
+    # host call's deadline.
+    test "a Loop's tool call runs under the host call's own Tenant slot", %{ctx: ctx, sha: sha} do
+      previous = SystemsRuntime.get_env(:salix_agent, :dependency_max_children_per_tenant)
+      SystemsRuntime.put_env(:salix_agent, :dependency_max_children_per_tenant, 1)
+      on_exit(fn -> restore(:salix_agent, :dependency_max_children_per_tenant, previous) end)
+
+      ref = create!(ctx, sha) |> loop_ref()
+      args = %{"connect_id" => "lk1", "message_id" => "om_1"}
+
+      {:ok, job} =
+        SalixAgent.DependencyJob.start(
+          :tool,
+          ref.tenant_id,
+          fn -> Capabilities.call(ref, "im_api.lark.get_message", args) end,
+          timeout_ms: 5_000
+        )
+
+      settle_receive({:dependency_job_result, token, result})
+      assert token == job.token
+      assert {:ok, %{"error" => false}} = result
+      :ok = SalixAgent.DependencyJob.complete(job)
+      assert_received {:provider_call, _, "lark", "lark.get_message", _}
+    end
+
     test "a read the Agent's manual no longer lists is refused before it reaches the provider",
          %{ctx: ctx, sha: sha} do
       ref = create!(ctx, sha) |> loop_ref()

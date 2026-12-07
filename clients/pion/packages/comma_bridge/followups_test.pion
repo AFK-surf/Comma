@@ -170,6 +170,7 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     error: None,
     history_known: true,
     reply_to: None,
+    participant_status: None,
   }
   let cards = comma_core::ChatCards::{
     questions: [],

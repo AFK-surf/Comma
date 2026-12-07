@@ -1,0 +1,161 @@
+// The command palette's state against AppCommandPalette.tsx and searchText.ts: the words' marks
+// (`findTextHighlights`), a Message hit's excerpt (`firstHighlightExcerpt`), what the server found listed for the words
+// shown only, the Comma mark while the Tasks are searched with nothing else to list and the empty states' reasons, the
+// preview's Task, the shortcut again closing it, a hit opened at its Message, a found file opened in its Task's Chat
+// Sidebar, and the application menu's commands as their owners enable and run them.
+
+fn en_title(s : Shortcut) -> String {
+  match s {
+    Shortcut::GoInbox => "Go to Inbox"
+    Shortcut::GoDrive => "Go to Drive"
+    _ => s.title_key()
+  }
+}
+
+fn ms(xs : Array[(Int, Int)]) -> String {
+  let b = StringBuilder::new()
+  for x in xs {
+    b.write_string(x.0.to_string() + "-" + x.1.to_string() + ";")
+  }
+  b.to_string()
+}
+
+fn hit(id : String, title : String, message : String) -> TaskHit {
+  TaskHit::{ id, title, title_marks: [], excerpt: "", excerpt_marks: [], message, updated_ms: 0L }
+}
+
+test "marks: each word of the query wherever it is, any case, longest first, a span meeting the one before joined" {
+  let a = ms(find_text_highlights("Weekly report", "rep"))
+  debug_assert(a == "7-10;", "rep in report: \{a}")
+  let b = ms(find_text_highlights("Weekly REPORT", "report week"))
+  debug_assert(b == "0-4;7-13;", "two words, any case: \{b}")
+  let c = ms(find_text_highlights("abcabc", "abc bc"))
+  debug_assert(c == "0-6;", "meeting spans joined: \{c}")
+  // (the string's own offsets: 周 and 报 three bytes each)
+  let d = ms(find_text_highlights("周报 bluebird", "bluebird"))
+  debug_assert(d == "7-15;", "after CJK: \{d}")
+  // (the server's spans count UTF-16 code units)
+  debug_assert(utf16_span("周报 bluebird", (3, 11)) == (7, 15) && utf16_span("a😀b", (1, 3)) == (1, 5), "UTF-16 spans as the string's offsets")
+  debug_assert(find_text_highlights("Weekly", "").length() == 0, "no words, no marks")
+}
+
+test "excerpt: the first span 12 characters from the start, 36 after, an ellipsis where cut, the span moved with it" {
+  let text = "0123456789abcdefghijklmnopqrstuvwxyz bluebird and then a great many more words follow it here"
+  let (ex, marks) = first_highlight_excerpt(text, [(37, 45)])
+  debug_assert(ex.starts_with("…") && ex.ends_with("…"), "cut both ends: \{ex}")
+  debug_assert(marks.length() == 1, "one span: \{ms(marks)} in \{ex}")
+  let (s, e) = marks[0]
+  // (the ellipsis three bytes, then 12 characters before the word)
+  debug_assert(ex.view(s, e).to_string() == "bluebird" && s == 15, "the span moved: \{s} \{e}")
+  let (short, m2) = first_highlight_excerpt("I saw a bluebird today", [(8, 16)])
+  debug_assert(short == "I saw a bluebird today" && ms(m2) == "8-16;", "short text whole: \{short} \{ms(m2)}")
+  let (bad, m3) = first_highlight_excerpt("abc", [(2, 9)])
+  debug_assert(bad == "abc" && m3.length() == 0, "a span outside: the text as it is")
+}
+
+test "groups: the server's Tasks and files for the words shown only; none known, the titles matched here" {
+  let found = Some(PaletteFound::{
+    query: "bluebird",
+    status: "ready",
+    hits: [hit("c_weekly", "周报", "m_7")],
+    files: [TaskFileHit::{ task: "c_t", task_title: "T", message: "m_1", index: 0, name: "bluebird.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }],
+  })
+  let g = palette_groups("bluebird", fixture_tasks(), fixture_files(), en_title, found~)
+  debug_assert(g.length() == 2 && g[0].heading == "search_palette_tasks" && g[0].entries == [PaletteEntry::PaletteHit("c_weekly")], "the hit")
+  debug_assert(g[1].heading == "search_palette_files" && g[1].entries == [PaletteEntry::PaletteTaskFile("c_t", "m_1", 0)], "the file")
+  // (other words typed since: what was found for the words before is not listed)
+  debug_assert(palette_groups("bluebirds", fixture_tasks(), fixture_files(), en_title, found~).length() == 0, "stale found not listed")
+  // (no search here: the titles matched as before)
+  let local = palette_groups("冒烟", fixture_tasks(), fixture_files(), en_title)
+  debug_assert(local.length() == 1 && local[0].entries == [PaletteEntry::PaletteTask("t-smoke")], "matched here")
+}
+
+test "shows: the Comma mark while searching with no action; unavailable, invalid or no results with nothing" {
+  let searching = Some(PaletteFound::{ query: "zzz", status: "searching", hits: [], files: [] })
+  let g = palette_groups("zzz", [], [], en_title, found=searching)
+  debug_assert(palette_shows("zzz", g, searching) == PaletteShows::PaletteWaits, "waits")
+  // (an action named: the action shows at once, no waiting)
+  let drive = palette_groups("drive", [], [], en_title, found=Some(PaletteFound::{ query: "drive", status: "searching", hits: [], files: [] }))
+  debug_assert(palette_shows("drive", drive, Some(PaletteFound::{ query: "drive", status: "searching", hits: [], files: [] })) == PaletteShows::PaletteRows, "actions show")
+  let failed = Some(PaletteFound::{ query: "zzz", status: "error", hits: [], files: [] })
+  debug_assert(palette_shows("zzz", palette_groups("zzz", [], [], en_title, found=failed), failed) == PaletteShows::PaletteEmpty("search_palette_unavailable"), "unavailable")
+  let invalid = Some(PaletteFound::{ query: "zzz", status: "invalid", hits: [], files: [] })
+  debug_assert(palette_shows("zzz", [], invalid) == PaletteShows::PaletteEmpty("search_palette_invalid_query"), "invalid")
+  let none = Some(PaletteFound::{ query: "zzz", status: "ready", hits: [], files: [] })
+  debug_assert(palette_shows("zzz", [], none) == PaletteShows::PaletteEmpty("search_palette_no_results"), "none")
+  // (words the search has not answered yet: still waiting)
+  debug_assert(palette_shows("zzzz", [], none) == PaletteShows::PaletteWaits, "older words' answer: waiting")
+}
+
+test "preview: the rested-on or keyed Task while listed, else the first row's, else the first Task" {
+  let rows = [PaletteEntry::PaletteTask("a"), PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b")]
+  debug_assert(palette_preview(rows, "") == "a" && palette_preview(rows, "b") == "b", "the first row's, else the chosen one")
+  let action_first = [PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b")]
+  debug_assert(palette_preview(action_first, "") == "b", "an action first: the first Task")
+  debug_assert(palette_preview(rows, "gone") == "a", "one no longer listed is let go")
+}
+
+test "the shortcut again closes the palette; typing asks the host to search the words, closing lets go" {
+  let m = AppModel::new(platform=Platform::MacOS)
+  let fx = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 0.0, false))
+  debug_assert(fx == [Effect::OpenSearch] && m.palette.get() != None, "opens")
+  let typed = m.dispatch(AppAction::PaletteType(" abc "))
+  debug_assert(typed == [Effect::More(MoreCmd::SearchPalette("abc"))], "asked")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "abc", status: "searching", hits: [], files: [] })))))
+  let fx2 = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 1000.0, true))
+  debug_assert(m.palette.get() == None && fx2 == [Effect::More(MoreCmd::SearchPalette(""))] && m.more.palette_found.get() == None, "closed, the search let go")
+}
+
+test "a hit opens its Task at the Message that matched: the find bar on the words, that match shown once found" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::PaletteType("bluebird"))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
+  let fx = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly")))
+  debug_assert(m.palette.get() == None && m.route.get() == Route::Tasks(m.tasks_view.get(), None, Some("c_weekly")), "routed")
+  debug_assert(fx.contains(Effect::More(MoreCmd::Search("c_weekly", "bluebird"))), "the Task's Messages searched")
+  debug_assert(m.more.search_for.get() == "c_weekly" && m.more.search_query.get() == "bluebird", "the find bar on the words")
+  // (the matches come, the first shown: the core is stepped to the hit's)
+  let back = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_7", "m_9"], at: 0, status: "ready" })))))
+  debug_assert(back == [Effect::More(MoreCmd::SearchStep("c_weekly", 1))] && m.search_hit() == Some("m_7"), "the hit's Message shown")
+}
+
+test "a found file opens its Task with the file in the Chat Sidebar's preview" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::PaletteType("q3"))
+  let f = TaskFileHit::{ task: "t-q4", task_title: "整理 Q4 季度报告", message: "m_1", index: 2, name: "q3.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "q3", status: "ready", hits: [], files: [f] })))))
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteTaskFile("t-q4", "m_1", 2)))
+  debug_assert(m.route.get() == Route::Tasks(m.tasks_view.get(), None, Some("t-q4")), "its Task")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Files && m.more.preview_tabs.get().active == Some("att:m_1:2"), "its tab shown")
+  debug_assert(m.more.preview_names.get().contains(("att:m_1:2", "q3.xlsx")), "its name known")
+}
+
+test "menu commands: none without the application menu; enabled as their owners say, each run as its owner does" {
+  let m = AppModel::new()
+  debug_assert(m.palette_menus() == [], "not the desktop: none")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Abilities(["reset", app_menu, "meeting"]))))
+  let on = m.palette_menus()
+  debug_assert(on.contains(MenuCommand::CheckUpdates) && on.contains(MenuCommand::RecordStart) && !on.contains(MenuCommand::RecordStop), "update, start")
+  debug_assert(!on.contains(MenuCommand::DriveUpload) && on.contains(MenuCommand::BrowserNewTab) && !on.contains(MenuCommand::BrowserCloseTab), "not on Drive, no tab")
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  debug_assert(m.palette_menus().contains(MenuCommand::DriveUpload) && m.palette_menus().contains(MenuCommand::DriveUploadFolder), "on Drive")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let up = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMenu(MenuCommand::DriveUpload)))
+  debug_assert(up == [Effect::Surface(SurfaceFx::PickFiles(PickFor::PickUpload))] && m.palette.get() == None, "Upload Files asks the picker")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let folder = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMenu(MenuCommand::DriveUploadFolder)))
+  debug_assert(folder == [Effect::Surface(SurfaceFx::PickFiles(PickFor::PickUploadFolder))], "Upload Folder")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let check = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMenu(MenuCommand::CheckUpdates)))
+  debug_assert(check == [Effect::CheckUpdates] && !m.palette_menus().contains(MenuCommand::CheckUpdates), "checking, not offered again meanwhile")
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMenu(MenuCommand::GoShortcuts)))
+  debug_assert(m.settings.get() != None, "Keyboard Shortcuts opens Settings")
+  // (words find a command in either language or by its keywords)
+  let menus = [(MenuCommand::CheckUpdates, "检查更新", "Check for Updates"), (MenuCommand::RecordStart, "开始录制", "Start Recording")]
+  let found = palette_groups("update", [], [], en_title, menus~)
+  debug_assert(found.length() == 1 && found[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::CheckUpdates)], "by English")
+  debug_assert(palette_groups("更新", [], [], en_title, menus~)[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::CheckUpdates)], "by Chinese")
+  debug_assert(palette_groups("会议录音", [], [], en_title, menus~)[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::RecordStart)], "by keyword")
+}

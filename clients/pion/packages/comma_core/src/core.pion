@@ -43,6 +43,8 @@ enum Pending {
   Conn(Int, ConnReq)
   // The chat's files, search, mentions and Tasks together (chat_more.pion): (generation, epoch, request).
   ChatX(Int, Int, ChatXReq)
+  // Credential-free public endpoints (IM guest claim preview, Public Task Share): (domain_gen, request).
+  Public(Int, PublicReq)
   // Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion): (generation, epoch, request).
   Team(Int, Int, TeamReq)
 }
@@ -69,6 +71,11 @@ enum Timer {
   CaptchaTimeout(Int)
   Live(LiveTimer)
   Conn(ConnTimer)
+  ImClaimRetry(Int, Int)
+  // The composers' unsent words typed since the last write go to the device's store (chat.pion `set_composer`).
+  DraftFlush
+  // The command palette's words stayed typed long enough to be asked (`search.ts` DEBOUNCE_MS); (the search state's epoch, its query's turn).
+  PaletteSearch(Int, Int)
 }
 
 enum AttemptKind {
@@ -125,6 +132,7 @@ pub struct ChatState {
   // The message the next send replies to, and each send's (by its request id) for its retries.
   mut reply_to : Option[String]
   reply_for : Map[String, String]
+  mut participant_status : Option[comma_protocol::ParticipantStatus]
 }
 
 pub enum BootstrapStatus {
@@ -151,6 +159,7 @@ pub struct TasksState {
   // (`refreshed`, tasks.ts).
   mut paged : Bool
   mut first_ids : Array[String]
+  participants : Map[String, Array[comma_protocol::TaskParticipantEntry]]
 }
 
 pub struct Settings {
@@ -206,6 +215,9 @@ pub struct Core {
   mut ver_settings : Int
   // What the store kept, read at start; an account's part is applied when that account opens.
   kept : Map[String, String]
+  // Unsent words changed in `kept` and not yet written to the device's store (key -> words), and the timer writing them.
+  drafts_unsaved : Map[String, String]
+  mut drafts_timer : Option[Int]
   // Google window grants by attempt epoch (told how the sign-in ended).
   google_grant : Map[Int, String]
   mut reprobe_idx : Int
@@ -241,6 +253,10 @@ pub fn default_settings() -> Settings {
   Settings::{ theme: Theme::System, hue: 250.0, locale: LocalePref::SystemLocale, dev_api: "" }
 }
 
+pub fn Core::now_ms(self : Core) -> Int64 {
+  self.now
+}
+
 fn new_tasks_state() -> TasksState {
   TasksState::{
     items: [],
@@ -256,11 +272,13 @@ fn new_tasks_state() -> TasksState {
     facets: comma_protocol::no_task_facets(),
     paged: false,
     first_ids: [],
+    participants: Map::new(),
   }
 }
 
 pub fn Core::new(info : HostInfo) -> Core {
   let kind = match info.client_kind {
+    comma_protocol::ClientKind::Web => comma_protocol::AuthorityKind::WebCookie
     comma_protocol::ClientKind::Android => comma_protocol::AuthorityKind::AndroidKeystore
     comma_protocol::ClientKind::Ios => comma_protocol::AuthorityKind::SwiftuiKeychain
     comma_protocol::ClientKind::Electron => comma_protocol::AuthorityKind::ElectronMain
@@ -312,6 +330,8 @@ pub fn Core::new(info : HostInfo) -> Core {
     ver_tasks: 0,
     ver_settings: 0,
     kept: Map::new(),
+    drafts_unsaved: Map::new(),
+    drafts_timer: None,
     google_grant: Map::new(),
     reprobe_idx: 0,
     told_lease: None,
@@ -410,7 +430,10 @@ fn Core::auth_request(
   p : Pending,
 ) -> Int {
   let id = self.fresh_id()
-  let headers : Array[(String, String)] = [("accept", "application/json")]
+  let headers : Array[(String, String)] = [
+    ("accept", "application/json"),
+    (comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER),
+  ]
   let b = match body {
     Some(j) => {
       headers.push(("content-type", "application/json"))
@@ -444,6 +467,9 @@ fn Core::api_request_within(
     Some(lease) => {
       let id = self.fresh_id()
       let headers = self.base_headers()
+      if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) {
+        headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
+      }
       let b = match body {
         Some(j) => {
           headers.push(("content-type", "application/json"))
@@ -510,6 +536,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::StreamChunk(id, bytes) => self.on_stream_chunk(id, bytes)
     Input::StreamEnded(id, reason) => self.on_stream_ended(id, reason)
     Input::TimerFired(id) => self.on_timer(id)
+    Input::DownloadDone(id, r) => self.on_download_done(id, r)
     Input::VaultRead(id, r) => self.on_vault_read(id, r)
     Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
     Input::GoogleGranted(id, r) => self.on_google(id, r)
@@ -543,6 +570,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
       self.ver_tasks = self.ver_tasks + 1
     }
     CoreCmd::OpenTask(conv) => self.open_task(conv)
+    CoreCmd::OpenTaskIn(group, conv) => if group != "" && conv != "" { self.open_chat(group, conv) }
     CoreCmd::RefreshTasks => self.refresh_tasks()
     CoreCmd::SetTheme(t) => self.update_settings(Settings::{ ..self.settings, theme: t })
     CoreCmd::SetHue(h) => self.update_settings(Settings::{ ..self.settings, hue: normalize_hue(h) })
@@ -582,6 +610,9 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
     Timer::Conn(t) => self.on_conn_timer(t)
+    Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
+    Timer::DraftFlush => self.flush_drafts()
+    Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
   }
 }
 
@@ -631,6 +662,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
     Pending::Conn(gen, req) => self.on_conn_http(gen, req, r, timed_out)
     Pending::ChatX(gen, epoch, req) => self.on_chatx_http(gen, epoch, req, r, timed_out)
+    Pending::Public(gen, req) => self.on_public_http(gen, req, r, timed_out)
     Pending::Team(gen, epoch, req) => self.on_team_http(gen, epoch, req, r, timed_out)
   }
 }

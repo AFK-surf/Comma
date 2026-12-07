@@ -302,7 +302,11 @@ defmodule SalixWeb.EnvGetTest do
     refute Map.has_key?(runtime, "reasoning_effort")
 
     assert {:ok, env_get} = EnvDispatch.get_device(ctx.agent["agent_id"], binding.device_id)
-    assert Map.take(exact, Map.keys(env_get)) == env_get
+    # device.get adds one field the record does not hold: `tasks_readiness`,
+    # derived from the record's public capabilities.
+    {tasks_readiness, from_record} = Map.pop(env_get, "tasks_readiness")
+    assert tasks_readiness == "device_needs_station"
+    assert Map.take(exact, Map.keys(from_record)) == from_record
 
     {:ok, api_key} = Tenants.create_api_key(ctx.tenant_id, %{"name" => "public DTO test"})
 
@@ -384,6 +388,76 @@ defmodule SalixWeb.EnvGetTest do
                "ls ~/.stillfail",
                %{}
              )
+  end
+
+  # What an Agent reads about a device says whether it takes Tasks, as the
+  # device's page does, and which station it runs. An Agent that read neither
+  # took a ready desktop station for a device with no station.
+  test "device.get and device.list say whether a connected device takes Tasks", ctx do
+    station_device_id = Ids.new_device_id()
+
+    {:ok, _transport_id, station} =
+      Registry.connect("desktop-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => station_device_id,
+        "connector_id" => "desktop-station",
+        "station_id" => "desktop-station-id",
+        "name" => "MacBook Pro",
+        "capabilities" => %{"tasks" => 2}
+      })
+
+    old_connector_device_id = Ids.new_device_id()
+
+    {:ok, _transport_id, _device} =
+      Registry.connect("old-connector-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => old_connector_device_id,
+        "connector_id" => "old-connector",
+        "name" => "MacBook-Pro.local",
+        "capabilities" => %{"runtime_probe" => true}
+      })
+
+    # A computer below Full access reports its access and no Tasks capability,
+    # and still proves its station. Its user raises Access and installs nothing.
+    read_only_device_id = Ids.new_device_id()
+
+    {:ok, _transport_id, _device} =
+      Registry.connect("read-only-node", %{
+        "tenant_id" => ctx.tenant_id,
+        "group_id" => ctx.group_id,
+        "device_id" => read_only_device_id,
+        "connector_id" => "read-only-station",
+        "station_id" => "read-only-station-id",
+        "name" => "Mac mini",
+        "capabilities" => %{"access" => "read"}
+      })
+
+    assert {:ok, device} = EnvDispatch.get_device(ctx.agent["agent_id"], station_device_id)
+    assert device["tasks_readiness"] == "ready"
+    assert device["station_id"] == "desktop-station-id"
+
+    assert {:ok, read_only} = EnvDispatch.get_device(ctx.agent["agent_id"], read_only_device_id)
+    assert read_only["tasks_readiness"] == "device_needs_access"
+    assert read_only["station_id"] == "read-only-station-id"
+
+    assert {:ok, %{devices: devices}} =
+             EnvDispatch.list_devices(ctx.agent["agent_id"], limit: 100)
+
+    listed = Map.new(devices, &{&1["device_id"], &1})
+
+    assert %{"tasks_readiness" => "ready", "station_id" => "desktop-station-id"} =
+             listed[station_device_id]
+
+    assert listed[old_connector_device_id]["tasks_readiness"] == "device_needs_station"
+    assert listed[read_only_device_id]["tasks_readiness"] == "device_needs_access"
+
+    # Said only of a current connection: `status` says when there is none.
+    assert {:ok, _} = Registry.mark_disconnected(station["connector_run_id"])
+    assert {:ok, offline} = EnvDispatch.get_device(ctx.agent["agent_id"], station_device_id)
+    assert offline["status"] == "disconnected"
+    refute Map.has_key?(offline, "tasks_readiness")
   end
 
   test "missing, cross-scope, mismatched, and failed exact device reads do not fall back", ctx do

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCommaMessages } from "@comma/i18n/react";
+import { getNativeBridge } from "@comma/native-bridge";
 import { Button } from "@comma/ui/components/Button";
 import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dialog } from "@comma/ui/components/dialog";
@@ -52,6 +53,11 @@ import { ProviderMark, QuotaMeters } from "./ProviderMarks";
 import { useRouterRenamed } from "../router-identity/RouterIdentityProvider";
 import { useSubscriptionSignIn } from "./useSubscriptionSignIn";
 import { tokenDanceAvailable, useTokenDanceConnect } from "./useTokenDanceConnect";
+import {
+  LOCAL_MODEL_RUNTIMES,
+  type LocalModelRuntime,
+  useLocalModelServers,
+} from "./useLocalModelServers";
 import { useSettingsSubpage } from "../settingsPageTrail";
 
 type ConnectMethod = "api_key" | "subscription";
@@ -74,6 +80,20 @@ type View =
     }
   | { kind: "tokendance" }
   | { kind: "profile"; id: string }
+  | { kind: "local-model"; runtime: LocalModelRuntime }
+  | {
+      kind: "local-model-connect";
+      runtime: LocalModelRuntime;
+      address: string;
+      key: string;
+      /** The station already has a key for this runtime: an empty field keeps it. */
+      keyed: boolean;
+      editing: boolean;
+      /** Set once the reader types an address, so switching runtime keeps their input. */
+      addressEdited: boolean;
+      busy: boolean;
+      error?: string | undefined;
+    }
   | {
       kind: "replace-key";
       id: string;
@@ -86,9 +106,13 @@ type View =
 const modelsPage = (view: View) =>
   view.kind === "connect"
     ? `connect:${view.preset}`
-    : view.kind === "profile" || view.kind === "replace-key"
-      ? `${view.kind}:${view.id}`
-      : view.kind;
+    : view.kind === "local-model"
+      ? `local-model:${view.runtime}`
+      : view.kind === "local-model-connect"
+        ? `local-model-connect:${view.editing ? view.runtime : "new"}`
+        : view.kind === "profile" || view.kind === "replace-key"
+          ? `${view.kind}:${view.id}`
+          : view.kind;
 
 const protocolLabels: Record<ModelProtocol, string> = {
   chat_completions: "OpenAI Chat Completions",
@@ -96,7 +120,15 @@ const protocolLabels: Record<ModelProtocol, string> = {
   anthropic: "Anthropic Messages",
 };
 
+const localModelAgentName = (runtime: LocalModelRuntime) =>
+  runtime === "codex" ? "Codex" : "Claude Code";
+
+const localModelProtocol = (runtime: LocalModelRuntime) =>
+  runtime === "codex" ? protocolLabels.responses : protocolLabels.anthropic;
+
 const tokenDanceName = "TokenDance";
+/** Plans the catalog no longer lists, which existing profiles still name. */
+const retiredSourceNames: Record<string, string> = { gemini: "Gemini" };
 /** The resets a plan holds, a kind each (a ChatGPT plan's reset credits, one kind). */
 const resetOffers = (account: ShownProfile): QuotaResetOffer[] => {
   if (account.quota?.resets?.length) return account.quota.resets;
@@ -144,7 +176,17 @@ const expiryTimes = (offer: QuotaResetOffer) => {
 
 /** Which form a view is, whatever its field values. */
 const formKey = (view: View) =>
-  `${view.kind}:${"preset" in view ? view.preset : "id" in view ? view.id : ""}`;
+  `${view.kind}:${
+    "preset" in view
+      ? view.preset
+      : "id" in view
+        ? view.id
+        : "runtime" in view
+          ? view.kind === "local-model-connect" && !view.editing
+            ? "new"
+            : view.runtime
+          : ""
+  }`;
 
 /**
  * Whether a pasted value is a whole callback: an address carrying `code=`, or
@@ -242,6 +284,8 @@ export function useModelsCategory(enabled: boolean): {
 } {
   const m = useCommaMessages();
   const call = useCall();
+  const bridge = getNativeBridge();
+  const isElectron = bridge.platform === "electron";
   // A renamed Router's name shows in this window's chats at once.
   const routerRenamed = useRouterRenamed();
   const prefer = useWorkspacePreference();
@@ -251,6 +295,9 @@ export function useModelsCategory(enabled: boolean): {
     enabled && prefer !== undefined ? { topic: "models", prefer } : null
   );
   const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
+  const [checkingLocalModel, setCheckingLocalModel] = useState<
+    ReadonlySet<LocalModelRuntime>
+  >(new Set());
   const [actionError, setActionError] = useState<string>();
   const [agentErrors, setAgentErrors] = useState<Record<string, string>>({});
   const [taskModelError, setTaskModelError] = useState<string>();
@@ -258,6 +305,10 @@ export function useModelsCategory(enabled: boolean): {
   /** A profile page's model list, opened from its summary row; shut again for each page. */
   const [modelsOpen, setModelsOpen] = useState(false);
   const [removing, setRemoving] = useState<{ id: string; busy: boolean }>();
+  const [removingLocalModel, setRemovingLocalModel] = useState<{
+    runtime: LocalModelRuntime;
+    busy: boolean;
+  }>();
   /**
    * A profile the reader turns on, or one just added (on already), waiting for
    * them to read what that lets the Router do.
@@ -312,6 +363,8 @@ export function useModelsCategory(enabled: boolean): {
     generation.current += 1;
     setTaskModelError(undefined);
     setView(undefined);
+    setRemovingLocalModel(undefined);
+    setCheckingLocalModel(new Set());
     setRename(undefined);
     setResetting(undefined);
     setActionError(undefined);
@@ -324,11 +377,19 @@ export function useModelsCategory(enabled: boolean): {
   }, [call, enabled]);
 
   const workspace = shownPage?.workspace ?? undefined;
+  const localModels = useLocalModelServers(
+    enabled && isElectron ? workspace : undefined
+  );
+  const activeLocalModels = isElectron
+    ? LOCAL_MODEL_RUNTIMES.filter(
+        (runtime) => localModels.accounts?.[runtime]?.source === "endpoint"
+      )
+    : [];
   const catalog = shownPage?.catalog ?? undefined;
   const profiles = useMemo(() => shownPage?.profiles ?? [], [shownPage]);
   const agents = shownPage?.agents ?? undefined;
   const presets = shownPage?.presets ?? [];
-  const anyProfile = profiles.length > 0;
+  const anyProfile = profiles.length > 0 || activeLocalModels.length > 0;
   const error =
     actionError ?? (shownPage?.error ? m.settings_providers_error() : undefined);
   // Models a Custom endpoint lists that the catalog does not know form one group.
@@ -405,7 +466,8 @@ export function useModelsCategory(enabled: boolean): {
     const source = entry.keySource ?? entry.subscriptionSource ?? "";
     return catalog?.sources[source]?.name ?? entry.name ?? source;
   };
-  const sourceName = (source: string) => catalog?.sources[source]?.name ?? source;
+  const sourceName = (source: string) =>
+    catalog?.sources[source]?.name ?? retiredSourceNames[source] ?? source;
   const providerName = (account: ShownProfile) => {
     if (account.tokenDance) return tokenDanceName;
     const entry = presetById(account.preset);
@@ -688,12 +750,19 @@ export function useModelsCategory(enabled: boolean): {
       ? reauthorize(account)
       : setView({ kind: "replace-key", id: account.id, key: "", busy: false });
   /**
-   * What needs the person on a profile, if anything: a lapsed sign-in, a key the provider refused, a quota used up.
+   * What needs the person on a profile, if anything: a plan only a Station serves, a lapsed sign-in, a key the
+   * provider refused, a quota used up.
    * `fix` is the one action that answers it.
    */
   const profileProblem = (
     account: ShownProfile
   ): { title: string; description: string; fix?: boolean } | undefined => {
+    // The cloud stopped serving Gemini plans: an existing one stays to view or remove, and is added on a Station.
+    if (account.subscription && account.source === "gemini")
+      return {
+        title: m.settings_providers_problem_station_only(),
+        description: m.settings_providers_problem_station_only_hint(),
+      };
     if (account.disabled) return undefined;
     if (expiredSignIn(account))
       return {
@@ -790,6 +859,149 @@ export function useModelsCategory(enabled: boolean): {
       onOpen: () => {
         setModelsOpen(false);
         setView({ kind: "profile", id: account.id });
+      },
+    };
+  };
+
+  const localModelTitle = (runtime: LocalModelRuntime) =>
+    m.settings_providers_local_model_named({ agent: localModelAgentName(runtime) });
+
+  const localModelProblem = (
+    runtime: LocalModelRuntime
+  ): { title: string; description: string } | undefined => {
+    const endpoint = localModels.accounts?.[runtime]?.endpoint ?? null;
+    if (!endpoint)
+      return {
+        title: m.settings_providers_local_model_missing(),
+        description: m.settings_providers_local_model_missing_hint(),
+      };
+    if (endpoint.state === "unknown")
+      return {
+        title: m.settings_providers_local_model_unverified(),
+        description: m.settings_providers_local_model_unverified_hint({
+          address: endpoint.address,
+        }),
+      };
+    if (endpoint.state !== "ok") {
+      const detail = endpoint.detail?.trim();
+      return {
+        title: m.settings_providers_local_model_unreachable(),
+        description: detail
+          ? m.settings_providers_local_model_failed_detail({
+              address: endpoint.address,
+              detail,
+            })
+          : m.settings_providers_local_model_failed({
+              address: endpoint.address,
+            }),
+      };
+    }
+    if (endpoint.models.length === 0)
+      return {
+        title: m.settings_providers_local_model_no_models(),
+        description: m.settings_providers_local_model_no_models_hint({
+          address: endpoint.address,
+        }),
+      };
+    return undefined;
+  };
+
+  const openLocalModelForm = (runtime: LocalModelRuntime, editing: boolean) => {
+    const saved = localModels.accounts?.[runtime]?.endpoint ?? null;
+    setView({
+      kind: "local-model-connect",
+      runtime,
+      address: saved?.address ?? "",
+      key: "",
+      keyed: saved?.keyed ?? false,
+      editing,
+      addressEdited: false,
+      busy: false,
+    });
+  };
+
+  const checkLocalModel = (runtime: LocalModelRuntime) => {
+    const endpoint = localModels.accounts?.[runtime]?.endpoint;
+    if (!endpoint?.address || checkingLocalModel.has(runtime) || localModels.pending)
+      return;
+    const requested = generation.current;
+    setCheckingLocalModel((previous) => new Set(previous).add(runtime));
+    void localModels
+      .setEndpoint(runtime, endpoint.address, "")
+      .then((updated) => {
+        if (requested !== generation.current) return;
+        if (updated) {
+          setActionError(undefined);
+          void call("devices.refresh", {}).catch(() => null);
+        } else {
+          setActionError(m.settings_providers_local_model_save_failed());
+        }
+      })
+      .finally(() => {
+        setCheckingLocalModel((previous) => {
+          const next = new Set(previous);
+          next.delete(runtime);
+          return next;
+        });
+      });
+  };
+
+  const removeLocalModel = (runtime: LocalModelRuntime) => {
+    const requested = generation.current;
+    setRemovingLocalModel({ runtime, busy: true });
+    void localModels
+      .disable(runtime)
+      .then((ok) => {
+        if (requested !== generation.current) return;
+        if (ok) {
+          setActionError(undefined);
+          void call("devices.refresh", {}).catch(() => null);
+          setView((open) =>
+            open?.kind === "local-model" && open.runtime === runtime ? undefined : open
+          );
+        } else {
+          setActionError(m.settings_providers_local_model_save_failed());
+        }
+      })
+      .finally(() => {
+        if (requested === generation.current) setRemovingLocalModel(undefined);
+      });
+  };
+
+  const localModelRow = (runtime: LocalModelRuntime): SettingsPanelItem => {
+    const title = localModelTitle(runtime);
+    const endpoint = localModels.accounts?.[runtime]?.endpoint ?? null;
+    const problem = localModelProblem(runtime);
+    const busy = checkingLocalModel.has(runtime);
+    const description =
+      endpoint?.state === "ok" && endpoint.models.length > 0
+        ? m.settings_providers_local_model_row({
+            address: endpoint.address,
+            count: endpoint.models.length,
+          })
+        : endpoint?.address
+          ? m.settings_providers_local_model_row_address({ address: endpoint.address })
+          : m.settings_providers_local_model_missing();
+    return {
+      id: `models.local-model.${runtime}`,
+      title,
+      onPressTitleLabel: m.settings_providers_open_named({ name: title }),
+      icon: <ProviderMark brand="local-model" name={title} tile />,
+      description,
+      ...(busy
+        ? {
+            status: {
+              label: m.settings_providers_checking(),
+              color: "gray" as const,
+              loading: true,
+            },
+          }
+        : problem
+          ? { status: { label: problem.title, color: "warning" as const } }
+          : {}),
+      onOpen: () => {
+        setModelsOpen(false);
+        setView({ kind: "local-model", runtime });
       },
     };
   };
@@ -1149,7 +1361,19 @@ export function useModelsCategory(enabled: boolean): {
     icon: "models-api-keys",
     label: m.settings_models_title(),
     description: m.settings_models_description(),
-    keywords: ["BYOK", "API Key", "Codex", "Claude", "OAuth", "Provider", "Profile"],
+    keywords: [
+      "BYOK",
+      "API Key",
+      "Codex",
+      "Claude",
+      "OAuth",
+      "Provider",
+      "Profile",
+      "Local model",
+      "本地模型",
+      "Ollama",
+      "LM Studio",
+    ],
     // What runs comes first: the Agents run Comma built-in unless set
     // otherwise, and a profile only spends its allowance when a Task runs
     // one of its models.
@@ -1217,188 +1441,219 @@ export function useModelsCategory(enabled: boolean): {
                 },
               ]
             : []),
+          ...activeLocalModels.map(localModelRow),
         ],
       },
     ],
-    ...(removingProfile
+    ...(removingLocalModel
       ? {
           overlay: (
             <Dialog
               isOpen
-              isDismissable={!removing.busy}
+              isDismissable={!removingLocalModel.busy}
               onOpenChange={(open) => {
-                if (!open && !removing.busy) setRemoving(undefined);
+                if (!open && !removingLocalModel.busy) setRemovingLocalModel(undefined);
               }}
               title={m.settings_providers_remove_title({
-                name: profileName(removingProfile),
+                name: localModelTitle(removingLocalModel.runtime),
               })}
-              description={m.settings_providers_remove_hint()}
+              description={m.settings_providers_local_model_remove_hint()}
               actions={[
                 {
                   label: m.settings_providers_cancel(),
                   hierarchy: "secondary-gray",
-                  disabled: removing.busy,
-                  onPress: () => setRemoving(undefined),
+                  disabled: removingLocalModel.busy,
+                  onPress: () => setRemovingLocalModel(undefined),
                 },
                 {
                   label: m.settings_providers_remove(),
                   hierarchy: "destructive",
-                  disabled: removing.busy,
-                  onPress: () => removeProfile(removingProfile),
+                  disabled: removingLocalModel.busy,
+                  onPress: () => removeLocalModel(removingLocalModel.runtime),
                 },
               ]}
             />
           ),
         }
-      : resettingProfile
+      : removingProfile
         ? {
             overlay: (
               <Dialog
                 isOpen
-                isDismissable={!resetting.busy}
+                isDismissable={!removing.busy}
                 onOpenChange={(open) => {
-                  if (!open && !resetting.busy) setResetting(undefined);
+                  if (!open && !removing.busy) setRemoving(undefined);
                 }}
-                title={m.settings_providers_reset_title({
-                  name: profileName(resettingProfile),
+                title={m.settings_providers_remove_title({
+                  name: profileName(removingProfile),
                 })}
-                description={m.settings_providers_reset_hint()}
+                description={m.settings_providers_remove_hint()}
                 actions={[
                   {
-                    label: resetSettled
-                      ? m.settings_providers_close()
-                      : m.settings_providers_cancel(),
-                    hierarchy: resetSettled ? "primary" : "secondary-gray",
-                    disabled: resetting.busy,
-                    onPress: () => setResetting(undefined),
+                    label: m.settings_providers_cancel(),
+                    hierarchy: "secondary-gray",
+                    disabled: removing.busy,
+                    onPress: () => setRemoving(undefined),
                   },
-                  ...(resetSettled
-                    ? []
-                    : [
-                        {
-                          label: resetting.busy
-                            ? m.settings_providers_resetting()
-                            : m.settings_providers_reset_confirm(),
-                          disabled: resetting.busy,
-                          onPress: () => resetQuota(resettingProfile, resetting.kind),
-                        },
-                      ]),
+                  {
+                    label: m.settings_providers_remove(),
+                    hierarchy: "destructive",
+                    disabled: removing.busy,
+                    onPress: () => removeProfile(removingProfile),
+                  },
                 ]}
-              >
-                {resetting.kind && resetOffers(resettingProfile).length ? (
-                  <>
-                    <span id={resetPickId} className="text-sm text-secondary">
-                      {m.settings_providers_reset_pick()}
-                    </span>
-                    <ChoiceList
-                      name={resetPickId}
-                      labelledBy={resetPickId}
-                      disabled={resetting.busy || resetSettled}
-                      options={resetOffers(resettingProfile).map((offer) => ({
-                        id: offer.kind,
-                        label: resetOfferLabel(offer)[0],
-                        description: resetOfferDetail(offer),
-                      }))}
-                      value={[resetting.kind]}
-                      onChange={([kind]) =>
-                        setResetting((open) => {
-                          if (!open || !kind) return open;
-                          // A new choice clears the last answer.
-                          const { outcome: _outcome, ...rest } = open;
-                          return { ...rest, kind: kind as QuotaResetKind };
-                        })
-                      }
-                    />
-                  </>
-                ) : null}
-                {resetting.outcome ? (
-                  <output className="text-sm text-secondary">
-                    {resetting.outcome}
-                  </output>
-                ) : null}
-              </Dialog>
+              />
             ),
           }
-        : enablingProfile
+        : resettingProfile
           ? {
               overlay: (
                 <Dialog
                   isOpen
+                  isDismissable={!resetting.busy}
                   onOpenChange={(open) => {
-                    if (!open) notNow(enablingProfile);
+                    if (!open && !resetting.busy) setResetting(undefined);
                   }}
-                  title={m.settings_providers_enable_title({
-                    name: profileName(enablingProfile),
+                  title={m.settings_providers_reset_title({
+                    name: profileName(resettingProfile),
                   })}
-                  description={m.settings_providers_enable_hint()}
+                  description={m.settings_providers_reset_hint()}
                   actions={[
                     {
-                      label: m.settings_providers_not_now(),
-                      hierarchy: "secondary-gray",
-                      onPress: () => notNow(enablingProfile),
+                      label: resetSettled
+                        ? m.settings_providers_close()
+                        : m.settings_providers_cancel(),
+                      hierarchy: resetSettled ? "primary" : "secondary-gray",
+                      disabled: resetting.busy,
+                      onPress: () => setResetting(undefined),
                     },
-                    {
-                      label: m.settings_providers_continue(),
-                      hierarchy: "primary",
-                      onPress: () => {
-                        setEnabling(undefined);
-                        void clientSettings.update({ routerProfileNoticeSeen: true });
-                        if (!enabling?.added) setProfileOn(enablingProfile, true);
-                      },
-                    },
+                    ...(resetSettled
+                      ? []
+                      : [
+                          {
+                            label: resetting.busy
+                              ? m.settings_providers_resetting()
+                              : m.settings_providers_reset_confirm(),
+                            disabled: resetting.busy,
+                            onPress: () => resetQuota(resettingProfile, resetting.kind),
+                          },
+                        ]),
                   ]}
-                />
+                >
+                  {resetting.kind && resetOffers(resettingProfile).length ? (
+                    <>
+                      <span id={resetPickId} className="text-sm text-secondary">
+                        {m.settings_providers_reset_pick()}
+                      </span>
+                      <ChoiceList
+                        name={resetPickId}
+                        labelledBy={resetPickId}
+                        disabled={resetting.busy || resetSettled}
+                        options={resetOffers(resettingProfile).map((offer) => ({
+                          id: offer.kind,
+                          label: resetOfferLabel(offer)[0],
+                          description: resetOfferDetail(offer),
+                        }))}
+                        value={[resetting.kind]}
+                        onChange={([kind]) =>
+                          setResetting((open) => {
+                            if (!open || !kind) return open;
+                            // A new choice clears the last answer.
+                            const { outcome: _outcome, ...rest } = open;
+                            return { ...rest, kind: kind as QuotaResetKind };
+                          })
+                        }
+                      />
+                    </>
+                  ) : null}
+                  {resetting.outcome ? (
+                    <output className="text-sm text-secondary">
+                      {resetting.outcome}
+                    </output>
+                  ) : null}
+                </Dialog>
               ),
             }
-          : rename && nameBefore !== undefined
+          : enablingProfile
             ? {
                 overlay: (
                   <Dialog
                     isOpen
-                    isDismissable={!rename.busy}
                     onOpenChange={(open) => {
-                      if (!open && !rename.busy) setRename(undefined);
+                      if (!open) notNow(enablingProfile);
                     }}
-                    title={
-                      rename.kind === "agent"
-                        ? m.settings_providers_rename_agent()
-                        : m.settings_providers_rename_title()
-                    }
-                    variant="input"
-                    input={{
-                      label:
-                        rename.kind === "agent"
-                          ? m.settings_providers_agent_name()
-                          : m.settings_providers_profile_name(),
-                      autoFocus: true,
-                      value: rename.name,
-                      disabled: rename.busy,
-                      ...(rename.error ? { errorMessage: rename.error } : {}),
-                      onChange: (event) =>
-                        setRename({
-                          ...rename,
-                          name: event.target.value,
-                          error: undefined,
-                        }),
-                    }}
+                    title={m.settings_providers_enable_title({
+                      name: profileName(enablingProfile),
+                    })}
+                    description={m.settings_providers_enable_hint()}
                     actions={[
                       {
-                        label: m.settings_providers_cancel(),
+                        label: m.settings_providers_not_now(),
                         hierarchy: "secondary-gray",
-                        disabled: rename.busy,
-                        onPress: () => setRename(undefined),
+                        onPress: () => notNow(enablingProfile),
                       },
                       {
-                        label: m.settings_providers_save(),
+                        label: m.settings_providers_continue(),
                         hierarchy: "primary",
-                        disabled: !canRename,
-                        onPress: saveRename,
+                        onPress: () => {
+                          setEnabling(undefined);
+                          void clientSettings.update({ routerProfileNoticeSeen: true });
+                          if (!enabling?.added) setProfileOn(enablingProfile, true);
+                        },
                       },
                     ]}
                   />
                 ),
               }
-            : {}),
+            : rename && nameBefore !== undefined
+              ? {
+                  overlay: (
+                    <Dialog
+                      isOpen
+                      isDismissable={!rename.busy}
+                      onOpenChange={(open) => {
+                        if (!open && !rename.busy) setRename(undefined);
+                      }}
+                      title={
+                        rename.kind === "agent"
+                          ? m.settings_providers_rename_agent()
+                          : m.settings_providers_rename_title()
+                      }
+                      variant="input"
+                      input={{
+                        label:
+                          rename.kind === "agent"
+                            ? m.settings_providers_agent_name()
+                            : m.settings_providers_profile_name(),
+                        autoFocus: true,
+                        value: rename.name,
+                        disabled: rename.busy,
+                        ...(rename.error ? { errorMessage: rename.error } : {}),
+                        onChange: (event) =>
+                          setRename({
+                            ...rename,
+                            name: event.target.value,
+                            error: undefined,
+                          }),
+                      }}
+                      actions={[
+                        {
+                          label: m.settings_providers_cancel(),
+                          hierarchy: "secondary-gray",
+                          disabled: rename.busy,
+                          onPress: () => setRename(undefined),
+                        },
+                        {
+                          label: m.settings_providers_save(),
+                          hierarchy: "primary",
+                          disabled: !canRename,
+                          onPress: saveRename,
+                        },
+                      ]}
+                    />
+                  ),
+                }
+              : {}),
   };
 
   const openProfile = (id: string) => {
@@ -1469,8 +1724,32 @@ export function useModelsCategory(enabled: boolean): {
           tokenDance.start();
         },
       };
-      // What most people add leads: the model labs, and Custom for an endpoint of one's own. China's labs and the
-      // cloud platforms follow; gateways and servers of one's own close the page as Other.
+      const localModelTile: SettingsPanelTile = {
+        id: "local-model",
+        title: m.settings_providers_local_model(),
+        hint: m.settings_providers_local_model_tile_hint(),
+        icon: (
+          <ProviderMark
+            brand="local-model"
+            name={m.settings_providers_local_model()}
+            tile
+          />
+        ),
+        onPress: () => {
+          const defaultRuntime: LocalModelRuntime =
+            LOCAL_MODEL_RUNTIMES.find((rt) => {
+              const source = localModels.accounts?.[rt]?.source;
+              return source !== "endpoint" && source !== "local";
+            }) ??
+            LOCAL_MODEL_RUNTIMES.find(
+              (rt) => localModels.accounts?.[rt]?.source !== "endpoint"
+            ) ??
+            LOCAL_MODEL_RUNTIMES[0];
+          openLocalModelForm(defaultRuntime, false);
+        },
+      };
+      // What most people add leads: the model labs, Custom, and (on desktop) Local model for a server on this computer.
+      // China's labs and the cloud platforms follow; gateways and remote endpoints close the page as Other.
       const shelves: { id: string; title: string; tiles: SettingsPanelTile[] }[] = [
         {
           id: "popular",
@@ -1478,6 +1757,7 @@ export function useModelsCategory(enabled: boolean): {
           tiles: [
             ...inGroup("labs").map(tile),
             ...presets.filter((entry) => entry.id === "custom").map(tile),
+            ...(isElectron ? [localModelTile] : []),
           ],
         },
         {
@@ -1868,6 +2148,338 @@ export function useModelsCategory(enabled: boolean): {
               ),
             }
           : {}),
+      };
+    }
+
+    if (current.kind === "local-model-connect") {
+      const agent = localModelAgentName(current.runtime);
+      const protocol = localModelProtocol(current.runtime);
+      const busy = current.busy || localModels.pending;
+      const stationBlocked = localModels.readFailed || localModels.missing;
+      const replacesLocalSignIn =
+        !current.editing && localModels.accounts?.[current.runtime]?.source === "local";
+      const canSubmit =
+        !busy && !stationBlocked && !!workspace && !!current.address.trim();
+      const submit = () => {
+        if (!canSubmit || !workspace) return;
+        const address = current.address.trim();
+        if (!/^https?:\/\/\S+$/i.test(address)) {
+          setView({
+            ...current,
+            error: m.settings_providers_local_model_invalid(),
+          });
+          return;
+        }
+        const requested = generation.current;
+        const hadAny = anyProfile;
+        setView({ ...current, busy: true, error: undefined });
+        void localModels
+          .setEndpoint(current.runtime, address, current.key.trim())
+          .then((updated) => {
+            if (requested !== generation.current) return;
+            if (!updated) {
+              settleForm(current, {
+                ...current,
+                busy: false,
+                error: m.settings_providers_local_model_save_failed(),
+              });
+              return;
+            }
+            setActionError(undefined);
+            void call("devices.refresh", {}).catch(() => null);
+            const healthy =
+              updated.endpoint?.state === "ok" && updated.endpoint.models.length > 0;
+            if (!current.editing && !hadAny && healthy) confirmFirstProfile();
+            settleForm(
+              current,
+              current.editing || !healthy
+                ? { kind: "local-model", runtime: current.runtime }
+                : undefined
+            );
+          });
+      };
+      const fields: SettingsPanelItem[] = [
+        ...(!current.editing
+          ? [
+              {
+                id: "models.local-model.agent",
+                title: m.settings_providers_local_model_agent(),
+                description: m.settings_providers_local_model_agent_hint(),
+                control: {
+                  type: "dropdown" as const,
+                  ariaLabel: m.settings_providers_local_model_agent(),
+                  value: current.runtime,
+                  disabled: busy,
+                  items: LOCAL_MODEL_RUNTIMES.map((rt) => ({
+                    id: rt,
+                    label: localModelAgentName(rt),
+                    subtitle: localModelProtocol(rt),
+                  })),
+                  onChange: (id: string) => {
+                    const next = id as LocalModelRuntime;
+                    if (next === current.runtime) return;
+                    const saved = localModels.accounts?.[next]?.endpoint ?? null;
+                    setView({
+                      ...current,
+                      runtime: next,
+                      address: current.addressEdited
+                        ? current.address
+                        : (saved?.address ?? ""),
+                      keyed: saved?.keyed ?? false,
+                      error: undefined,
+                    });
+                  },
+                },
+              },
+            ]
+          : []),
+        nameField(
+          "models.local-model.address",
+          m.settings_providers_local_model_address(),
+          current.address,
+          (address) =>
+            setView({
+              ...current,
+              address,
+              addressEdited: true,
+              error: undefined,
+            }),
+          {
+            placeholder: "http://localhost:11434",
+            description: m.settings_providers_local_model_address_hint(),
+            disabled: busy,
+          }
+        ),
+        nameField(
+          "models.local-model.key",
+          m.settings_providers_key_optional(),
+          current.key,
+          (key) => setView({ ...current, key, error: undefined }),
+          {
+            description: m.settings_providers_local_model_key_hint(),
+            ...(current.keyed
+              ? { placeholder: m.settings_providers_local_model_key_kept() }
+              : {}),
+            type: "password",
+            error: current.error,
+            disabled: busy,
+          }
+        ),
+      ];
+      return {
+        id: `models.local-model.connect.${current.editing ? current.runtime : "new"}`,
+        title: current.editing
+          ? m.settings_providers_local_model_edit_title()
+          : m.settings_providers_local_model_connect_title(),
+        description: current.editing
+          ? m.settings_providers_local_model_edit_hint({ agent, protocol })
+          : m.settings_providers_local_model_connect_hint(),
+        backLabel: current.editing
+          ? localModelTitle(current.runtime)
+          : m.settings_providers_pick(),
+        onBack: () =>
+          setView(
+            current.editing
+              ? { kind: "local-model", runtime: current.runtime }
+              : { kind: "pick" }
+          ),
+        onSubmit: submit,
+        actions: (
+          <Button size="sm" disabled={!canSubmit} onPress={submit}>
+            {busy
+              ? m.settings_providers_connecting()
+              : current.editing
+                ? m.settings_providers_save()
+                : m.settings_providers_connect()}
+          </Button>
+        ),
+        sections: [{ id: "models.local-model.form", title: "", items: fields }],
+        ...(replacesLocalSignIn
+          ? {
+              banner: (
+                <SettingsBanner
+                  title={m.settings_providers_local_model_replaces_local_title({
+                    agent,
+                  })}
+                  description={m.settings_providers_local_model_replaces_local_hint({
+                    agent,
+                  })}
+                />
+              ),
+            }
+          : {}),
+        ...(localModels.readFailed
+          ? {
+              content: (
+                <div className="flex flex-wrap items-center justify-between gap-md">
+                  <p role="alert" className="text-pretty text-sm text-error-primary">
+                    {m.settings_providers_local_model_station_unavailable()}
+                  </p>
+                  <Button
+                    size="sm"
+                    hierarchy="secondary-gray"
+                    onPress={localModels.retry}
+                  >
+                    {m.common_retry()}
+                  </Button>
+                </div>
+              ),
+            }
+          : localModels.missing
+            ? {
+                content: (
+                  <output className="text-pretty text-sm text-secondary">
+                    {m.settings_providers_local_model_workspace_missing()}
+                  </output>
+                ),
+              }
+            : {}),
+      };
+    }
+
+    if (current.kind === "local-model") {
+      const account = localModels.accounts?.[current.runtime];
+      if (!account || account.source !== "endpoint") return undefined;
+      const endpoint = account.endpoint ?? null;
+      const title = localModelTitle(current.runtime);
+      const protocol = localModelProtocol(current.runtime);
+      const problem = localModelProblem(current.runtime);
+      const busy = checkingLocalModel.has(current.runtime) || localModels.pending;
+      const headStatus: SettingsDetailStatus | undefined = problem
+        ? undefined
+        : {
+            label: busy
+              ? m.settings_providers_checking()
+              : m.settings_providers_connected(),
+            tone: busy ? "neutral" : "good",
+            ...(busy ? { loading: true } : {}),
+          };
+      const addressSummary = endpoint?.address
+        ? [
+            endpoint.address,
+            endpoint.keyed ? m.settings_providers_local_model_key_saved() : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : m.settings_providers_local_model_missing();
+      const modelsSection = {
+        id: "models.local-model.models",
+        title: m.settings_providers_available_models(),
+        items: endpoint?.models.length
+          ? [
+              {
+                id: "models.local-model.models.list",
+                title: m.settings_providers_local_model_models_available({
+                  count: endpoint.models.length,
+                }),
+                description: m.settings_providers_local_model_runs_here(),
+                content: (
+                  <ul
+                    className="m-0 flex w-full list-none flex-wrap gap-xs p-0"
+                    data-slot="local-model-list"
+                  >
+                    {endpoint.models.map((modelId) => (
+                      <li
+                        key={modelId}
+                        className="rounded-sm border border-primary bg-secondary px-md py-xxs font-mono text-xs text-secondary"
+                      >
+                        {modelId}
+                      </li>
+                    ))}
+                  </ul>
+                ),
+              },
+            ]
+          : [
+              {
+                id: "models.local-model.models.empty",
+                title: m.settings_providers_models(),
+                description: m.settings_providers_local_model_no_models_list(),
+              },
+            ],
+      };
+      const manageSection = {
+        id: "models.local-model.manage",
+        title: m.settings_providers_manage(),
+        items: [
+          {
+            id: "models.local-model.manage.address",
+            title: m.settings_providers_local_model_address(),
+            description: addressSummary,
+            control: {
+              type: "button" as const,
+              label: m.settings_providers_local_model_edit(),
+              onPress: () => openLocalModelForm(current.runtime, true),
+            },
+          },
+          {
+            id: "models.local-model.manage.remove",
+            title: m.settings_providers_remove(),
+            description: m.settings_providers_local_model_remove_hint(),
+            control: {
+              type: "button" as const,
+              label: m.settings_providers_remove(),
+              tone: "danger" as const,
+              onPress: () =>
+                setRemovingLocalModel({ runtime: current.runtime, busy: false }),
+            },
+          },
+        ],
+      };
+      return {
+        id: `models.local-model.${current.runtime}`,
+        title,
+        icon: <ProviderMark brand="local-model" name={title} tile />,
+        description: m.settings_providers_local_model_detail_subtitle({ protocol }),
+        ...(headStatus ? { status: headStatus } : {}),
+        ...(endpoint?.address
+          ? {
+              titleAction: (
+                <Button
+                  className={settingsCompactButtonClassName}
+                  hierarchy="secondary-gray"
+                  iconLeading={<ReloadIcon className="size-3.5" />}
+                  isDisabled={busy}
+                  onPress={() => checkLocalModel(current.runtime)}
+                  size="sm"
+                >
+                  {m.settings_providers_check_now()}
+                </Button>
+              ),
+            }
+          : {}),
+        ...(problem
+          ? {
+              banner: (
+                <SettingsBanner
+                  title={problem.title}
+                  description={problem.description}
+                  action={
+                    <Button
+                      className={settingsCompactButtonClassName}
+                      hierarchy="secondary-gray"
+                      onPress={() => openLocalModelForm(current.runtime, true)}
+                      size="sm"
+                    >
+                      {m.settings_providers_local_model_edit_address()}
+                    </Button>
+                  }
+                />
+              ),
+            }
+          : {}),
+        backLabel: back,
+        onBack: close,
+        ...(error
+          ? {
+              content: (
+                <p role="alert" className="text-pretty text-sm text-error-primary">
+                  {error}
+                </p>
+              ),
+            }
+          : {}),
+        sections: [modelsSection, manageSection],
       };
     }
 

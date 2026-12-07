@@ -1,0 +1,245 @@
+// Settings › Model & API end to end (Wave E-6n): the page drawn by the bridge over `FakeHost` (the core, its
+// requests and the server's scripted answers, as Elixir's routes give them): the page waits and fails as itself, the
+// Router's and the Worker's model pickers save the model, effort, account and pay-per-use as chosen and keep what was
+// not changed, every profile is listed with how it stands, and a profile's page changes it on Elixir's paths.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let MS_WS : String = "/v1/comma/workspaces/ws_m"
+
+// (the Agents: the Router on Claude Opus at high, automatic, pay-per-use allowed; Tasks on a model the catalog does
+// not know)
+let MS_AGENTS : String = "{\"workspace_id\":\"ws_m\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\",\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":true,\"profile_id\":null}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"mystery-1\",\"reasoning_effort\":null,\"allow_paid\":false,\"profile_id\":null}}}"
+
+let MS_CATALOG : String = "{\"sources\":{\"claude\":{\"name\":\"Claude\",\"kind\":\"subscription\"},\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"}},\"models\":[{\"id\":\"claude-opus\",\"name\":\"Claude Opus\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[\"low\",\"high\"],\"routes\":{\"claude\":{\"model\":\"claude-opus\",\"protocol\":\"anthropic\"},\"anthropic\":{\"model\":\"claude-opus\",\"protocol\":\"anthropic\"}}}]}"
+
+// (a plan whose 5-hour window is used up, a key the provider refused, a key turned off, a plan whose sign-in lapsed)
+let MS_PROFILES : String = ms_profiles("v3")
+
+fn ms_profiles(off_version : String) -> String {
+  "{\"accounts\":[" +
+  "{\"id\":\"pf_plan\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"Lin plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"quota\":{\"plan_type\":\"max\",\"windows\":[{\"period\":\"five_hour\",\"remaining_percent\":0,\"reset_at\":\"2026-12-07T18:00:00Z\"},{\"period\":\"weekly\",\"remaining_percent\":62.4,\"reset_at\":\"2026-12-12T09:00:00Z\"}]}}," +
+  "{\"id\":\"pf_key\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Work key\",\"key_hint\":\"sk-…abcd\",\"disabled\":false,\"status\":\"invalid_key\",\"version\":\"v2\"}," +
+  "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":true,\"status\":\"active\",\"version\":\"" + off_version + "\"}," +
+  "{\"id\":\"pf_lapsed\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"Lapsed plan\",\"disabled\":false,\"status\":\"expired\",\"version\":\"v4\"}" +
+  "],\"next\":\"\"}"
+}
+
+struct MsRun {
+  host : comma_core::FakeHost
+  b : Bridge
+  t : ui::Tester
+}
+
+fn MsRun::settle(self : MsRun) -> Unit {
+  let _ = self.b.ports.signals.apply(self.host.core)
+  self.b.sync()
+  self.t.run_shown(400.0)
+}
+
+fn MsRun::asked(self : MsRun, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in self.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (the body of the last request on `prefix`)
+fn MsRun::body(self : MsRun, method : String, prefix : String) -> String {
+  let mut out = ""
+  for s in self.host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn MsRun::says(self : MsRun, w : String) -> Bool {
+  self.t.find(w) is Some(_)
+}
+
+fn MsRun::answer(self : MsRun, method : String, prefix : String, status : Int, body : String) -> Unit {
+  debug_assert(self.host.respond(method, prefix, status, body), "asked: " + method + " " + prefix)
+  self.settle()
+}
+
+// Signed in to `ws_m` with the app drawn and Model & API open, nothing of the page answered yet.
+fn ms_open() -> MsRun {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  host.start()
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_m\",\"expires_in\":600}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_m\",\"token\":\"t-m\",\"user\":{\"id\":\"u_m\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_m\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_m\",\"id\":\"ws_m\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  // (Reduce motion: these tests are about what is saved and said; the switch's knob is the toggle's own motion)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let r = MsRun::{ host, b, t }
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  r.settle()
+  r
+}
+
+// Model & API with every read answered.
+fn ms_loaded() -> MsRun {
+  let r = ms_open()
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, MS_PROFILES)
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  r
+}
+
+test "P1-237: Model & API says it loads, then that a read failed with Retry, never the empty state; Retry reads again" {
+  let r = ms_open()
+  let loading = comma_app::msg("common_loading")
+  let empty = comma_app::msg("settings_providers_empty_title")
+  debug_assert(r.says(loading) && !r.says(empty), "loading while nothing is answered")
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  debug_assert(r.says(loading), "still loading while the profiles are not read")
+  r.answer("GET", MS_WS + "/subscription-accounts", 500, "{\"error\":\"internal\"}")
+  debug_assert(r.says(comma_app::msg("settings_providers_error")) && !r.says(empty) && !r.says(loading), "the failure said, not an empty list")
+  let before = r.asked("GET", MS_WS + "/subscription-accounts")
+  r.t.click(view::Role::Button, label=comma_app::msg("common_retry"))
+  r.settle()
+  debug_assert(r.asked("GET", MS_WS + "/subscription-accounts") == before + 1, "Retry reads the profiles again")
+  debug_assert(r.says(loading) && !r.says(comma_app::msg("settings_providers_error")), "loading again")
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, MS_PROFILES)
+  debug_assert(r.says("Work key") && !r.says(loading), "the profiles")
+  r.t.dispose()
+}
+
+test "P1-236: a model the catalog does not know shows its id, a known one its name and Automatic; never blank" {
+  let r = ms_loaded()
+  // (the Router: its model's name, its effort and the system's choice of account)
+  debug_assert(r.says("Claude Opus") && r.says("high") && r.says(comma_app::msg("settings_providers_picker_auto")), "the Router's trigger")
+  // (the Worker: an id the catalog does not list)
+  debug_assert(r.says("mystery-1"), "the Worker's trigger shows the id")
+  r.t.dispose()
+}
+
+test "P1-119: the Worker's picker saves the model, its effort, the system's account and pay-per-use on task-model" {
+  let r = ms_loaded()
+  let worker = comma_app::msg("settings_providers_worker")
+  r.t.click(view::Role::Button, label=worker)
+  r.settle()
+  r.t.click(view::Role::Button, label="Claude Opus")
+  r.settle()
+  debug_assert(r.asked("PUT", MS_WS + "/task-model") == 0, "a model with efforts waits for its effort")
+  r.t.click(view::Role::Button, label="high")
+  r.settle()
+  debug_assert(r.body("PUT", MS_WS + "/task-model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":false,\"profile_id\":null}}", "model and effort: " + r.body("PUT", MS_WS + "/task-model"))
+  // (pay-per-use turned on with the system's choice, while the save before is still in flight: saved after it)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_picker_account"))
+  r.settle()
+  r.t.click(view::Role::Switch, label=comma_app::msg("settings_providers_allow_paid"))
+  r.settle()
+  debug_assert(r.asked("PUT", MS_WS + "/task-model") == 1, "one save at a time")
+  r.answer("PUT", MS_WS + "/task-model", 200, "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":false,\"profile_id\":null}}")
+  debug_assert(r.asked("PUT", MS_WS + "/task-model") == 2, "the last choice saved after it")
+  debug_assert(r.body("PUT", MS_WS + "/task-model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":true,\"profile_id\":null}}", "Automatic with pay-per-use: " + r.body("PUT", MS_WS + "/task-model"))
+  r.t.dispose()
+}
+
+test "P1-235: choosing the Router's account or its model again keeps its effort and pay-per-use" {
+  let r = ms_loaded()
+  r.t.click(view::Role::Button, label="Comma")
+  r.settle()
+  r.t.click(view::Role::Button, label="Claude Opus")
+  r.settle()
+  debug_assert(r.asked("PUT", MS_WS + "/agents/ag_r/model") == 0, "the same model again changes nothing")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_picker_account"))
+  r.settle()
+  r.t.click(view::Role::Button, label="Work key")
+  r.settle()
+  debug_assert(r.body("PUT", MS_WS + "/agents/ag_r/model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":true,\"profile_id\":\"pf_key\"}}", "the account changed, the rest kept: " + r.body("PUT", MS_WS + "/agents/ag_r/model"))
+  r.t.dispose()
+}
+
+test "P1-233, P1-234: every profile is listed, an off one as Off; a lapsed sign-in, a refused key and a used-up plan say so" {
+  let r = ms_loaded()
+  debug_assert(r.says("Old key") && r.says(comma_app::msg("settings_providers_off")), "the profile turned off stays, said Off")
+  debug_assert(r.says(comma_app::msg("settings_providers_problem_expired")), "the lapsed sign-in")
+  debug_assert(r.says(comma_app::msg("settings_providers_problem_key")), "the refused key")
+  debug_assert(r.says(comma_app::msg("settings_providers_problem_quota")), "the used-up plan")
+  // (the plan's page: each window, what is left and when it resets)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Lin plan")]))
+  r.settle()
+  debug_assert(r.says(comma_app::msg("settings_providers_window_5h") + " · 0% · " + comma_app::msg("settings_providers_window_resets", args=[("time", "12-07 18:00")])), "the 5-hour window")
+  debug_assert(r.says(comma_app::msg("settings_providers_quota_week") + " · 62% · " + comma_app::msg("settings_providers_window_resets", args=[("time", "12-12 09:00")])), "the week")
+  r.t.dispose()
+}
+
+test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key and removes it on Elixir's paths" {
+  let r = ms_loaded()
+  let path = MS_WS + "/subscription-accounts/pf_off"
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Old key")]))
+  r.settle()
+  // (turned on again: the version read and `disabled` alone)
+  r.t.click(view::Role::Switch, label=comma_app::msg("settings_providers_enabled"))
+  r.settle()
+  debug_assert(r.body("PATCH", path) == "{\"version\":\"v3\",\"disabled\":false}", "enable: " + r.body("PATCH", path))
+  r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":false,\"status\":\"active\",\"version\":\"v5\"}")
+  debug_assert(!r.says(comma_app::msg("settings_providers_off")), "on again in the list")
+  // (a refused rename is said in the page, which stays open)
+  r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_profile_name"))
+  r.t.key(ui::key_code_text_end)
+  r.t.type_text(" 2")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_rename"))
+  r.settle()
+  debug_assert(r.body("PATCH", path) == "{\"version\":\"v5\",\"name\":\"Old key 2\"}", "rename: " + r.body("PATCH", path))
+  r.answer("PATCH", path, 409, "{\"error\":\"conflict\"}")
+  debug_assert(r.says(comma_app::msg("settings_providers_conflict")) && r.t.query(view::Role::Dialog, label="Old key") is Some(_), "the refusal said, the page kept")
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, ms_profiles("v6"))
+  // (a new key)
+  r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_key"))
+  r.t.type_text("sk-new")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_replace_key"))
+  r.settle()
+  debug_assert(r.body("PATCH", path) == "{\"version\":\"v6\",\"api_key\":\"sk-new\"}", "key: " + r.body("PATCH", path))
+  r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":true,\"status\":\"active\",\"version\":\"v7\"}")
+  // (removed, asked again first)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
+  r.settle()
+  debug_assert(r.asked("DELETE", path) == 0, "asked again first")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove_title", args=[("name", "Old key")]))
+  r.settle()
+  debug_assert(r.body("DELETE", path) == "{\"version\":\"v7\"}", "remove: " + r.body("DELETE", path))
+  r.answer("DELETE", path, 200, "{\"deleted\":true}")
+  debug_assert(!r.says("Old key") && r.t.query(view::Role::Dialog, label="Old key") is None, "gone from the list, the page closed")
+  r.t.dispose()
+}

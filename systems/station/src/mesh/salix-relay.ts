@@ -68,8 +68,20 @@ export class SalixRelayHub implements StationRelay {
     this.admissions.dropped(via);
   }
 
-  meshTold(via: object, facts: unknown): void {
-    this.admissions.set(via, deviceMeshFacts(facts));
+  meshTold(via: object, facts: unknown, host?: string): void {
+    this.admissions.set(via, deviceMeshFacts(facts), host);
+  }
+
+  /// View of this relay tagged with a connector's instance host (`salix:<id>`) so admitted device-mesh runs know it.
+  forHost(host: string): StationRelay {
+    return {
+      endpointId: this.endpointId,
+      taskScreen: this.taskScreen,
+      sign: (message) => this.sign(message),
+      incoming: (from, data, via) => this.incoming(from, data, via),
+      attach: (via, send) => this.attach(via, send),
+      meshTold: (via, facts) => this.meshTold(via, facts, host),
+    };
   }
 
   #send(to: string, data: Buffer): void {

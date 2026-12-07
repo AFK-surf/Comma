@@ -246,23 +246,109 @@ defmodule CommaWeb.Coding.KeepaliveEndpointsTest do
              })
   end
 
-  test "Personal and Guest workspaces are ineligible and refused", ctx do
+  test "Guest workspaces are ineligible and refused; Personal workspaces require admin-granted seats",
+       ctx do
     {owner, owner_session} = user!()
 
-    for kind <- ["standard", "guest"] do
-      ws = workspace!(owner, kind: kind)
-      task_id = create_coding_task!(ws, owner["id"])
+    guest_ws = workspace!(owner, kind: "guest")
+    guest_task_id = create_coding_task!(guest_ws, owner["id"])
 
-      assert %{
-               status: 200,
-               body: %{"eligible" => false, "quota" => nil}
-             } = get(coding_base(ctx, ws) <> "/sandbox/keepalive", owner_session)
+    assert %{
+             status: 200,
+             body: %{"eligible" => false, "quota" => nil}
+           } = get(coding_base(ctx, guest_ws) <> "/sandbox/keepalive", owner_session)
 
-      assert %{status: 403, body: %{"error" => "keepalive_enterprise_only"}} =
-               put(coding_base(ctx, ws) <> "/tasks/#{task_id}/keepalive", owner_session, %{
+    assert %{status: 403, body: %{"error" => "keepalive_enterprise_only"}} =
+             put(
+               coding_base(ctx, guest_ws) <> "/tasks/#{guest_task_id}/keepalive",
+               owner_session,
+               %{
                  "days" => 7
-               })
-    end
+               }
+             )
+
+    # Personal standard workspace defaults to limit 0: hidden in UI (eligible: false) and refused on grant.
+    personal_ws = workspace!(owner, kind: "standard")
+    personal_task_id = create_coding_task!(personal_ws, owner["id"])
+
+    assert %{
+             status: 200,
+             body: %{
+               "eligible" => false,
+               "quota" => nil,
+               "member_cap_credits" => nil,
+               "member_remaining_credits" => nil
+             }
+           } = get(coding_base(ctx, personal_ws) <> "/sandbox/keepalive", owner_session)
+
+    assert %{status: 409, body: %{"error" => "keepalive_limit_reached", "limit" => 0}} =
+             put(
+               coding_base(ctx, personal_ws) <> "/tasks/#{personal_task_id}/keepalive",
+               owner_session,
+               %{"days" => 7}
+             )
+
+    # Once an admin grants seats on the personal workspace's tenant, it becomes eligible and works.
+    {:ok, _} = Keepalive.put_limit(personal_ws.salix_tenant_id, 1)
+
+    assert %{
+             status: 200,
+             body: %{
+               "eligible" => true,
+               "quota" => %{"limit" => 1, "occupied" => 0},
+               "member_cap_credits" => nil,
+               "member_remaining_credits" => nil
+             }
+           } = get(coding_base(ctx, personal_ws) <> "/sandbox/keepalive", owner_session)
+
+    assert %{
+             status: 200,
+             body: %{
+               "keepalive_until" => until_iso,
+               "quota" => %{"limit" => 1, "occupied" => 1}
+             }
+           } =
+             put(
+               coding_base(ctx, personal_ws) <> "/tasks/#{personal_task_id}/keepalive",
+               owner_session,
+               %{"days" => 7}
+             )
+
+    assert is_binary(until_iso)
+
+    # Lowering limit back to 0 while occupied keeps it visible so the user can release, but blocks renewal.
+    {:ok, _} = Keepalive.put_limit(personal_ws.salix_tenant_id, 0)
+
+    assert %{
+             status: 200,
+             body: %{
+               "active" => true,
+               "eligible" => true,
+               "quota" => %{"limit" => 0, "occupied" => 1}
+             }
+           } = get(coding_base(ctx, personal_ws) <> "/sandbox/keepalive", owner_session)
+
+    assert %{status: 409, body: %{"error" => "keepalive_limit_reached", "limit" => 0}} =
+             put(
+               coding_base(ctx, personal_ws) <> "/tasks/#{personal_task_id}/keepalive",
+               owner_session,
+               %{"days" => 14}
+             )
+
+    assert %{
+             status: 200,
+             body: %{"keepalive_until" => nil, "quota" => %{"limit" => 0, "occupied" => 0}}
+           } =
+             delete(
+               coding_base(ctx, personal_ws) <> "/tasks/#{personal_task_id}/keepalive",
+               owner_session
+             )
+
+    # Once released with limit 0, UI hides it again.
+    assert %{
+             status: 200,
+             body: %{"active" => false, "eligible" => false, "quota" => nil}
+           } = get(coding_base(ctx, personal_ws) <> "/sandbox/keepalive", owner_session)
   end
 
   test "returns keepalive_limit_reached when limit is 0 or full, and 404 for cross-group task",

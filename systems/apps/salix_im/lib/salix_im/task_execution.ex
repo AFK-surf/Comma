@@ -116,6 +116,97 @@ defmodule SalixIM.TaskExecution do
     end
   end
 
+  @doc """
+  The encoded person (`comma_user|<id>` or `provider_user|<connect>|<subject>`)
+  whose personal OAuth credentials a regular `agent_task` turn acts for, or
+  `{:error, :requester_required}`.
+
+  Unlike `task_requester/1` (which gates Station execution to the initial
+  non-scheduled Worker command), personal OAuth credentials also serve
+  follow-up Worker turns and Router callback turns within the same active,
+  non-collaborative Task. Collaborative Tasks, Triage investigations, Meeting
+  preparations, inactive Tasks, and turns with mismatched session/source
+  provenance all fail closed.
+  """
+  def oauth_requester(ctx) when is_map(ctx) do
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+    source_id = SalixStore.ActingPerson.source_message_id(ctx)
+
+    with false <- SalixStore.ActingPerson.unnamed?(ctx),
+         {:ok, scope} <- GroupDirectory.scope_for_agent(value(ctx, :agent_id)),
+         "internal" <- origin["provider"],
+         "agent_task" <- origin["conversation_kind"],
+         true <- origin["agent_group_id"] == scope.group_id,
+         true <- source_id in List.wrap(value(ctx, :source_message_ids)),
+         {:ok, identity} <-
+           ConversationSourceIdentity.decode(source_id, origin["conversation_id"]),
+         true <-
+           identity.message_id == origin["message_id"] and
+             identity.participant_id == origin["participant_id"],
+         {:ok, group} <- GroupDirectory.get_group(scope.group_id),
+         false <- group["purpose"] == "collaboration",
+         {:ok, task} <-
+           Conversations.get_group_conversation_record(scope.group_id, origin["conversation_id"]),
+         "agent_task" <- task["kind"],
+         "active" <- task["status"],
+         false <- collaborative_task?(task),
+         true <- ordinary_task_refs?(task["source_refs"]),
+         true <- authorized_task_oauth_actor?(scope, group, task),
+         :ok <- participant_session(scope, origin, value(ctx, :session_id)),
+         {:ok, participant} <-
+           Conversations.get_group_conversation_participant(
+             scope.group_id,
+             origin["conversation_id"],
+             origin["participant_id"]
+           ),
+         "active" <- participant["state"],
+         requester when is_binary(requester) and requester != "" <-
+           get_in(task, ["source_refs", "ifc_requester"]),
+         true <- person_requester?(requester) do
+      {:ok, requester}
+    else
+      _ -> {:error, :requester_required}
+    end
+  end
+
+  def oauth_requester(_ctx), do: {:error, :requester_required}
+
+  defp collaborative_task?(%{"metadata" => %{"collaboration" => %{} = collab}})
+       when map_size(collab) > 0,
+       do: true
+
+  defp collaborative_task?(_task), do: false
+
+  defp ordinary_task_refs?(%{} = refs) do
+    is_nil(refs["triage_investigation"]) and is_nil(refs["meeting_preparation"])
+  end
+
+  defp ordinary_task_refs?(_), do: false
+
+  defp authorized_task_oauth_actor?(
+         %{agent: %{"role" => "worker"}, agent_id: agent_id},
+         _group,
+         task
+       ),
+       do: task["task_worker_agent_id"] == agent_id
+
+  defp authorized_task_oauth_actor?(
+         %{agent: %{"role" => "router"}, agent_id: agent_id},
+         group,
+         _task
+       ),
+       do: group["router_agent_id"] == agent_id
+
+  defp authorized_task_oauth_actor?(_scope, _group, _task), do: false
+
+  defp person_requester?(requester) do
+    case SalixAgent.Principal.decode(requester) do
+      {:ok, {:comma_user, _}} -> true
+      {:ok, {:provider_user, _, _}} -> true
+      _ -> false
+    end
+  end
+
   # The consumed Message that started this Worker turn, when the assignment
   # itself sent it: a command from the Router that created the Task.
   defp assigned_command(ctx) do

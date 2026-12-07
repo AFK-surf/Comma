@@ -210,6 +210,17 @@ defmodule Salix.Control.Tenants do
     _exception -> {:error, {:unavailable, "tenant api key store unavailable"}}
   end
 
+  @doc """
+  Removes every API key of `tenant_id`. Does not require the tenant record to
+  still exist, so it also clears keys of a retired tenant. Idempotent.
+  """
+  @spec revoke_api_keys(String.t()) :: :ok | {:error, :unavailable}
+  def revoke_api_keys(tenant_id) when is_binary(tenant_id) and tenant_id != "" do
+    TenantApiKeys.delete_by_tenant(tenant_id)
+  rescue
+    _exception -> {:error, :unavailable}
+  end
+
   def validate_api_key(raw_key) when is_binary(raw_key) and raw_key != "" do
     key_hash = :crypto.hash(:sha256, raw_key) |> Base.encode16(case: :lower)
     validate_key(key_hash)

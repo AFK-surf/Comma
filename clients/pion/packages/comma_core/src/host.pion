@@ -79,6 +79,9 @@ pub enum Effect {
   CloseStream(Int)
   // Stop a request the core gave up on (its timeout).
   Abort(Int)
+  // A file fetched and written where downloads go as its bytes arrive, never held whole (id, the GET, the file's
+  // name): answered by `DownloadDone`; `Abort` stops it.
+  Download(Int, HttpRequest, String)
   // Fire timer `id` at the host clock's `at` (ms).
   SetTimer(Int, Int64)
   CancelTimer(Int)
@@ -108,6 +111,9 @@ pub enum Input {
   // The stream ended: None at its end, Some(reason) when it failed.
   StreamEnded(Int, Option[String])
   TimerFired(Int)
+  // A `Download` ended: where the file went and its bytes, or why not (the server's error code, the network's,
+  // `unsupported` where the host keeps no downloads).
+  DownloadDone(Int, Result[(String, Int64), String])
   VaultRead(Int, Result[BearerVault, String])
   VaultChanged(Int, VaultAnswer)
   GoogleGranted(Int, Result[comma_protocol::GoogleGrant, String])
@@ -143,6 +149,8 @@ pub enum CoreCmd {
   StopReply(String)
   SetTaskFilter(Option[comma_protocol::TaskBucket])
   OpenTask(String)
+  // Opens a Task directly by (group, conversation) even when it is not in the currently paged task list.
+  OpenTaskIn(String, String)
   RefreshTasks
   // A new Task in the current workspace (start.pion): its key (8..128 characters, made once under it) and its first
   // message.
@@ -178,6 +186,9 @@ pub enum CoreCmd {
   // --- Cards (cards.pion) ---
   // A question card's answer: conversation, question message, the choices picked, the other text, skipped.
   AnswerCard(String, String, ImmArray[String], Option[String], Bool)
+  // The same with the images added to its Other answer, each (name, path in the workspace's files), listed in its words
+  // (conversationChannel.ts:1236 `composeMessageWithAttachments`).
+  AnswerCardWith(String, String, ImmArray[String], Option[String], Bool, ImmArray[(String, String)])
   // An Agent's requests in a conversation (group, conversation), followed while shown.
   WatchRequests(String, String)
   UnwatchRequests(String, String)
@@ -194,9 +205,25 @@ pub enum CoreCmd {
   // A file sent into the current workspace's files (drive_io.pion): its key (the host's, its answer's), its name and
   // its bytes.
   UploadGroupFile(String, String, ImmArray[Byte])
+  // A file sent into a specific workspace's files (key, workspace id, name, bytes) so retries stay bound to the
+  // workspace where the recording or upload originated even if the user switched workspaces.
+  UploadGroupFileIn(String, String, String, ImmArray[Byte])
   // --- Plugins and channels (plugins.pion) ---
   OpenPlugins
   SetPluginEnabled(String, Bool)
+  // The pages an install is started from are shown, or were left: a sign-in in the browser is checked only while shown.
+  PluginsShown(Bool)
+  // Loads an installed plugin's detail resources: stations, tool groups, personal sources.
+  LoadPluginDetail(String)
+  ClosePluginDetail
+  DisconnectPluginStation(String, String)
+  SetPluginToolGroup(String, String, Bool)
+  ReauthorizePluginSource(String, String, Option[String])
+  // Lightweight one-shot message preview read for Home "To decide" cards: (group, conversation).
+  LoadTaskPreview(String, String)
+  // Per-group Task board order (`core/src/task-order.ts`): load all buckets or update one bucket's visible order.
+  LoadTaskOrder(String)
+  SetTaskOrder(String, String, ImmArray[String])
   DisconnectWeChat
   DisconnectSignal(String)
   // --- Push (push.pion) ---
@@ -228,6 +255,13 @@ pub enum CoreCmd {
   StartTaskAt(String, String, String, comma_protocol::TaskPlace)
   // The still.fail devices a plugin connected, with their stations.
   ListTaskDevices(String)
+  // The models a Task in Comma's cloud can run on, read again for the current workspace (the New task window opened).
+  ReadTaskModels
+  // A Task request through a person's grant (the New task window's Request): its key, the grant and its words.
+  SendTaskRequest(String, String, String)
+  // The New task window's last choice for a workspace ("" the current), kept on the device: its place and its model
+  // (task_places.pion `NewTaskChoice`).
+  KeepNewTaskChoice(String, String, String)
   // --- Chat (chat.pion) ---
   // The message a conversation's next send replies to, or none.
   SetReplyTo(String, Option[String])

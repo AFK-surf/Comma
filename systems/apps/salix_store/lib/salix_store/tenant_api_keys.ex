@@ -76,6 +76,16 @@ defmodule SalixStore.TenantApiKeys do
     :ok
   end
 
+  @doc "Delete every API key owned by `tenant_id`; :ok when none exist."
+  @spec delete_by_tenant(String.t()) :: :ok
+  def delete_by_tenant(tenant_id) when is_binary(tenant_id) and tenant_id != "" do
+    Row
+    |> where([r], r.tenant_id == ^tenant_id)
+    |> Repo.delete_all()
+
+    :ok
+  end
+
   @doc """
   Idempotent import for the cutover step. A pre-existing identical row is fine;
   a pre-existing divergent row is a hard error (the equality gate must abort).

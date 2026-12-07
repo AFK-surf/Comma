@@ -239,6 +239,7 @@ pub fn send_text_body(
   client_request_id : String,
   reply_to_message_id : Option[String],
   client_timezone : Option[String],
+  skills~ : Array[String] = [],
 ) -> json::Json {
   let pairs : Array[(String, json::Json)] = [
     ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
@@ -251,6 +252,16 @@ pub fn send_text_body(
   match client_timezone {
     Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
     None => ()
+  }
+  // (the skills the words tag, each `{location}`, only where there are some: http.ts:595
+  // `...(attrs.skills?.length ? { skills: attrs.skills } : {})`; the server reads `location` alone,
+  // skill_mentions.ex:40-43)
+  if skills.length() > 0 {
+    let xs : Array[json::Json] = []
+    for l in skills {
+      xs.push(jobj([("location", jstr(l))]))
+    }
+    pairs.push(("skills", json::Json::Array(xs)))
   }
   jobj(pairs)
 }

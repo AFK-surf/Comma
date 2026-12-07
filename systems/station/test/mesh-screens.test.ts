@@ -681,12 +681,15 @@ test("a client that stopped reading does not keep its place once its view ended"
   s.mesh.cut();
 });
 
-test("the overview goes on to the admin API, nothing else of it does, and a bad credential gets nothing", async (t) => {
+test("the overview and owner task routes go on to the admin API, machine admin routes do not, and a bad credential gets nothing", async (t) => {
   const { client, peer } = await setup(t);
   const overview = await client.request(peer, { method: "GET", path: "/overview" });
   assert.equal(overview.status, 200);
   await answer(overview);
-  const other = await client.request(peer, { method: "GET", path: "/sessions" });
+  const sessions = await client.request(peer, { method: "GET", path: "/sessions" });
+  assert.equal(sessions.status, 200);
+  await answer(sessions);
+  const other = await client.request(peer, { method: "GET", path: "/host" });
   assert.equal(other.status, 403);
   await answer(other);
   const s = await setup(t, { credential: "not-a-credential" });

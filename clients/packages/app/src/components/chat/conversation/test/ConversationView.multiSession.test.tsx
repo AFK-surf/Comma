@@ -215,6 +215,7 @@ describe("ConversationView multi-session run switch guard (R1 Item 10)", () => {
     expect(workerSessionVendor("salix", "gpt-5.3-codex")).toBe("openai");
     expect(workerSessionVendor(undefined, "o3-mini")).toBe("openai");
     expect(workerSessionVendor("", "google/gemini-3-pro")).toBe("google");
+    expect(workerSessionVendor("salix", "comma/comma-1")).toBe("comma");
     expect(workerSessionVendor("salix", "custom-local-model")).toBeUndefined();
   });
 });

@@ -109,7 +109,7 @@ defmodule SalixAgent.ExternalToolCall do
 
       ctx =
         agent_id
-        |> tool_context(session_id, provenance, config)
+        |> tool_context(session_id, provenance, config, opts)
         |> SessionToolExecution.bind_requester(requester, provenance.requester_origin)
 
       with {:ok, admission} <- admit(agent_id, session_id, call, ctx),
@@ -334,9 +334,10 @@ defmodule SalixAgent.ExternalToolCall do
   # input of a CMFT Session is staged `no_wake` (the cloud loop never runs
   # it), so the inputs a call names are its context-only sources, as a
   # Session tool call counts them while they are its current turn.
-  defp tool_context(agent_id, session_id, provenance, config) do
+  defp tool_context(agent_id, session_id, provenance, config, opts) do
     ids = provenance.source_message_ids
     origins = provenance.trusted_origins
+    admitted = Enum.filter(ids, &(&1 in provenance.inputs))
 
     %{
       agent_id: agent_id,
@@ -345,7 +346,8 @@ defmodule SalixAgent.ExternalToolCall do
       acting: :none,
       source_message_ids: ids,
       trusted_origins: origins,
-      context_only_source_message_ids: Enum.filter(ids, &(&1 in provenance.inputs)),
+      context_only_source_message_ids: admitted,
+      admitted_source_message_ids: admitted,
       triage_scopes: organization_scopes(origins, "triage_investigation"),
       organization_scopes: organization_scopes(origins, "meeting_preparation"),
       tenant_id: config.tenant_id,
@@ -362,6 +364,11 @@ defmodule SalixAgent.ExternalToolCall do
       visible_reply_phase: :clean,
       visible_reply_guard: :clean
     }
+    |> then(fn ctx ->
+      if Keyword.get(opts, :source_message_ids_truncated, false),
+        do: Map.put(ctx, :source_message_ids_truncated, true),
+        else: ctx
+    end)
   end
 
   defp maybe_materialize_mcp_images(tool_name, result, ctx, opts) do

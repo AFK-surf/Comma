@@ -5198,10 +5198,11 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       }
     }
 
-    task = fn id, person, state ->
+    task = fn id, person, state, edited ->
       %{
         "id" => id,
         "url" => "https://notion.so/" <> id,
+        "last_edited_time" => edited,
         "parent" => %{"data_source_id" => "tasks-source"},
         "properties" =>
           Map.merge(title.("Work task " <> id), %{
@@ -5256,21 +5257,28 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           })
 
         {"/v1/data_sources/tasks-source/query", query} ->
-          assert query["filter"]["and"] == [
-                   %{"or" => [%{"property" => "assign", "people" => %{"contains" => viewer}}]},
+          assert [
+                   %{"or" => [%{"property" => "assign", "people" => %{"contains" => ^viewer}}]},
                    %{
                      "or" => [
                        %{"property" => "state", "status" => %{"equals" => "Not started"}},
                        %{"property" => "state", "status" => %{"equals" => "In progress"}}
                      ]
+                   },
+                   %{
+                     "timestamp" => "last_edited_time",
+                     "last_edited_time" => %{"on_or_after" => open_since}
                    }
-                 ]
+                 ] = query["filter"]["and"]
+
+          assert is_binary(open_since)
 
           Req.Test.json(conn, %{
             "results" => [
-              task.("mine", viewer, "In progress"),
-              task.("other", "another-user", "In progress"),
-              task.("done", viewer, "Done")
+              task.("mine", viewer, "In progress", ago.(2)),
+              task.("stale", viewer, "In progress", ago.(24 * 45)),
+              task.("other", "another-user", "In progress", ago.(2)),
+              task.("done", viewer, "Done", ago.(2))
             ]
           })
 
@@ -5403,6 +5411,14 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   end
 
   defp member_response(issues) do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+
+    issues =
+      Enum.map(issues, fn
+        %{} = issue -> Map.put_new(issue, "updatedAt", now)
+        other -> other
+      end)
+
     Req.Test.stub(__MODULE__, fn conn ->
       Req.Test.json(conn, %{
         "data" => %{

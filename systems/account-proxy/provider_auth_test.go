@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -140,40 +139,6 @@ func TestDeviceSignInForNewProviders(t *testing.T) {
 	}
 }
 
-func TestGeminiCallbackSignInResolvesProject(t *testing.T) {
-	stubProviders(t, map[string][]stubResponse{
-		"oauth2.googleapis.com/token":                                 {{200, `{"access_token":"gemini-access","refresh_token":"gemini-refresh","expires_in":3600,"token_type":"Bearer"}`}},
-		"www.googleapis.com/oauth2/v2/userinfo":                       {{200, `{"email":"gemini@example.com"}`}},
-		"daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": {{200, `{"cloudaicompanionProject":"project-1"}`}},
-	}, func(r *http.Request) {
-		if r.URL.Path == "/token" {
-			_ = r.ParseForm()
-			if r.Form.Get("code") != "browser-code" || r.Form.Get("redirect_uri") != "http://localhost:51121/oauth-callback" {
-				panic("exchange lost the authorization code or redirect")
-			}
-		}
-	})
-	attempt, err := call(t, "/oauth/begin", map[string]any{"provider": "gemini", "state": "host-state"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, _ := url.Parse(attempt["url"].(string))
-	if attempt["provider"] != "gemini" || u.Host != "accounts.google.com" || u.Query().Get("state") != "host-state" {
-		t.Fatalf("attempt %+v", attempt)
-	}
-	result, err := call(t, "/oauth/exchange", map[string]any{"attempt": attempt, "code": "browser-code"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	credentials := result["credentials"].(map[string]any)
-	if result["email"] != "gemini@example.com" || credentials["project_id"] != "project-1" || credentials["refresh_token"] != "gemini-refresh" {
-		t.Fatalf("result %+v", result)
-	}
-	if _, err := call(t, "/oauth/begin", map[string]any{"provider": "grok", "state": "s"}); err == nil {
-		t.Fatal("a device-only provider started a callback sign-in")
-	}
-}
-
 // Expired credentials refresh through each provider's token endpoint before use.
 func TestPrepareRefreshesNewProviders(t *testing.T) {
 	expired := bubbleStart.Add(-time.Minute).Format(time.RFC3339)
@@ -184,9 +149,6 @@ func TestPrepareRefreshesNewProviders(t *testing.T) {
 		routes   map[string][]stubResponse
 		access   string
 	}{
-		{"gemini", map[string]any{"project_id": "project-1"}, map[string][]stubResponse{
-			"oauth2.googleapis.com/token": {{200, `{"access_token":"gemini-rotated","expires_in":3600}`}},
-		}, "gemini-rotated"},
 		{"grok", nil, map[string][]stubResponse{
 			"auth.x.ai/.well-known/openid-configuration": {{200, `{"device_authorization_endpoint":"https://auth.x.ai/oauth2/device/code","token_endpoint":"https://auth.x.ai/oauth2/token"}`}},
 			"auth.x.ai/oauth2/token":                     {{200, `{"access_token":"grok-rotated","refresh_token":"grok-refresh-2","expires_in":3600}`}},
@@ -224,7 +186,6 @@ func TestPrepareRefreshesNewProviders(t *testing.T) {
 // return it as the provider gave it: Salix reads it (systems/profiles quota.rs).
 func TestQuotaForNewProviders(t *testing.T) {
 	cases := []struct{ provider, route, body string }{
-		{"gemini", "cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", `{"models":{"gemini-3-flash":{"quotaInfo":{"resetTime":"2099-01-01T00:00:00Z"}}}}`},
 		{"grok", "cli-chat-proxy.grok.com/v1/billing", `{"config":{"creditUsagePercent":40}}`},
 		{"kimi-code", "api.kimi.com/coding/v1/usages", `{"usage":{"limit":"100","remaining":"80"}}`},
 		{"github-copilot", "api.github.com/copilot_internal/user", `{"copilot_plan":"individual"}`},

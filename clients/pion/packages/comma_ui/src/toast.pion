@@ -9,7 +9,6 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
-import "mbt_compat"
 import "signals"
 import "view"
 
@@ -37,14 +36,18 @@ pub struct ToastSaid {
 /// A window's toasts: those showing, and how long each stays.
 pub struct Toaster {
   shown : signals::Signal[Array[ToastSaid]]
-  next : mbt_compat::Ref[Int]
+  next : signals::Ref[Int]
   stays : Map[Int, Double]
+  // Each toast's buttons (ToastActions.tsx: their words and what they do), and the toast showing under a key (a toast
+  // shown under it again takes its place).
+  acts : Map[Int, Array[(String, () -> Unit)]]
+  keys : Map[String, Int]
 }
 
 ///|
 /// A toaster, none showing.
 pub fn Toaster::new() -> Toaster {
-  Toaster::{ shown: signals::signal([]), next: mbt_compat::ref_new(0), stays: Map::new() }
+  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), keys: Map::new() }
 }
 
 ///|
@@ -52,11 +55,29 @@ pub fn Toaster::new() -> Toaster {
 pub let toast_stays : Double = 4000.0
 
 ///|
-/// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows.
-pub fn Toaster::show(self : Toaster, title : String, description~ : String = "", intent~ : Intent = Intent::Info, stays~ : Double = toast_stays) -> Unit {
+/// How long a toast that stays until another takes its place is held (`duration: Infinity`).
+pub let toast_stays_on : Double = 1.0e12
+
+///|
+/// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows; its buttons `actions`
+/// (each pressed, the toast goes and it runs); shown under `key` ("" none), it takes the place of the one showing
+/// under it.
+pub fn Toaster::show(self : Toaster, title : String, description~ : String = "", intent~ : Intent = Intent::Info, stays~ : Double = toast_stays, actions~ : Array[(String, () -> Unit)] = [], key~ : String = "") -> Unit {
+  if key != "" {
+    match self.keys.get(key) {
+      Some(before) => self.dismiss(before)
+      None => ()
+    }
+  }
   let id = self.next.v
   self.next.v = id + 1
   self.stays.set(id, stays)
+  if actions.length() > 0 {
+    self.acts.set(id, actions)
+  }
+  if key != "" {
+    self.keys.set(key, id)
+  }
   let now = signals::untracked(fn() { self.shown.get() }).copy()
   now.push(ToastSaid::{ id, title, description, intent })
   self.shown.set(now)
@@ -66,6 +87,16 @@ pub fn Toaster::show(self : Toaster, title : String, description~ : String = "",
 /// Toast `id` gone.
 pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
   let _ = self.stays.remove(id)
+  let _ = self.acts.remove(id)
+  let gone : Array[String] = []
+  for k in self.keys.keys() {
+    if self.keys.get(k) == Some(id) {
+      gone.push(k)
+    }
+  }
+  for k in gone {
+    let _ = self.keys.remove(k)
+  }
   let out : Array[ToastSaid] = []
   for t in signals::untracked(fn() { self.shown.get() }) {
     if t.id != id {
@@ -101,7 +132,7 @@ pub fn toaster_node(layer : Layer, toaster : Toaster) -> Unit {
       fn(t : ToastSaid) -> (String, String) { (t.title, t.description) },
       fn(t : ToastSaid) -> Double { toaster.stays.get(t.id).unwrap_or(toast_stays) },
       fn(region : view::View) { let _ = region.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::toast_stack_gap)) },
-      fn(card : view::View, s : headless::ToastItem[ToastSaid]) { toast_card(card, s) },
+      fn(card : view::View, s : headless::ToastItem[ToastSaid]) { toast_card(card, s, toaster) },
       fn(_id : String) { () },
       fn(id : String) {
         for t in signals::untracked(fn() { toaster.shown.get() }) {
@@ -140,14 +171,17 @@ pub fn intent_look(intent : Intent) -> (comma_icons::Icon, Int64) {
   }
 }
 
-fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid]) -> Unit {
-  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) })
+fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : Toaster) -> Unit {
+  let id = signals::untracked(fn() { s.toast() }).id
+  let acts = toaster.acts.get(id).unwrap_or([])
+  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) }, actions=acts)
 }
 
 ///|
 /// A toast's card in `card`, saying what `said` says now; its close button calls `close` (and `holds` is told its node,
-/// the toaster's hold on time while it has the focus).
-pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
+/// the toaster's hold on time while it has the focus); its `actions` under its words (ToastActions.tsx: `toastActionsRow`,
+/// indented as far as its words, `gap-md`, each `toastSecondaryAction`), each pressed closing it first.
+pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit, actions~ : Array[(String, () -> Unit)] = []) -> Unit {
   let _ = card.box(fn(shell : view::View) -> Unit {
     let _ = shell
     .width(view::Live::Is(Some(comma_tokens::toast_width_single)))
@@ -186,5 +220,21 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
         ring_node(x, ink=focus_ink_gray())
       })
     })
+    if actions.length() > 0 {
+      let _ = shell.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .padding(view::Live::Is((comma_tokens::space_2xl + comma_tokens::space_md, comma_tokens::space_md, 0.0, 0.0)))
+        for a in actions {
+          let (words, press) = a
+          let _ = button_node(row, fn() { words }, fn() {
+            close()
+            press()
+          }, hierarchy=Hierarchy::SecondaryGray, size=Size::Xs)
+        }
+      })
+    }
   })
 }

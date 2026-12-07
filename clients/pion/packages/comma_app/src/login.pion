@@ -231,11 +231,15 @@ fn web_sign_in_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit 
           let _ = g.box(fn(slot : view::View) -> Unit {
             let _ = slot.height(view::Live::Is(Some(44.0))).padding(view::Live::Is((0.0, 2.0, 0.0, 2.0)))
             let pending = fn() { m.login.get() == comma_app_state::LoginStage::GooglePending }
-            let _ = plain_button(slot, fn() { msg("auth_google_retry") }, fn() { if !signals::untracked(pending) { m.act(comma_app_state::AppAction::ContinueWithGoogle) } }, fn(b : view::View) {
-              let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { if pending() { 0.65 } else { 1.0 } }))
+            let has_gis = fn() { m.can(comma_app_state::web_google_sign_in) }
+            let label = fn() { if has_gis() { msg("auth_sign_in_google") } else { msg("auth_google_retry") } }
+            let _ = plain_button(slot, label, fn() { if !signals::untracked(pending) { m.act(comma_app_state::AppAction::ContinueWithGoogle) } }, fn(b : view::View) {
+              let _ = b.fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { if pending() { 0.65 } else { 1.0 } }))
               comma_ui::face(b, fn() { 4.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
               comma_ui::press_scale(b, comma_tokens::css_button_press_scale)
-              let _ = words_node(b, fn() { msg("auth_google_retry") }, comma_tokens::type_small, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_semibold)
+              b.show(fn() { has_gis() && !pending() }, fn(x : view::View) -> Unit { let _ = google_mark_node(x, comma_tokens::space_2xl) })
+              b.show(fn() { has_gis() && pending() }, fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("LoaderIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().button_secondary_fg }) })
+              let _ = words_node(b, label, comma_tokens::type_small, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_semibold)
             })
           })
           let _ = g.box(fn(d : view::View) -> Unit {
@@ -333,6 +337,12 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
       _ => None
     }
   }
+  let public_share = fn() {
+    match m.more.route.get() {
+      Some(comma_app_state::WebRoute::PublicShare(t)) => Some(t)
+      _ => None
+    }
+  }
   let _ = root.box(fn(shell : view::View) -> Unit {
     let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
     // (a browser host, where Google draws its own control: LoginScreen.tsx LegacyLoginScreen)
@@ -341,7 +351,7 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
     // `--login-stage-height: 24rem`)
     shell.show(fn() { !m.more.abilities.get().contains(comma_app_state::web_sign_in) }, fn(sv : view::View) -> Unit { staged_stage(sv, m) })
   })
-  login_overlays(root, m, layer, claim)
+  login_overlays(root, m, layer, claim, public_share)
 }
 
 // (Login.tsx's staged stage: the Comma mark over the address or the code step)
@@ -357,7 +367,7 @@ fn staged_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit {
   })
 }
 
-fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, claim : () -> Option[String]) -> Unit {
+fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, claim : () -> Option[String], public_share : () -> Option[String]) -> Unit {
   // (an IM claim's preview over the page while signed out, till the person chooses to sign in)
   root.show(fn() { claim() != None }, fn(v : view::View) -> Unit {
     let _ = v.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
@@ -365,6 +375,17 @@ fn login_overlays(root : view::View, m : comma_app_state::AppModel, layer : comm
       let _ = c.fill()
       match t {
         Some(token) => claim_page(c, m, token, signed_in=false)
+        None => ()
+      }
+    })
+  })
+  // (a credential-free Public Task Share `/s/<token>` rendered over sign-in while signed out)
+  root.show(fn() { public_share() != None }, fn(v : view::View) -> Unit {
+    let _ = v.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
+    v.switch_by(public_share, fn(c : view::View, t : Option[String]) -> Unit {
+      let _ = c.fill()
+      match t {
+        Some(token) => public_share_page(c, m, token, signed_in=false)
         None => ()
       }
     })

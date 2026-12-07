@@ -28,7 +28,7 @@ export type SessionRow = {
   /// Not for the pages (serde skip).
   token: string;
   running: boolean; createdAt: number; lastActiveAt: number; archivedAt: number | null; archivedBy: string | null;
-  shownAt: number | null;
+  shownAt: number | null; host: string | null;
 };
 
 /// A runtime session a session ran in, with the runtime it ran (Store::runtimeSessions).
@@ -39,7 +39,7 @@ export type NewSession = {
   key: string; connect: string; scope?: SessionScope | null; title?: string | null; createdBy?: string | null;
   runtime: string; profile: string; profilePinned?: boolean; model?: string | null; effort?: string | null;
   fast?: boolean | null; workspace: string; cwd?: string | null; runtimeSessionId?: string | null; token: string;
-  createdAt: number; lastActiveAt: number;
+  createdAt: number; lastActiveAt: number; host?: string | null;
 };
 
 /// A place people talk: a Slack thread, or a chat on the station's page.
@@ -191,11 +191,11 @@ export type StoreChange =
   /// Anything about that session changed.
   | { type: "session"; key: string }
   /// It was deleted.
-  | { type: "sessionRemoved"; key: string }
+  | { type: "sessionRemoved"; key: string; host?: string | null }
   /// Entries were appended there (contiguous, in order), or its sessions changed (none).
   | { type: "thread"; id: number; entries: EntryRow[] }
   /// It went, with every entry it had.
-  | { type: "threadRemoved"; id: number }
+  | { type: "threadRemoved"; id: number; host?: string | null }
   /// A viewer's read position moved.
   | { type: "read"; viewer: string; thread: number; n: number }
   /// The Slack users a viewer said are them changed.
@@ -312,6 +312,7 @@ export function toSession(r: Json): SessionRow {
     fast: r.fast === null || r.fast === undefined ? null : r.fast !== 0, runtimeSessionId: r.runtime_session_id,
     workspace: r.workspace, cwd: r.cwd ?? null, token: r.token, running: r.running === 1, createdAt: r.created_at,
     lastActiveAt: r.last_active_at, archivedAt: r.archived_at, archivedBy: r.archived_by, shownAt: r.shown_at,
+    host: r.host ?? null,
   };
 }
 

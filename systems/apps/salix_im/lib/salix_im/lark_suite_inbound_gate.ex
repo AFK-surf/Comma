@@ -21,8 +21,21 @@ defmodule SalixIM.LarkSuiteInboundGate do
       event to `SalixIM.PrivacyCftRouter` and to nothing else: no mirror, no
       message record, no triage, no Router. It admits nothing else.
     * A Group without the inbound whitelist (no `project_kind` or
-      `"standard"`, and `inbound_whitelist.restricted` not `true`) admits
-      every event as before.
+      `"standard"`, `inbound_whitelist.restricted` not `true`, and
+      `inbound_whitelist.deny_external` not `true`) admits every event as
+      before.
+    * When `inbound_whitelist.deny_external` is `true`, any actor event from
+      outside the connect's tenant is `{:deny, :external_sender}` before the
+      whitelist runs: nothing is mirrored, triaged, delivered or turned into a
+      whitelist join request. Events whose Feishu/Lark schema carries the
+      actor's tenant key (`im.message.receive_v1` / any envelope with a
+      message, `card.action.trigger`, `im.chat.member.bot.added_v1`) fail
+      closed when the tenant key is missing or differs from the app's tenant
+      key (`header.tenant_key`, falling back to `connect.tenant_key`). Events
+      without an actor-level tenant field in the platform schema
+      (`application.bot.menu_v6`, `vc.bot.meeting_invited_v1`) still fail
+      closed when `header.tenant_key` disagrees with `connect.tenant_key` or an
+      actor-level tenant key is present and disagrees.
     * A `"cxo"` Group, whatever its record holds, and a Group whose
       `inbound_whitelist.restricted` is `true`, admit an event that names no
       actor (a recall, the bot leaving a chat, a meeting that ended). An
@@ -83,6 +96,9 @@ defmodule SalixIM.LarkSuiteInboundGate do
           category: category(),
           event_type: String.t(),
           actor_open_id: String.t(),
+          header_tenant_key: String.t(),
+          actor_tenant_key: String.t(),
+          actor_tenant_required?: boolean(),
           chat_type: String.t(),
           chat_id: String.t(),
           message?: boolean()
@@ -136,11 +152,16 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
     message? = is_map(at(envelope, ["event", "message"]))
 
+    category = category(event_type)
+
     %{
       provider: provider,
-      category: category(event_type),
+      category: category,
       event_type: event_type,
       actor_open_id: actor_open_id(envelope, event_type, message?),
+      header_tenant_key: text(at(envelope, ["header", "tenant_key"])),
+      actor_tenant_key: actor_tenant_key(envelope, event_type, message?),
+      actor_tenant_required?: actor_tenant_required?(category, message?),
       chat_type: text(at(envelope, ["event", "message", "chat_type"])),
       chat_id: chat_id(envelope),
       message?: message?
@@ -162,9 +183,9 @@ defmodule SalixIM.LarkSuiteInboundGate do
           else: {:deny, :restricted_project}
 
       kind when kind in @known_kinds ->
-        case decide_governance(connect, group, kind, event) do
-          :pass -> decide_whitelist(connect, group, kind, event)
-          decision -> decision
+        with :pass <- decide_governance(connect, group, kind, event),
+             :pass <- decide_external(connect, group, event) do
+          decide_whitelist(connect, group, kind, event)
         end
 
       _unknown ->
@@ -208,6 +229,44 @@ defmodule SalixIM.LarkSuiteInboundGate do
     ]
     |> Enum.map(&text(at(envelope, &1)))
     |> Enum.find("", &(&1 != ""))
+  end
+
+  defp decide_external(connect, group, event) do
+    cond do
+      not deny_external?(group) ->
+        :pass
+
+      not actor_required?(event) ->
+        :pass
+
+      external_actor?(connect, event) ->
+        {:deny, :external_sender}
+
+      true ->
+        :pass
+    end
+  end
+
+  defp external_actor?(connect, event) do
+    connect_tenant = text(connect["tenant_key"])
+
+    app_tenant =
+      if event.header_tenant_key != "", do: event.header_tenant_key, else: connect_tenant
+
+    cond do
+      connect_tenant != "" and event.header_tenant_key != "" and
+          event.header_tenant_key != connect_tenant ->
+        true
+
+      event.actor_tenant_required? ->
+        app_tenant == "" or event.actor_tenant_key == "" or event.actor_tenant_key != app_tenant
+
+      event.actor_tenant_key != "" ->
+        app_tenant == "" or event.actor_tenant_key != app_tenant
+
+      true ->
+        false
+    end
   end
 
   defp decide_whitelist(connect, group, kind, event) do
@@ -255,6 +314,15 @@ defmodule SalixIM.LarkSuiteInboundGate do
   defp group_message?(_event), do: false
 
   @doc """
+  Whether the Group's inbound whitelist denies actors from external tenants.
+  """
+  @spec deny_external?(map()) :: boolean()
+  def deny_external?(group) when is_map(group),
+    do: match?(%{"deny_external" => true}, group["inbound_whitelist"])
+
+  def deny_external?(_group), do: false
+
+  @doc """
   Whether the Group's inbound whitelist is on: always for a `"cxo"` Group,
   even when its record lacks the field, and otherwise when
   `inbound_whitelist.restricted` is `true`.
@@ -280,11 +348,15 @@ defmodule SalixIM.LarkSuiteInboundGate do
   end
 
   # A `"cxo"` Group admits only the Organization owners the server wrote into
-  # `members`; any other Group also admits its leads.
+  # `members`; any other Group also admits members expanded from selected
+  # Feishu/Lark departments (`department_principals`) and its leads.
   defp whitelist_keys(group, "cxo"), do: keys(get_in(group, ["inbound_whitelist", "members"]))
 
-  defp whitelist_keys(group, _kind),
-    do: keys(get_in(group, ["inbound_whitelist", "members"])) ++ keys(group["lead_principals"])
+  defp whitelist_keys(group, _kind) do
+    keys(get_in(group, ["inbound_whitelist", "members"])) ++
+      keys(group["department_principals"]) ++
+      keys(group["lead_principals"])
+  end
 
   defp keys(list) when is_list(list), do: Enum.filter(list, &is_binary/1)
   defp keys(_other), do: []
@@ -371,6 +443,42 @@ defmodule SalixIM.LarkSuiteInboundGate do
 
       event_type == SalixIM.LarkChatJoin.event_type() ->
         text(at(envelope, ["event", "operator_id", "open_id"]))
+
+      true ->
+        ""
+    end
+  end
+
+  defp actor_tenant_required?(_category, true), do: true
+
+  defp actor_tenant_required?(category, _message?),
+    do: category in [:message, :card_action, :chat_join]
+
+  # Same precedence as `actor_open_id/3`: any envelope carrying a message is
+  # the sender's act, whatever its event_type says.
+  defp actor_tenant_key(envelope, event_type, true)
+       when event_type not in ["card.action.trigger", "vc.bot.meeting_invited_v1"],
+       do: text(at(envelope, ["event", "sender", "tenant_key"]))
+
+  defp actor_tenant_key(envelope, event_type, _message?),
+    do: actor_tenant_key(envelope, event_type)
+
+  defp actor_tenant_key(envelope, "im.message.receive_v1"),
+    do: text(at(envelope, ["event", "sender", "tenant_key"]))
+
+  defp actor_tenant_key(envelope, "card.action.trigger"),
+    do: text(at(envelope, ["event", "operator", "tenant_key"]))
+
+  defp actor_tenant_key(envelope, "vc.bot.meeting_invited_v1"),
+    do: text(at(envelope, ["event", "inviter", "tenant_key"]))
+
+  defp actor_tenant_key(envelope, event_type) do
+    cond do
+      event_type == SalixIM.LarkBotMenu.event_type() ->
+        text(at(envelope, ["event", "operator", "tenant_key"]))
+
+      event_type == SalixIM.LarkChatJoin.event_type() ->
+        text(at(envelope, ["event", "operator_tenant_key"]))
 
       true ->
         ""

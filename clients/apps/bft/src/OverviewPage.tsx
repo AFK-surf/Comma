@@ -31,6 +31,7 @@ export function OverviewPage({
   onRetry,
   canViewHealth = false,
   canViewCoverage = false,
+  canViewUsage = false,
 }: {
   org: string;
   orgName: string | undefined;
@@ -38,6 +39,7 @@ export function OverviewPage({
   onRetry: () => void;
   canViewHealth?: boolean;
   canViewCoverage?: boolean;
+  canViewUsage?: boolean;
 }) {
   return (
     <div className="bft-page">
@@ -76,6 +78,7 @@ export function OverviewPage({
                 canViewCoverage ? orgHref(org, "/group-coverage") : undefined
               }
               overview={overview.state === "ready" ? overview.data : undefined}
+              usageHref={canViewUsage ? orgHref(org, "/usage") : undefined}
             />
             <SwarmsPanel
               org={org}
@@ -325,9 +328,11 @@ function OnboardingStep({
 function Metrics({
   overview,
   coverageHref,
+  usageHref,
 }: {
   overview: BftOverview | undefined;
   coverageHref: string | undefined;
+  usageHref: string | undefined;
 }) {
   return (
     <MetricCards
@@ -347,6 +352,8 @@ function Metrics({
             label: t.metricTokens,
             value: formatCompact(overview.token_totals.total),
             title: formatInteger(overview.token_totals.total),
+            detail: t.metricTokensDetail,
+            ...(usageHref ? { href: usageHref } : {}),
           },
           { label: t.metricMembers, value: formatInteger(overview.member_count) },
           {

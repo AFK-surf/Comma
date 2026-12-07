@@ -66,7 +66,12 @@ test "more wire: a Task's link, its Always-On sandbox, the Team Workspace and Sy
   more(r, comma_app_state::MoreCmd::ReadSystemFile("/memory/notes.md"))
   r.b.sync()
   let s = signals::untracked(fn() { m.more.system_files.get() })
-  debug_assert(s.files.length() == 1 && s.open == Some(("/memory/notes.md", "# Notes\n", "h1")), "listed and opened")
+  let paths : Array[String] = []
+  for f in s.files {
+    paths.push(f.path)
+  }
+  debug_assert(!s.loading && s.load_failed == "" && paths.contains("/memory/notes.md") && paths.contains("/Skills/Standup.md") && paths.contains("/Instructions.md"), "every folder, the skills and the instructions listed")
+  debug_assert(s.open == Some(("/memory/notes.md", "# Notes\n", "h1")), "opened")
   more(r, comma_app_state::MoreCmd::WriteSystemFile("/memory/notes.md", "# Notes\nmore", "h1"))
   r.b.sync()
   let w = signals::untracked(fn() { m.more.system_files.get() })
@@ -115,4 +120,119 @@ test "more wire: a change refused twice the same way ends its wait both times, s
   more(r, comma_app_state::MoreCmd::EditMcp("d1", "", "https://wiki.example.com/mcp", "sse"))
   r.b.sync()
   debug_assert(!signals::untracked(fn() { m.more_busy("mcp:d1") }), "refused again the same way: the wait over again, not held for good")
+}
+
+test "Wave 8A bridge: signed-out IM claim preview -> sign-in -> redeem, Public Share (task & document), and real SSE Session History" {
+  let opened : Array[String] = []
+  let app = DemoApp::new(comma_core::HostInfo::{ channel: comma_protocol::CommaChannel::Staging, client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") }, client_kind: comma_protocol::ClientKind::Web, seed: 9L, google: false, timezone: None }, apply_settings)
+  let b = Bridge::new(app.ports(fn(u : String) { opened.push(u) }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  // 1) Signed-out IM guest claim preview works without a session.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_demo1234")))
+  match signals::untracked(fn() { b.model.more.claim.get() }) {
+    comma_app_state::ClaimState::ClaimReady(p) => debug_assert(p.provider == "telegram" && p.peer == "@lin_demo", "signed-out claim preview hydrated")
+    _ => debug_assert(false, "expected ClaimReady while signed out")
+  }
+  // 2) Signed-out Public Task Share & Document Share load anonymously and trigger download URLs.
+  let share_tok = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + share_tok)))
+  match signals::untracked(fn() { b.model.more.public_share.get() }) {
+    comma_app_state::PublicShareState::PublicShareTask(title, _, _, msgs, _, _, _, _) =>
+      debug_assert(title == "Q4 Summary" && msgs.length() == 2, "signed-out public share loaded via bridge")
+    _ => debug_assert(false, "expected PublicShareTask while signed out")
+  }
+  let doc_tok = "doc_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + doc_tok)))
+  match signals::untracked(fn() { b.model.more.public_share.get() }) {
+    comma_app_state::PublicShareState::PublicShareDocument(name, _, _, bytes, mime, loading) =>
+      debug_assert(name == "q4-notes.md" && !loading && mime == "text/markdown" && bytes.to_string().contains("Q4 Release Notes"), "public document bytes loaded via bridge")
+    _ => debug_assert(false, "expected PublicShareDocument while signed out")
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicDocument(doc_tok))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicAttachment(share_tok, 2L, 0))))
+  debug_assert(opened.length() == 2 && opened[0].ends_with("/v1/comma/public/shares/" + doc_tok + "/document") && opened[1].ends_with("/v1/comma/public/shares/" + share_tok + "/attachments/2/0"), "public share download URLs opened")
+  // 3) Sign in and redeem IM claim (preserving return_url + import_status) + load Worker Session History via real SSE participant.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_demo1234")))
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::ClaimConfirm))
+  match signals::untracked(fn() { b.model.more.claim.get() }) {
+    comma_app_state::ClaimState::ClaimDone(p, _, ret, imp) => debug_assert(p.provider == "telegram" && ret == "https://t.me/comma_demo_bot" && imp == "completed", "signed-in claim redeemed with return_url & import_status")
+    _ => debug_assert(false, "expected ClaimDone after confirm")
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute))
+  let tps = signals::untracked(fn() { b.model.more.task_participants.get() })
+  debug_assert(tps.length() == 1 && tps[0].participant_id == "worker-smoke", "task_participant_statuses synced to model")
+  // Unknown task without SSE participant never guesses "worker".
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory("t-unknown", "", None))))
+  debug_assert(signals::untracked(fn() { b.model.more.session_history.get() }).is_none(), "never guesses worker id when participant is unknown")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory("t-smoke", "", None))))
+  match signals::untracked(fn() { b.model.more.session_history.get() }) {
+    Some(h) => debug_assert(h.conversation == "t-smoke" && h.participant == "worker-smoke" && h.records.length() == 1 && h.records[0].kind == "model_turn", "session history synced with real participant id")
+    None => debug_assert(false, "expected session history feed")
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseSessionHistory)))
+  debug_assert(signals::untracked(fn() { b.model.more.session_history.get() }).is_none(), "closing session history clears feed")
+}
+
+// Home's Router chat (no Task open): its pictures and audio are read as an open Task's are (P1-207).
+test "more wire: Home's chat reads its image and audio attachments into the model" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home && b.open_conv == "", "at Home, no Task open")
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "the Router chat")
+  settle()
+  let history = "{\"data\":[{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[" +
+    "{\"type\":\"text\",\"text\":\"The chart and the call.\"}," +
+    "{\"type\":\"image\",\"file_name\":\"chart.png\",\"mime_type\":\"image/png\",\"size\":4}," +
+    "{\"type\":\"file\",\"file_name\":\"call.mp3\",\"mime_type\":\"audio/mpeg\",\"size\":3}]}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, history), "its history")
+  settle()
+  settle()
+  let image = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/1"
+  let audio = "/v1/comma/groups/g_1/conversations/r_1/messages/m1/attachments/2"
+  debug_assert(host.has_request("GET", image) && host.has_request("GET", audio), "both asked without a Task open")
+  debug_assert(b.model.media_of("att:m1:1") == Some(comma_app_state::MediaState::MediaAsked), "the picture said loading")
+  debug_assert(host.respond_with("GET", image, 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "PNG!"), "the picture")
+  debug_assert(host.respond_with("GET", audio, 206, [("content-type", "audio/mpeg"), ("content-range", "bytes 0-2/3")], "ID3"), "the audio")
+  settle()
+  match b.model.media_of("att:m1:1") {
+    Some(comma_app_state::MediaState::MediaHere(bytes, ty)) => debug_assert(bytes.length() == 4 && ty == "image/png", "the picture here")
+    _ => debug_assert(false, "the picture here")
+  }
+  match b.model.media_of("att:m1:2") {
+    Some(comma_app_state::MediaState::MediaHere(_, ty)) => debug_assert(ty == "audio/mpeg", "the audio here")
+    _ => debug_assert(false, "the audio here")
+  }
 }

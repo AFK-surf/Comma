@@ -334,12 +334,56 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("POST", ws + "/recommendations/refresh", "{\"envelope\":" + DEMO_ROUTINES + "}"),
       ("POST", ws + "/recommendations/dismissals", DEMO_ROUTINES),
       ("POST", ws + "/coding/sessions", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
+      ("POST", "/v1/comma/integrations/im-guest/claim", "{\"provider\":\"telegram\",\"workspace_id\":\"ws_demo\",\"already_redeemed\":false,\"return_url\":\"https://t.me/comma_demo_bot\",\"import\":{\"status\":\"completed\"}}"),
       ("GET", "/v1/comma/workspaces", "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}]}"),
     ]
     for a in answers {
       if h.respond(a.0, a.1, 200, a.2) {
         moved = true
       }
+    }
+    // Demo IM guest claim preview.
+    match h.find("GET", "/v1/comma/public/im-guest/claims/") {
+      Some(r) => {
+        if r.req.path.contains("invalid") {
+          let _ = h.respond("GET", r.req.path, 404, "{\"error\":\"im_guest_claim_invalid\"}")
+        } else {
+          let _ = h.respond("GET", r.req.path, 200, "{\"provider\":\"telegram\",\"peer_hint\":\"@lin_demo\",\"expires_at\":2000000000}")
+        }
+        moved = true
+      }
+      None => ()
+    }
+    // Demo Public Task Share summary + messages + document bytes.
+    match h.find("GET", "/v1/comma/public/shares/") {
+      Some(r) => {
+        if r.req.path.contains("/messages") {
+          let _ = h.respond("GET", r.req.path, 200, "{\"messages\":[{\"seq\":1,\"role\":\"user\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"Prepare Q4 summary\"}]},{\"seq\":2,\"role\":\"assistant\",\"created_at\":1720000010,\"content\":[{\"type\":\"text\",\"text\":\"Q4 summary is ready.\"}]}],\"next_after_seq\":null}")
+        } else if r.req.path.contains("/document") {
+          h.answer_id(r.id, 200, [("content-type", "text/markdown")], "# Q4 Release Notes\n\nAll checks passed.\n".to_bytes())
+        } else if r.req.path.contains("missing") {
+          let _ = h.respond("GET", r.req.path, 404, "{\"error\":\"not_found\"}")
+        } else if r.req.path.contains("doc_") {
+          let _ = h.respond("GET", r.req.path, 200, "{\"kind\":\"document\",\"file_name\":\"q4-notes.md\",\"size\":38,\"shared_at\":1720000000}")
+        } else {
+          let _ = h.respond("GET", r.req.path, 200, "{\"title\":\"Q4 Summary\",\"shared_at\":1720000000,\"message_count\":2,\"artifacts\":[],\"artifacts_truncated\":false}")
+        }
+        moved = true
+      }
+      None => ()
+    }
+    // Demo Worker session history.
+    match h.find("GET", g + "/conversations/") {
+      Some(r) if r.req.path.contains("/participants/") && r.req.path.contains("/history") => {
+        let conv = conv_in(r.req.path)
+        let pkey = "/participants/"
+        let pat = r.req.path.index_of(pkey)
+        let prest = r.req.path.slice(pat + pkey.length(), r.req.path.length())
+        let part = prest.slice(0, prest.index_of("/"))
+        let _ = h.respond("GET", r.req.path, 200, "{\"conversation_id\":\"" + conv + "\",\"participant_id\":\"" + part + "\",\"records\":[{\"id\":\"rec-1\",\"kind\":\"model_turn\",\"content\":{\"text\":\"Checked workspace files\"},\"timestamp_ms\":1720000001000,\"execution\":{\"id\":\"ex-1\",\"lane\":\"model\",\"started_at_ms\":1720000000000,\"observed_at_ms\":1720000001000,\"completed_at_ms\":1720000001000,\"duration_ms\":1000}}],\"has_more\":false,\"next_before\":null}")
+        moved = true
+      }
+      _ => ()
     }
     // A Drive file read.
     match h.find("GET", g + "/drive/file?path=") {
@@ -377,7 +421,8 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
     // Each conversation's history, its stream, its Agent's requests and a message sent to it.
     for conv in DEMO_CONVS {
       let base = g + "/conversations/" + conv
-      if h.respond("GET", base + "/messages", 200, if conv == DEMO_ROUTER && self.router_json != "" { self.router_json } else { demo_history(conv) }) {
+      // (its history only: a message's attachment, under `/messages/`, is generated UI's or a file's own read)
+      if h.respond("GET", base + "/messages?", 200, if conv == DEMO_ROUTER && self.router_json != "" { self.router_json } else { demo_history(conv) }) {
         moved = true
       }
       if h.find("GET", base + "/events").is_some() && h.stream_accept(base + "/events", 200, "") {
@@ -410,9 +455,10 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
           let crid = body_str(body, "client_request_id")
           let text = body_str(body, "text")
           let question = body_str(body, "question_message_id")
+          // (an answer's block as it was sent: its picks, Other words, skip)
           let more = if question == "" { "" } else {
-            let pick = body.slice(body.index_of("\"choice_ids\":"), body.length())
-            ",{\"type\":\"question_answer\",\"question_message_id\":\"" + question + "\"," + pick.slice(0, pick.index_of("]") + 1) + "}"
+            let block = body.slice(body.index_of("{\"type\":\"question_answer\""), body.length())
+            "," + block.slice(0, block.index_of("}") + 1)
           }
           self.sent = self.sent + 1
           let seq = 10 + self.sent * 2
@@ -426,6 +472,8 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
     // The group's stream.
     let group_events = g + "/conversations/events"
     if h.find("GET", group_events).is_some() && h.stream_accept(group_events, 200, "") {
+      let _ = h.stream_push(group_events,
+        "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-smoke\",\"participants\":[{\"conversation_id\":\"t-smoke\",\"participant_id\":\"worker-smoke\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000000}]}\n\n")
       moved = true
     }
   }

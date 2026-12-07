@@ -1,0 +1,768 @@
+// User-authored message decoding, hidden system/context message filtering, protocol marker stripping,
+// and inline mention normalization — 1:1 with React:
+// - `clients/packages/core/src/chat/model/protocol.ts`
+// - `clients/packages/core/src/chat/model/userMessageText.ts`
+// - `clients/packages/core/src/chat/model/mentionSerialization.ts`
+// - `clients/packages/core/src/chat/model/conversationChannel.ts`
+
+import "json"
+
+pub let COMMA_CONTEXT_MARKER : String = "[[comma-context]]"
+pub let COMMA_PROTOCOL_MARKER : String = "[[comma-protocol]]"
+pub let ATTACHED_FILES_HEADER : String = "Attached files in your workspace:"
+pub let ATTACHED_LOCAL_FILES_HEADER : String = "Attached local files on the sender's computer:"
+pub let ATTACHED_ONLY_TEXT : String = "I've attached some files:"
+pub let QUOTED_TEXT_HEADER : String = "Quoted from this conversation:"
+pub let ATTACHED_TEXT_HEADER : String = "Attached text"
+
+///|
+/// A workspace or local file listed in the trailing attachment block of a user message.
+#derive(Eq, Debug)
+pub struct AttachedWorkspaceFile {
+  pub name : String
+  pub path : String
+  pub local : Bool
+}
+
+///|
+/// An attached text block (e.g. from Slack or a Routine) leading a user message.
+#derive(Eq, Debug)
+pub struct AttachedText {
+  pub source : String
+  pub text : String
+}
+
+///|
+/// A user message decoded out of its wire text.
+#derive(Eq, Debug)
+pub struct DecodedUserMessage {
+  pub body : String
+  pub quotes : Array[String]
+  pub texts : Array[AttachedText]
+  pub files : Array[AttachedWorkspaceFile]
+  pub command : Option[String]
+}
+
+///|
+/// A segment of a user message split on inline `[Title](comma:task/<id>)` task mentions.
+#derive(Eq, Debug)
+pub enum UserTextSegment {
+  Plain(String)
+  TaskRef(String, String)
+}
+
+fn is_ws(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+fn trim_start_ws(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n && is_ws(s.code_unit_at(i)) {
+    i += 1
+  }
+  s.slice(i, n).to_string()
+}
+
+fn trim_end_ws(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && is_ws(s.code_unit_at(end - 1)) {
+    end -= 1
+  }
+  s.slice(0, end).to_string()
+}
+
+fn trim_ws(s : String) -> String {
+  trim_end_ws(trim_start_ws(s))
+}
+
+fn find_substr(s : String, needle : String, start : Int) -> Int {
+  let n = s.length()
+  let m = needle.length()
+  if m == 0 {
+    return if start <= n { start } else { -1 }
+  }
+  if start < 0 || start + m > n {
+    return -1
+  }
+  let first = needle.code_unit_at(0)
+  let mut i = start
+  while i + m <= n {
+    if s.code_unit_at(i) == first {
+      let mut ok = true
+      for j in 1..<m {
+        if s.code_unit_at(i + j) != needle.code_unit_at(j) {
+          ok = false
+          break
+        }
+      }
+      if ok {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+fn rfind_substr(s : String, needle : String) -> Int {
+  let n = s.length()
+  let m = needle.length()
+  if m == 0 || m > n {
+    return -1
+  }
+  let first = needle.code_unit_at(0)
+  let mut i = n - m
+  while i >= 0 {
+    if s.code_unit_at(i) == first {
+      let mut ok = true
+      for j in 1..<m {
+        if s.code_unit_at(i + j) != needle.code_unit_at(j) {
+          ok = false
+          break
+        }
+      }
+      if ok {
+        return i
+      }
+    }
+    i -= 1
+  }
+  -1
+}
+
+///|
+/// Whether `text` is a hidden Comma context message (`[[comma-context]]`).
+pub fn is_comma_context_message(text : String) -> Bool {
+  trim_start_ws(text).starts_with(COMMA_CONTEXT_MARKER)
+}
+
+///|
+/// Strips `[[comma-protocol]]` (everything from the marker onward) and private ```` ```comma:...``` ```` fences
+/// (fail-closed: an unclosed fence strips to EOF), matching React `stripCommaProtocolMarkers`.
+pub fn strip_comma_protocol_markers(text : String) -> String {
+  let mut cur = text
+  let mut changed = false
+  let proto_idx = find_substr(cur, COMMA_PROTOCOL_MARKER, 0)
+  if proto_idx >= 0 {
+    cur = cur.slice(0, proto_idx).to_string()
+    changed = true
+  }
+  if cur.contains("```comma:") {
+    let sb = StringBuilder::new()
+    let mut pos = 0
+    while pos < cur.length() {
+      let open = find_substr(cur, "```comma:", pos)
+      if open < 0 {
+        sb.write_string(cur.slice(pos, cur.length()).to_string())
+        break
+      }
+      sb.write_string(cur.slice(pos, open).to_string())
+      changed = true
+      let close = find_substr(cur, "```", open + 9)
+      if close < 0 {
+        // Fail-closed: unclosed private fence strips to EOF.
+        break
+      }
+      pos = close + 3
+    }
+    cur = sb.to_string()
+  }
+  if changed { trim_end_ws(cur) } else { cur }
+}
+
+///|
+/// Whether an `app_event` metadata `event_type` is internal and hidden in chat (`conversationChannel.ts` `internalEvent`).
+pub fn is_internal_app_event(event_type : String) -> Bool {
+  if event_type.starts_with("mail.") {
+    return true
+  }
+  event_type == "provider.output" ||
+  event_type == "provider.status" ||
+  event_type == "provider.message" ||
+  event_type == "message.redelivery" ||
+  event_type == "device_setup.offer_updated"
+}
+
+///|
+/// Whether a SalixMessage should be hidden from the chat transcript (matches React `conversationChannel.ts:3752-3768`).
+pub fn SalixMessage::is_hidden_in_chat(self : SalixMessage) -> Bool {
+  let has_platform = match self.raw.get("platform_message") {
+    Some(json::Json::Null) | None => false
+    Some(_) => true
+  }
+  if has_platform {
+    return false
+  }
+  if self.actor_type == "system" {
+    let has_agent_input = match self.raw.get("agent_input") {
+      Some(json::Json::Null) | None => false
+      Some(_) => true
+    }
+    if has_agent_input || hidden_runtime_message(self) {
+      return true
+    }
+    if self.kind == "app_event" {
+      let ev = match self.raw.get("metadata") {
+        Some(meta) => meta.get_str("event_type").unwrap_or("")
+        None => ""
+      }
+      if is_internal_app_event(ev) {
+        return true
+      }
+    }
+  }
+  if is_comma_context_message(self.text()) {
+    return true
+  }
+  false
+}
+
+///|
+/// Visible text of a message: joins `text` content blocks while skipping `fallback_for: "question"` / `"mac_app_item"`
+/// blocks when the message carries a structured block of that kind, and reading `platform_message.content` when present.
+pub fn SalixMessage::visible_text(self : SalixMessage) -> String {
+  let blocks = match self.raw.get("platform_message") {
+    Some(pm) =>
+      match pm.get("content") {
+        Some(json::Json::Array(arr)) => arr
+        _ =>
+          match self.raw.get("content") {
+            Some(json::Json::Array(arr)) => arr
+            _ => return self.text()
+          }
+      }
+    None =>
+      match self.raw.get("content") {
+        Some(json::Json::Array(arr)) => arr
+        _ => return self.text()
+      }
+  }
+  let mut has_question = false
+  let mut has_mac_app = false
+  for b in blocks {
+    let ty = b.get_str("type").unwrap_or("")
+    if ty == "question" {
+      has_question = true
+    } else if ty == "mac_app_item" {
+      has_mac_app = true
+    }
+  }
+  let sb = StringBuilder::new()
+  for b in blocks {
+    if b.get_str("type").unwrap_or("") == "text" {
+      let fb = b.get_str("fallback_for").unwrap_or("")
+      if (fb == "question" && has_question) || (fb == "mac_app_item" && has_mac_app) {
+        continue
+      }
+      match b.get_str("text") {
+        Some(t) => sb.write_string(t)
+        None => ()
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Effective role: respects `platform_message.role` when present, else `actor_type == "user"`.
+pub fn SalixMessage::is_effective_user(self : SalixMessage) -> Bool {
+  match self.raw.get("platform_message") {
+    Some(pm) =>
+      match pm.get_str("role") {
+        Some("user") => true
+        Some("assistant") => false
+        _ => self.is_user()
+      }
+    None => self.is_user()
+  }
+}
+
+fn is_workspace_path_char(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) ||
+  (c >= 0x61 && c <= 0x7A) ||
+  (c >= 0x30 && c <= 0x39) ||
+  c == 0x2E || c == 0x5F || c == 0x7E || c == 0x21 || c == 0x24 || c == 0x26 ||
+  c == 0x27 || c == 0x28 || c == 0x29 || c == 0x2A || c == 0x2B || c == 0x2C ||
+  c == 0x3B || c == 0x3D || c == 0x3A || c == 0x40 || c == 0x25 || c == 0x2F ||
+  c == 0x2D
+}
+
+fn parse_workspace_file_line(line : String) -> Option[AttachedWorkspaceFile] {
+  if !line.starts_with("- ") || !line.ends_with(")") {
+    return None
+  }
+  let marker = " (workspace file: "
+  let idx = rfind_substr(line, marker)
+  if idx <= 2 {
+    return None
+  }
+  let name = line.slice(2, idx).to_string()
+  let path = line.slice(idx + marker.length(), line.length() - 1).to_string()
+  if name == "" || path.length() < 2 || !path.starts_with("/") {
+    return None
+  }
+  for i in 0..<path.length() {
+    if !is_workspace_path_char(path.code_unit_at(i)) {
+      return None
+    }
+  }
+  Some(AttachedWorkspaceFile::{ name, path, local: false })
+}
+
+fn is_local_abs_path(p : String) -> Bool {
+  if p.length() == 0 {
+    return false
+  }
+  if p.starts_with("/") || p.starts_with("\\\\") {
+    return true
+  }
+  if p.length() >= 3 {
+    let c0 = p.code_unit_at(0)
+    let is_alpha = (c0 >= 0x41 && c0 <= 0x5A) || (c0 >= 0x61 && c0 <= 0x7A)
+    let c1 = p.code_unit_at(1)
+    let c2 = p.code_unit_at(2)
+    if is_alpha && c1 == 0x3A && (c2 == 0x2F || c2 == 0x5C) {
+      return true
+    }
+  }
+  false
+}
+
+fn parse_local_file_line(line : String) -> Option[AttachedWorkspaceFile] {
+  if !line.starts_with("- ") || !line.ends_with(")") {
+    return None
+  }
+  let marker = " (local path: "
+  let idx = rfind_substr(line, marker)
+  if idx <= 2 {
+    return None
+  }
+  let name = line.slice(2, idx).to_string()
+  let path = line.slice(idx + marker.length(), line.length() - 1).to_string()
+  if name == "" || !is_local_abs_path(path) {
+    return None
+  }
+  Some(AttachedWorkspaceFile::{ name, path, local: true })
+}
+
+fn parse_trailing_file_list(
+  text : String,
+  header : String,
+  read : (String) -> Option[AttachedWorkspaceFile],
+) -> Option[(String, Array[AttachedWorkspaceFile])] {
+  let sep = "\n\n" + header + "\n"
+  let idx = rfind_substr(text, sep)
+  let (body, tail) = if idx >= 0 {
+    (text.slice(0, idx).to_string(), text.slice(idx + sep.length(), text.length()).to_string())
+  } else if text.starts_with(header + "\n") {
+    ("", text.slice(header.length() + 1, text.length()).to_string())
+  } else {
+    return None
+  }
+  let files : Array[AttachedWorkspaceFile] = []
+  let trimmed_tail = trim_end_ws(tail)
+  if trimmed_tail == "" {
+    return None
+  }
+  for part in trimmed_tail.split("\n") {
+    let line = part.to_string()
+    match read(line) {
+      Some(f) => files.push(f)
+      None => return None
+    }
+  }
+  if files.length() == 0 {
+    None
+  } else {
+    Some((body, files))
+  }
+}
+
+fn strip_trailing_user_reminder(text : String, tag : String) -> String {
+  let close_tag = "</user-reminder>"
+  let trimmed = trim_end_ws(text)
+  if !trimmed.ends_with(close_tag) {
+    return text
+  }
+  let open_idx = rfind_substr(trimmed, "<user-reminder>")
+  if open_idx < 0 {
+    return text
+  }
+  let inside = trimmed.slice(open_idx, trimmed.length()).to_string()
+  if !inside.contains(tag) {
+    return text
+  }
+  trim_end_ws(trimmed.slice(0, open_idx).to_string())
+}
+
+fn um_split_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let n = text.length()
+  for i in 0..<n {
+    if text.code_unit_at(i) == 0x0A {
+      out.push(text.slice(start, i).to_string())
+      start = i + 1
+    }
+  }
+  out.push(text.slice(start, n).to_string())
+  out
+}
+
+fn join_lines(lines : Array[String], start : Int) -> String {
+  if start >= lines.length() {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in start..<lines.length() {
+    if i > start {
+      sb.write_string("\n")
+    }
+    sb.write_string(lines[i])
+  }
+  sb.to_string()
+}
+
+fn read_quoted_lines(lines : Array[String], start : Int) -> Option[(Int, String)] {
+  let quoted : Array[String] = []
+  let mut idx = start
+  while idx < lines.length() {
+    let line = lines[idx]
+    if line == ">" {
+      quoted.push("")
+    } else if line.starts_with("> ") {
+      quoted.push(line.slice(2, line.length()).to_string())
+    } else {
+      break
+    }
+    idx += 1
+  }
+  if quoted.length() == 0 {
+    return None
+  }
+  if idx < lines.length() && lines[idx] == "" {
+    idx += 1
+  }
+  Some((idx, join_lines(quoted, 0)))
+}
+
+fn parse_quoted_blocks(text : String) -> (String, Array[String]) {
+  let quotes : Array[String] = []
+  let mut rest = text
+  let prefix = QUOTED_TEXT_HEADER + "\n"
+  while rest.starts_with(prefix) {
+    let lines = um_split_lines(rest.slice(prefix.length(), rest.length()).to_string())
+    match read_quoted_lines(lines, 0) {
+      Some((next, q)) => {
+        quotes.push(q)
+        rest = join_lines(lines, next)
+      }
+      None => break
+    }
+  }
+  if quotes.length() > 0 { (rest, quotes) } else { (text, quotes) }
+}
+
+fn parse_attached_text_header(line : String) -> Option[String] {
+  if line == ATTACHED_TEXT_HEADER + ":" {
+    return Some("")
+  }
+  let from_prefix = ATTACHED_TEXT_HEADER + " from "
+  if line.starts_with(from_prefix) && line.ends_with(":") {
+    let src = trim_ws(line.slice(from_prefix.length(), line.length() - 1).to_string())
+    if src != "" {
+      return Some(src)
+    }
+  }
+  None
+}
+
+fn parse_attached_texts(text : String) -> (String, Array[AttachedText]) {
+  let texts : Array[AttachedText] = []
+  let mut rest = text
+  while true {
+    let lines = um_split_lines(rest)
+    if lines.length() < 2 {
+      break
+    }
+    match parse_attached_text_header(lines[0]) {
+      None => break
+      Some(source) =>
+        match read_quoted_lines(lines, 1) {
+          Some((next, body)) => {
+            texts.push(AttachedText::{ source, text: body })
+            rest = join_lines(lines, next)
+          }
+          None => break
+        }
+    }
+  }
+  if texts.length() > 0 { (rest, texts) } else { (text, texts) }
+}
+
+fn parse_salix_command(body : String) -> Option[String] {
+  let t = trim_ws(body)
+  let open = "<salix-command>"
+  let close = "</salix-command>"
+  if t.starts_with(open) && t.ends_with(close) {
+    let inner = trim_ws(t.slice(open.length(), t.length() - close.length()).to_string())
+    if inner != "" && inner.length() <= 256 && !inner.contains("<") {
+      return Some(inner)
+    }
+  }
+  None
+}
+
+///|
+/// Decodes a user message's wire text into its display body, quoted passages, attached texts,
+/// workspace/local file attachments, and optional slash command (1:1 with React `decodeUserMessage`).
+pub fn decode_user_message(text : String) -> DecodedUserMessage {
+  let ws_res = parse_trailing_file_list(text, ATTACHED_FILES_HEADER, parse_workspace_file_line)
+  let body_after_ws = match ws_res {
+    Some((b, _)) => b
+    None => text
+  }
+  let local_res = parse_trailing_file_list(body_after_ws, ATTACHED_LOCAL_FILES_HEADER, parse_local_file_line)
+  let files : Array[AttachedWorkspaceFile] = []
+  match local_res {
+    Some((_, xs)) => {
+      for f in xs {
+        files.push(f)
+      }
+    }
+    None => ()
+  }
+  match ws_res {
+    Some((_, xs)) => {
+      for f in xs {
+        files.push(f)
+      }
+    }
+    None => ()
+  }
+  let raw_body = match local_res {
+    Some((b, _)) => b
+    None => body_after_ws
+  }
+  let body_no_files = if files.length() > 0 && trim_ws(raw_body) == ATTACHED_ONLY_TEXT {
+    ""
+  } else {
+    raw_body
+  }
+  let mut cleaned = strip_trailing_user_reminder(body_no_files, "<browser-element-inspection")
+  cleaned = strip_trailing_user_reminder(cleaned, "<pdf_region_context>")
+  cleaned = strip_trailing_user_reminder(cleaned, "<document_selection_context>")
+  let (after_quotes, quotes) = parse_quoted_blocks(cleaned)
+  let (after_texts, texts) = parse_attached_texts(after_quotes)
+  let command = parse_salix_command(after_texts)
+  DecodedUserMessage::{ body: after_texts, quotes, texts, files, command }
+}
+
+fn is_mention_id_char(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) ||
+  (c >= 0x61 && c <= 0x7A) ||
+  (c >= 0x30 && c <= 0x39) ||
+  c == 0x2E || c == 0x5F || c == 0x2D || c == 0x3A || c == 0x2F || c == 0x40 || c == 0x2B || c == 0x3F || c == 0x3D
+}
+
+///|
+/// Rewrites inline user mentions (`[Name](comma:share/...)`, `[Name](comma:model/...)`,
+/// `[Name](comma:request/...)`, `[Name](comma:slack/...)`) into readable `@Name` / `#channel` text
+/// (matching React `shareMentionsAsWords` / `modelMentionsAsWords` / `requestMentionsAsWords` / `slackMentionsAsWords`).
+pub fn format_user_mentions(text : String) -> String {
+  if !text.contains("](comma:") {
+    return text
+  }
+  let sb = StringBuilder::new()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    if text.code_unit_at(i) == 0x5B { // '['
+      let mut close_br = -1
+      let mut j = i + 1
+      while j < n && j - i <= 205 {
+        let ch = text.code_unit_at(j)
+        if ch == 0x0A || ch == 0x5B {
+          break
+        }
+        if ch == 0x5D { // ']'
+          close_br = j
+          break
+        }
+        j += 1
+      }
+      if close_br > i + 1 && close_br + 8 < n && text.slice(close_br + 1, close_br + 8).to_string() == "(comma:" {
+        let mut close_par = -1
+        let mut k = close_br + 8
+        while k < n && k - (close_br + 8) <= 300 {
+          let ch = text.code_unit_at(k)
+          if ch == 0x29 { // ')'
+            close_par = k
+            break
+          }
+          if !is_mention_id_char(ch) {
+            break
+          }
+          k += 1
+        }
+        if close_par > close_br + 8 {
+          let label = text.slice(i + 1, close_br).to_string()
+          let target = text.slice(close_br + 8, close_par).to_string()
+          if target.starts_with("share/") || target.starts_with("model/") || target.starts_with("request/") {
+            sb.write_string("@" + label)
+            i = close_par + 1
+            continue
+          } else if target.starts_with("slack/") {
+            if target.starts_with("slack/channel/") {
+              sb.write_string(if label.starts_with("#") { label } else { "#" + label })
+            } else {
+              sb.write_string(if label.starts_with("@") { label } else { "@" + label })
+            }
+            i = close_par + 1
+            continue
+          }
+        }
+      }
+    }
+    sb.write_string(text.slice(i, i + 1).to_string())
+    i += 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Splits `text` on inline `[Title](comma:task/<conversation_id>)` mentions.
+pub fn split_user_task_mentions(text : String) -> Array[UserTextSegment] {
+  if !text.contains("](comma:task/") {
+    return [UserTextSegment::Plain(text)]
+  }
+  let out : Array[UserTextSegment] = []
+  let plain = StringBuilder::new()
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    if text.code_unit_at(i) == 0x5B {
+      let mut close_br = -1
+      let mut j = i + 1
+      while j < n && j - i <= 250 {
+        let ch = text.code_unit_at(j)
+        if ch == 0x0A || ch == 0x5B {
+          break
+        }
+        if ch == 0x5D {
+          close_br = j
+          break
+        }
+        j += 1
+      }
+      if close_br > i + 1 && close_br + 13 < n && text.slice(close_br + 1, close_br + 13).to_string() == "(comma:task/" {
+        let mut close_par = -1
+        let mut k = close_br + 13
+        while k < n && k - (close_br + 13) <= 256 {
+          let ch = text.code_unit_at(k)
+          if ch == 0x29 {
+            close_par = k
+            break
+          }
+          if !is_mention_id_char(ch) {
+            break
+          }
+          k += 1
+        }
+        if close_par > close_br + 13 {
+          let title = text.slice(i + 1, close_br).to_string()
+          let conv_id = text.slice(close_br + 13, close_par).to_string()
+          let p = plain.to_string()
+          if p != "" {
+            out.push(UserTextSegment::Plain(p))
+            plain.reset()
+          }
+          out.push(UserTextSegment::TaskRef(title, conv_id))
+          i = close_par + 1
+          continue
+        }
+      }
+    }
+    plain.write_string(text.slice(i, i + 1).to_string())
+    i += 1
+  }
+  let tail = plain.to_string()
+  if tail != "" || out.length() == 0 {
+    out.push(UserTextSegment::Plain(tail))
+  }
+  out
+}
+
+fn lower_ext(name : String) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot < 0 || dot >= name.length() - 1 {
+    return ""
+  }
+  ascii_lower(name.slice(dot + 1, name.length()).to_string())
+}
+
+///|
+/// Best-effort MIME type from a filename extension (used when a workspace file attachment lists only name and path).
+pub fn infer_mime_from_name(name : String) -> String {
+  match lower_ext(name) {
+    "png" => "image/png"
+    "jpg" | "jpeg" => "image/jpeg"
+    "gif" => "image/gif"
+    "webp" => "image/webp"
+    "svg" => "image/svg+xml"
+    "bmp" => "image/bmp"
+    "mp4" | "m4v" => "video/mp4"
+    "mov" => "video/quicktime"
+    "webm" => "video/webm"
+    "mp3" => "audio/mpeg"
+    "wav" => "audio/wav"
+    "m4a" => "audio/mp4"
+    "ogg" => "audio/ogg"
+    "pdf" => "application/pdf"
+    "md" | "markdown" => "text/markdown"
+    "txt" | "log" => "text/plain"
+    "json" => "application/json"
+    "csv" => "text/csv"
+    "html" | "htm" => "text/html"
+    "zip" => "application/zip"
+    _ => ""
+  }
+}
+
+///|
+/// Media presentation kind (`"image" | "video" | "audio" | "file"`) from MIME type, filename extension, and block type.
+pub fn attachment_kind_for(name : String, mime : String, block_type : String) -> String {
+  let m = ascii_lower(if mime != "" { mime } else { infer_mime_from_name(name) })
+  if m.starts_with("image/") || block_type == "image" {
+    "image"
+  } else if m.starts_with("video/") {
+    "video"
+  } else if m.starts_with("audio/") {
+    "audio"
+  } else {
+    "file"
+  }
+}
+
+///|
+/// `text` with workspace files (name, path) listed after it, as a message carries them (protocol.ts
+/// `composeMessageWithAttachments`, workspace files): "I've attached some files:" where the words are empty.
+pub fn compose_message_with_attachments(text : String, files : Array[(String, String)]) -> String {
+  if files.length() == 0 {
+    return text
+  }
+  let t = trim_ws(text)
+  let out = StringBuilder::new()
+  out.write_string(if t == "" { ATTACHED_ONLY_TEXT } else { t })
+  out.write_string("\n\n" + ATTACHED_FILES_HEADER)
+  for f in files {
+    out.write_string("\n- " + f.0 + " (workspace file: " + f.1 + ")")
+  }
+  out.to_string()
+}

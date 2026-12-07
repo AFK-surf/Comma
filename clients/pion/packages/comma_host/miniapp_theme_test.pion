@@ -1,0 +1,22 @@
+// A Mini App's page follows Comma's theme (P1-001): a change of theme carries Comma's tokens for it, set on the page's
+// `<html>` before its `onTheme` listeners are told.
+
+import "comma_bridge"
+import "comma_ui"
+import "json"
+
+test "mini app P1-001: a change of theme carries the tokens for it" {
+  comma_ui::set_dark(Some(true))
+  let dark = theme_script(true)
+  let bg = comma_bridge::mini_app_css_color(comma_ui::colors().bg_primary)
+  let head = "window.__commaTheme&&window.__commaTheme('dark',"
+  debug_assert(dark.starts_with(head), "the dark theme told")
+  let tokens = match json::parse(dark.slice(head.length(), dark.length() - 1)) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  debug_assert(tokens.get_str("--comma-background") == Some(bg) && tokens.get_str("--comma-text-sm") == Some("13px"), "its tokens")
+  comma_ui::set_dark(Some(false))
+  debug_assert(!theme_script(false).contains("\"--comma-background\":\"" + bg + "\""), "light: another background")
+  comma_ui::set_dark(None)
+}

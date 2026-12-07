@@ -157,7 +157,31 @@ export class Devices {
     const { kernel } = ctx;
     kernel.source("devices", {
       start: (topic) => {
-        this.#shown.set(keyOf(topic), Devices.#empty());
+        const shown = Devices.#empty();
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#workspaces.resolveForAccount(
+            account,
+            String(topic.prefer ?? "")
+          )?.id;
+          const cached = ws
+            ? account.doc<{
+                workspace: string;
+                devices: Device[];
+                cloud: Device | null;
+                cursor: string | null;
+              }>(`devices:${ws}`)?.value
+            : undefined;
+          if (cached && cached.workspace === ws) {
+            shown.workspace = cached.workspace;
+            shown.devices = cached.devices;
+            shown.cloud = cached.cloud;
+            shown.cursor = cached.cursor;
+            shown.loading = false;
+          }
+        }
+        this.#shown.set(keyOf(topic), shown);
+        if (!shown.loading) this.#scheduleExpiry(keyOf(topic));
         this.#live.run(topic, this.#keep(topic));
       },
       stop: (topic) => {
@@ -227,7 +251,10 @@ export class Devices {
               })
             ),
             Effect.tap((result) =>
-              Effect.sync(() => this.#patch(device, (row) => ({ ...row, ...result })))
+              Effect.sync(() => {
+                this.#ctx.session.current()?.deleteDoc(`devices:${workspace}`);
+                this.#patch(device, (row) => ({ ...row, ...result }));
+              })
             ),
             // The access answer carries the permission alone; readiness is the Connector's to report, so read it now.
             Effect.ensuring(this.#rereadAll()),
@@ -264,7 +291,10 @@ export class Devices {
             name,
           }).pipe(
             Effect.tap((updated) =>
-              Effect.sync(() => this.#patch(device, () => updated))
+              Effect.sync(() => {
+                this.#ctx.session.current()?.deleteDoc(`devices:${workspace}`);
+                this.#patch(device, () => updated);
+              })
             ),
             Effect.tap(() => this.#rereadAll()),
             Effect.as(null)
@@ -281,7 +311,12 @@ export class Devices {
             devicePath(workspace, device),
             z.object({ removed: z.boolean() })
           ).pipe(
-            Effect.tap(() => Effect.sync(() => this.#patch(device, () => null))),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                this.#ctx.session.current()?.deleteDoc(`devices:${workspace}`);
+                this.#patch(device, () => null);
+              })
+            ),
             Effect.tap(() => this.#rereadAll()),
             Effect.as(null)
           );
@@ -493,11 +528,9 @@ export class Devices {
   }
 
   #workspaceOf(account: Account, prefer: string): Effect.Effect<string | null> {
-    return Effect.gen({ self: this }, function* () {
-      if (!this.#workspaces.list(account)?.some((w) => w.id === prefer))
-        yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      return this.#workspaces.resolveForAccount(account, prefer)?.id ?? null;
-    });
+    return this.#workspaces
+      .resolveOrRefresh(account, prefer, Priority.shown)
+      .pipe(Effect.map((w) => w?.id ?? null));
   }
 
   /**
@@ -528,9 +561,10 @@ export class Devices {
           this.#changed(key);
           return;
         }
+        const wasHydrated = shown.workspace === workspace && !shown.loading;
         shown.workspace = workspace;
         if (!after) this.setup?.reconcile(account.value, workspace);
-        if (!background) {
+        if (!background && !wasHydrated) {
           shown.loading = true;
           this.#changed(key);
         }
@@ -593,6 +627,17 @@ export class Devices {
         }
         shown.cursor = page.next_cursor;
         shown.failed = false;
+        if (!after)
+          account.value.putDoc(
+            `devices:${workspace}`,
+            {
+              workspace,
+              devices: shown.devices,
+              cloud: shown.cloud,
+              cursor: shown.cursor,
+            },
+            ctx.now()
+          );
         this.#scheduleExpiry(key);
         this.#changed(key);
         this.#checkOnEntry(

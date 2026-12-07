@@ -1,0 +1,91 @@
+// Home's To decide deck end to end over the demo core: a Task's Mark as done accepts its review on the server at the
+// version the list shows (accepted: off the deck and said done; refused: the Task opens, nothing said done); a
+// briefing row's Mark as done is sent only when its Undo window ends or Home is left; a row reaches the model with its
+// source's app.
+
+import "comma_app_state"
+import "comma_core"
+
+// (the demo signed in with a second Task waiting for review)
+fn td_run() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=[demo_task("t-rev2", "Merge the branch", "needs_review", 1719999960L)])
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+fn td_body(r : Run, method : String, path : String) -> String {
+  let mut out = ""
+  for s in r.app.host.sent {
+    if s.req.method == method && s.req.path == path {
+      out = s.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+test "to decide bridge: Mark as done accepts the review at its version; accepted it is done, refused the Task opens" {
+  let r = td_run()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  debug_assert(m.review_tasks().length() == 2, "two Tasks wait for review")
+  let ok_path = "/v1/comma/groups/g_demo/conversations/t-smoke/accept"
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview("t-smoke")))
+  debug_assert(asked(r, "POST", ok_path) == 1 && td_body(r, "POST", ok_path) == "{\"review_version\":1719999970}", "accepted at the list's version: " + td_body(r, "POST", ok_path))
+  debug_assert(m.ui.accepting.get().contains("t-smoke") && m.ui.settled.get() == None, "busy, nothing said yet")
+  debug_assert(r.app.host.respond("POST", ok_path, 200, demo_task("t-smoke", "冒烟任务", "completed", 1719999990L)), "the server took it")
+  r.app.settle()
+  debug_assert(!m.ui.accepting.get().contains("t-smoke") && m.ui.review_done.get().contains("t-smoke"), "done")
+  debug_assert(match m.ui.settled.get() { Some(s) => s.kind == comma_app_state::SettleKind::SettledApproved && s.id == "t-smoke"; None => false }, "said done")
+  debug_assert(m.review_tasks().length() == 1, "off the deck")
+  // (refused)
+  let no_path = "/v1/comma/groups/g_demo/conversations/t-rev2/accept"
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview("t-rev2")))
+  debug_assert(asked(r, "POST", no_path) == 1, "asked")
+  debug_assert(r.app.host.respond("POST", no_path, 409, "{\"error\":{\"code\":\"review_version_conflict\"}}"), "the server refused")
+  r.app.settle()
+  debug_assert(!m.ui.accepting.get().contains("t-rev2") && !m.ui.review_done.get().contains("t-rev2"), "not done")
+  debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-rev2"; _ => false }, "the Task opens")
+  debug_assert(match m.ui.settled.get() { Some(s) => s.id != "t-rev2"; None => true }, "never said done")
+}
+
+test "to decide bridge: a dismissed row is sent when its Undo window ends, or at once when Home is left" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let path = "/v1/comma/workspaces/ws_demo/recommendations/dismissals"
+  // (the row reaches the model with its source's app: the card's only source (the refreshed briefing lists its
+  // connection), Slack)
+  r.b.act(comma_app_state::AppAction::RefreshRecommendations)
+  let row = m.recommendations.get().cards[0].items[0]
+  debug_assert(row.detail.app_id == "slack" && row.detail.source_name == "Slack" && row.detail.link_href == "https://example.com/t/launch", "its source's app: \{row.detail.app_id} \{row.detail.source_name} \{row.detail.link_href}")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-launch", "Answer Kai about the launch date")))
+  debug_assert(asked(r, "POST", path) == 0, "held for its Undo window")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
+  debug_assert(asked(r, "POST", path) == 0 && m.ui.deck_hidden.get().length() == 0, "undone: nothing sent")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-launch", "Answer Kai about the launch date")))
+  let serial = match m.ui.settled.get() { Some(s) => s.serial; None => -1 }
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DeckExpired(serial)))
+  debug_assert(asked(r, "POST", path) == 1 && td_body(r, "POST", path).contains("\"reason\":\"dismissed\""), "sent when the window ended")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-notes", "Read the review notes")))
+  debug_assert(asked(r, "POST", path) == 1, "the second waits")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  debug_assert(asked(r, "POST", path) == 2 && td_body(r, "POST", path).contains("\"sourceId\":\"slack:demo:2\""), "sent when Home was left")
+}

@@ -116,6 +116,7 @@ defmodule CommaWeb.CollaborationTest do
     # What the host started it with starts the Worker, though it names no one.
     {:ok, opened} = SalixIM.Conversations.list_group_conversation_messages(group_id, task_id)
     opening = Enum.find(opened, &(&1["user_id"] == host.user["id"]))
+    assert opening["user_name"] == "host"
     assert get_in(opening, ["metadata", "task_command"]) == true
     refute get_in(opening, ["metadata", "context_only"])
 
@@ -210,6 +211,7 @@ defmodule CommaWeb.CollaborationTest do
       )
 
     assert written["actor_type"] == "user" and written["user_id"] == member.user["id"]
+    assert written["user_name"] == "member"
     refute get_in(written, ["metadata", "task_command"])
     refute get_in(written, ["metadata", "message_type"])
     refute get_in(written, ["metadata", "skills"])

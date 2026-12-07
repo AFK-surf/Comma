@@ -338,10 +338,10 @@ function formatOriginTime(
   if (timestampMs === undefined || !Number.isFinite(timestampMs)) return undefined;
   const now = new Date(uiClock.now());
   const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const sameYear = date.getFullYear() === now.getFullYear();
   const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
+    sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
   try {
     if (sameDay) {
       return new Intl.DateTimeFormat(locale, {
@@ -351,6 +351,7 @@ function formatOriginTime(
       }).format(date);
     }
     return new Intl.DateTimeFormat(locale, {
+      ...(sameYear ? {} : { year: "numeric" }),
       month: "short",
       day: "numeric",
     }).format(date);

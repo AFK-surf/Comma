@@ -513,6 +513,7 @@ defmodule SalixIM.AgentDeliveryPayload do
         "wechat_id",
         "chat_id",
         "chat_type",
+        "message_transport",
         "chat_title",
         "chat_username",
         "message_thread_id",
@@ -673,6 +674,13 @@ defmodule SalixIM.AgentDeliveryPayload do
   # An API message has no reply channel of its own: the calling system posted
   # it and is not listening. Whatever needs saying goes to the group's people
   # through the channels the group already has.
+  defp provider_reply_help_hint("imessage", %{"message_transport" => "sms"}),
+    do:
+      "Reply in this chat with im_api.imessage.send_message using the source connect_id. " <>
+        "This chat uses SMS fallback, not iMessage: keep each message under 300 plain ASCII characters " <>
+        "without Markdown, curly quotes, or em-dashes (split longer answers into short messages), " <>
+        "and do not assume typing indicators. Read help for im_api.imessage operations on first use."
+
   defp provider_reply_help_hint("imessage", _metadata),
     do:
       "Reply in this iMessage chat with im_api.imessage.send_message using the source connect_id. " <>

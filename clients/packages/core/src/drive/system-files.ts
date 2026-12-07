@@ -38,7 +38,7 @@ const utf8 = new TextEncoder();
 export interface SystemTarget {
   groupId: string;
   workspaceId: string;
-  skills: readonly Skill[];
+  skills: readonly Skill[] | Effect.Effect<readonly Skill[]>;
 }
 
 export function systemFileFor(
@@ -97,19 +97,20 @@ export function loadSystemFiles(
     });
   return Effect.all(
     [
-      Effect.all(ROOTS.map(listRoot)),
+      Effect.all(ROOTS.map(listRoot), { concurrency: "unbounded" }),
       ctx.api.request(
         account,
         "GET",
         `${base(groupId)}/instructions`,
         routerInstructionsSchema
       ),
+      Effect.isEffect(skills) ? skills : Effect.succeed(skills),
     ],
     { concurrency: "unbounded" }
   ).pipe(
-    Effect.map(([listed, instructions]) => [
+    Effect.map(([listed, instructions, resolvedSkills]) => [
       ...listed.flat(),
-      ...skills.map(
+      ...resolvedSkills.map(
         (skill): DriveFile => ({
           contentsHash: skill.skill_id,
           deviceId: "",

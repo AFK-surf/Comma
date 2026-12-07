@@ -346,7 +346,8 @@ defmodule CommaWeb.RecommendationRenderer do
   (asked), or a problem they raised that is not solved (blocked). Return one
   JSON object only, without Markdown or other text:
   {"threads": [{"kind": "...", "status": "...", "summary": "...",
-  "counterpart": "...", "due": "...", "evidence": ["..."]}]}.
+  "counterpart": "...", "due": "...", "evidence": ["..."]}],
+  "closed": [{"id": "...", "evidence": "..."}]}.
   The evidence is the member's new own messages since the last check
   (ownMessages), each with the start of the thread it answered and, as
   replies, the thread's later messages from the member (you) or from others
@@ -355,6 +356,12 @@ defmodule CommaWeb.RecommendationRenderer do
   handle. Each message is judged once: list only threads these messages open
   or change, and list a previous thread again only when a new message changes
   it.
+  closed lists IDs from previous that a newer message in ownMessages in the
+  same channel shows were done, answered, solved, or handed over (including
+  flat channel or group DM messages outside a Slack thread), citing that newer
+  own message's permalink as evidence. Do not close a previous thread on small
+  talk, unrelated chatter, or a bare acknowledgement (ok, thanks, will look).
+  Omit or return [] when no previous thread is closed.
   evidence lists the permalinks of the member's own messages that show the
   thread, oldest first. A thread without such a permalink is invalid. List
   each conversation thread at most once per kind.
@@ -449,6 +456,19 @@ defmodule CommaWeb.RecommendationRenderer do
                 "maxItems" => 5,
                 "items" => %{"type" => "string", "minLength" => 1, "maxLength" => 512}
               }
+            }
+          }
+        },
+        "closed" => %{
+          "type" => "array",
+          "maxItems" => 12,
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ["id", "evidence"],
+            "properties" => %{
+              "id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
+              "evidence" => %{"type" => "string", "minLength" => 1, "maxLength" => 512}
             }
           }
         }

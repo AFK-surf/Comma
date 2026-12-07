@@ -1,0 +1,460 @@
+// The New task window beyond its words and its place (NewStationTaskDialog.tsx): what it makes (a Task, a request
+// to another person's workspace, a Task together: its title's chip), the cloud model a Task runs on (`cloudTaskModels`,
+// the Workspace's default first), the files that go with its first message (pasted, dropped or picked: the
+// `new_task_thread`'s attachments, listed after its words as a message lists them), the place and model last chosen
+// in the workspace (newTaskChoice.ts), and how a Task made is told:
+// - a Task in the cloud or on a station: the window waits, closes once it is made and a toast says so, its Open going
+//   to the Task (the page asked from stays where it is);
+// - a coding sandbox's (the slowest to start): the window closes at once and a toast stands for the Task while it is
+//   made; a failure's toast offers Retry (made again under the same key: the same Task, unless it was refused) and
+//   Edit (its words in the window again);
+// - a request: the window closes once it is sent, a toast naming whom it went to.
+
+///|
+/// The attachments' thread of the New task window's files.
+pub let new_task_thread : String = "new-task"
+
+///|
+/// A model a cloud Task can run on (`CloudTaskModel`): a catalog model's id ("" Comma's built-in one), its name, its
+/// maker and line, whether the built-in one is named when sent (a Team Workspace's), and whether it is the Workspace's
+/// own choice.
+#derive(Eq, Debug)
+pub struct NewTaskModel {
+  pub id : String
+  pub name : String
+  pub vendor : String
+  pub family : String
+  pub explicit : Bool
+  pub default : Bool
+}
+
+///|
+/// A Task being made after its window closed: its key, its words as typed, its words as sent (its files listed), and
+/// where it runs; whether its last try failed.
+#derive(Eq, Debug)
+pub struct NewTaskPending {
+  pub key : String
+  pub text : String
+  pub words : String
+  pub target : NewTaskTarget
+  pub failed : Bool
+}
+
+///|
+/// How many characters of a Task's words its toasts show (`CREATED_TOAST_WORDS`).
+pub let new_task_preview_chars : Int = 160
+
+///|
+/// `text` cut to `limit` characters (code points: a cut falls only where one starts, never inside its UTF-8 bytes), "…"
+/// after it where cut (`truncatePreview`).
+pub fn new_task_preview(text : String, limit~ : Int = new_task_preview_chars) -> String {
+  let mut n = 0
+  for i in 0..<text.length() {
+    if (text.code_unit_at(i) & 0xC0) != 0x80 {
+      if n == limit {
+        return text.slice(0, i) + "…"
+      }
+      n = n + 1
+    }
+  }
+  text
+}
+
+///|
+/// A place as newTaskChoice.ts keeps it: `salix` (Comma's cloud), `stillfail:<device>\t<station>`, or
+/// `sandbox:<owner>/<name>[@<base>]` (`sandbox:` a repository not named yet).
+pub fn new_task_place_code(t : NewTaskTarget) -> String {
+  match t {
+    NewTaskTarget::TargetCloud => "salix"
+    NewTaskTarget::TargetStation(d, s) => "stillfail:" + d + "\t" + s
+    NewTaskTarget::TargetRepo(o, n, b) => if o == "" { "sandbox:" } else if b == "" { "sandbox:" + o + "/" + n } else { "sandbox:" + o + "/" + n + "@" + b }
+  }
+}
+
+///|
+/// The place `code` keeps (`new_task_place_code`); None for anything else.
+pub fn new_task_place_of(code : String) -> Option[NewTaskTarget] {
+  if code == "salix" {
+    return Some(NewTaskTarget::TargetCloud)
+  }
+  if code.starts_with("stillfail:") {
+    let rest = code.slice(10, code.length())
+    let tab = rest.index_of("\t")
+    let (d, s) = if tab < 0 { (rest, "") } else { (rest.slice(0, tab), rest.slice(tab + 1, rest.length())) }
+    return if d == "" { None } else { Some(NewTaskTarget::TargetStation(d, s)) }
+  }
+  if code.starts_with("sandbox:") {
+    let rest = code.slice(8, code.length())
+    if rest == "" {
+      return Some(NewTaskTarget::TargetRepo("", "", ""))
+    }
+    let at = rest.index_of("@")
+    let (path, base) = if at < 0 { (rest, "") } else { (rest.slice(0, at), rest.slice(at + 1, rest.length())) }
+    let slash = path.index_of("/")
+    if slash <= 0 || slash == path.length() - 1 {
+      return None
+    }
+    return Some(NewTaskTarget::TargetRepo(path.slice(0, slash), path.slice(slash + 1, path.length()), base))
+  }
+  None
+}
+
+///|
+/// A cloud model as newTaskChoice.ts keeps it (`cloudModelKey`): `builtin`, `model:<id>`, "" none chosen.
+pub fn new_task_model_code(m : Option[String]) -> String {
+  match m {
+    None => ""
+    Some(id) => if id == "" { "builtin" } else { "model:" + id }
+  }
+}
+
+fn new_task_model_of(code : String) -> Option[String] {
+  if code == "builtin" {
+    Some("")
+  } else if code.starts_with("model:") && code.length() > 6 {
+    Some(code.slice(6, code.length()))
+  } else {
+    None
+  }
+}
+
+///|
+/// The cloud model the window's Task runs on: the one chosen while the window offers it, else the first it offers
+/// (the Workspace's default); None while none is offered.
+pub fn AppModel::new_task_model_now(self : AppModel) -> Option[NewTaskModel] {
+  let models = self.new_task_models.get()
+  if models.length() == 0 {
+    return None
+  }
+  match self.new_task.get() {
+    Some(d) =>
+      match d.model {
+        Some(id) => {
+          for x in models {
+            if x.id == id {
+              return Some(x)
+            }
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+  Some(models[0])
+}
+
+///|
+/// The New task window's files: (name, path in the workspace's files) for those uploaded, and whether any is still
+/// uploading or failed.
+pub fn AppModel::new_task_files(self : AppModel) -> (Array[(String, String)], Bool) {
+  let out : Array[(String, String)] = []
+  let mut waiting = false
+  for it in self.pasted_for(new_task_thread).items {
+    match it.status {
+      AttachmentStatus::Uploaded(p) => out.push((it.name, p))
+      _ => waiting = true
+    }
+  }
+  (out, waiting)
+}
+
+// (the window's files let go: each taken off its thread, the host told)
+fn AppModel::let_go_new_task_files(self : AppModel) -> Array[Effect] {
+  let out : Array[Effect] = []
+  for it in signals::untracked(fn() { self.pasted_for(new_task_thread) }).items {
+    for e in self.apply(AppAction::More(MoreAct::Do(MoreCmd::RemoveAttachment(it.key)))) {
+      out.push(e)
+    }
+  }
+  out
+}
+
+// (what keeps the window's choice for the workspace)
+fn AppModel::keep_new_task_choice(self : AppModel, d : NewTaskDraft) -> Array[Effect] {
+  [Effect::KeepNewTaskChoice(new_task_place_code(d.target), new_task_model_code(d.model))]
+}
+
+// (the toast that stands for a Task being made, or says it failed, takes the place of the one before for its key)
+fn new_task_toast_key(key : String) -> String {
+  "new-task:" + key
+}
+
+fn AppModel::say_new_task_making(self : AppModel, p : NewTaskPending) -> Unit {
+  self.say("", said="station_task_creating", detail=new_task_preview(p.text), key=new_task_toast_key(p.key), stays=true)
+}
+
+// Create (or Send, or Start together) pressed in the window.
+fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let d = match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) => d
+    None => return none
+  }
+  if d.stage == NewTaskStage::NewTaskStarting {
+    return none
+  }
+  let words = d.text.trim(" ").to_string()
+  // (a request goes with its words alone, to the recipient chosen)
+  if d.asking {
+    if words == "" || d.recipient == "" {
+      return none
+    }
+    self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+    return [Effect::SendTaskRequest(d.key, d.recipient, words)]
+  }
+  if d.collaborator_id != "" {
+    if words == "" {
+      return none
+    }
+    self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+    return [Effect::StartCollaboration(d.key, d.collaborator_workspace, [d.collaborator_id], words)]
+  }
+  // (its files go with it, listed after its words; one still uploading or failed holds it back)
+  let (files, waiting) = signals::untracked(fn() { self.new_task_files() })
+  if waiting || (words == "" && files.length() == 0) {
+    return none
+  }
+  let sent = compose_with_attachments(words, files)
+  match d.target {
+    NewTaskTarget::TargetRepo(_, _, _) => {
+      // (a sandbox takes the longest to start: the window closes now and a toast stands for the Task)
+      let p = NewTaskPending::{ key: d.key, text: words, words: sent, target: d.target, failed: false }
+      let now = signals::untracked(fn() { self.new_task_pending.get() }).copy()
+      now.push(p)
+      self.new_task_pending.set(now)
+      self.new_task.set(None)
+      self.say_new_task_making(p)
+      let out = [Effect::StartTaskAt(d.key, sent, d.target)]
+      for e in self.let_go_new_task_files() {
+        out.push(e)
+      }
+      out
+    }
+    NewTaskTarget::TargetCloud => {
+      self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+      match signals::untracked(fn() { self.new_task_model_now() }) {
+        Some(x) => if x.id != "" || x.explicit { [Effect::StartCloudTask(d.key, sent, x.id)] } else { [Effect::StartTask(d.key, sent)] }
+        None => [Effect::StartTask(d.key, sent)]
+      }
+    }
+    t => {
+      self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+      [Effect::StartTaskAt(d.key, sent, t)]
+    }
+  }
+}
+
+// The Task (or the request) asked for under `key` made: `conv` its conversation (a request's id).
+fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) =>
+      if d.key == key {
+        self.new_task.set(None)
+        if d.asking {
+          self.say("", said="task_requests_sent_to", said_args=[("name", d.recipient_name)], tone=NoticeTone::NoticeDone)
+          return none
+        }
+        let out = self.let_go_new_task_files()
+        if self.new_task_stays {
+          self.say_made(key, d.text.trim(" ").to_string(), conv)
+        } else {
+          // (the phone's sheet opens the Task made)
+          let view = signals::untracked(fn() { self.tasks_view.get() })
+          self.go(Route::Tasks(view, None, Some(conv)))
+        }
+        return out
+      }
+    None => ()
+  }
+  let now = signals::untracked(fn() { self.new_task_pending.get() })
+  let rest : Array[NewTaskPending] = []
+  let mut made : Option[NewTaskPending] = None
+  for p in now {
+    if p.key == key {
+      made = Some(p)
+    } else {
+      rest.push(p)
+    }
+  }
+  match made {
+    Some(p) => {
+      self.new_task_pending.set(rest)
+      self.say_made(key, p.text, conv)
+    }
+    None => ()
+  }
+  none
+}
+
+// (a Task made: its toast with Open, the page asked from staying where it is)
+fn AppModel::say_made(self : AppModel, key : String, text : String, conv : String) -> Unit {
+  let view = signals::untracked(fn() { self.tasks_view.get() })
+  self.say("", said="station_task_created", detail=new_task_preview(text), tone=NoticeTone::NoticeDone, actions=[("chat_task_open", AppAction::Navigate(Route::Tasks(view, None, Some(conv))))], key=new_task_toast_key(key))
+}
+
+// The Task asked for under `key` refused, `why` said: the window shows it, its words kept; a sandbox Task's toast
+// says it with Retry and Edit.
+fn AppModel::new_task_refused(self : AppModel, key : String, why : String) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) =>
+      if d.key == key {
+        self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskRefused(why) }))
+        return none
+      }
+    None => ()
+  }
+  let next : Array[NewTaskPending] = []
+  let mut failed : Option[NewTaskPending] = None
+  for p in signals::untracked(fn() { self.new_task_pending.get() }) {
+    if p.key == key && !p.failed {
+      let q = NewTaskPending::{ ..p, failed: true }
+      failed = Some(q)
+      next.push(q)
+    } else {
+      next.push(p)
+    }
+  }
+  match failed {
+    Some(p) => {
+      self.new_task_pending.set(next)
+      self.say(why, detail=new_task_preview(p.text), tone=NoticeTone::NoticeFailed, actions=[("common_retry", AppAction::NewTaskRetry(key)), ("station_task_edit", AppAction::NewTaskEdit(key))], key=new_task_toast_key(key))
+    }
+    None => ()
+  }
+  none
+}
+
+// What else the window does.
+fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let draft = signals::untracked(fn() { self.new_task.get() })
+  let editing = match draft { Some(d) => d.stage != NewTaskStage::NewTaskStarting; None => false }
+  match a {
+    AppAction::NewTaskKind(kind) =>
+      match draft {
+        Some(d) =>
+          if editing {
+            let back = NewTaskDraft::{ ..d, asking: false, collaborator_id: "", collaborator_name: "", collaborator_workspace: "", stage: NewTaskStage::NewTaskEditing }
+            // (a Task together takes its person next: `NewTaskPerson`)
+            self.new_task.set(Some(if kind == "request" { NewTaskDraft::{ ..back, asking: true } } else { back }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskRecipient(grant, name) =>
+      match draft {
+        Some(d) =>
+          if editing && d.asking {
+            self.new_task.set(Some(NewTaskDraft::{ ..d, recipient: grant, recipient_name: name, stage: NewTaskStage::NewTaskEditing }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskPerson(id, name) =>
+      match draft {
+        Some(d) =>
+          if editing && id != "" {
+            self.new_task.set(Some(NewTaskDraft::{ ..d, asking: false, collaborator_id: id, collaborator_name: name, stage: NewTaskStage::NewTaskEditing }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskModel(id) =>
+      match draft {
+        Some(d) =>
+          if editing {
+            let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
+            self.new_task.set(Some(next))
+            self.keep_new_task_choice(next)
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskModelsLoaded(xs) => {
+      if signals::untracked(fn() { self.new_task_models.get() }) != xs {
+        self.new_task_models.set(xs)
+      }
+      none
+    }
+    AppAction::NewTaskRestore(place, model) =>
+      match draft {
+        Some(d) =>
+          if editing && d.collaborator_id == "" && !d.asking {
+            // (a station of a device no longer listed is not taken: its device's own, or the cloud once listed)
+            let devices = signals::untracked(fn() { self.new_task_devices.get() })
+            let target = match new_task_place_of(place) {
+              Some(NewTaskTarget::TargetStation(dev, st)) => {
+                let mut known = devices.length() == 0
+                for x in devices {
+                  if x.id == dev {
+                    known = true
+                  }
+                }
+                if known { Some(NewTaskTarget::TargetStation(dev, st)) } else { None }
+              }
+              t => t
+            }
+            self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: new_task_model_of(model) }))
+            none
+          } else {
+            none
+          }
+        None => none
+      }
+    AppAction::NewTaskRetry(key) => {
+      let next : Array[NewTaskPending] = []
+      let mut again : Option[NewTaskPending] = None
+      for p in signals::untracked(fn() { self.new_task_pending.get() }) {
+        if p.key == key && p.failed {
+          let q = NewTaskPending::{ ..p, failed: false }
+          again = Some(q)
+          next.push(q)
+        } else {
+          next.push(p)
+        }
+      }
+      match again {
+        Some(p) => {
+          self.new_task_pending.set(next)
+          self.say_new_task_making(p)
+          [Effect::StartTaskAt(p.key, p.words, p.target)]
+        }
+        None => none
+      }
+    }
+    AppAction::NewTaskEdit(key) => {
+      let rest : Array[NewTaskPending] = []
+      let mut edited : Option[NewTaskPending] = None
+      for p in signals::untracked(fn() { self.new_task_pending.get() }) {
+        if p.key == key && p.failed {
+          edited = Some(p)
+        } else {
+          rest.push(p)
+        }
+      }
+      match edited {
+        Some(p) => {
+          self.new_task_pending.set(rest)
+          // (the window again with its words and its place; a window already open stays as it is)
+          let _ = self.apply(AppAction::OpenNewTask)
+          match signals::untracked(fn() { self.new_task.get() }) {
+            Some(d) => if d.text == "" { self.new_task.set(Some(NewTaskDraft::{ ..d, text: p.text, target: p.target })) }
+            None => ()
+          }
+          none
+        }
+        None => none
+      }
+    }
+    _ => none
+  }
+}

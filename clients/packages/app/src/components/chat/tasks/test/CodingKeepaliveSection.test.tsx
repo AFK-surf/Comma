@@ -40,6 +40,62 @@ describe("CodingKeepaliveSection", () => {
     expect(screen.queryByTestId("task-panel-coding-keepalive")).toBeNull();
   });
 
+  it("queries and renders for an admin-enabled Personal (standard) workspace, but short-circuits Guest workspaces", async () => {
+    const personalCore = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspaces"
+          ? {
+              status: "ready",
+              activeWorkspaceId: "ws_acme",
+              workspaces: [{ id: "ws_acme", name: "Personal", kind: "standard" }],
+            }
+          : undefined,
+      calls: (name) =>
+        name === "coding.taskKeepalive"
+          ? {
+              active: false,
+              keepaliveUntil: null,
+              sandboxKind: "member_coding_sandbox",
+              eligible: true,
+              quota: { limit: 1, occupied: 0 },
+            }
+          : null,
+    });
+    const { unmount } = render(
+      personalCore.wrap(<CodingKeepaliveSection coding={coding} place={readyPlace} />)
+    );
+    expect(
+      await screen.findByTestId("task-panel-keepalive-trigger")
+    ).toBeInTheDocument();
+    expect(personalCore.sentTo("coding.taskKeepalive")).toHaveLength(1);
+    unmount();
+
+    const guestCore = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "workspaces"
+          ? {
+              status: "ready",
+              activeWorkspaceId: "ws_acme",
+              workspaces: [{ id: "ws_acme", name: "Guest", kind: "guest" }],
+            }
+          : undefined,
+      calls: () => ({
+        active: false,
+        keepaliveUntil: null,
+        sandboxKind: "member_coding_sandbox",
+        eligible: true,
+        quota: { limit: 1, occupied: 0 },
+      }),
+    });
+    render(
+      guestCore.wrap(<CodingKeepaliveSection coding={coding} place={readyPlace} />)
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("task-panel-keepalive-trigger")).toBeNull()
+    );
+    expect(screen.queryByTestId("task-panel-coding-keepalive")).toBeNull();
+  });
+
   it("shows disabled toggle and hint when organization limit is 0", async () => {
     const core = createScriptedCore({
       calls: (name) =>

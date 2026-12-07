@@ -2,6 +2,7 @@
 name: home-assistant
 description: "Read and control the devices in the user's local Home Assistant through a gateway: lights, switches, climate, media players and TVs, locks, covers, 3D printers and anything else Home Assistant has an integration for. Use with the home-gateway skill when the user has Home Assistant, or asks about a device that Home Assistant controls (Xiaomi Home, Apple TV, Bambu Lab, Wake on LAN)."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Home Assistant

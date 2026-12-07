@@ -26,10 +26,13 @@ defmodule SalixIM.GroupTriage.Telegram do
 
   @chat_id ~r/\A-[0-9]{1,20}\z/
   @chat_list_limit 100
+  @max_observed_reactions 32
 
-  # The evaluator chooses from the Feishu emoji names; Telegram accepts only
-  # its own reaction set.
-  @emoji %{"THUMBSUP" => "👍", "OK" => "👌", "DONE" => "💯", "SMILE" => "😁"}
+  # Official Telegram standard reaction emojis, plus backwards-compatible
+  # aliases for the 4 legacy Feishu-style names.
+  @standard_emojis ~w(👍 👌 💯 😁 ❤️ 🔥 🎉 👏 🤔 🙏 🤣 🤩 👀)
+  @legacy_aliases %{"THUMBSUP" => "👍", "OK" => "👌", "DONE" => "💯", "SMILE" => "😁"}
+  @guidance "Use reactions for lightweight acknowledgement. Prefer a fitting group custom emoji (custom_emoji:<id>) from custom_emojis when observed in this chat; otherwise pick a standard Telegram reaction emoji from allowed_emojis."
 
   @impl true
   def capabilities, do: %{thread_escalation: :router_reply}
@@ -140,15 +143,140 @@ defmodule SalixIM.GroupTriage.Telegram do
     |> Enum.take(-@max_context_messages)
   end
 
+  @impl true
+  def expression_context(batch, _connect, _recent_context, _opts) do
+    chat = observed_chat(batch)
+    {standard_emojis, admin_custom_ids} = chat_reaction_policy(chat)
+    message_custom_ids = target_message_custom_emoji_ids(chat, batch.target_message_id)
+
+    custom_emojis =
+      (admin_custom_ids ++ message_custom_ids)
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.map(&("custom_emoji:" <> &1))
+
+    allowed_emojis = Enum.uniq(standard_emojis ++ custom_emojis)
+    allowed_set = MapSet.new(allowed_emojis)
+
+    observed_reactions =
+      case chat["observed_reactions"] do
+        %{} = observed ->
+          observed
+          |> Enum.flat_map(fn
+            {emoji, %{"count" => count}}
+            when is_binary(emoji) and is_integer(count) and count > 0 ->
+              if MapSet.member?(allowed_set, emoji),
+                do: [%{"emoji" => emoji, "count" => count}],
+                else: []
+
+            _ ->
+              []
+          end)
+          |> Enum.sort_by(fn %{"emoji" => emoji, "count" => count} -> {-count, emoji} end)
+          |> Enum.take(@max_observed_reactions)
+
+        _ ->
+          []
+      end
+
+    %{
+      "standard_emojis" => standard_emojis,
+      "custom_emojis" => custom_emojis,
+      "allowed_emojis" => allowed_emojis,
+      "observed_reactions" => observed_reactions,
+      "guidance" => @guidance
+    }
+    |> maybe_put_nonblank("sticker_set_name", text(chat["sticker_set_name"]))
+    |> maybe_put_nonblank(
+      "custom_emoji_sticker_set_name",
+      text(chat["custom_emoji_sticker_set_name"])
+    )
+  end
+
+  @impl true
+  def resolve_emoji(expression_context, raw) when is_map(expression_context) do
+    candidate = text(raw)
+    allowed = List.wrap(expression_context["allowed_emojis"])
+
+    cond do
+      candidate == "" ->
+        :error
+
+      candidate in allowed ->
+        {:ok, candidate}
+
+      true ->
+        case Map.get(@legacy_aliases, String.upcase(candidate)) do
+          mapped when is_binary(mapped) ->
+            if mapped in allowed, do: {:ok, mapped}, else: :error
+
+          nil ->
+            :error
+        end
+    end
+  end
+
+  def resolve_emoji(_context, _raw), do: :error
+
+  defp chat_reaction_policy(%{"available_reactions_mode" => "explicit"} = chat) do
+    reactions = List.wrap(chat["available_reactions"])
+
+    standard =
+      reactions
+      |> Enum.flat_map(fn
+        %{"type" => "emoji", "emoji" => emoji} when is_binary(emoji) -> [emoji]
+        _ -> []
+      end)
+      |> Enum.uniq()
+
+    custom_ids =
+      reactions
+      |> Enum.flat_map(fn
+        %{"type" => "custom_emoji", "custom_emoji_id" => id} when is_binary(id) -> [id]
+        _ -> []
+      end)
+      |> Enum.uniq()
+
+    {standard, custom_ids}
+  end
+
+  defp chat_reaction_policy(_chat), do: {@standard_emojis, []}
+
+  defp target_message_custom_emoji_ids(chat, message_id) do
+    message_id = text(message_id)
+
+    chat["message_custom_emojis"]
+    |> List.wrap()
+    |> Enum.find_value([], fn
+      %{"message_id" => ^message_id, "custom_emoji_ids" => ids} when is_list(ids) ->
+        Enum.filter(ids, &(is_binary(&1) and &1 != ""))
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp maybe_put_nonblank(map, _key, ""), do: map
+  defp maybe_put_nonblank(map, key, value), do: Map.put(map, key, value)
+
   ## Effects
 
   @impl true
   def react(batch, connect, emoji, opts) do
-    params = %{
+    base = %{
       "chat_id" => batch.chat_id,
-      "message_id" => batch.target_message_id,
-      "emoji" => Map.fetch!(@emoji, emoji)
+      "message_id" => batch.target_message_id
     }
+
+    params =
+      case emoji do
+        "custom_emoji:" <> custom_id when custom_id != "" ->
+          Map.put(base, "custom_emoji_id", custom_id)
+
+        other ->
+          mapped = Map.get(@legacy_aliases, String.upcase(other), other)
+          Map.put(base, "emoji", mapped)
+      end
 
     call(batch, connect, "set_reaction", params, opts)
   end
@@ -232,9 +360,9 @@ defmodule SalixIM.GroupTriage.Telegram do
   @impl true
   def router_allowed?(batch, connect), do: Provider.chat_allowed?(connect, batch.chat_id)
 
-  # The Router's Telegram tools send messages; they set no reaction.
+  # The Router can react via `telegram.set_reaction`.
   @impl true
-  def router_reacts?, do: false
+  def router_reacts?, do: true
 
   @doc "The Router input metadata of the batch's newest message, as a Telegram ingress sends."
   @impl true
@@ -268,7 +396,13 @@ defmodule SalixIM.GroupTriage.Telegram do
         fun.("telegram", batch.router_agent_id, connect, operation, params)
 
       nil when operation == "set_reaction" ->
-        Provider.set_reaction(connect, params["chat_id"], params["message_id"], params["emoji"])
+        reaction =
+          case params do
+            %{"custom_emoji_id" => id} when is_binary(id) and id != "" -> {:custom_emoji, id}
+            %{"emoji" => emoji} -> emoji
+          end
+
+        Provider.set_reaction(connect, params["chat_id"], params["message_id"], reaction)
 
       nil ->
         Provider.call(batch.router_agent_id, connect, "telegram." <> operation, params)

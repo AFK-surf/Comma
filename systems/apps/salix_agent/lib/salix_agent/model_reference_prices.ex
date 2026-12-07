@@ -13,7 +13,32 @@ defmodule SalixAgent.ModelReferencePrices do
            end)
            |> Map.new()
 
+  @names Map.new(Models.list(), &{&1["id"], &1["name"]})
+  @context_tiers @prices
+                 |> Map.values()
+                 |> Enum.flat_map(&((&1 || %{})["tiers"] || []))
+                 |> Enum.filter(&(get_in(&1, ["tier", "type"]) == "context"))
+                 |> Enum.map(&get_in(&1, ["tier", "size"]))
+                 |> Enum.uniq()
+                 |> Enum.sort()
+
   def source, do: Models.generated_from()
+
+  @doc "The catalog name of a model or of a provider's id for it, or nil."
+  def name(model), do: @names[model] || @names[@aliases[model]]
+
+  @doc "The prompt sizes above which some model's price changes, the smallest first."
+  def context_tiers, do: @context_tiers
+
+  @doc """
+  The estimate of calls added up in `usage`, whose prompts all exceeded the
+  first `tier` sizes of `context_tiers/0` and no more.
+  """
+  def estimate_calls(model, usage, tier) when tier >= 0 do
+    price = @prices[model] || @prices[@aliases[model]]
+    context = if tier > 0, do: Enum.at(@context_tiers, tier - 1) + 1, else: 0
+    if price, do: estimate_price(price, usage, context)
+  end
 
   def estimate(model, usage) do
     price = @prices[model] || @prices[@aliases[model]]
@@ -40,8 +65,9 @@ defmodule SalixAgent.ModelReferencePrices do
   end
 
   @doc false
-  def estimate_price(price, usage) do
+  def estimate_price(price, usage, context \\ nil) do
     input = usage["prompt_tokens"] || 0
+    context = context || input
     output = usage["completion_tokens"] || 0
     read = usage["cache_read_input_tokens"] || 0
     write = usage["cache_write_input_tokens"] || 0
@@ -49,7 +75,7 @@ defmodule SalixAgent.ModelReferencePrices do
     rates =
       (price["tiers"] || [])
       |> Enum.filter(
-        &(get_in(&1, ["tier", "type"]) == "context" and input > get_in(&1, ["tier", "size"]))
+        &(get_in(&1, ["tier", "type"]) == "context" and context > get_in(&1, ["tier", "size"]))
       )
       |> Enum.sort_by(&get_in(&1, ["tier", "size"]))
       |> Enum.reduce(price, &Map.merge(&2, &1))

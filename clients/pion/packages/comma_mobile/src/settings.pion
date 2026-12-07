@@ -136,7 +136,7 @@ fn ios_switch(parent : view::View, on : () -> Bool) -> view::View {
     .lies_along(view::Live::By(fn() { if on() { view::Lies::End } else { view::Lies::Start } }))
     .ground(view::Live::By(fn() { if on() { brand() } else if comma_ui::is_dark() { 0x7878805CL } else { 0x78788029L } }))
     let _ = t.box(fn(k : view::View) -> Unit {
-      let _ = k.width(view::Live::Is(Some(27.0))).height(view::Live::Is(Some(27.0))).radius(view::Live::Is(13.5)).ground(view::Live::Is(0xFFFFFFFFL)).shadow(view::Live::Is((4.0, 3.0, 0x00000026L)))
+      let _ = k.width(view::Live::Is(Some(27.0))).height(view::Live::Is(Some(27.0))).radius(view::Live::Is(13.5)).ground(view::Live::By(fn() { comma_ui::colors().text_white })).shadow(view::Live::Is((4.0, 3.0, 0x00000026L)))
     })
   })
 }
@@ -177,6 +177,8 @@ pub fn settings_page(parent : view::View, m : comma_app_state::AppModel, nav : M
         let _ = holder.fill()
         match t {
           Some(SettingsPage::Profile) => profile_page(holder, m, nav)
+          Some(SettingsPage::Workspaces) => workspaces_page(holder, m, nav)
+          Some(SettingsPage::Sessions) => sessions_page(holder, m, nav)
           Some(SettingsPage::Category(c)) => category_page(holder, m, nav, c)
           None => ()
         }
@@ -187,7 +189,16 @@ pub fn settings_page(parent : view::View, m : comma_app_state::AppModel, nav : M
 
 // (SettingsView's list: each row opens what it names; this app's pages for a category are comma_app's own, solid)
 fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
-  let open = fn(t : comma_app_state::SettingsTab) -> () -> Unit { fn() { nav.push(SettingsPage::Category(t)) } }
+  let open = fn(t : comma_app_state::SettingsTab) -> () -> Unit {
+    fn() {
+      let resolved = if signals::untracked(fn() { m.settings_feed.get().team }) {
+        comma_app_state::team_unavailable_redirect(t).unwrap_or(t)
+      } else {
+        t
+      }
+      nav.push(SettingsPage::Category(resolved))
+    }
+  }
   let location = signals::signal(signals::untracked(fn() { m.pref_on("shareLocation", true) }))
   holder.reacts(fn() { location.get() }, fn(on : Bool) {
     if on != signals::untracked(fn() { m.pref_on("shareLocation", true) }) {
@@ -195,62 +206,101 @@ fn settings_root(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
     }
   }, at_start=false)
   let _ = page_shell(holder, fn() { comma_app::msg("nav_settings") }, fn(body : view::View) {
-    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
-    let _ = section(body, "", fn(g : view::View) {
-      let _ = account_row(g, m, fn() { nav.push(SettingsPage::Profile) })
-    })
-    let _ = section(body, "", fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_window_app, comma_app::en_zh("Workspace", "工作区"), value=fn() { m.account.get().workspace }, trail=Trail::Nothing)
-    })
-    let _ = section(body, comma_app::msg("settings_group_preferences"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Router settings", "Router 设置"), press=open(comma_app_state::SettingsTab::General))
-      let _ = row(g, comma_icons::outlined_bell, comma_app::en_zh("Notifications", "通知"), value=fn() { if m.pref_on("systemNotifications", true) { comma_app::en_zh("On", "开") } else { comma_app::en_zh("Off", "关") } }, press=open(comma_app_state::SettingsTab::Notifications))
-      let _ = row(g, comma_icons::outlined_sun, comma_app::settings_tab_label(comma_app_state::SettingsTab::Appearance), press=open(comma_app_state::SettingsTab::Appearance))
-      let _ = row(g, comma_icons::outlined_map_pin, comma_app::en_zh("Share location", "共享位置"), trail=Trail::Switch(location))
-      let _ = row(g, comma_icons::outlined_globe, comma_app::msg("settings_language"), value=fn() { comma_app::en_zh("English", "简体中文") }, press=open(comma_app_state::SettingsTab::General))
-      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Usage", "用量"), press=open(comma_app_state::SettingsTab::UsageBilling))
-    })
-    let _ = section(body, comma_app::msg("settings_group_work"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Routines", "例行任务"), press=open(comma_app_state::SettingsTab::Briefing))
-      let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::msg("settings_channels"), press=open(comma_app_state::SettingsTab::Channels))
-      let _ = row(g, comma_icons::outlined_tag, comma_app::msg("settings_labels_title"), press=open(comma_app_state::SettingsTab::Labels))
-      let _ = row(g, comma_icons::outlined_math_scientific, comma_app::en_zh("Models", "模型"), press=open(comma_app_state::SettingsTab::Models))
-    })
-    let _ = section(body, comma_app::msg("settings_group_system"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Voice settings", "语音设置"), press=open(comma_app_state::SettingsTab::Voice))
-      let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions), press=open(comma_app_state::SettingsTab::Permissions))
-      let _ = row(g, comma_icons::outlined_circle_info, comma_app::msg("settings_about_version"), value=fn() { "1.0 (1)" }, trail=Trail::Nothing)
-    })
-    let _ = section(body, comma_app::en_zh("Archived", "已归档"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_archive_1, comma_app::msg("settings_archived_tasks"), press=open(comma_app_state::SettingsTab::ArchivedTasks))
-    })
-    let _ = section(body, comma_app::msg("settings_group_shared"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::en_zh("Shared tasks", "共享的任务"), press=open(comma_app_state::SettingsTab::SharedTasks))
-      let _ = row(g, comma_icons::outlined_arrow_up_right, comma_app::en_zh("Task requests", "任务请求"), press=fn() { nav.select(Tab::People) })
-    })
-    let _ = section(body, comma_app::msg("settings_group_advanced"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Router API keys", "Router API 密钥"), press=open(comma_app_state::SettingsTab::Models))
-      let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Signed-in devices", "已登录的设备"), press=open(comma_app_state::SettingsTab::Privacy))
-    })
-    let _ = section(body, "", fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_arrow_left, comma_app::msg("nav_sign_out"), trail=Trail::Nothing, role=RowRole::Destructive, press=fn() { m.act(comma_app_state::AppAction::SignOut) })
-    })
-    let _ = section(body, "", fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_trash_can, comma_app::en_zh("Delete account", "删除账号"), role=RowRole::Destructive, press=open(comma_app_state::SettingsTab::Profile))
+    let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    // Switch the whole grouped list by `(team, meeting_on, condensed_on)` so every visible row stays a direct child of
+    // `SurfaceGroup` (preserving the 2 / pixel_scale hairline gap between adjacent rows with no extra wrapper box).
+    body.switch_by(fn() { (m.settings_feed.get().team, m.pref_on("personalMeetingBotEnabled", false), m.pref_on("condensedWorkspaceSettingsVisible", false)) }, fn(list : view::View, flags : (Bool, Bool, Bool)) -> Unit {
+      let (is_team, meeting_on, condensed_on) = flags
+      let _ = list.gap(view::Live::Is(settings_gap))
+      let _ = section(list, "", fn(g : view::View) {
+        let _ = account_row(g, m, fn() { nav.push(SettingsPage::Profile) })
+      })
+      let _ = section(list, "", fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_window_app, comma_app::en_zh("Workspace", "工作区"), value=fn() { m.account.get().workspace }, trail=Trail::Chevron, press=fn() { nav.push(SettingsPage::Workspaces) })
+      })
+      if is_team {
+        let _ = section(list, comma_app::msg("team_settings_organization"), fn(g : view::View) {
+          let _ = row(g, comma_icons::outlined_settings_gear_2, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamGeneral), press=open(comma_app_state::SettingsTab::TeamGeneral))
+          let _ = row(g, comma_icons::outlined_people_group_2, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamMembers), press=open(comma_app_state::SettingsTab::TeamMembers))
+          let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamPermissions), press=open(comma_app_state::SettingsTab::TeamPermissions))
+          let _ = row(g, comma_icons::outlined_lock, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamSecurity), press=open(comma_app_state::SettingsTab::TeamSecurity))
+          let _ = row(g, comma_icons::outlined_puzzle, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamPlugins), press=open(comma_app_state::SettingsTab::TeamPlugins))
+          let _ = row(g, comma_icons::outlined_box_2, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamMcp), press=open(comma_app_state::SettingsTab::TeamMcp))
+          let _ = row(g, comma_icons::outlined_circle_info, comma_app::settings_tab_label(comma_app_state::SettingsTab::TeamUsage), press=open(comma_app_state::SettingsTab::TeamUsage))
+        })
+      }
+      let _ = section(list, comma_app::msg("settings_group_preferences"), fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Router settings", "Router 设置"), press=open(comma_app_state::SettingsTab::General))
+        let _ = row(g, comma_icons::outlined_bell, comma_app::en_zh("Notifications", "通知"), value=fn() { if m.pref_on("systemNotifications", true) { comma_app::en_zh("On", "开") } else { comma_app::en_zh("Off", "关") } }, press=open(comma_app_state::SettingsTab::Notifications))
+        let _ = row(g, comma_icons::outlined_sun, comma_app::settings_tab_label(comma_app_state::SettingsTab::Appearance), press=open(comma_app_state::SettingsTab::Appearance))
+        let _ = row(g, comma_icons::outlined_map_pin, comma_app::en_zh("Share location", "共享位置"), trail=Trail::Switch(location))
+        let _ = row(g, comma_icons::outlined_globe, comma_app::msg("settings_language"), value=fn() { comma_app::en_zh(comma_app::msg("settings_language_english"), comma_app::msg("settings_language_simplified_chinese")) }, press=open(comma_app_state::SettingsTab::General))
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Usage", "用量"), press=open(comma_app_state::SettingsTab::UsageBilling))
+        }
+      })
+      let _ = section(list, comma_app::msg("settings_group_work"), fn(g : view::View) {
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_sparkles_two, comma_app::en_zh("Routines", "例行任务"), press=open(comma_app_state::SettingsTab::Briefing))
+        }
+        let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::msg("settings_channels"), press=open(comma_app_state::SettingsTab::Channels))
+        if !is_team && meeting_on {
+          let _ = row(g, comma_icons::outlined_calendar_days, comma_app::settings_tab_label(comma_app_state::SettingsTab::Meeting), press=open(comma_app_state::SettingsTab::Meeting))
+        }
+        let _ = row(g, comma_icons::outlined_tag, comma_app::msg("settings_labels_title"), press=open(comma_app_state::SettingsTab::Labels))
+        if condensed_on {
+          let _ = row(g, comma_icons::outlined_file_text, comma_app::settings_tab_label(comma_app_state::SettingsTab::CondensedWorkspace), press=open(comma_app_state::SettingsTab::CondensedWorkspace))
+        }
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_math_scientific, comma_app::msg("settings_providers_models"), press=open(comma_app_state::SettingsTab::Models))
+        }
+      })
+      let _ = section(list, comma_app::msg("settings_group_system"), fn(g : view::View) {
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Voice settings", "语音设置"), press=open(comma_app_state::SettingsTab::Voice))
+          let _ = row(g, comma_icons::outlined_shield_check, comma_app::settings_tab_label(comma_app_state::SettingsTab::Permissions), press=open(comma_app_state::SettingsTab::Permissions))
+        }
+        let _ = row(g, comma_icons::outlined_circle_info, comma_app::msg("settings_about_version"), value=fn() { m.version }, trail=Trail::Nothing)
+      })
+      let _ = section(list, comma_app::msg("settings_archived"), fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_archive_1, comma_app::msg("settings_archived_tasks"), press=open(comma_app_state::SettingsTab::ArchivedTasks))
+      })
+      let _ = section(list, comma_app::msg("settings_shared"), fn(g : view::View) {
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::en_zh("Shared tasks", "共享的任务"), press=open(comma_app_state::SettingsTab::SharedTasks))
+        }
+        let _ = row(g, comma_icons::outlined_arrow_up_right, comma_app::en_zh("Task requests", "任务请求"), press=open(comma_app_state::SettingsTab::TaskRequests))
+      })
+      let _ = section(list, comma_app::msg("settings_group_advanced"), fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_circle_info, comma_app::en_zh("Router API keys", "Router API 密钥"), press=open(comma_app_state::SettingsTab::InboundApi))
+        let _ = row(g, comma_icons::outlined_devices, comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices), press=open(comma_app_state::SettingsTab::Devices))
+        if !is_team {
+          let _ = row(g, comma_icons::outlined_chain_link_4, comma_app::settings_tab_label(comma_app_state::SettingsTab::Tailscale), press=open(comma_app_state::SettingsTab::Tailscale))
+        }
+        let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Signed-in devices", "已登录的设备"), press=fn() { nav.push(SettingsPage::Sessions) })
+        let _ = row(g, comma_icons::outlined_console_simple, comma_app::settings_tab_label(comma_app_state::SettingsTab::Debug), press=open(comma_app_state::SettingsTab::Debug))
+      })
+      let _ = section(list, "", fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_arrow_left, comma_app::msg("nav_sign_out"), trail=Trail::Nothing, role=RowRole::Destructive, press=fn() { m.act(comma_app_state::AppAction::SignOut) })
+      })
+      let _ = section(list, "", fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_trash_can, comma_app::msg("settings_delete_account"), role=RowRole::Destructive, press=open(comma_app_state::SettingsTab::Profile))
+      })
     })
   }, label=comma_app::msg("nav_settings"))
 }
 
-// (a Settings category pushed: the back button and the category's name, its body comma_app's page for it, the same
-// rows and commands as the desktop's, on the page's own floating layer)
+// (a Settings category pushed: follows `m.settings` reactively so Team Workspace redirects keep header, body, and
+// accessibility label in lockstep with the category the bridge is loading)
 fn category_page(holder : view::View, m : comma_app_state::AppModel, nav : MobileNav, t : comma_app_state::SettingsTab) -> Unit {
-  let title = comma_app::settings_tab_label(t)
-  let _ = holder.box(fn(p : view::View) -> Unit {
+  let active = fn() { match m.settings.get() { Some(cur) => cur; None => t } }
+  holder.switch_by(active, fn(p : view::View, tab : comma_app_state::SettingsTab) -> Unit {
     let _ = p.fill()
+    let title = comma_app::settings_tab_label(tab)
     let layer = comma_app::own_layer(p, None)
     let _ = page_shell(p, fn() { title }, fn(body : view::View) {
       let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
-      comma_app::settings_category(body, m, t, layer)
+      comma_app::settings_category(body, m, tab, layer)
     }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
   })
 }
@@ -274,19 +324,112 @@ fn account_row(g : view::View, m : comma_app_state::AppModel, press : () -> Unit
 
 // (ProfileView, pushed: the back button, the photo 96 in the middle over the name and address rows)
 fn profile_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
-  let _ = page_shell(parent, fn() { comma_app::en_zh("Profile", "个人资料") }, fn(body : view::View) {
+  let _ = page_shell(parent, fn() { comma_app::msg("settings_profile") }, fn(body : view::View) {
     let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
     let _ = body.box(fn(ph : view::View) -> Unit {
       let _ = ph.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0)))
       let _ = avatar(ph, fn() { m.account.get().name }, comma_tokens::space_9xl)
     })
-    let _ = section(body, comma_app::en_zh("Name", "名字"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_people_circle, m.account.get().name, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+    body.switch_by(fn() { m.account.get() }, fn(acc_box : view::View, acct : comma_app_state::Account) -> Unit {
+      let _ = acc_box.gap(view::Live::Is(settings_gap))
+      let _ = section(acc_box, comma_app::en_zh("Name", "名字"), fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_people_circle, acct.name, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+      })
+      let _ = section(acc_box, comma_app::msg("settings_email"), fn(g : view::View) {
+        let _ = row(g, comma_icons::outlined_email_2_unread, acct.email, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+      })
     })
-    let _ = section(body, comma_app::en_zh("Email", "邮箱"), fn(g : view::View) {
-      let _ = row(g, comma_icons::outlined_email_2_unread, m.account.get().email, press=fn() { nav.push(SettingsPage::Category(comma_app_state::SettingsTab::Profile)) })
+  }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=comma_app::msg("settings_profile"))
+}
+
+// (Workspace switcher, pushed: lists the account's workspaces with the active one marked and switches via SelectWorkspace)
+fn workspaces_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let title = comma_app::en_zh("Workspace", "工作区")
+  let _ = page_shell(parent, fn() { title }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    body.switch_by(fn() { (m.ui.workspaces.get(), m.ui.workspace_id.get(), m.account.get().workspace) }, fn(s : view::View, k : (Array[comma_app_state::WorkspaceRef], String, String)) -> Unit {
+      let (ws, current_id, current_name) = k
+      let _ = section(s, title, fn(g : view::View) {
+        if ws.length() == 0 {
+          let _ = row(g, comma_icons::outlined_circle_check, current_name, value=fn() { comma_app::en_zh("Current", "当前") }, trail=Trail::Nothing)
+        } else {
+          for w in ws {
+            let wid = w.id
+            let wname = w.name
+            let active = if current_id != "" { wid == current_id } else { wname == current_name }
+            if active {
+              let _ = row(g, comma_icons::outlined_circle_check, wname, value=fn() { comma_app::en_zh("Current", "当前") }, trail=Trail::Nothing)
+            } else {
+              let _ = row(g, comma_icons::outlined_window_app, wname, trail=Trail::Nothing, press=fn() {
+                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(wid)))
+                let _ = nav.pop()
+              })
+            }
+          }
+        }
+      })
     })
-  }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=comma_app::en_zh("Profile", "个人资料"))
+  }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
+}
+
+// (Signed-in devices, pushed: asks core for "privacy" (which reads sessions), lists active DeviceSessions with per-session revoke and sign-out-others)
+fn sessions_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
+  let title = comma_app::en_zh("Signed-in devices", "已登录的设备")
+  let do_settings = fn(cmd : comma_app_state::SettingsCmd) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(cmd)))
+  }
+  do_settings(comma_app_state::SettingsCmd::OpenArea("privacy"))
+  let _ = page_shell(parent, fn() { title }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    body.switch_by(fn() { let x = m.settings_feed.get(); (x.sessions, x.sessions_failed, x.busy) }, fn(s : view::View, k : (Option[Array[comma_app_state::DeviceSession]], Bool, Array[String])) -> Unit {
+      let (sessions, failed, _busy) = k
+      let _ = s.gap(view::Live::Is(settings_gap))
+      match sessions {
+        None => {
+          let _ = section(s, "", fn(g : view::View) {
+            if failed {
+              let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Could not load devices", "无法加载设备"), value=fn() { comma_app::msg("tasks_archive_retry") }, trail=Trail::Nothing, role=RowRole::Action, press=fn() {
+                do_settings(comma_app_state::SettingsCmd::OpenArea("privacy"))
+              })
+            } else {
+              let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("Loading devices…", "正在加载设备…"), trail=Trail::Nothing)
+            }
+          })
+        }
+        Some(list) => {
+          let mut has_other = false
+          for ds in list {
+            if !ds.current {
+              has_other = true
+            }
+          }
+          let _ = section(s, title, fn(g : view::View) {
+            if list.length() == 0 {
+              let _ = row(g, comma_icons::outlined_devices, comma_app::en_zh("No active devices", "暂无已登录设备"), trail=Trail::Nothing)
+            }
+            for ds in list {
+              let sid = ds.id
+              let name = if ds.label != "" { ds.label } else if ds.platform != "" { ds.platform } else { sid }
+              if ds.current {
+                let _ = row(g, comma_icons::outlined_devices, name, value=fn() { comma_app::en_zh("This device", "当前设备") }, trail=Trail::Nothing)
+              } else {
+                let _ = row(g, comma_icons::outlined_devices, name, value=fn() { comma_app::en_zh("Revoke", "退出") }, trail=Trail::Nothing, role=RowRole::Destructive, press=fn() {
+                  do_settings(comma_app_state::SettingsCmd::RevokeSession(sid))
+                })
+              }
+            }
+          })
+          if has_other {
+            let _ = section(s, "", fn(g : view::View) {
+              let _ = row(g, comma_icons::outlined_arrow_left, comma_app::en_zh("Sign out other devices", "退出其他设备"), trail=Trail::Nothing, role=RowRole::Destructive, press=fn() {
+                do_settings(comma_app_state::SettingsCmd::RevokeOtherSessions)
+              })
+            })
+          }
+        }
+      }
+    })
+  }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
 }
 
 ///|
@@ -302,4 +445,153 @@ pub fn list_page(parent : view::View, title : () -> String, items : () -> Array[
       }
     })
   }, label=title())
+}
+
+fn mobile_team_role(role : String) -> String {
+  match role {
+    "owner" => comma_app::msg("team_settings_role_owner")
+    "admin" => comma_app::msg("team_settings_role_admin")
+    "member" => comma_app::msg("team_settings_role_member")
+    other => other
+  }
+}
+
+// Reactive Drive & System Files page on mobile (iOS "Drive and System Files").
+// Requests System Files on entry via `MoreCmd::ListSystemFiles("/")` so real sessions populate them.
+fn drive_page(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/"))))
+  let _ = page_shell(parent, fn() { tab_title(Tab::Drive) }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    body.switch_by(fn() { (m.files.get(), m.more.system_files.get().files) }, fn(s : view::View, k : (Array[comma_app_state::DriveFile], Array[comma_app_state::SystemFileRow])) -> Unit {
+      let (files, sys_files) = k
+      let _ = s.gap(view::Live::Is(settings_gap))
+      let top : Array[comma_app_state::DriveFile] = []
+      for f in files {
+        if f.path.length() == 0 {
+          top.push(f)
+        }
+      }
+      let _ = section(s, tab_title(Tab::Drive), fn(g : view::View) {
+        if top.length() == 0 {
+          let _ = row(g, comma_icons::outlined_folder_1, comma_app::msg("drive_empty_folder_title"), trail=Trail::Nothing)
+        }
+        for f in top {
+          let _ = row(g, if f.folder { comma_icons::outlined_folder_1 } else { comma_icons::outlined_file_text }, f.name, trail=Trail::Nothing)
+        }
+      })
+      if sys_files.length() > 0 {
+        let _ = section(s, comma_app::msg("drive_system_files_space"), fn(g : view::View) {
+          for sf in sys_files {
+            let _ = row(g, comma_icons::outlined_file_text, sf.path, trail=Trail::Nothing)
+          }
+        })
+      }
+    })
+  }, label=tab_title(Tab::Drive))
+}
+
+// Reactive People page on mobile: Team members in a Team Workspace, else real people rows with honest loading / empty / error states (never fixture contacts).
+fn people_page(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = page_shell(parent, fn() { comma_app::msg("nav_people") }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    body.switch_by(fn() {
+      let sf = m.settings_feed.get()
+      let tf = m.more.team.get()
+      (sf.team, tf.members, tf.failed, sf.people, sf.people_failed)
+    }, fn(s : view::View, k : (Bool, Array[comma_app_state::TeamMemberRow], String, Option[Array[comma_app_state::PersonRow]], String)) -> Unit {
+      let (is_team, members, team_failed, people, failed) = k
+      let _ = s.gap(view::Live::Is(settings_gap))
+      if is_team {
+        let _ = section(s, comma_app::msg("team_settings_organization"), fn(g : view::View) {
+          if members.length() == 0 {
+            if team_failed != "" {
+              let _ = row(g, comma_icons::outlined_people_group_2, comma_app::msg("people_load_failed"), value=fn() { comma_app::msg("tasks_archive_retry") }, trail=Trail::Nothing, role=RowRole::Action, press=fn() {
+                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+              })
+            } else {
+              let _ = row(g, comma_icons::outlined_people_group_2, comma_app::msg("common_loading"), trail=Trail::Nothing)
+            }
+          } else {
+            for mem in members {
+              let role_label = mobile_team_role(mem.role)
+              let _ = row(g, comma_icons::outlined_people_circle, mem.name, value=fn() { role_label }, trail=Trail::Nothing)
+            }
+          }
+        })
+      } else {
+        match people {
+          None => {
+            let _ = section(s, "", fn(g : view::View) {
+              if failed != "" {
+                let _ = row(g, comma_icons::outlined_people_circle, comma_app::msg("people_load_failed"), value=fn() { comma_app::msg("tasks_archive_retry") }, trail=Trail::Nothing, role=RowRole::Action, press=fn() {
+                  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("people"))))
+                })
+              } else {
+                let _ = row(g, comma_icons::outlined_people_circle, comma_app::msg("common_loading"), trail=Trail::Nothing)
+              }
+            })
+          }
+          Some(ps) => {
+            let senders : Array[comma_app_state::PersonRow] = []
+            let targets : Array[comma_app_state::PersonRow] = []
+            for p in ps {
+              if p.sends.is_some() { senders.push(p) }
+              if p.receives != "" { targets.push(p) }
+            }
+            if senders.length() == 0 && targets.length() == 0 {
+              let _ = section(s, "", fn(g : view::View) {
+                let _ = row(g, comma_icons::outlined_people_circle, comma_app::msg("task_requests_senders_empty"), trail=Trail::Nothing)
+              })
+            } else {
+              if senders.length() > 0 {
+                let _ = section(s, comma_app::msg("task_requests_senders"), fn(g : view::View) {
+                  for p in senders {
+                    let mode_words = if p.blocked {
+                      comma_app::msg("people_blocked", args=[("name", p.name)])
+                    } else {
+                      match p.sends {
+                        Some((_, true)) => comma_app::msg("task_requests_mode_auto")
+                        _ => comma_app::msg("task_requests_mode_review")
+                      }
+                    }
+                    let _ = row(g, comma_icons::outlined_people_circle, p.name, value=fn() { mode_words }, trail=Trail::Nothing)
+                  }
+                })
+              }
+              if targets.length() > 0 {
+                let _ = section(s, comma_app::msg("task_requests_targets"), fn(g : view::View) {
+                  for p in targets {
+                    let _ = row(g, comma_icons::outlined_people_circle, p.name, value=fn() { p.email }, trail=Trail::Nothing)
+                  }
+                })
+              }
+            }
+          }
+        }
+      }
+    })
+  }, label=comma_app::msg("nav_people"))
+}
+
+// Reactive Plugins page on mobile: lists connected, needs-setup, and available plugins live from `m.plugins`.
+fn plugins_page(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = page_shell(parent, fn() { tab_title(Tab::Plugins) }, fn(body : view::View) {
+    let _ = body.gap(view::Live::Is(settings_gap)).padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
+    body.switch_by(fn() { m.plugins.get() }, fn(s : view::View, ps : Array[comma_app_state::Plugin]) -> Unit {
+      let _ = s.gap(view::Live::Is(settings_gap))
+      let _ = section(s, "", fn(g : view::View) {
+        if ps.length() == 0 {
+          let _ = row(g, comma_icons::outlined_puzzle, comma_app::msg("team_settings_plugins_none"), trail=Trail::Nothing)
+        }
+        for p in ps {
+          let state = match p.status {
+            comma_app_state::PluginStatus::Connected => comma_app::en_zh("Connected", "已连接")
+            comma_app_state::PluginStatus::NeedsSetup => comma_app::en_zh("Needs setup", "待设置")
+            comma_app_state::PluginStatus::Available => ""
+          }
+          let _ = row(g, comma_app::ic(p.icon), p.name, value=fn() { state }, trail=Trail::Nothing)
+        }
+      })
+    })
+  }, label=tab_title(Tab::Plugins))
 }

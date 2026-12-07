@@ -332,4 +332,518 @@ defmodule CommaWeb.OpenThreadsTest do
                fn -> 100 end
              )
   end
+
+  test "closed_previous closes a flat-channel open thread only with a strictly newer own message in the same channel" do
+    prev_open = %Comma.Data.OpenThread{
+      id: "ot-1",
+      kind: "promised",
+      status: "open",
+      summary: "Upload Chromium base to R2 and reply with repo URL",
+      url: "https://team.slack.com/archives/C0BEVT4QPC7/p1796548000000100"
+    }
+
+    prev_other_channel = %Comma.Data.OpenThread{
+      id: "ot-2",
+      kind: "promised",
+      status: "open",
+      summary: "Review billing doc",
+      url: "https://team.slack.com/archives/C0OTHER9999/p1796548000000100"
+    }
+
+    same_channel_newer = "https://team.slack.com/archives/C0BEVT4QPC7/p1796556000000200"
+    same_channel_older = "https://team.slack.com/archives/C0BEVT4QPC7/p1796540000000050"
+    wrong_channel_newer = "https://team.slack.com/archives/C0RANDOM000/p1796557000000300"
+
+    input =
+      OpenThreads.input(
+        [
+          %{
+            "text" => "已经上传完 R2，仓库地址在 github.com/AFK-surf/chromium-engine",
+            "ts" => "1796556000.000200",
+            "permalink" => same_channel_newer
+          },
+          %{
+            "text" => "earlier message before the promise",
+            "ts" => "1796540000.000050",
+            "permalink" => same_channel_older
+          },
+          %{
+            "text" => "done in another channel",
+            "ts" => "1796557000.000300",
+            "permalink" => wrong_channel_newer
+          }
+        ],
+        [prev_open, prev_other_channel],
+        "peng"
+      )
+
+    assert Enum.map(input["previous"], & &1["id"]) == ["ot-1", "ot-2"]
+
+    answer = %{
+      "threads" => [],
+      "closed" => [
+        # Valid: same channel + strictly newer own message.
+        %{"id" => "ot-1", "evidence" => same_channel_newer},
+        # Invalid: message in a different channel.
+        %{"id" => "ot-2", "evidence" => wrong_channel_newer},
+        # Invalid: older own message cannot close a newer promise.
+        %{"id" => "ot-2", "evidence" => same_channel_older},
+        # Invalid: hallucinated permalink not in ownMessages.
+        %{
+          "id" => "ot-2",
+          "evidence" => "https://team.slack.com/archives/C0OTHER9999/p1796599000000999"
+        },
+        # Invalid: unknown previous ID.
+        %{"id" => "ot-missing", "evidence" => same_channel_newer}
+      ]
+    }
+
+    assert [
+             %{
+               id: "ot-1",
+               url: ^same_channel_newer,
+               quote: "已经上传完 R2，仓库地址在 github.com/AFK-surf/chromium-engine",
+               evidence_at: ~U[2026-12-06 11:20:00.000000Z],
+               checked_ts: "1796556000.000200"
+             }
+           ] = OpenThreads.closed_previous(answer, input)
+
+    # Omitting "closed" stays backward compatible.
+    assert OpenThreads.closed_previous(%{"threads" => []}, input) == []
+  end
+
+  test "discover_batches_with_state carries batch-1 promises into batch-2 previous and resolves them with closing evidence" do
+    promise_url = "https://team.slack.com/archives/C0BEVT4QPC7/p1796543723000100"
+    handover_url = "https://team.slack.com/archives/C0BEVT4QPC7/p1796547060000200"
+    persisted_url = "https://team.slack.com/archives/C0BEVT4QPC7/p1796540000000100"
+    persisted_done_url = "https://team.slack.com/archives/C0BEVT4QPC7/p1796549000000300"
+
+    persisted_open = %Comma.Data.OpenThread{
+      id: "persisted-win-tool",
+      thread_key: "slack:C0BEVT4QPC7/1796540000.000100",
+      kind: "promised",
+      status: "open",
+      summary: "Share Windows build helper",
+      url: persisted_url,
+      evidence_at: ~U[2026-12-06 06:53:20.000000Z]
+    }
+
+    batch_1 = [
+      %{
+        "ts" => "1796543723.000100",
+        "text" => "今天把 Chromium 基座上传 R2",
+        "permalink" => promise_url
+      }
+    ]
+
+    batch_2 = [
+      %{
+        "ts" => "1796547060.000200",
+        "text" => "R2 上传好了，仓库 https://github.com/AFK-surf/zan",
+        "permalink" => handover_url
+      },
+      %{
+        "ts" => "1796549000.000300",
+        "text" => "Windows 构建脚本也发群里了",
+        "permalink" => persisted_done_url
+      }
+    ]
+
+    batch_3 = [
+      %{
+        "ts" => "1796552000.000400",
+        "text" => "中午吃啥",
+        "permalink" => "https://team.slack.com/archives/C0BEVT4QPC7/p1796552000000400"
+      }
+    ]
+
+    seen_previous_ids = Agent.start_link(fn -> [] end) |> elem(1)
+
+    extract_fun = fn batch, current_open ->
+      inp = OpenThreads.input(batch, current_open, "peng")
+      prev_ids = Enum.map(inp["previous"], & &1["id"])
+      Agent.update(seen_previous_ids, &(&1 ++ [prev_ids]))
+
+      answer =
+        case hd(batch)["ts"] do
+          "1796543723.000100" ->
+            %{
+              "threads" => [
+                %{
+                  "kind" => "promised",
+                  "status" => "open",
+                  "summary" => "上传 Chromium 基座到 R2",
+                  "counterpart" => "zanwei",
+                  "evidence" => [promise_url]
+                }
+              ],
+              "closed" => []
+            }
+
+          "1796547060.000200" ->
+            pending_r2 =
+              Enum.find(inp["previous"], &(&1["summary"] == "上传 Chromium 基座到 R2"))
+
+            assert is_map(pending_r2)
+
+            %{
+              "threads" => [],
+              "closed" => [
+                %{"id" => pending_r2["id"], "evidence" => handover_url},
+                %{"id" => "persisted-win-tool", "evidence" => persisted_done_url}
+              ]
+            }
+
+          _ ->
+            %{"threads" => [], "closed" => []}
+        end
+
+      {:ok, entries} = OpenThreads.build(answer, inp)
+      {:ok, entries, OpenThreads.closed_previous(answer, inp)}
+    end
+
+    assert {:ok, [r2_entry], [persisted_closure], "1796552000.000400", false} =
+             OpenThreads.discover_batches_with_state(
+               [batch_1, batch_2, batch_3],
+               [persisted_open],
+               10_000,
+               extract_fun,
+               fn -> 0 end
+             )
+
+    # Batch 1's R2 promise was carried into Batch 2 and resolved with the handover link + time.
+    assert r2_entry["status"] == "resolved"
+    assert r2_entry["url"] == handover_url
+    assert r2_entry["quote"] =~ "github.com/AFK-surf/zan"
+    assert r2_entry["evidence_at"] == ~U[2026-12-06 08:51:00.000000Z]
+
+    # Persisted thread returned rich closing evidence.
+    assert persisted_closure.id == "persisted-win-tool"
+    assert persisted_closure.url == persisted_done_url
+    assert persisted_closure.evidence_at == ~U[2026-12-06 09:23:20.000000Z]
+
+    # Batch 3 no longer carries either closed thread in `previous`.
+    [b1_prev, b2_prev, b3_prev] = Agent.get(seen_previous_ids, & &1)
+    assert b1_prev == ["persisted-win-tool"]
+    assert length(b2_prev) == 2
+    assert b3_prev == []
+  end
+
+  test "own_messages skips thread and channel enrichment when no messages are newer than since_ts and due_for_tracking gates 12-hour cadence" do
+    alias CommaWeb.RecommendationSlackMemberSource
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+
+      case uri.path do
+        "/api/auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "UME1", "team_id" => "T1", "user" => "me"}}
+
+        "/api/search.messages" ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "user" => "UME1",
+                   "text" => "already processed",
+                   "ts" => "1761990100.000100",
+                   "channel" => %{"id" => "C1"},
+                   "permalink" => "https://team.slack.com/archives/C1/p1761990100000100"
+                 }
+               ],
+               "paging" => %{"pages" => 1}
+             }
+           }}
+      end
+    end
+
+    # Calling conversations.replies or conversations.info would crash with CaseClauseError.
+    assert {:ok, [_], _} =
+             RecommendationSlackMemberSource.own_messages(
+               request,
+               ~U[2026-11-19 00:00:00Z],
+               nil,
+               replies: true,
+               since_ts: "1761990100.000100"
+             )
+
+    now = ~U[2026-12-07 06:00:00Z]
+    assert OpenThreads.due_for_tracking?(%Comma.Data.OpenThread{tracked_at: nil}, now)
+
+    refute OpenThreads.due_for_tracking?(
+             %Comma.Data.OpenThread{tracked_at: DateTime.add(now, -3_600, :second)},
+             now
+           )
+
+    assert OpenThreads.due_for_tracking?(
+             %Comma.Data.OpenThread{tracked_at: DateTime.add(now, -12 * 3_600, :second)},
+             now
+           )
+  end
+
+  test "thread_news falls back to 1-hour channel history only on first check of a public channel root post" do
+    alias CommaWeb.RecommendationSlackMemberSource
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      params = URI.decode_query(uri.query || "")
+
+      case {uri.path, params["channel"]} do
+        {"/api/auth.test", _} ->
+          {:ok, %{"ok" => true, "user_id" => "UME1", "team_id" => "T1"}}
+
+        {"/api/conversations.replies", "C_FIRST"} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => [
+               %{"user" => "UME1", "ts" => "1796540000.000100", "text" => "will upload"}
+             ]
+           }}
+
+        {"/api/conversations.history", "C_FIRST"} ->
+          {oldest_s, _} = Integer.parse(params["oldest"])
+          assert String.to_integer(params["latest"]) - oldest_s == 3_600
+          assert params["limit"] == "15"
+
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => [
+               %{
+                 "user" => "UME1",
+                 "ts" => "1796541200.000200",
+                 "text" => "uploaded within the hour"
+               }
+             ]
+           }}
+
+        {"/api/conversations.replies", ch} when ch in ["C_RECHECK", "G_PRIV"] ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => [
+               %{"user" => "UME1", "ts" => "1796540000.000100", "text" => "flat root"}
+             ]
+           }}
+      end
+    end
+
+    assert {:ok, result} =
+             RecommendationSlackMemberSource.thread_news(request, %{
+               "first_check" => {"C_FIRST", "1796540000.000100", "1796540000.000100"},
+               # Repeated check (`since > thread`) and non-C channel must not query conversations.history.
+               "recheck" => {"C_RECHECK", "1796540000.000100", "1796540600.000100"},
+               "private_group" => {"G_PRIV", "1796540000.000100", "1796540000.000100"}
+             })
+
+    assert result["first_check"] == [
+             %{
+               "ts" => "1796541200.000200",
+               "from" => "you",
+               "text" => "uploaded within the hour"
+             }
+           ]
+
+    assert result["recheck"] == []
+    assert result["private_group"] == []
+  end
+
+  test "partition_verification advances checked only for judged threads and handles Slack outages safely" do
+    now = ~U[2026-12-07 02:38:00Z]
+
+    mk = fn id ->
+      %Comma.Data.OpenThread{
+        id: id,
+        kind: "promised",
+        status: "open",
+        summary: "Thread #{id}",
+        url: "https://team.slack.com/archives/C1/p" <> id,
+        evidence_at: DateTime.add(now, -3_600, :second)
+      }
+    end
+
+    targets =
+      Enum.map(
+        ~w(still_quiet judged_open judged_closed unjudged_news unreadable github_closed),
+        mk
+      )
+
+    read_ok =
+      {:ok,
+       %{
+         "still_quiet" => [],
+         "judged_open" => [%{"ts" => "100.1", "from" => "other", "text" => "any update?"}],
+         "judged_closed" => [%{"ts" => "100.2", "from" => "you", "text" => "done and uploaded"}],
+         "unjudged_news" => [%{"ts" => "100.3", "from" => "you", "text" => "maybe done"}]
+       }}
+
+    result =
+      OpenThreads.partition_verification(targets, ["github_closed"], read_ok, fn _news,
+                                                                                 _tracked ->
+        # Model judged judged_open and judged_closed, but omitted unjudged_news.
+        {["judged_open", "judged_closed"], ["judged_closed"]}
+      end)
+
+    assert Enum.sort(result.closed_ids) == ["github_closed", "judged_closed"]
+    assert result.checked == %{"judged_open" => "100.1", "judged_closed" => "100.2"}
+
+    outage =
+      OpenThreads.partition_verification(targets, [], {:error, :slack_unavailable}, fn _, _ ->
+        {[], []}
+      end)
+
+    assert outage.read_ids == []
+    assert outage.closed_ids == []
+  end
+
+  test "Slack member read filters replied threads and DMs without emitting auto-handled side-channel or dropping flat mpim @mentions on small talk" do
+    alias CommaWeb.{RecommendationSlackMemberSource, RecommendationSourceCollector}
+
+    replied_thread_url =
+      "https://team.slack.com/archives/C1/p1796540000000100?thread_ts=1796539000.000100&cid=C1"
+
+    replied_dm_url = "https://team.slack.com/archives/D1/p1796540000000200"
+    flat_mention_url = "https://team.slack.com/archives/C_FLAT/p1796540000000300"
+
+    flat_mention = %{
+      "user" => "UOTHER",
+      "username" => "zanwei",
+      "ts" => "1796540000.000300",
+      "channel" => %{"id" => "C_FLAT", "is_mpim" => true},
+      "text" => "<@UME1> 仓库地址发一下",
+      "permalink" => flat_mention_url
+    }
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      params = URI.decode_query(uri.query || "")
+
+      case {uri.path, params["query"]} do
+        {"/api/auth.test", _} ->
+          {:ok, %{"ok" => true, "user_id" => "UME1", "team_id" => "T1"}}
+
+        {"/api/search.messages", "<@UME1>" <> _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [flat_mention],
+               "paging" => %{"pages" => 1}
+             }
+           }}
+
+        {"/api/search.messages", "to:me" <> _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 # Also returned by to:me in the mpim: mentions branch must still keep it.
+                 flat_mention,
+                 %{
+                   "user" => "UOTHER",
+                   "username" => "lena",
+                   "ts" => "1796540000.000200",
+                   "channel" => %{"id" => "D1", "is_im" => true},
+                   "text" => "can you check staging?",
+                   "permalink" => replied_dm_url
+                 }
+               ],
+               "paging" => %{"pages" => 1}
+             }
+           }}
+
+        {"/api/search.messages", "is:thread" <> _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "user" => "UOTHER",
+                   "username" => "maya",
+                   "ts" => "1796540000.000100",
+                   "channel" => %{"id" => "C1"},
+                   "text" => "still blocked on R2?",
+                   "permalink" => replied_thread_url
+                 }
+               ],
+               "paging" => %{"pages" => 1}
+             }
+           }}
+
+        {"/api/search.messages", "from:<@UME1>" <> _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "messages" => %{
+               "matches" => [
+                 %{
+                   "user" => "UME1",
+                   "ts" => "1796540500.000100",
+                   "channel" => %{"id" => "C1"},
+                   "text" => "uploaded and unblocked",
+                   "permalink" =>
+                     "https://team.slack.com/archives/C1/p1796540500000100?thread_ts=1796539000.000100&cid=C1"
+                 },
+                 %{
+                   "user" => "UME1",
+                   "ts" => "1796540600.000200",
+                   "channel" => %{"id" => "D1", "is_im" => true},
+                   "text" => "checked, looks good",
+                   "permalink" => "https://team.slack.com/archives/D1/p1796540600000200"
+                 },
+                 %{
+                   "user" => "UME1",
+                   "ts" => "1796540700.000300",
+                   "channel" => %{"id" => "C_FLAT", "is_mpim" => true},
+                   "text" => "哈哈",
+                   "permalink" => "https://team.slack.com/archives/C_FLAT/p1796540700000300"
+                 }
+               ],
+               "paging" => %{"pages" => 1}
+             }
+           }}
+
+        {"/api/users.info", _} ->
+          {:ok, %{"ok" => false, "error" => "user_not_found"}}
+
+        {"/api/conversations.info", _} ->
+          {:ok,
+           %{
+             "ok" => true,
+             "channel" => %{
+               "id" => params["channel"],
+               "name" => "eng",
+               "is_channel" => true,
+               "is_private" => false
+             }
+           }}
+      end
+    end
+
+    assert {:ok, data, subject} =
+             RecommendationSlackMemberSource.read(request, ~U[2026-12-07 02:38:00Z])
+
+    assert Enum.map(data["messages"]["matches"], & &1["permalink"]) == [flat_mention_url]
+    refute Map.has_key?(data, :resolved_urls)
+
+    source = %{"connectionId" => "slack-1", "appId" => "slack", "appName" => "Slack"}
+
+    assert {:ok, fact, []} =
+             RecommendationSourceCollector.member_fact(
+               source,
+               data,
+               subject,
+               ~U[2026-12-07 02:38:00Z]
+             )
+
+    evidence_urls = Comma.Recommendations.source_evidence([fact])["slack-1"]
+    assert flat_mention_url in evidence_urls
+    refute replied_thread_url in evidence_urls
+    refute replied_dm_url in evidence_urls
+  end
 end

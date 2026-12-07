@@ -135,7 +135,26 @@ pub fn use_fonts(w : World) -> String {
   let mono = pick("COMMA_MONO", "GeistMono-Variable.ttf")
   let ok_ui = inter != "" && ui::face_add(hostapi::face_ui, inter, weight=0)
   let ok_code = mono != "" && ui::face_add(hostapi::face_code, mono, weight=0)
+  // (a font family chosen in Settings › Appearance and let go: Inter again)
+  if ok_ui {
+    comma_ui::keep_app_face(fn() { let _ = ui::face_add(hostapi::face_ui, inter, weight=0) })
+  }
   (if ok_ui { inter } else { "system" }) + " | " + (if ok_code { mono } else { "system" })
+}
+
+///|
+/// Whether `os` uses Windows Acrylic backdrop contrast boost on the window bar and left rail.
+pub fn desktop_os_uses_acrylic(os : DesktopOs) -> Bool {
+  os == DesktopOs::Windows
+}
+
+///|
+/// Configure desktop window backdrop contrast and initial native backdrop before `ui::run`.
+pub fn configure_window_backdrop(os : DesktopOs) -> Unit {
+  comma_ui::set_window_acrylic_contrast(desktop_os_uses_acrylic(os))
+  if comma_ui::window_translucency_default && comma_ui::window_transparency_default > 0 {
+    let _ = hostapi::set_window_backdrop(hostapi::WindowBackdrop::UnderWindow)
+  }
 }
 
 fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
@@ -179,8 +198,11 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
   let clip = comma_host::install_clipboard(bridge)
   shell.attach(desk~, quick~, audio~, downloads=downloads_dir(w))
+  // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
+  bridge.on_stream_downloads(downloads_dir(w) != "")
   desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""))
   hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  configure_window_backdrop(desktop_os())
   // (the net worker opens the vault and the cache only once the window is up: on Windows and Linux a second launch
   // hands over to the running app inside `ui::run` (MBUI_SINGLE_INSTANCE=gui) and never reaches it, so it touches
   // neither the session nor the cache)
@@ -189,7 +211,7 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place)
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w))
       }
     })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
@@ -297,6 +319,7 @@ fn demo(w : World, run_app : String) -> Int {
     }
   }
   hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  configure_window_backdrop(desktop_os())
   ui::run(
     "Comma (demo)",
     fn(root : view::View) {
@@ -359,11 +382,15 @@ pub fn main(world : World) -> Int {
     }
     Mode::Demo => {
       host::install()
+      // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
+      comma_app::set_system_locale(comma_app::system_locale_of(system_languages(world)))
       let _ = use_fonts(world)
       demo(world, env_get(world, "COMMA_DEMO_APP").unwrap_or(""))
     }
     Mode::Window => {
       host::install()
+      // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
+      comma_app::set_system_locale(comma_app::system_locale_of(system_languages(world)))
       let _ = use_fonts(world)
       window(world, opts, info)
     }

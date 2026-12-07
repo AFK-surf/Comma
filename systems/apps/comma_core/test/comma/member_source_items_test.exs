@@ -322,6 +322,52 @@ defmodule Comma.MemberSourceItemsTest do
     assert feishu_stored.fingerprint == feishu_arrived.fingerprint
   end
 
+  test "backfilling Notion modifiedTime updates facts in place without changing fingerprint or re-screening" do
+    {profile, _workspace} = profile_fixture!()
+    now = ~U[2026-12-07 02:00:00.000000Z]
+    assert {:ok, _} = record(profile, %{"ca-notion" => []}, ["ca-notion"], now)
+
+    legacy = %{
+      "item_key" => "notion-task-1",
+      "toolkit" => "notion",
+      "url" => "https://www.notion.so/task-1",
+      "app" => "Notion",
+      "title" => "Ship the guide",
+      "excerpt" => "Ship the guide",
+      "context" => %{
+        "scope" => "record_excerpt",
+        "text" => "role: Owner\nstatus: In progress\nlast_edited_time: 2026-12-06T12:00:00Z",
+        "truncated" => false
+      },
+      "relationship" => "involves_you",
+      "facts" => %{}
+    }
+
+    assert {:ok, %{new: 1}} =
+             record(profile, %{"ca-notion" => [legacy]}, ["ca-notion"], DateTime.add(now, 900))
+
+    assert [arrived] = MemberSourceItems.pending(profile.id, 24)
+    :ok = MemberSourceItems.settle([arrived], %{"outcome" => "quiet"})
+    refute MemberSourceItems.pending?(profile.id)
+
+    backfilled = put_in(legacy, ["facts", "modifiedTime"], "2026-12-06T12:00:00Z")
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(
+               profile,
+               %{"ca-notion" => [backfilled]},
+               ["ca-notion"],
+               DateTime.add(now, 1_800)
+             )
+
+    refute MemberSourceItems.pending?(profile.id)
+    stored = Repo.get!(MemberSourceItem, arrived.id)
+    assert stored.facts == %{"modifiedTime" => "2026-12-06T12:00:00Z"}
+
+    assert {stored.fingerprint, stored.changed_at, stored.attention} ==
+             {arrived.fingerprint, arrived.changed_at, %{"outcome" => "quiet"}}
+  end
+
   test "an item waits only while its source's latest successful collection returns it" do
     {profile, _workspace} = profile_fixture!()
     now = ~U[2026-09-24 08:00:00.000000Z]
@@ -587,6 +633,165 @@ defmodule Comma.MemberSourceItemsTest do
     rest = Enum.map(second, & &1.id) -- Enum.map(first, & &1.id)
     assert length(rest) == 2
     assert Enum.take(Enum.map(second, & &1.id), 2) == rest
+
+    # Monotonic checked_ts: a slower older read never moves checked_ts backwards.
+    [sample | _] = first
+
+    {:ok, _} =
+      OpenThreads.record(profile.id, "ca-slack", "slack", [],
+        now: now,
+        checked: %{sample.id => "1796550000.000200"}
+      )
+
+    {:ok, _} =
+      OpenThreads.record(profile.id, "ca-slack", "slack", [],
+        now: now,
+        checked: %{sample.id => "1796540000.000100"}
+      )
+
+    updated = Enum.find(OpenThreads.list(profile.id, now), &(&1.id == sample.id))
+    assert updated.checked_ts == "1796550000.000200"
+
+    # Rich closure stores handover permalink/quote, advances evidence_at, blocks
+    # intermediate older-message replays from reopening, and respects owner corrections.
+    promise_at = ~U[2026-12-06 07:55:23.000000Z]
+    middle_at = ~U[2026-12-06 08:10:00.000000Z]
+    handover_at = ~U[2026-12-06 08:51:00.000000Z]
+    promise_url = "https://team.slack.com/archives/C0FLAT/p1796543723000100"
+    handover_url = "https://team.slack.com/archives/C0FLAT/p1796547060000200"
+
+    {:ok, _} =
+      OpenThreads.record(
+        profile.id,
+        "ca-slack",
+        "slack",
+        [
+          %{
+            "thread_key" => "slack:C0FLAT/1796543723.000100",
+            "kind" => "promised",
+            "status" => "open",
+            "summary" => "Upload Chromium base to R2",
+            "quote" => "晚点传 R2",
+            "url" => promise_url,
+            "evidence_at" => promise_at,
+            "checked_ts" => "1796543723.000100"
+          }
+        ],
+        now: handover_at
+      )
+
+    [r2] =
+      Enum.filter(
+        OpenThreads.list(profile.id, handover_at),
+        &(&1.thread_key == "slack:C0FLAT/1796543723.000100")
+      )
+
+    {:ok, _} =
+      OpenThreads.record(
+        profile.id,
+        "ca-slack",
+        "slack",
+        [],
+        now: handover_at,
+        closed: [
+          %{
+            id: r2.id,
+            url: handover_url,
+            quote: "R2 上传好了，仓库 https://github.com/AFK-surf/zan",
+            evidence_at: handover_at,
+            checked_ts: "1796547060.000200"
+          }
+        ]
+      )
+
+    resolved_r2 = Enum.find(OpenThreads.list(profile.id, handover_at), &(&1.id == r2.id))
+    assert resolved_r2.status == "resolved"
+    assert resolved_r2.url == handover_url
+    assert resolved_r2.quote =~ "github.com/AFK-surf/zan"
+    assert resolved_r2.evidence_at == handover_at
+    assert resolved_r2.checked_ts == "1796547060.000200"
+    assert resolved_r2.corrected_at == nil
+
+    # Replaying an intermediate message between 15:55 and 16:51 does NOT reopen it.
+    {:ok, _} =
+      OpenThreads.record(
+        profile.id,
+        "ca-slack",
+        "slack",
+        [
+          %{
+            "thread_key" => "slack:C0FLAT/1796543723.000100",
+            "kind" => "promised",
+            "status" => "open",
+            "summary" => "Upload Chromium base to R2",
+            "quote" => "还在传",
+            "url" => "https://team.slack.com/archives/C0FLAT/p1796544600000100",
+            "evidence_at" => middle_at,
+            "checked_ts" => "1796544600.000100"
+          }
+        ],
+        now: handover_at
+      )
+
+    still_resolved = Enum.find(OpenThreads.list(profile.id, handover_at), &(&1.id == r2.id))
+    assert still_resolved.status == "resolved"
+    assert still_resolved.url == handover_url
+    assert still_resolved.evidence_at == handover_at
+
+    # Chronological collapsing: duplicate {thread_key, kind} entries in one record/5 call
+    # keep the newer resolved state instead of dropping it via uniq_by.
+    {:ok, _} =
+      OpenThreads.record(
+        profile.id,
+        "ca-slack",
+        "slack",
+        [
+          %{
+            "thread_key" => "slack:C0FLAT/1796550000.000100",
+            "kind" => "promised",
+            "status" => "open",
+            "summary" => "Share release notes",
+            "url" => "https://team.slack.com/archives/C0FLAT/p1796550000000100",
+            "evidence_at" => promise_at
+          }
+        ],
+        now: handover_at
+      )
+
+    {:ok, _} =
+      OpenThreads.record(
+        profile.id,
+        "ca-slack",
+        "slack",
+        [
+          %{
+            "thread_key" => "slack:C0FLAT/1796550000.000100",
+            "kind" => "promised",
+            "status" => "open",
+            "summary" => "Share release notes",
+            "url" => "https://team.slack.com/archives/C0FLAT/p1796550100000100",
+            "evidence_at" => middle_at
+          },
+          %{
+            "thread_key" => "slack:C0FLAT/1796550000.000100",
+            "kind" => "promised",
+            "status" => "resolved",
+            "summary" => "Share release notes",
+            "url" => "https://team.slack.com/archives/C0FLAT/p1796550200000100",
+            "evidence_at" => handover_at
+          }
+        ],
+        now: handover_at
+      )
+
+    [collapsed] =
+      Enum.filter(
+        OpenThreads.list(profile.id, handover_at),
+        &(&1.thread_key == "slack:C0FLAT/1796550000.000100")
+      )
+
+    assert collapsed.status == "resolved"
+    assert collapsed.url == "https://team.slack.com/archives/C0FLAT/p1796550200000100"
   end
 
   test "a retryable item keeps a bounded recovery window across rolling source pages and survives the 400-item pool sweep" do

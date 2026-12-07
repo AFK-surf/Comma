@@ -644,12 +644,8 @@ defmodule BridgeForTeams.Agents do
 
   # "ready", or why the device cannot take Tasks (`SalixStore.StationReadiness`):
   # "device_needs_station" (the old connector) or "station_outdated".
-  defp station_kind(env) do
-    case SalixStore.StationReadiness.check(env["capabilities"]) do
-      :ready -> "ready"
-      {reason, _info} -> Atom.to_string(reason)
-    end
-  end
+  defp station_kind(env),
+    do: SalixStore.StationReadiness.tasks_readiness(env["capabilities"])
 
   defp task_models(env) do
     case get_in(env, ["capabilities", "task_models"]) do

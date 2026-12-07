@@ -53,7 +53,11 @@ defmodule SalixWeb.GroupTriageEvaluator do
     - "silence": add nothing. This is the default unless you are sure you help.
       Give "reason_code": one of the silence reasons in the input.
     - "reaction": acknowledge the newest message with one emoji. Give
-      "emoji_type": one of the allowed emoji in the input.
+      "emoji_type": one exact value from "expression_context.allowed_emojis"
+      (or "allowed_emoji"). When "expression_context" is present, follow its
+      "guidance": prefer a fitting team or group custom emoji when its name or
+      observed use makes the meaning clear, and never invent or guess emoji
+      names or custom emoji IDs that are not listed.
     - "reply": #{reply_guidance} Give "text". Reply only with a useful, correct
       addition grounded in the conversation or "team_knowledge" that nobody has
       already given.

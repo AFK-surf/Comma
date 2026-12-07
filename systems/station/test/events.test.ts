@@ -147,3 +147,102 @@ test("a stream that comes back since the last id it heard is told what it missed
   assert.equal((late.headers as Record<string, string>)["stillfail-resumed"], undefined);
   await (late.body as AsyncIterableIterator<Buffer>).return?.();
 });
+
+test("host-scoped desktop streams are fail-closed across other workspaces and unscoped station events", async () => {
+  let listener: (c: StoreChange) => void = () => {};
+  const sessionHosts: Record<string, string | null> = {
+    sA: "salix:wsA",
+    sB: "salix:wsB",
+    sLocal: null,
+  };
+  const threadHosts: Record<number, string | null> = {
+    1: "salix:wsA",
+    2: "salix:wsB",
+    3: null,
+  };
+  const jobSessions: Record<string, string> = {
+    jA: "sA",
+    jB: "sB",
+    jLocal: "sLocal",
+  };
+  const readers: any = {
+    read: async (op: string, args: any) => {
+      if (op === "chats") return JSON.stringify([]);
+      if (op === "summary") return JSON.stringify({ key: args.key });
+      if (op === "entries") return JSON.stringify({ entries: [{ n: 1, text: `t${args.thread}` }] });
+      if (op === "job") return JSON.stringify({ id: args.id, session: jobSessions[args.id] });
+      throw new Error(op);
+    },
+  };
+  const events = new Events({
+    readers,
+    subscribe: (l) => ((listener = l), () => {}),
+    host: async () => ({ cpu: 1 }),
+    jobLog: () => null,
+    tail: () => "",
+    outputAt: () => null,
+    sessionExists: () => true,
+    sessionHostOf: (key) => sessionHosts[key] ?? null,
+    threadHostOf: (id) => threadHosts[id] ?? null,
+    clock: testClock().clock,
+  });
+
+  const wsA = reader((await events.open(viewer("a@x"), "zh", false, [], [], null, "salix:wsA")).body as AsyncIterable<Buffer>);
+  const wsB = reader((await events.open(viewer("a@x"), "zh", false, [], [], null, "salix:wsB")).body as AsyncIterable<Buffer>);
+  const unscoped = reader((await events.open(viewer("a@x"), "zh", false, [], [], null, null)).body as AsyncIterable<Buffer>);
+  await settle();
+
+  listener({ type: "session", key: "sA" });
+  listener({ type: "session", key: "sB" });
+  listener({ type: "session", key: "sLocal" });
+  listener({ type: "thread", id: 1, entries: [{ n: 1 } as any] });
+  listener({ type: "thread", id: 2, entries: [{ n: 1 } as any] });
+  listener({ type: "thread", id: 3, entries: [{ n: 1 } as any] });
+  listener({ type: "read", viewer: "a@x", thread: 1, n: 1 });
+  listener({ type: "read", viewer: "a@x", thread: 2, n: 1 });
+  listener({ type: "read", viewer: "a@x", thread: 3, n: 1 });
+  listener({ type: "job", id: "jA" });
+  listener({ type: "job", id: "jB" });
+  listener({ type: "job", id: "jLocal" });
+  await settle();
+  listener({ type: "jobRemoved", id: "jA", session: "sA" });
+  listener({ type: "jobRemoved", id: "jB", session: "sB" });
+  listener({ type: "jobRemoved", id: "jLocal", session: "sLocal" });
+  listener({ type: "sessionRemoved", key: "sA", host: "salix:wsA" });
+  listener({ type: "sessionRemoved", key: "sB", host: "salix:wsB" });
+  listener({ type: "sessionRemoved", key: "sLocal", host: null });
+  listener({ type: "threadRemoved", id: 1, host: "salix:wsA" });
+  listener({ type: "threadRemoved", id: 2, host: "salix:wsB" });
+  listener({ type: "threadRemoved", id: 3, host: null });
+  listener({ type: "usage" });
+  await settle();
+
+  const seen = (s: { got: { event?: string; data?: any }[] }) =>
+    s.got.filter((e) => e.event).map((e) => `${e.event}:${JSON.stringify(e.data)}`);
+
+  const aEvents = seen(wsA);
+  const bEvents = seen(wsB);
+  const allEvents = seen(unscoped);
+
+  // wsA receives only salix:wsA events — never wsB, never unscoped local, never usage.
+  assert.ok(aEvents.some((e) => e.startsWith("session:") && e.includes('"sA"')));
+  assert.ok(aEvents.some((e) => e.startsWith("thread:") && e.includes('"id":1')));
+  assert.ok(aEvents.some((e) => e.startsWith("read:") && e.includes('"thread":1')));
+  assert.ok(aEvents.some((e) => e.startsWith("job:") && e.includes('"jA"')));
+  assert.ok(aEvents.some((e) => e.startsWith("job-removed:") && e.includes('"jA"')));
+  assert.ok(aEvents.some((e) => e.startsWith("session-removed:") && e.includes('"sA"')));
+  assert.ok(aEvents.some((e) => e.startsWith("thread-removed:") && e.includes('"id":1')));
+  assert.ok(!aEvents.some((e) => e.includes("sB") || e.includes("sLocal") || e.includes("jB") || e.includes("jLocal") || e.includes('"id":2') || e.includes('"id":3') || e.includes('"thread":2') || e.includes('"thread":3') || e.startsWith("usage:")));
+
+  // wsB receives only salix:wsB events.
+  assert.ok(bEvents.some((e) => e.startsWith("session:") && e.includes('"sB"')));
+  assert.ok(!bEvents.some((e) => e.includes("sA") || e.includes("sLocal") || e.includes("jA") || e.includes("jLocal") || e.startsWith("usage:")));
+
+  // Unscoped clients still receive all events including unscoped local and usage.
+  assert.ok(allEvents.some((e) => e.includes("sLocal")));
+  assert.ok(allEvents.some((e) => e.startsWith("usage:")));
+
+  await wsA.close();
+  await wsB.close();
+  await unscoped.close();
+});

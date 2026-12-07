@@ -172,13 +172,64 @@ defmodule SalixStore.ConversationSearchTest do
   end
 
   test "more title hits than the limit keep the most recently updated Tasks" do
-    for n <- 1..3, do: project("group-many", "task-#{n}", "安排 #{n}", [])
+    project("group-many", "task-1", "安排 1", [message("many-1", 1, "note")])
+    for n <- 2..3, do: project("group-many", "task-#{n}", "安排 #{n}", [])
 
     assert {:ok, [%{"conversation_id" => "task-3"}]} =
              ConversationSearch.search("group-many", "安", limit: 1)
 
     assert {:ok, [%{"conversation_id" => "task-3"}]} =
              ConversationSearch.search("group-many", "安排", limit: 1)
+
+    # An append updates the Task and leaves its title document as it is.
+    append("group-many", "task-1", "安排 1", [message("many-2", 2, "later note")])
+
+    assert {:ok, [%{"conversation_id" => "task-1"}]} =
+             ConversationSearch.search("group-many", "安", limit: 1)
+
+    assert {:ok, [%{"conversation_id" => "task-1"} | _]} =
+             ConversationSearch.search_groups(["group-many"], "安排", limit: 1)
+  end
+
+  test "one job appends every Message after the projected tail and rewrites nothing else" do
+    project("group-run", "task-run", "Run plan", [message("run-1", 1, "first note")])
+    before = row_versions("group-run", "task-run")
+
+    for seq <- 2..3 do
+      assert {:ok, :ok} =
+               Repo.transaction(fn ->
+                 ConversationSearch.enqueue_source!(
+                   "group-run",
+                   "task-run",
+                   :message,
+                   "run-#{seq}",
+                   seq
+                 )
+               end)
+    end
+
+    assert {:ok, %{operation: :message, source_id: "run-3", source_seq: 3} = claim} =
+             ConversationSearch.claim_one("run-projector", 30_000)
+
+    assert {:ok, 1} = ConversationSearch.projected_tail(claim)
+    snapshot = snapshot("group-run", "task-run", "Run plan", 1, 3)
+    appended = [message("run-2", 2, "second note"), message("run-3", 3, "third note")]
+
+    # A range that does not start after the projected tail is not an append.
+    assert {:error, :requires_rebuild} =
+             ConversationSearch.apply_messages(claim, snapshot, 3, tl(appended))
+
+    assert :ok = ConversationSearch.apply_messages(claim, snapshot, 2, appended)
+    assert :ok = ConversationSearch.complete(claim)
+
+    # The title and the first Message are the rows written before.
+    assert Map.take(row_versions("group-run", "task-run"), ["title", "run-1"]) == before
+
+    assert {:ok, [%{"message_seq" => 1}, %{"message_seq" => 2}, %{"message_seq" => 3}]} =
+             ConversationSearch.message_matches("group-run", "task-run", "note")
+
+    assert {:ok, [%{"message_id" => "run-3"}]} =
+             ConversationSearch.search("group-run", "third note")
   end
 
   test "the after-rollout pass gives titles projected before it their unigrams" do
@@ -276,6 +327,23 @@ defmodule SalixStore.ConversationSearchTest do
                )
              end)
 
+    # A later Message keeps the job a Message job for the newest Message.
+    assert {:ok, first} = ConversationSearch.claim_one("worker-a", 30_000)
+    assert %{operation: :message, source_id: "message-2", source_seq: 2} = first
+
+    # An earlier Message is not an append: the job becomes a rebuild.
+    assert {:ok, :ok} =
+             Repo.transaction(fn ->
+               ConversationSearch.enqueue_source!(
+                 "group-job",
+                 "task-job",
+                 :message,
+                 "message-1",
+                 1
+               )
+             end)
+
+    assert {:error, :claim_lost} = ConversationSearch.complete(first)
     assert {:ok, first} = ConversationSearch.claim_one("worker-a", 30_000)
     assert first.operation == :rebuild
 
@@ -297,7 +365,42 @@ defmodule SalixStore.ConversationSearchTest do
     head = if messages == [], do: 0, else: hd(messages).seq
     tail = if messages == [], do: 0, else: List.last(messages).seq
 
-    snapshot = %{
+    assert :ok = ConversationSearch.enqueue_rebuild(group_id, conversation_id)
+    assert {:ok, claim} = ConversationSearch.claim_one("test-projector", 30_000)
+
+    assert :ok =
+             ConversationSearch.replace_task(
+               claim,
+               snapshot(group_id, conversation_id, title, head, tail),
+               messages
+             )
+
+    assert :ok = ConversationSearch.complete(claim)
+  end
+
+  # Appends `messages` to a projected Task that holds the Messages before them.
+  defp append(group_id, conversation_id, title, messages) do
+    last = List.last(messages)
+
+    assert {:ok, :ok} =
+             Repo.transaction(fn ->
+               ConversationSearch.enqueue_source!(
+                 group_id,
+                 conversation_id,
+                 :message,
+                 last.id,
+                 last.seq
+               )
+             end)
+
+    assert {:ok, claim} = ConversationSearch.claim_one("test-projector", 30_000)
+    snapshot = snapshot(group_id, conversation_id, title, 1, last.seq)
+    assert :ok = ConversationSearch.apply_messages(claim, snapshot, hd(messages).seq, messages)
+    assert :ok = ConversationSearch.complete(claim)
+  end
+
+  defp snapshot(group_id, conversation_id, title, head, tail) do
+    %{
       group_id: group_id,
       conversation_id: conversation_id,
       title_envelope: SearchDocumentEnvelope.build(:title, title),
@@ -305,11 +408,20 @@ defmodule SalixStore.ConversationSearchTest do
       message_head_seq: head,
       message_tail_seq: tail
     }
+  end
 
-    assert :ok = ConversationSearch.enqueue_rebuild(group_id, conversation_id)
-    assert {:ok, claim} = ConversationSearch.claim_one("test-projector", 30_000)
-    assert :ok = ConversationSearch.replace_task(claim, snapshot, messages)
-    assert :ok = ConversationSearch.complete(claim)
+  # The row version of each document of a Task: it changes when the row is written.
+  defp row_versions(group_id, conversation_id) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT document_id, xmin::text FROM conversation_search_documents
+        WHERE agent_group_id = $1 AND conversation_id = $2
+        """,
+        [group_id, conversation_id]
+      )
+
+    Map.new(rows, fn [id, version] -> {id, version} end)
   end
 
   defp seed_ready(generation) do

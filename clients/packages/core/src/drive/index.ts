@@ -228,7 +228,10 @@ export class DriveFiles {
       fork: (work) => void ctx.runner.fork(work),
     });
     ctx.kernel.source("drive", {
-      start: () => this.#show(),
+      start: () => {
+        this.#hydrateFromDoc();
+        this.#show();
+      },
       stop: () => {
         this.#stopAutoAdopt();
         if (this.#worker) ctx.runner.close(this.#worker.scope);
@@ -288,7 +291,23 @@ export class DriveFiles {
   #registerCalls(): void {
     const ctx = this.#ctx;
     const changing = <A>(work: Effect.Effect<A, CoreError>) =>
-      this.#lock.withPermits(1)(work.pipe(Effect.tap(() => this.#loadAll())));
+      this.#lock.withPermits(1)(
+        work.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              // When Drive is not shown, `#loadAll()` is not active; drop any persisted snapshot
+              // so a deleted/modified file is not resurrected on offline restart.
+              if (this.#worker) return;
+              const account = this.#ctx.session.current();
+              const ws = account
+                ? this.#workspaces.resolveForAccount(account, "")
+                : null;
+              if (account && ws) account.deleteDoc(this.#docName(ws.id));
+            })
+          ),
+          Effect.tap(() => this.#loadAll())
+        )
+      );
     ctx.kernel.calls({
       "drive.refresh": {
         run: () =>
@@ -839,12 +858,17 @@ export class DriveFiles {
       this.#serverFor = key;
       this.#lastSeenWorkspaceKey = key;
       if (workspace) {
-        if (!useNode) yield* this.#loadHosted(account.value, workspace.groupId, epoch);
+        this.#hydrateFromDoc(account.value, workspace);
+        const reads: Effect.Effect<void>[] = [];
+        if (!useNode)
+          reads.push(this.#loadHosted(account.value, workspace.groupId, epoch));
+        reads.push(
+          this.#loadSystem(account.value, workspace.id, workspace.groupId, epoch)
+        );
+        reads.push(this.#loadTaskFiles(account.value, workspace.groupId, epoch));
+        yield* Effect.all(reads, { concurrency: "unbounded" });
         if (epoch !== this.#loadEpoch) return;
-        yield* this.#loadSystem(account.value, workspace.id, workspace.groupId, epoch);
-        if (epoch !== this.#loadEpoch) return;
-        yield* this.#loadTaskFiles(account.value, workspace.groupId, epoch);
-        if (epoch !== this.#loadEpoch) return;
+        this.#saveToDoc(account.value, workspace.id, workspace.groupId);
       } else if (resolved.status === "ready") {
         this.#hosted = empty;
         this.#system = null;
@@ -1144,17 +1168,69 @@ export class DriveFiles {
       );
   }
 
+  #docName(workspaceId: string): string {
+    return `drive:${workspaceId}`;
+  }
+
+  #hydrateFromDoc(
+    accountArg?: Account,
+    workspaceArg?: { id: string; groupId: string } | null
+  ): void {
+    const account = accountArg ?? this.#ctx.session.current();
+    if (!account) return;
+    const workspace =
+      workspaceArg ??
+      (() => {
+        const w = this.#workspaces.resolveForAccount(account, "");
+        return w ? { id: w.id, groupId: w.group_id } : null;
+      })();
+    if (!workspace) return;
+    if (
+      this.#hosted.spaces.length > 0 ||
+      this.#system?.groupId === workspace.groupId ||
+      this.#taskFiles?.groupId === workspace.groupId
+    )
+      return;
+    const saved = account.doc<{
+      groupId: string;
+      hosted?: typeof empty;
+      system?: { groupId: string; files: DriveFile[] } | null;
+      taskFiles?: { groupId: string; files: DriveFile[] } | null;
+    }>(this.#docName(workspace.id))?.value;
+    if (!saved || saved.groupId !== workspace.groupId) return;
+    if (!this.#useNode && saved.hosted && saved.hosted.spaces.length > 0)
+      this.#hosted = share(this.#hosted, saved.hosted);
+    if (saved.system && saved.system.groupId === workspace.groupId)
+      this.#system = share(this.#system, saved.system);
+    if (saved.taskFiles && saved.taskFiles.groupId === workspace.groupId)
+      this.#taskFiles = share(this.#taskFiles, saved.taskFiles);
+  }
+
+  #saveToDoc(account: Account, workspaceId: string, groupId: string): void {
+    if (account.closed) return;
+    account.putDoc(
+      this.#docName(workspaceId),
+      {
+        groupId,
+        hosted: this.#useNode ? empty : this.#hosted,
+        system: this.#system?.groupId === groupId ? this.#system : null,
+        taskFiles: this.#taskFiles?.groupId === groupId ? this.#taskFiles : null,
+      },
+      this.#ctx.now()
+    );
+  }
+
   #loadSystem(
     account: Account,
     workspaceId: string,
     groupId: string,
     epoch: number
   ): Effect.Effect<void> {
-    return this.#skills.list(workspaceId).pipe(
-      Effect.orElseSucceed(() => []),
-      Effect.flatMap((skills) =>
-        loadSystemFiles(this.#ctx, account, { groupId, workspaceId, skills })
-      ),
+    return loadSystemFiles(this.#ctx, account, {
+      groupId,
+      workspaceId,
+      skills: this.#skills.list(workspaceId).pipe(Effect.orElseSucceed(() => [])),
+    }).pipe(
       Effect.map((files) => {
         if (epoch !== this.#loadEpoch) return;
         this.#system = share(this.#system, { groupId, files });

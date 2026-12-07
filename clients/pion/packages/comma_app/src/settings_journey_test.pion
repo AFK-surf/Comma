@@ -17,6 +17,7 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
     instructions: Some("Keep answers brief."),
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::General, feed=feed)
+  ui::words_over_known([("", 8)])
   // Search no-match shows empty state; programmatic Search("") restores categories and syncs input field
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("zzzz-none")))
   t.run_shown(200.0)
@@ -31,7 +32,8 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SaveInstructions("Be concise and direct."))))
   debug_assert(sent(fx, comma_app_state::SettingsCmd::SaveInstructions("Be concise and direct.")), "SaveInstructions emitted")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
-  // About updater states: ReadyOnRestart shows Restart button and emits ApplyUpdate
+  // About category (desktop-only System category): ReadyOnRestart shows Restart button and emits ApplyUpdate
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
   m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
   t.run_shown(200.0)
   debug_assert(shows(t, msg("update_restart_now")), "ReadyOnRestart shows restart button")
@@ -55,7 +57,9 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
   // Appearance: open Theme Studio, close Settings, reopen Appearance -> Theme Studio resets to closed
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   t.run_shown(250.0)
-  t.tap_text(msg("settings_theme_default"))
+  t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("settings_theme_custom"))
   t.run_shown(300.0)
   debug_assert(shows(t, msg("settings_theme_custom_hue")), "Theme Studio opened")
   m.act(comma_app_state::AppAction::CloseSettings)
@@ -64,6 +68,9 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
   t.run_shown(250.0)
   debug_assert(!shows(t, msg("settings_theme_custom_hue")) && shows(t, msg("settings_font_size")), "closing Settings resets Theme Studio to closed")
   t.dispose()
+  // (Custom chosen drew the app in its sample: Comma's own again for the tests after)
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
 }
 
 test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + async failure banners & blank label guard" {
@@ -90,24 +97,29 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
       sources: [("conn-1", "Linear", true)],
     }),
     labels: Some([
-      comma_app_state::LabelRow::{ id: "lbl-1", name: "Urgent", color: "#EF4444", description: "Needs fast review", created_ms: comma_app_state::fixture_now_ms },
+      comma_app_state::LabelRow::{ id: "lbl-1", name: "Urgent", color: "#EF4444", description: "Needs fast review", created_ms: comma_app_state::fixture_now_ms, task_count: Some(2) },
     ]),
     label_auto: true,
     label_colors: ["#3B82F6", "#EF4444", "#10B981"],
     models: Some(comma_app_state::ModelsView::{
-      router: ("", ""),
-      task: ("gpt-5", "prof-1"),
+      ..comma_app_state::models_view_empty,
+      task: ("gpt-5", "prof-1", "", false),
       place: "cloud",
       sandboxes: true,
       reply_style: "balanced",
+      listed: true,
       profiles: [
-        comma_app_state::ProfileRow::{ id: "prof-1", name: "Primary API", source: "openai", models: ["gpt-5"] },
+        comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "prof-1", name: "Primary API", source: "openai", models: ["gpt-5"] },
       ],
     }),
     voice: Some(comma_app_state::VoiceView::{
+      ..comma_app_state::voice_view_empty,
       lines: ["+1 555 0100"],
       numbers: [("+1 555 0199", true, true)],
-      keys: [("vk-1", "Desk phone", "ck_test_")],
+      keys: [("vk-1", "Desk phone", "ck_test_", true)],
+      ready: true,
+      call_ready: true,
+      voices: ["alloy", "nova"],
     }),
     archived: Some([
       comma_app_state::ArchivedRow::{ id: "a-1", title: "Archived sprint retro", from_status: "completed", archived_ms: comma_app_state::fixture_now_ms },
@@ -119,6 +131,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
     shared_more: true,
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=feed)
+  ui::words_over_known([("", 4)])
   // Usage & Billing: credits rendered + async redeem failure banner renders reactively
   debug_assert(shows(t, "12,500"), "formatted credits shown")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{

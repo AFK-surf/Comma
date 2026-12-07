@@ -131,11 +131,14 @@ export class FakeControlPlane {
 
   /// The release the station is offered (`<base>/releases/station.json`).
   release = { version: "0.1.9999" };
+  /// Optional forced reply for enrollment requests (e.g. [410, { error: "token_expired_or_used" }]).
+  enrollReply: [number, unknown] | null = null;
 
   private answer(a: Asked): [number, unknown] {
     const comma = this.provider === "comma";
     if (a.method === "GET" && a.path.split("?")[0] === (comma ? "/stations/releases/station.json" : "/releases/station.json")) return [200, this.release];
     if (a.path === (comma ? "/v1/comma/stations/enroll" : "/v1/stations/enroll")) {
+      if (this.enrollReply) return this.enrollReply;
       const { token, station, signature } = JSON.parse(a.body.toString());
       const tag = comma ? "comma" : "stillfail";
       if (!checks(station, `${tag}-station-enroll-v1:${this.origin}:${token}:${station}`, signature)) return [401, { error: "invalid_signature" }];

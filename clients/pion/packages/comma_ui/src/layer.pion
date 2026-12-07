@@ -5,7 +5,6 @@
 import "comma_tokens"
 import "halt"
 import "headless"
-import "mbt_compat"
 import "signals"
 import "ui"
 import "view"
@@ -13,13 +12,13 @@ import "view"
 ///|
 /// The layer floating parts are drawn in.
 pub struct Layer {
-  at : mbt_compat::Ref[Option[view::View]]
+  at : signals::Ref[Option[view::View]]
 }
 
 ///|
 /// A layer not made yet (`layer_node` makes it).
 pub fn Layer::new() -> Layer {
-  Layer::{ at: mbt_compat::ref_new(None) }
+  Layer::{ at: signals::ref_new(None) }
 }
 
 ///|

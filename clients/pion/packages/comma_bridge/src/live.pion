@@ -1,7 +1,8 @@
 // The live areas the core serves beyond the tasks and their chats (comma_core live.pion): Home's Router chat and its
-// unread replies, the Inbox and its marks, the cards in the open chat (question cards, generated UI, an Agent's
-// requests), Drive and Plugins. Each is read from the core when its change counter moved and given to the model as
-// one action; what a person does to it on the pages crosses back as the core's commands.
+// unread replies, the Inbox and its marks, the cards in a chat (question cards, generated UI, an Agent's requests: in
+// Home's Router chat as in the open Task's), Drive and Plugins. Each is read from the core when its change counter
+// moved and given to the model as one action; what a person does to it on the pages crosses back as the core's
+// commands.
 
 import "comma_app"
 import "comma_app_state"
@@ -62,21 +63,40 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
     send(comma_core::CoreCmd::OpenPlugins)
   } else if place == "apps" {
     self.mini_apps_shown()
+  } else if place == "inbox" {
+    send(comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadInvitations))
   }
 }
 
 // --- Home's Router chat ------------------------------------------------------------------------------------------------
 
+// Home's Router chat with its cards (question cards, generated UI, an Agent's requests), as a Task's chat has them;
+// what became of its cards; and its Agent's requests followed while Home shows it.
 fn Bridge::home_from_core(self : Bridge) -> Unit {
   if !self.home_opened {
     return
   }
   let v = self.ports.core.home_chat()
-  let th = thread_of(v.chat)
+  let _ = self.ports.signals.cards_version.get()
+  let conv = v.conversation_id.unwrap_or("")
+  let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
   if th != self.home_seen {
     self.home_seen = th
     self.model_do(comma_app_state::AppAction::ChatLoaded("home", th))
   }
+  if conv != "" {
+    let marks = self.marks_of(conv, self.home_refs)
+    if marks != self.home_marks_seen {
+      self.home_marks_seen = marks
+      self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
+    }
+  }
+  let group = match v.chat {
+    Some(c) => c.group_id
+    None => ""
+  }
+  let shown = self.model.route.get() == comma_app_state::Route::Home
+  self.watch_home((if shown && conv != "" { group } else { "" }), (if shown && group != "" { conv } else { "" }))
   if v.unread_count != self.home_unread_seen {
     self.home_unread_seen = v.unread_count
     self.model_do(comma_app_state::AppAction::RouterUnread(v.unread_count))
@@ -219,9 +239,10 @@ fn attach(msgs : Array[comma_app_state::Message], id : String, part : comma_app_
   msgs.push(comma_app_state::Message::{ id: "card:" + id, from: "Comma", at_ms: at, parts: [part] })
 }
 
-// The open chat's thread with its cards: each question card and generated UI in its message, each Agent request in
-// the message it came from. The generated UI is asked for once.
-fn Bridge::chat_with_cards(self : Bridge, conv : String) -> Array[comma_app_state::Message] {
+// A chat's thread with its cards: each question card and generated UI in its message, each Agent request in the
+// message it came from; what each card answers to kept in `refs` (the open Task's, or Home's). The generated UI is
+// asked for once.
+fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::Message] {
   let core = self.ports.core
   let view = core.chat_view(conv)
   let msgs = thread_of(view)
@@ -236,8 +257,9 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String) -> Array[comma_app_stat
     for ch in c.choices {
       choices.push(comma_app_state::Choice::{ id: ch.id, label: ch.label, detail: ch.description.unwrap_or(""), recommended: ch.recommended })
     }
-    self.card_refs.set(c.message_id, CardRef::QuestionRef(conv, c.message_id))
-    attach(msgs, c.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(c.message_id, c.prompt, choices)))
+    let meta = comma_app_state::QuestionMeta::{ multi: c.multi_select, allow_other: c.allow_other, dismiss: c.dismiss_on_skip }
+    refs.set(c.message_id, CardRef::QuestionRef(conv, c.message_id))
+    attach(msgs, c.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(c.message_id, c.prompt, choices, meta)))
   }
   for d in cards.dynamic_uis {
     let key = d.message_id + ":" + d.index.to_string()
@@ -250,7 +272,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String) -> Array[comma_app_stat
       comma_core::DynamicUiStatus::Ready(v) =>
       match ui_card(id, d.title.unwrap_or(""), v) {
         Some(card) => {
-          self.card_refs.set(id, CardRef::UiRef)
+          refs.set(id, CardRef::UiRef)
           comma_app_state::Part::Card(card)
         }
         None => comma_app_state::Part::Markdown(ui_summary(d))
@@ -263,7 +285,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String) -> Array[comma_app_stat
     for r in cards.requests {
       match request_card(group, conv, r) {
         Some((card, ref_)) => {
-          self.card_refs.set(card.id(), ref_)
+          refs.set(card.id(), ref_)
           attach(msgs, r.source_message_id.unwrap_or(""), comma_app_state::Part::Card(card))
         }
         None => ()
@@ -397,7 +419,7 @@ fn request_card(group : String, conv : String, r : comma_protocol::AgentRequest)
         match page {
           Some(u) =>
           Some((
-            comma_app_state::Card::Question(id, comma_app::msg("agent_request_connect_title", args=[("name", name)]), [choice(OPEN_PAGE, comma_app::msg("agent_request_authorize"), reason, true)]),
+            comma_app_state::Card::Question(id, comma_app::msg("agent_request_connect_title", args=[("name", name)]), [choice(OPEN_PAGE, comma_app::msg("agent_request_authorize"), reason, true)], comma_app_state::question_plain),
             CardRef::PageRef(group, conv, r.id, u),
           ))
           None => None
@@ -405,14 +427,14 @@ fn request_card(group : String, conv : String, r : comma_protocol::AgentRequest)
       }
     }
     comma_protocol::AgentRequestKind::Location(reason) =>
-    Some((comma_app_state::Card::Question(id, comma_app::msg("agent_request_location_title"), [choice(DENY, comma_app::msg("agent_request_decline"), reason, false)]), CardRef::DecisionRef(group, conv, r.id)))
+    Some((comma_app_state::Card::Question(id, comma_app::msg("agent_request_location_title"), [choice(DENY, comma_app::msg("agent_request_decline"), reason, false)], comma_app_state::question_plain), CardRef::DecisionRef(group, conv, r.id)))
     comma_protocol::AgentRequestKind::Phone(title, target, _) => {
       let phone = if title != "" { title } else { target }
       Some((
         comma_app_state::Card::Question(id, comma_app::msg("agent_request_phone_title", args=[("phone", phone)]), [
           choice(ALLOW, comma_app::msg("agent_request_phone_allow"), "", true),
           choice(DENY, comma_app::msg("agent_request_phone_deny"), "", false),
-        ]),
+        ], comma_app_state::question_plain),
         CardRef::DecisionRef(group, conv, r.id),
       ))
     }
@@ -421,7 +443,7 @@ fn request_card(group : String, conv : String, r : comma_protocol::AgentRequest)
       comma_app_state::Card::Question(id, comma_app::msg("agent_request_plugin_title", args=[("name", name)]), [
         choice(ALLOW, comma_app::msg("agent_request_phone_allow"), reason, true),
         choice(DENY, comma_app::msg("agent_request_phone_deny"), "", false),
-      ]),
+      ], comma_app_state::question_plain),
       CardRef::DecisionRef(group, conv, r.id),
     ))
   }
@@ -429,6 +451,16 @@ fn request_card(group : String, conv : String, r : comma_protocol::AgentRequest)
 
 // What became of the open chat's cards as the core knows it: an answered question, a request no longer pending.
 fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
+  let marks = self.marks_of(conv, self.card_refs)
+  if marks != self.marks_seen {
+    self.marks_seen = marks
+    self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
+  }
+}
+
+// What became of a chat's cards as the core knows it (`refs` what they answer to): a question answered (its picks
+// and Other words, as its receipt says them; skipped or dismissed), a request no longer pending.
+fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::CardMark] {
   let cards = self.ports.core.chat_cards(conv)
   let marks : Array[comma_app_state::CardMark] = []
   for q in cards.questions {
@@ -436,7 +468,36 @@ fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
       comma_core::CardState::Answered(a) => {
         let pick = if a.choice_ids.length() > 0 { a.choice_ids[0] } else { "" }
         let answer = if a.skipped { comma_app_state::CardAnswer::Skipped } else { comma_app_state::CardAnswer::Picked(pick) }
-        marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: comma_app_state::CardState::{ pick, values: [], answer } })
+        let other = if a.skipped { "" } else { a.other.unwrap_or("").trim(" \t\r\n").to_string() }
+        let state = comma_app_state::CardState::{
+          ..comma_app_state::card_state_blank(),
+          pick: pick,
+          answer: answer,
+          picks: if q.card.multi_select { a.choice_ids } else { [] },
+          other_on: other != "",
+          other: other,
+        }
+        marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: state })
+        // (closed: its images go, their bytes with them, conversationChannel.ts:1310 `withoutClosedCardImages`)
+        let held = comma_app_state::card_thread(q.card.message_id)
+        if self.more.attachments.of(held).items.length() > 0 {
+          self.more.attachments = self.more.attachments.with(held, comma_app_state::Attachments::new())
+        }
+      }
+      // Its answer refused: the card open again with what was sent (its picks, its Other words), its images kept
+      // under the card for the answer sent again (QuestionCard.tsx `failed`, conversationChannel.ts:1295).
+      comma_core::CardState::AnswerFailed(_) => {
+        let (pick, picks, other_on, other) = match self.ports.core.card_answer_sent(q.card.message_id) {
+          Some(a) =>
+            if a.skipped {
+              ("", [], false, "")
+            } else {
+              (if a.choice_ids.length() > 0 && !q.card.multi_select { a.choice_ids[0] } else { "" }, if q.card.multi_select { a.choice_ids } else { [] }, a.other.is_some(), a.other.unwrap_or(""))
+            }
+          None => ("", [], false, "")
+        }
+        let state = comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), pick, picks, other_on, other, failed: true }
+        marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state })
       }
       _ => ()
     }
@@ -446,7 +507,7 @@ fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
       let id = "rq:" + r.id
       let outcome = r.outcome.unwrap_or("")
       let done = r.status == "completed" && outcome != "declined" && outcome != "denied"
-      let answer = match self.card_refs.get(id) {
+      let answer = match refs.get(id) {
         Some(CardRef::InputRef(_, _, _)) => if done { comma_app_state::CardAnswer::Sent } else { comma_app_state::CardAnswer::Skipped }
         Some(CardRef::PageRef(_, _, _, _)) => if done { comma_app_state::CardAnswer::Picked(OPEN_PAGE) } else { comma_app_state::CardAnswer::Skipped }
         _ => if done { comma_app_state::CardAnswer::Picked(ALLOW) } else { comma_app_state::CardAnswer::Skipped }
@@ -455,13 +516,29 @@ fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
         comma_app_state::CardAnswer::Picked(p) => p
         _ => ""
       }
-      marks.push(comma_app_state::CardMark::{ id, state: comma_app_state::CardState::{ pick, values: [], answer } })
+      marks.push(comma_app_state::CardMark::{ id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), pick: pick, answer: answer } })
     }
   }
-  if marks != self.marks_seen {
-    self.marks_seen = marks
-    self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
+  marks
+}
+
+// Home's Router chat's Agent requests followed (`group`, `conv`; "" none): while Home shows it, let go after.
+fn Bridge::watch_home(self : Bridge, group : String, conv : String) -> Unit {
+  if (group, conv) == self.home_watching {
+    return
   }
+  self.unwatch_home()
+  self.home_watching = (group, conv)
+  if conv != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::WatchRequests(group, conv))
+  }
+}
+
+fn Bridge::unwatch_home(self : Bridge) -> Unit {
+  if self.home_watching.1 != "" && self.home_watching != self.watching {
+    (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(self.home_watching.0, self.home_watching.1))
+  }
+  self.home_watching = ("", "")
 }
 
 // The open chat's Agent requests followed while it is shown (the conversation's requests stream), let go after.
@@ -478,7 +555,7 @@ fn Bridge::watch_requests(self : Bridge) -> Unit {
   if group == self.watching.0 && conv == self.watching.1 {
     return
   }
-  if self.watching.1 != "" {
+  if self.watching.1 != "" && self.watching != self.home_watching {
     (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(self.watching.0, self.watching.1))
   }
   self.watching = (group, conv)
@@ -585,6 +662,23 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   }
   self.drive_ver = core.version_drive()
   let v = core.drive()
+  // (a file the listing says changed since it was last listed (an Agent wrote it again): its text read before is let go,
+  // as the core lets go of its bytes, and one previewed now is read again)
+  let preview = signals::untracked(fn() { self.model.drive.get().preview })
+  for f in v.files {
+    let stamp = (f.modified_at, f.size)
+    match self.surf.drive_stamps.get(f.id) {
+      Some(was) =>
+        if was != stamp {
+          self.drive_text.remove(f.id)
+          if preview == Some(f.id) {
+            self.preview_seen = None
+          }
+        }
+      None => ()
+    }
+    self.surf.drive_stamps.set(f.id, stamp)
+  }
   // (a file read is shown as text: Markdown and code under the preview's bound)
   for f in v.files {
     let kind = comma_app_state::kind_of_name(f.name)
@@ -600,7 +694,9 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   self.model_do(comma_app_state::AppAction::DriveLoaded(spaces, files))
 }
 
-// A Markdown or code file previewed: its text read (once).
+// A file previewed: a Markdown or code file's text read (once, until the listing says it changed), the bytes of one
+// the preview draws from them read unless the core holds them: a read that failed is asked again each time the file
+// is previewed again, never left failed.
 fn Bridge::drive_from_model(self : Bridge) -> Unit {
   let m = self.model
   let at = m.drive.get()
@@ -616,9 +712,10 @@ fn Bridge::drive_from_model(self : Bridge) -> Unit {
         if text && !f.folder && f.size <= PREVIEW_MAX_BYTES && !self.drive_text.contains(id) {
           (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
         }
-        // (a PDF is read for the host's document view, an image or an Office document for the preview's own drawing;
-        // one past what the core reads of a file comes back refused, `too_large`)
-        if reads_bytes(f.kind) && !f.folder && self.document(id).is_none() {
+        // (a PDF is read for the host's document view; a picture, an Office document, text, a table, a web page's
+        // source, audio or video for the preview's own drawing; one past what the core reads of a file comes back
+        // refused, `too_large`)
+        if comma_app_state::preview_reads_bytes(f.name) && !f.folder && !self.document_here(id) {
           (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
         }
       }
@@ -639,38 +736,47 @@ pub fn Bridge::document(self : Bridge, id : String) -> Option[Result[(Bytes, Str
   }
 }
 
+// (whether the core holds the file's bytes now: a read that failed or was let go is not)
+fn Bridge::document_here(self : Bridge, id : String) -> Bool {
+  match self.document(id) {
+    Some(Ok(_)) => true
+    _ => false
+  }
+}
+
 // --- Plugins -----------------------------------------------------------------------------------------------------------
 
-// The brand's glyph (iconRegistry's `<Brand>BrandIcon`), the puzzle where Comma's set has none.
+// The brand's key: prefers full-color provider brand SVGs (`brand:<key>` resolved by `comma_icons::brand_logo_for`),
+// falling back to Central `<Brand>BrandIcon`, else the raw brand string so the UI can show its monogram.
 fn brand_icon(brand : String) -> String {
   if brand == "" {
-    return "PuzzleIcon"
+    return ""
+  }
+  if comma_icons::brand_logo_for(brand).is_some() {
+    return "brand:" + brand
   }
   let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
   let first = brand.code_unit_at(0)
   let head = if first >= 0x61 && first <= 0x7A { upper.slice(first - 0x61, first - 0x60) } else { brand.slice(0, 1) }
   let name = head + brand.slice(1, brand.length()) + "BrandIcon"
-  if comma_icons::icon_named(name).is_some() { name } else { "PuzzleIcon" }
+  if comma_icons::icon_named(name).is_some() { name } else { brand }
 }
 
-// Plugins as the model lists them: the workspace's catalog (added or not, waiting on a sign-in page), then the IM
-// channels connected (WeChat, Signal), which are taken out from here.
+// Plugins as the model lists them: the workspace's catalog (added or not, waiting on a sign-in page) and nothing else
+// (PluginsRoute.tsx: the IM channels connected are Settings › Channels' alone).
 pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin] {
   let out : Array[comma_app_state::Plugin] = []
-  let waiting = match v.authorization {
-    Some((p, _)) => p
-    None => ""
-  }
   for row in v.plugins {
     let p = row.plugin
     let tools : Array[String] = []
     for r in p.mcps {
       tools.push(r.name)
     }
+    let skills : Array[String] = []
     for r in p.skills {
-      tools.push(r.name)
+      skills.push(r.name)
     }
-    let status = if p.id == waiting {
+    let status = if row.activity == "authorizing" {
       comma_app_state::PluginStatus::NeedsSetup
     } else if p.installed {
       comma_app_state::PluginStatus::Connected
@@ -687,51 +793,81 @@ pub fn plugin_rows(v : comma_core::PluginsView) -> Array[comma_app_state::Plugin
       category: p.category,
       status,
       tools,
+      skills,
+      stations: p.stations,
+      tool_groups: p.tool_groups,
+      locked: p.locked,
     })
-  }
-  let wechat = match v.wechat {
-    Some(w) =>
-    match w.connection {
-      Some(c) => c.status == "connected"
-      None => false
-    }
-    None => false
-  }
-  if wechat {
-    out.push(channel_row("wechat", "WeChat"))
-  }
-  let signal = match v.signal {
-    Some(s) => s.bindings.length() > 0
-    None => false
-  }
-  if signal {
-    out.push(channel_row("signal", "Signal"))
   }
   out
 }
 
-fn channel_row(id : String, name : String) -> comma_app_state::Plugin {
-  comma_app_state::Plugin::{
-    id,
-    name,
-    summary: "",
-    description: "",
-    icon: brand_icon(id),
-    kind: comma_app_state::PluginKind::Channel,
-    category: "Channels",
-    status: comma_app_state::PluginStatus::Connected,
-    tools: [],
+// Where the catalog's read is and what each plugin is at. A failed read says so only while nothing is kept.
+pub fn plugins_feed(v : comma_core::PluginsView) -> comma_app_state::PluginsFeed {
+  let acting : Array[(String, comma_app_state::PluginActivity)] = []
+  for row in v.plugins {
+    match row.activity {
+      "installing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginInstalling))
+      "uninstalling" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginUninstalling))
+      "authorizing" => acting.push((row.plugin.id, comma_app_state::PluginActivity::PluginAuthorizing))
+      _ => ()
+    }
   }
+  let load = if v.loaded {
+    comma_app_state::PluginsLoad::PluginsReady
+  } else if v.error.is_some() {
+    comma_app_state::PluginsLoad::PluginsFailed
+  } else {
+    comma_app_state::PluginsLoad::PluginsLoading
+  }
+  comma_app_state::PluginsFeed::{ load, acting }
+}
+
+// What an install or an uninstall ended with, as PluginNotices says it (pluginInstall.tsx:115 `sayNotice`, :70
+// `reasonDescription`): the toast's title and its words.
+fn plugin_notice_words(n : comma_core::PluginNotice) -> (String, String) {
+  match n.kind {
+    "install_failed" => (comma_app::msg("plugins_install_failed"), match n.reason {
+      "busy" => comma_app::msg("plugins_error_busy")
+      "not_configured" => comma_app::msg("plugins_error_not_configured")
+      "forbidden" => comma_app::msg("plugins_error_forbidden")
+      "not_found" => comma_app::msg("plugins_error_not_found")
+      "unavailable" => comma_app::msg("plugins_error_unavailable")
+      "credential_rejected" => comma_app::msg("plugins_credentials_rejected")
+      _ => comma_app::msg("plugins_error_generic")
+    })
+    "install_timed_out" => (comma_app::msg("plugins_install_request_timed_out"), "")
+    "authorization_timed_out" => (comma_app::msg("plugins_install_authorization_timed_out"), "")
+    "not_personal" => (comma_app::msg("plugins_personal_source_not_personal"), "")
+    _ => (comma_app::msg("plugins_uninstall_failed"), n.message)
+  }
+}
+
+// Plugins, or Settings (whose Plugins page installs too), shown: the pages an install is started from.
+fn Bridge::plugins_in_view(self : Bridge) -> Bool {
+  self.model.settings.get().is_some() || place_of(self.model.route.get()) == "plugins"
 }
 
 fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
-  if !self.plugins_opened || core.version_plugins() == self.plugins_ver {
+  if !self.plugins_opened {
+    return
+  }
+  // (a sign-in in the browser is checked only while one of those pages shows; another workspace's is let go)
+  let shown = self.plugins_in_view()
+  if core.sign_in_told(shown) {
+    (self.ports.dispatch)(comma_core::CoreCmd::PluginsShown(shown))
+  }
+  if core.version_plugins() == self.plugins_ver {
     return
   }
   self.plugins_ver = core.version_plugins()
   let v = core.plugins()
-  self.model_do(comma_app_state::AppAction::PluginsLoaded(plugin_rows(v)))
+  self.model_do(comma_app_state::AppAction::PluginsFed(plugin_rows(v), plugins_feed(v)))
+  for n in core.take_plugin_notices() {
+    let (title, words) = plugin_notice_words(n)
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, words, comma_app_state::NoticeTone::NoticeFailed)))
+  }
   // (the workspace's MCP servers: Plugins' MCPs tab)
   let servers : Array[comma_app_state::McpServerItem] = []
   for x in v.mcp_servers {
@@ -741,51 +877,69 @@ fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   // (an install that waits on the provider's page: the page opens, once)
   match v.authorization {
     Some((_, page)) =>
-    if page != self.auth_page_seen {
+    if page != "" && page != self.auth_page_seen {
       self.auth_page_seen = page
       (self.ports.open_url)(page)
     }
-    None => ()
+    None => self.auth_page_seen = ""
   }
 }
 
-// A plugin added or taken out (a channel only taken out: connecting one starts on its own page).
+// A plugin added or taken out.
 fn Bridge::set_plugin(self : Bridge, id : String, on : Bool) -> Unit {
-  let send = self.ports.dispatch
-  if id == "wechat" {
-    if !on {
-      send(comma_core::CoreCmd::DisconnectWeChat)
-    }
-  } else if id == "signal" {
-    if !on {
-      match self.ports.core.plugins().signal {
-        Some(s) => {
-          for b in s.bindings {
-            send(comma_core::CoreCmd::DisconnectSignal(b.binding_id))
-          }
-        }
-        None => ()
-      }
-    }
-  } else {
-    send(comma_core::CoreCmd::SetPluginEnabled(id, on))
-  }
-  // (the model showed the change at once: the core's listing is given again, as it holds)
-  self.plugins_ver = -1
+  (self.ports.dispatch)(comma_core::CoreCmd::SetPluginEnabled(id, on))
 }
 
 // --- A new Task --------------------------------------------------------------------------------------------------------
 
-// The New task panel's Task as the core knows it: made (it opens), or refused with the words the panel shows
-// (NewStationTaskDialog: a refusal's own words, a billing refusal's reason, a rate limit, else "Could not create").
+// The New task panel's Task as the core knows it: made (its toast, or it opens), or refused with the words the panel
+// shows (NewStationTaskDialog: a refusal's own words, a billing refusal's reason, a rate limit, else "Could not
+// create"; a request's, the server's words or "Could not send"); a sandbox Task's made after its window closed told
+// the same way. The window opened: its cloud models read again and the place and model last chosen in the workspace
+// put back (newTaskChoice.ts `readNewTaskChoice`); the models as the core reads them given to it.
 fn Bridge::new_task_from_core(self : Bridge) -> Unit {
-  let key = match signals::untracked(fn() { self.model.new_task.get() }) {
-    Some(d) => if d.stage == comma_app_state::NewTaskStage::NewTaskStarting { d.key } else { return }
-    None => return
+  let core = self.ports.core
+  let draft = signals::untracked(fn() { self.model.new_task.get() })
+  let open = draft is Some(_)
+  if open && !self.new_task_open {
+    self.new_task_open = true
+    (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
+    match core.new_task_choice("") {
+      Some((place, model)) => self.model_do(comma_app_state::AppAction::NewTaskRestore(place, model))
+      None => ()
+    }
+  } else if !open {
+    self.new_task_open = false
   }
+  let models = core.task_models()
+  if models != self.task_models_seen {
+    self.task_models_seen = models
+    let rows : Array[comma_app_state::NewTaskModel] = []
+    for x in models {
+      rows.push(comma_app_state::NewTaskModel::{ id: x.id, name: x.name, vendor: x.vendor, family: x.family, explicit: x.explicit, default: x.default })
+    }
+    self.model_do(comma_app_state::AppAction::NewTaskModelsLoaded(rows))
+  }
+  match draft {
+    Some(d) =>
+      if d.stage == comma_app_state::NewTaskStage::NewTaskStarting {
+        self.start_told(d.key, d.asking)
+      }
+    None => ()
+  }
+  for p in signals::untracked(fn() { self.model.new_task_pending.get() }) {
+    if !p.failed {
+      self.start_told(p.key, false)
+    }
+  }
+}
+
+// (what the core says of the Task under `key`, told the model once it is made or refused)
+fn Bridge::start_told(self : Bridge, key : String, asking : Bool) -> Unit {
   match self.ports.core.started_task(key) {
     Some(comma_core::StartState::Started(_, conv)) => self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
-    Some(comma_core::StartState::StartFailed(code, detail)) => self.model_do(comma_app_state::AppAction::NewTaskFailed(key, start_refusal_words(code, detail)))
+    Some(comma_core::StartState::StartFailed(code, detail)) =>
+      self.model_do(comma_app_state::AppAction::NewTaskFailed(key, if asking { if detail != "" { detail } else { comma_app::msg("task_requests_failed") } } else { start_refusal_words(code, detail) }))
     _ => ()
   }
 }

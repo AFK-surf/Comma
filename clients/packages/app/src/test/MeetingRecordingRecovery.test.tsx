@@ -183,4 +183,56 @@ describe("Local meeting recording safeguards and recovery UI", () => {
       ])
     );
   });
+
+  it("replaces Show in Drive with Open folder for Team Workspace local-only pending recordings", async () => {
+    const openFolder = vi.fn(async () => ({ opened: true, repairedCount: 0 }));
+    installNativeBridgeMock({
+      audioCapture: {
+        openRecordingsFolder: openFolder,
+      },
+    });
+
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "meetingRecorder") {
+          return baseRecorder({
+            phase: "idle",
+            pendingSyncs: [
+              {
+                occurrenceId: "occ-team-local-1",
+                title: "Team Sync",
+                archiveDate: "2026-12-03",
+                startedAt: 1_796_200_000_000,
+                status: "error",
+                error: "Network timed out.",
+                recording: {
+                  channels: 1,
+                  durationMs: 60_000,
+                  driveFile: {
+                    space: "local:ws-team",
+                    path: "recording/2026-12-03/Zoom 2026-12-03 10.00-10.01.m4a",
+                  },
+                  file: {
+                    mediaType: "audio/mp4",
+                    name: "Zoom 2026-12-03 10.00-10.01.m4a",
+                    size: 120_000,
+                  },
+                  sampleRate: 16_000,
+                },
+              },
+            ],
+          });
+        }
+        return undefined;
+      },
+    });
+
+    const user = userEvent.setup();
+    render(core.wrap(<RecoverySettingsProbe />));
+
+    await user.click(await screen.findByRole("button", { name: "Meeting actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Show in Drive" })).toBeNull();
+    await user.click(await screen.findByRole("menuitem", { name: "Open folder" }));
+    await waitFor(() => expect(openFolder).toHaveBeenCalledTimes(1));
+  });
 });

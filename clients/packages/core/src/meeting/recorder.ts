@@ -42,10 +42,12 @@ import { meetingSubmissionError } from "./errors.ts";
 import { meetingCommand } from "./ports.ts";
 import {
   isManualMeetingKey,
+  localStorageWorkspaceIdFor,
   MANUAL_KEY_PREFIX,
   MeetingTasks,
   type MeetingTaskState,
 } from "./tasks.ts";
+import type { Workspaces } from "../workspaces.ts";
 
 export const unavailableMeetingCapture: MeetingCaptureState = {
   available: false,
@@ -216,6 +218,7 @@ export function registerNoMeetingRecorder(ctx: Ctx): void {
 export class MeetingRecorder {
   readonly #ctx: Ctx;
   readonly #ports: MeetingPorts;
+  readonly #workspaces: Workspaces;
   readonly #locale: () => CommaLocale;
   readonly #hasActivePersonalBot: () => boolean;
   readonly tasks: MeetingTasks;
@@ -254,17 +257,20 @@ export class MeetingRecorder {
   constructor(
     ctx: Ctx,
     ports: MeetingPorts,
+    workspaces: Workspaces,
     locale: () => CommaLocale,
     options?: { hasActivePersonalBot?: () => boolean }
   ) {
     this.#ctx = ctx;
     this.#ports = ports;
+    this.#workspaces = workspaces;
     this.#locale = locale;
     this.#hasActivePersonalBot = options?.hasActivePersonalBot ?? (() => false);
     this.#scope = ctx.runner.child();
     this.tasks = new MeetingTasks(
       ctx,
       ports,
+      workspaces,
       (key, state) => this.#offer({ kind: "task", key, state }),
       locale,
       (items) => this.#offer({ kind: "pendingChanged", items })
@@ -830,7 +836,7 @@ export class MeetingRecorder {
     this.#step(
       Effect.gen({ self: this }, function* () {
         yield* tasks
-          .enter(meeting)
+          .enter(meeting, { rebindActive: true })
           .pipe(
             Effect.catch((error) =>
               Effect.sync(() =>
@@ -839,13 +845,27 @@ export class MeetingRecorder {
             )
           );
         // Audio remains available when Task sync is blocked.
-        const archiveAtMs = yield* tasks
-          .archiveTime(meeting.key)
-          .pipe(Effect.orElseSucceed(() => undefined));
+        const startTarget = yield* tasks.startTarget(meeting.key).pipe(
+          Effect.orElseSucceed(() => {
+            const localStorageWorkspaceId = localStorageWorkspaceIdFor(
+              this.#workspaces,
+              this.#ctx.session.current()
+            );
+            return {
+              archiveAtMs: undefined,
+              ...(localStorageWorkspaceId ? { localStorageWorkspaceId } : {}),
+            };
+          })
+        );
         return yield* meetingCommand(ports, "start", {
           lease,
           meeting,
-          ...(archiveAtMs !== undefined ? { archiveAtMs } : {}),
+          ...(startTarget.archiveAtMs !== undefined
+            ? { archiveAtMs: startTarget.archiveAtMs }
+            : {}),
+          ...(startTarget.localStorageWorkspaceId
+            ? { localStorageWorkspaceId: startTarget.localStorageWorkspaceId }
+            : {}),
         });
       }),
       (exit) => ({ kind: "started", generation, meeting, exit, reply })

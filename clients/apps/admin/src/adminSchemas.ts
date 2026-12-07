@@ -521,6 +521,45 @@ export const AdminOrganizationSandboxRelease = Schema.Struct({
   released: WholeNonNegative,
 });
 
+export const AdminWorkspaceAlwaysOn = Schema.Struct({
+  user_id: Schema.String,
+  workspace_id: Schema.String,
+  salix_tenant_id: Schema.String,
+  always_on_limit: WholeNonNegative,
+  always_on_revision: WholeNonNegative,
+  always_on_max: WholePositive,
+  occupied: WholeNonNegative,
+  estimated_monthly_credits_per_seat: WholeNonNegative,
+  workloads: Schema.Array(
+    Schema.Struct({
+      workload_id: Schema.String,
+      kind: Schema.String,
+      group_id: nullish(Schema.String),
+      state: nullish(Schema.String),
+      keepalive_until: nullish(Schema.String),
+      started_at: nullish(Schema.String),
+      task_count: WholeNonNegative,
+    })
+  ),
+});
+
+export const AdminWorkspaceAlwaysOnLimit = Schema.Struct({
+  command_id: Schema.String,
+  user_id: Schema.String,
+  workspace_id: Schema.String,
+  always_on_limit: WholeNonNegative,
+  always_on_revision: WholeNonNegative,
+  previous_limit: nullish(WholeNonNegative),
+});
+
+export const AdminWorkspaceAlwaysOnRelease = Schema.Struct({
+  command_id: Schema.String,
+  user_id: Schema.String,
+  workspace_id: Schema.String,
+  workload_id: Schema.String,
+  released: WholeNonNegative,
+});
+
 export const AdminLookup = Schema.Struct({
   organizations: Schema.optional(
     Schema.Array(AdminOrganizationRef).check(Schema.isMaxLength(20))

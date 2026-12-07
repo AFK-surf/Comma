@@ -1617,7 +1617,7 @@ test("route: replies connect messages, quote crossings, and group each sender", 
     .locator(".markdown-stream-bubble")
     .boundingBox();
   expect(
-    Math.abs(avatar!.y + avatar!.height + 4 - bubble!.y - bubble!.height)
+    Math.abs(avatar!.y + avatar!.height - bubble!.y - bubble!.height)
   ).toBeLessThan(1);
   await row(d.messageId).hover();
   const copy = await row(d.messageId)
@@ -2330,6 +2330,398 @@ test("a cold conversation keeps loading local to its history until data arrives"
   await expect(page.getByRole("heading", { name: "Reply handoff" })).toBeVisible();
   await expect(page.getByTestId("chat-title-loading")).toHaveCount(0);
   await expect(loading).toHaveCount(0);
+});
+
+test("task chat avatars keep consistent 24px size and gutter centerline across Router, Workers, people, activity and reply previews", async ({
+  page,
+}) => {
+  await openSurface(page, true);
+  await page.setViewportSize({ width: 920, height: 1120 });
+  const taskConversation = {
+    id: "task-avatars",
+    group_id: "group",
+    kind: "agent_task" as const,
+    title: "Task avatars",
+    status: "active" as const,
+  };
+  await show(page, {
+    conversation: taskConversation,
+    taskRun: { place: { kind: "cloud_vm" }, vendor: "google" },
+    workerSessions: [
+      {
+        participantId: "p-gemini",
+        slot: "gemini",
+        label: "Gemini",
+        isPrimary: true,
+        runtime: "gemini",
+        model: "google/gemini-3-pro",
+        state: "stopped",
+        status: "",
+        subscribed: true,
+      },
+      {
+        participantId: "p-claude",
+        slot: "claude",
+        label: "Claude",
+        isPrimary: false,
+        runtime: "claude",
+        model: "anthropic/claude-opus-4-6",
+        state: "stopped",
+        status: "",
+        subscribed: true,
+      },
+      {
+        participantId: "p-openai",
+        slot: "openai",
+        label: "OpenAI",
+        isPrimary: false,
+        runtime: "codex",
+        model: "openai/gpt-5.4",
+        state: "stopped",
+        status: "",
+        subscribed: true,
+      },
+      {
+        participantId: "p-comma",
+        slot: "comma",
+        label: "Comma",
+        isPrimary: false,
+        runtime: "salix",
+        model: "comma/comma-1",
+        state: "stopped",
+        status: "",
+        subscribed: true,
+      },
+    ],
+    participantStatuses: [
+      {
+        conversationId: "task-avatars",
+        participantId: "router",
+        actorRole: "router",
+        state: "active",
+        status: "coordinating",
+        updatedAt: 10,
+      },
+      {
+        conversationId: "task-avatars",
+        participantId: "worker",
+        actorRole: "worker",
+        name: "Worker",
+        state: "active",
+        status: "working",
+        updatedAt: 11,
+      },
+    ],
+    messages: [
+      {
+        ...message("u-self", "user", "Check all speakers."),
+        createdBy: "reply-user",
+        createdAt: 1,
+      },
+      {
+        ...message("a-router", "assistant", "Router note."),
+        actorRole: "router",
+        createdAt: 2,
+      },
+      {
+        ...message("a-gemini", "assistant", "Gemini note."),
+        actorRole: "worker",
+        participantId: "p-gemini",
+        createdAt: 3,
+      },
+      {
+        ...message("a-claude", "assistant", "Claude note."),
+        actorRole: "worker",
+        participantId: "p-claude",
+        replyToMessageId: "a-gemini",
+        threadRootMessageId: "a-gemini",
+        createdAt: 4,
+      },
+      {
+        ...message("a-openai", "assistant", "OpenAI note."),
+        actorRole: "worker",
+        participantId: "p-openai",
+        createdAt: 5,
+      },
+      {
+        ...message("a-comma", "assistant", "Official Comma Worker note."),
+        actorRole: "worker",
+        participantId: "p-comma",
+        createdAt: 6,
+      },
+      {
+        ...message("u-other", "user", "Collaborator note."),
+        createdBy: "u-lin",
+        createdAt: 7,
+      },
+      {
+        ...message("a-reply", "assistant", "Follow-up citing an earlier Router turn."),
+        actorRole: "worker",
+        participantId: "p-gemini",
+        replyToMessageId: "a-router",
+        threadRootMessageId: "a-router",
+        createdAt: 8,
+      },
+    ],
+  });
+  await expect(page.locator('[data-message-id="a-reply"]')).toBeVisible();
+  await expect(
+    page.locator(".comma-chat-activity-avatars .comma-chat-activity-avatar")
+  ).toHaveCount(2);
+  const geometry = await page.evaluate(() => {
+    const rowIds = [
+      "a-router",
+      "a-gemini",
+      "a-claude",
+      "a-openai",
+      "a-comma",
+      "u-other",
+      "a-reply",
+    ];
+    const rows = rowIds.map((id) => {
+      const article = document.querySelector<HTMLElement>(
+        `article[data-message-id="${id}"]`
+      );
+      if (!article) throw new Error(`missing article ${id}`);
+      const avatar = article.querySelector<HTMLElement>(
+        ":scope > .comma-chat-assistant-source-avatar"
+      );
+      if (!avatar) throw new Error(`missing avatar ${id}`);
+      const bubble = article.querySelector<HTMLElement>(
+        ".markdown-stream-bubble, .comma-chat-user-bubble"
+      );
+      if (!bubble) throw new Error(`missing bubble ${id}`);
+      const ar = avatar.getBoundingClientRect();
+      const br = bubble.getBoundingClientRect();
+      const cs = getComputedStyle(avatar);
+      const inner = avatar.querySelector<HTMLElement | SVGElement>(
+        ":scope > svg, :scope > img"
+      );
+      const ir = inner?.getBoundingClientRect();
+      return {
+        id,
+        w: ar.width,
+        h: ar.height,
+        cx: ar.left + ar.width / 2,
+        gap: br.left - ar.right,
+        bottomDelta: Math.abs(ar.bottom - br.bottom),
+        bg: cs.backgroundColor,
+        borderColor: cs.borderTopColor,
+        borderWidth: cs.borderTopWidth,
+        color: cs.color,
+        vendor: avatar.getAttribute("data-model-vendor"),
+        innerW: ir?.width ?? null,
+        innerH: ir?.height ?? null,
+        viewBox: inner instanceof SVGElement ? inner.getAttribute("viewBox") : null,
+      };
+    });
+    const activityAvatars = [
+      ...document.querySelectorAll<HTMLElement>(
+        ".comma-chat-activity-avatars .comma-chat-activity-avatar"
+      ),
+    ].map((el) => {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return {
+        w: r.width,
+        h: r.height,
+        cx: r.left + r.width / 2,
+        bg: cs.backgroundColor,
+        color: cs.color,
+      };
+    });
+    const previewEl = document.querySelector<HTMLElement>(
+      '[data-message-id="a-reply"] .comma-chat-reply-preview-avatar'
+    );
+    if (!previewEl) {
+      throw new Error(
+        `missing preview avatar; preview=${Boolean(document.querySelector('[data-message-id="a-reply"] .comma-chat-reply-preview'))}`
+      );
+    }
+    const previewAvatar = previewEl.getBoundingClientRect();
+    const previewSvg = previewEl.querySelector("svg")?.getBoundingClientRect();
+    return {
+      rows,
+      activityAvatars,
+      preview: {
+        w: previewAvatar.width,
+        h: previewAvatar.height,
+        cx: previewAvatar.left + previewAvatar.width / 2,
+        innerW: previewSvg?.width ?? null,
+      },
+    };
+  });
+  const expectedCx = geometry.rows[0]!.cx;
+  for (const row of geometry.rows) {
+    expect(row.w, `${row.id} width`).toBeCloseTo(24, 1);
+    expect(row.h, `${row.id} height`).toBeCloseTo(24, 1);
+    expect(row.cx, `${row.id} centerline`).toBeCloseTo(expectedCx, 1);
+    expect(row.gap, `${row.id} bubble gap`).toBeCloseTo(8, 1);
+    expect(row.bottomDelta, `${row.id} bottom alignment`).toBeLessThan(1);
+  }
+  const byId = new Map(geometry.rows.map((r) => [r.id, r]));
+  const routerRow = byId.get("a-router")!;
+  const geminiRow = byId.get("a-gemini")!;
+  const claudeRow = byId.get("a-claude")!;
+  const openaiRow = byId.get("a-openai")!;
+  const commaRow = byId.get("a-comma")!;
+  // Router and every Worker share one disc surface, border, and 85% inner mark box.
+  expect(routerRow.viewBox).toBe("0 0 20 20");
+  expect(commaRow.vendor).toBe("comma");
+  expect(commaRow.viewBox).toBe("0 0 20 20");
+  expect(commaRow.color).not.toBe(routerRow.color);
+  for (const workerRow of [geminiRow, claudeRow, openaiRow, commaRow]) {
+    expect(workerRow.bg, `${workerRow.id} disc bg`).toBe(routerRow.bg);
+    expect(workerRow.borderColor, `${workerRow.id} disc border`).toBe(
+      routerRow.borderColor
+    );
+    expect(workerRow.borderWidth, `${workerRow.id} border width`).toBe(
+      routerRow.borderWidth
+    );
+    expect(workerRow.innerW!, `${workerRow.id} inner mark width`).toBeCloseTo(
+      routerRow.innerW!,
+      1
+    );
+    expect(workerRow.innerH!, `${workerRow.id} inner mark height`).toBeCloseTo(
+      routerRow.innerH!,
+      1
+    );
+  }
+  expect(geometry.activityAvatars[0]!.w).toBeCloseTo(24, 1);
+  expect(geometry.activityAvatars[0]!.h).toBeCloseTo(24, 1);
+  expect(geometry.activityAvatars[0]!.cx).toBeCloseTo(expectedCx, 1);
+  expect(geometry.activityAvatars[0]!.bg).toBe(routerRow.bg);
+  expect(geometry.activityAvatars[0]!.color).toBe(routerRow.color);
+  expect(geometry.activityAvatars[1]!.w).toBeCloseTo(24, 1);
+  expect(geometry.activityAvatars[1]!.h).toBeCloseTo(24, 1);
+  expect(geometry.activityAvatars[1]!.bg).toBe(routerRow.bg);
+  expect(geometry.preview.w).toBeCloseTo(16, 1);
+  expect(geometry.preview.h).toBeCloseTo(16, 1);
+  expect(geometry.preview.cx).toBeCloseTo(expectedCx, 1);
+  expect(geometry.preview.innerW!).toBeLessThan(15);
+
+  // Solo Router thinking avatar uses the same 24px disc with its animated mark scaled to match static CommaProductMark.
+  await show(page, {
+    conversation: taskConversation,
+    taskRun: { place: { kind: "cloud_vm" }, vendor: "google" },
+    participantStatuses: [
+      {
+        conversationId: "task-avatars",
+        participantId: "router",
+        actorRole: "router",
+        state: "active",
+        status: "coordinating",
+        updatedAt: 12,
+      },
+    ],
+    messages: [
+      {
+        ...message("a-router", "assistant", "Router note."),
+        actorRole: "router",
+        createdAt: 2,
+      },
+    ],
+  });
+  await expect(
+    page.locator('.comma-chat-activity-avatar [data-slot="comma-logo-animation"]')
+  ).toBeVisible();
+  const soloRouter = await page.evaluate(() => {
+    const disc = document.querySelector<HTMLElement>(".comma-chat-activity-avatar")!;
+    const logo = disc.querySelector<HTMLElement>('[data-slot="comma-logo-animation"]')!;
+    const dr = disc.getBoundingClientRect();
+    const lr = logo.getBoundingClientRect();
+    const cs = getComputedStyle(disc);
+    return {
+      w: dr.width,
+      h: dr.height,
+      bg: cs.backgroundColor,
+      logoW: lr.width,
+      logoH: lr.height,
+    };
+  });
+  expect(soloRouter.w).toBeCloseTo(24, 1);
+  expect(soloRouter.h).toBeCloseTo(24, 1);
+  expect(soloRouter.bg).toBe(routerRow.bg);
+  expect(soloRouter.logoW).toBeCloseTo(routerRow.innerW! * 0.8, 1);
+  expect(soloRouter.logoH).toBeCloseTo(routerRow.innerH! * 0.8, 1);
+});
+
+test("user bubble mentions stay inline so Han-Latin text-autospace applies without detaching the icon", async ({
+  page,
+}) => {
+  await openSurface(page);
+  await show(page, {
+    messages: [
+      message(
+        "u-han",
+        "user",
+        "[zanwei.guo@cue.surf](comma:share/usr_1)这里得看看怎么办"
+      ),
+      message(
+        "u-punct",
+        "user",
+        "[zanwei.guo@cue.surf](comma:share/usr_1)，这里得看看怎么办"
+      ),
+      message(
+        "u-wrap",
+        "user",
+        "前面有很多字用来测试换行边界的[zanwei.guo@cue.surf](comma:share/usr_1)这里得看看怎么办"
+      ),
+    ],
+  });
+
+  await expect(
+    page.locator('[data-message-id="u-han"] .comma-chat-user-mention')
+  ).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const ids = ["u-han", "u-punct", "u-wrap"] as const;
+    return Object.fromEntries(
+      ids.map((id) => {
+        const article = document.querySelector<HTMLElement>(
+          `article[data-message-id="${id}"]`
+        )!;
+        const icon = article.querySelector<HTMLElement>(
+          ".comma-chat-user-mention-icon"
+        )!;
+        const label = article.querySelector<HTMLElement>(
+          ".comma-chat-user-mention-label"
+        )!;
+        const textNode = label.firstChild as Text;
+        const firstRange = document.createRange();
+        firstRange.setStart(textNode, 0);
+        firstRange.setEnd(textNode, 1);
+        const lastRange = document.createRange();
+        lastRange.setStart(textNode, textNode.data.length - 1);
+        lastRange.setEnd(textNode, textNode.data.length);
+        const iconRect = icon.getBoundingClientRect();
+        const firstRect = firstRange.getBoundingClientRect();
+        return [
+          id,
+          {
+            firstCharLeft: firstRect.left,
+            firstCharTop: firstRect.top,
+            iconLeft: iconRect.left,
+            iconTop: iconRect.top,
+            lastCharWidth: lastRange.getBoundingClientRect().width,
+          },
+        ];
+      })
+    );
+  });
+
+  const han = metrics["u-han"]!;
+  const punct = metrics["u-punct"]!;
+  const wrap = metrics["u-wrap"]!;
+
+  // Trailing Latin glyph gets Chromium's text-autospace advance before Han prose,
+  // while Chinese punctuation keeps the unexpanded glyph advance.
+  expect(han.lastCharWidth).toBeGreaterThan(punct.lastCharWidth + 0.8);
+  // Icon remains paired on the same line as the first character of the mention label.
+  expect(Math.abs(han.iconTop - han.firstCharTop)).toBeLessThan(4);
+  expect(Math.abs(wrap.iconTop - wrap.firstCharTop)).toBeLessThan(4);
+  expect(han.firstCharLeft - han.iconLeft).toBeGreaterThanOrEqual(17);
+  expect(wrap.firstCharLeft - wrap.iconLeft).toBeGreaterThanOrEqual(17);
 });
 
 async function rowTop(row: ReturnType<Page["locator"]>, relativeToTurn: boolean) {

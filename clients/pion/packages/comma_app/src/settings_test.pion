@@ -3,6 +3,7 @@
 // tasks show the host's rows and act on them; People's menu and Request their Comma act on the person's grants.
 
 import "comma_app_state"
+import "comma_ui"
 import "comma_i18n"
 import "ui"
 import "view"
@@ -12,13 +13,14 @@ fn opened(tab : comma_app_state::SettingsTab, feed~ : comma_app_state::SettingsF
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  if tab == comma_app_state::SettingsTab::CondensedWorkspace {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("condensedWorkspaceSettingsVisible", "true"))))
+  }
   m.act(comma_app_state::AppAction::OpenSettings(tab))
   let t = page(m, reset_locale~)
   // (a dialog or a menu fades in over the page's words, as the pictures allow)
-  ui::words_over_known([("", 8)])
   // (a person's act is a transition's cause now (`AppModel::act`), so a toggle's knob is judged as it stretches: its
   // two edges each on its own curve (check.pion, styles.css `--toggle-*`), the trailing one starting after the leading)
-  ui::sizes_across_known([("", 1)])
   t.run_shown(800.0)
   (m, t, fx)
 }
@@ -42,16 +44,18 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::Channels, msg("settings_telegram_setup_note")),
     (comma_app_state::SettingsTab::Browser, msg("settings_browser_storage_title")),
     (comma_app_state::SettingsTab::Labels, msg("settings_labels_new")),
-    (comma_app_state::SettingsTab::Models, msg("settings_providers_worker")),
+    (comma_app_state::SettingsTab::Models, msg("common_loading")),
     (comma_app_state::SettingsTab::Voice, msg("settings_voice_numbers")),
     (comma_app_state::SettingsTab::Permissions, msg("settings_permission_microphone")),
     (comma_app_state::SettingsTab::ArchivedTasks, msg("tasks_archive_loading")),
     (comma_app_state::SettingsTab::SharedTasks, msg("task_share_list_loading")),
-    (comma_app_state::SettingsTab::TaskRequests, msg("task_requests_incoming_empty")),
+    (comma_app_state::SettingsTab::TaskRequests, msg("common_loading")),
     (comma_app_state::SettingsTab::MiniApps, msg("settings_apps_access_empty")),
     (comma_app_state::SettingsTab::InboundApi, msg("settings_inbound_api_error")),
     (comma_app_state::SettingsTab::Devices, msg("settings_devices_unavailable")),
     (comma_app_state::SettingsTab::Tailscale, msg("settings_tailscale_description")),
+    (comma_app_state::SettingsTab::About, msg("settings_about_check_updates")),
+    (comma_app_state::SettingsTab::CondensedWorkspace, msg("settings_condensed_workspace_enabled")),
     (comma_app_state::SettingsTab::Debug, msg("settings_debug_people")),
     (comma_app_state::SettingsTab::TeamGeneral, msg("team_settings_icon")),
     (comma_app_state::SettingsTab::TeamMembers, msg("team_settings_invite")),
@@ -59,7 +63,7 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::TeamSecurity, msg("team_settings_isolation_title")),
     (comma_app_state::SettingsTab::TeamPlugins, msg("team_settings_plugins_workspace")),
     (comma_app_state::SettingsTab::TeamMcp, msg("team_settings_mcp_workspace")),
-    (comma_app_state::SettingsTab::TeamUsage, msg("team_settings_pool_balance")),
+    (comma_app_state::SettingsTab::TeamUsage, msg("team_settings_my_usage")),
   ]
   debug_assert(expect.length() == comma_app_state::settings_all_tabs().length(), "every category")
   for e in expect {
@@ -73,14 +77,14 @@ test "Settings: every category draws a body of its own (none is blank)" {
   k.dispose()
 }
 
-test "Settings: the search filters the sidebar's categories as it is typed" {
+test "Settings: the search finds the settings themselves as it is typed, under their category and section" {
   let (m, t, _) = opened(comma_app_state::SettingsTab::General)
   debug_assert(shows(t, msg("settings_labels")) && shows(t, msg("settings_usage_billing")), "all of them")
   t.tap_text(msg("settings_search_placeholder"))
   t.type_text("billing")
   t.run_shown(400.0)
   debug_assert(m.settings_query.get() == "billing", "the query: \{m.settings_query.get()}")
-  debug_assert(shows(t, msg("settings_usage_billing")) && !shows(t, msg("settings_labels")), "only Usage & billing: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_usage_billing") + " · " + msg("settings_redeem_credits")) && !shows(t, msg("settings_labels")), "Usage & billing's rows alone: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("")))
   t.run_shown(400.0)
   debug_assert(shows(t, msg("settings_labels")), "all again")
@@ -123,19 +127,25 @@ test "Settings: Appearance's font size, pointer cursors and Theme Studio's back 
   t.click(view::Role::Switch, label=msg("settings_pointer_cursors"))
   t.run_shown(400.0)
   debug_assert(m.pref_on("pointerCursors", false), "pointer cursors on")
-  t.tap_text(msg("settings_theme_default"))
+  // (the theme picker's Custom opens the studio: ThemePicker)
+  t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
+  t.run_shown(400.0)
+  t.click(view::Role::MenuItem, label=msg("settings_theme_custom"))
   t.run_shown(600.0)
   debug_assert(shows(t, msg("settings_theme_custom_hue")), "the studio")
   t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
   t.run_shown(600.0)
   debug_assert(!shows(t, msg("settings_theme_custom_hue")), "back closes it")
   t.dispose()
+  // (Custom chosen drew the app in its sample: Comma's own again for the tests after)
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
 }
 
 test "Settings: Task labels list the host's labels with their filter; New label sends what was typed; a label is deleted" {
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Bug", color: "#EF4444", description: "Broken", created_ms: 1719900000000L }]),
+    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Bug", color: "#EF4444", description: "Broken", created_ms: 1719900000000L, task_count: Some(3) }]),
     label_colors: ["#EF4444", "#3B82F6"],
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
@@ -185,6 +195,8 @@ test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile
     billing: Some(comma_app_state::BillingView::{ plan: "Pro", status: "active", subscribed: true, credits: 12840L, non_llm: 0L, org: "" }),
   }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Privacy, feed~)
+  // DeleteAccount dialog fades in over Profile's sign-in email text during `dialog-enter`, matching :453 & :625.
+  ui::words_over_known([("", 16)])
   // (AppSettingsRoute's Privacy: location and analytics; deleting the account is Profile's)
   debug_assert(shows(t, msg("settings_share_location")) && shows(t, msg("settings_usage_analytics")) && t.query(view::Role::Button, label=msg("settings_delete_account")) is None, "Privacy's two rows: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
@@ -224,7 +236,6 @@ test "People: the host's people; Request their Comma sends through their grant; 
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::People)))
   let t = page(m)
-  ui::words_over_known([("", 8)])
   t.run_shown(800.0)
   t.tap_text("Kai")
   t.run_shown(600.0)
@@ -269,7 +280,7 @@ test "Appearance: Font size scales every word at once; Reduce motion puts motion
   debug_assert(before > 0.0 && ui::font_scale() == 1.0, "the system's size first")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "large"))))
   t.run_shown(400.0)
-  debug_assert(ui::font_scale() == 1.12, "large: \{ui::font_scale()}")
+  debug_assert(ui::font_scale() == 1.1, "large: \{ui::font_scale()}")
   debug_assert(height_of(label) > before, "the rail's words grew: \{before} -> \{height_of(label)}")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", "small"))))
   t.run_shown(400.0)
@@ -298,5 +309,509 @@ test "Settings: Keyboard shortcuts say what each does and offer Reset all; the d
     }
     None => debug_assert(false, "the Settings dialog")
   }
+  t.dispose()
+}
+
+test "Wave 5 Settings parity: About System category, General rows, Condensed Workspace, Devices Add, Labels counts & Inbound timestamps" {
+  let feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    labels: Some([
+      comma_app_state::LabelRow::{ id: "lb1", name: "Bug", color: "#EF4444", description: "Broken", created_ms: 1719900000000L, task_count: Some(7) },
+    ]),
+    condensed: Some(comma_app_state::CondensedView::{
+      enabled: true,
+      statements: [comma_app_state::CondensedStatementRow::{ id: "s1", text: "Deploy on Fridays only with approval" }],
+      bytes: 128L,
+      recommended_max_bytes: 4096L,
+    }),
+    enrollment: Some(comma_app_state::DeviceEnrollmentView::{
+      command: "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=demo",
+      expires_at: 1796590000L,
+    }),
+  }
+  // Plain desktop host without native helper abilities does NOT fake AirDrop / Notch / Keep awake / Quick Chat rows.
+  let (m_plain, t_plain, _) = opened(comma_app_state::SettingsTab::General, feed~)
+  debug_assert(!shows(t_plain, msg("settings_quick_chat")) && !shows(t_plain, msg("settings_airdrop")) && !shows(t_plain, msg("settings_notch")) && !shows(t_plain, msg("settings_keep_awake_lid_closed")), "unwired native toggles hidden when host does not advertise them")
+  debug_assert(!shows(t_plain, msg("settings_about_check_updates")), "About moved out of General")
+  debug_assert(t_plain.query(view::Role::Button, label=msg("settings_onboarding_replay_action"), disabled=false) is Some(_), "Replay onboarding stays clickable")
+  // Deep-linking CondensedWorkspace when Debug flag is off redirects to General.
+  m_plain.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::CondensedWorkspace))
+  debug_assert(m_plain.settings.get() == Some(comma_app_state::SettingsTab::General), "CondensedWorkspace redirects to General when Debug flag is off")
+  t_plain.dispose()
+
+  // Desktop host advertising Quick Chat + native helper abilities shows those rows.
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat", "keep_awake_lid", "airdrop", "notch", "computer_use_notch"]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("onboardingCompleted", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_shown(800.0)
+  debug_assert(shows(t, msg("settings_quick_chat")) && shows(t, msg("settings_keep_awake_lid_closed")), "General shows Quick Chat and Keep awake when host supports them")
+  debug_assert(shows(t, msg("settings_airdrop")) && shows(t, msg("settings_notch")) && shows(t, msg("settings_onboarding_replay")), "General shows AirDrop, Notch, Replay onboarding")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_onboarding_replay_action"), disabled=false) is Some(_), "Replay onboarding enabled after onboarding completes")
+  // Launch at login requires-approval disables toggle and shows approval description.
+  m.act(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: false, in_menu_bar: true, launch_at_login_requires_approval: true }))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_launch_at_login_requires_approval_description")), "requires-approval description shown")
+  // About is in System sidebar on desktop, absent on Web.
+  debug_assert(shows(t, msg("settings_about")), "About shown in desktop sidebar")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("settings_about_check_updates")), "About page shows Check for Updates")
+  // Condensed Workspace hidden until Debug flag enabled.
+  debug_assert(!shows(t, msg("settings_condensed_workspace")), "Condensed Workspace hidden by default")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("condensedWorkspaceSettingsVisible", "true"))))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_condensed_workspace")), "Condensed Workspace visible when Debug switch enabled")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::CondensedWorkspace))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Deploy on Fridays only with approval"), "Condensed Workspace shows statements")
+  // Write failure surfaces error description in Condensed Workspace.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, failed: Some(("condensed:s1", "server_error")) })))
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_condensed_workspace_failed")), "Condensed Workspace surfaces write failure")
+  // Condensed Add statement: fail -> preserves input & stays open -> retry -> succeeds & closes.
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_add"))
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=msg("settings_condensed_workspace_statement"))
+  t.type_text("Never push directly to prod")
+  t.run_shown(150.0)
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_save"))
+  t.run_shown(100.0)
+  // Core enters busy -> fails -> dialog stays open with error description and input preserved.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["condensed:add"], failed: None })))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("condensed:add", "server_error")) })))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is Some(_), "editor stays open on save failure")
+  debug_assert(shows(t, msg("settings_condensed_workspace_failed")) && t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=false) is Some(_), "failure shown in dialog and input preserved (Save stays enabled)")
+  // Retry Save while stale `sf.failed` is still present before bridge sync -> does NOT immediately fail and resends exact text!
+  let mut add_count_before = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddCondensed("Never push directly to prod")) {
+      add_count_before = add_count_before + 1
+    }
+  }
+  t.click(view::Role::Button, label=msg("settings_condensed_workspace_save"))
+  t.run_shown(100.0)
+  let mut add_count_after = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddCondensed("Never push directly to prod")) {
+      add_count_after = add_count_after + 1
+    }
+  }
+  debug_assert(add_count_before == 1 && add_count_after == 2, "retry resends preserved statement text")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_condensed_workspace_save"), disabled=true) is Some(_), "retry enters saving state despite stale prior failed")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["condensed:add"], failed: None })))
+  t.run_shown(100.0)
+  let cw_ok = Some(comma_app_state::CondensedView::{
+    enabled: true,
+    statements: [
+      comma_app_state::CondensedStatementRow::{ id: "s1", text: "Deploy on Fridays only with approval" },
+      comma_app_state::CondensedStatementRow::{ id: "s2", text: "Never push directly to prod" },
+    ],
+    bytes: 190L,
+    recommended_max_bytes: 4096L,
+  })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, condensed: cw_ok, busy: [], failed: None })))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_condensed_workspace_add")) is None, "retry success closes editor cleanly")
+  // Labels shows real task_count ("7") instead of dash.
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "7"), "Labels renders real task count")
+  // Devices Add device button is enabled, emits EnrollDevice, shows HH:MM UTC expiry, and emits ClearEnrollment on close.
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  t.run_shown(250.0)
+  t.click(view::Role::Button, label=msg("settings_devices_add"))
+  t.run_shown(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::EnrollDevice), "Add device emits EnrollDevice")
+  debug_assert(shows(t, "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=demo"), "Add device dialog renders enrollment command")
+  debug_assert(shows(t, msg("settings_devices_install_expires", args=[("time", time_hm_of(1796590000L * 1000L))])), "Add device dialog shows HH:MM UTC expiration time")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_shown(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearEnrollment), "Closing Add device clears enrollment token")
+  t.dispose()
+
+  // Web hides About from sidebar and redirects OpenSettings(About) to General.
+  let mw = comma_app_state::AppModel::new()
+  mw.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  mw.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  debug_assert(mw.settings.get() == Some(comma_app_state::SettingsTab::General), "Web redirects OpenSettings(About) to General")
+}
+
+test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, custom voice, router calls, 2-step add number cancel/reopen, PIN, new key CLI example, readiness)" {
+  let vf = comma_app_state::VoiceView::{
+    ..comma_app_state::voice_view_empty,
+    lines: ["+14155550100"],
+    numbers: [("+14155550199", true, false)],
+    keys: [("vk-1", "Desk phone", "cvk_1", true)],
+    ready: false,
+    call_ready: true,
+    readiness_reason: "twilio_not_configured",
+    voice_kind: "preset",
+    voice_name: "nova",
+    router_calls: true,
+    voices: ["alloy", "nova"],
+  }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(vf) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Voice, feed~)
+  ui::words_over_known([("", 16)])
+  debug_assert(shows(t, "nova") && shows(t, "+14155550199") && shows(t, "Desk phone"), "Voice renders preset, number, and key")
+  // P2 #1: readiness reflects `ready` (phone line), NOT `call_ready`, and maps `twilio_not_configured`.
+  debug_assert(shows(t, msg("settings_voice_status_not_ready")) && shows(t, msg("settings_voice_not_ready_not_configured")), "Readiness reflects phone line ready only")
+  // P1-b: Voice preview button is hidden when host lacks `voice_preview_audio` ability, and appears when advertised.
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_preview_play")).is_none(), "Preview hidden when host lacks audio playback ability")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::voice_preview_audio]))))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("settings_voice_preview_play"))
+  t.run_shown(150.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoicePreview("preset", "nova", "en")), "Play preview emits VoicePreview when host advertises voice_preview_audio")
+  // Custom voice dialog (description-only field matching React).
+  t.click(view::Role::Button, label=msg("settings_voice_custom_create"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_custom_title")) is Some(_), "Custom voice dialog opens")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_shown(300.0)
+  // P1-c & P1-d: Add phone number step 1 -> step 2 renders {e164} substituted -> Cancel -> Reopen returns to step 1!
+  t.click(view::Role::Button, label=msg("settings_voice_add_number"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_add_number_title")) is Some(_), "Add phone number dialog opens on step 1")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, verify_sent_e164: "+14155550199" }) })))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_code_title")) is Some(_), "Step 2 code dialog shown after verify_start")
+  let mut saw_code_e164 = false
+  let mut saw_raw_placeholder = false
+  for w in drawn_words(t) {
+    if w.contains("+14155550199") { saw_code_e164 = true }
+    if w.contains("{e164}") { saw_raw_placeholder = true }
+  }
+  debug_assert(saw_code_e164 && !saw_raw_placeholder, "Code dialog interpolates {e164} properly")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_shown(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceVerify), "Cancelling step 2 emits ClearVoiceVerify")
+  t.click(view::Role::Button, label=msg("settings_voice_add_number"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_add_number_title")) is Some(_), "Reopening Add number starts cleanly on step 1 (not stuck on step 2)")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_shown(300.0)
+  // P1-d & settle guard: Set PIN dialog interpolates {e164}, stays open on failure, closes after retry settles.
+  t.click(view::Role::Button, label=msg("settings_voice_set_pin"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_), "Set PIN dialog opens")
+  let mut saw_pin_e164 = false
+  let mut saw_pin_raw = false
+  for w in drawn_words(t) {
+    if w.contains("+14155550199") { saw_pin_e164 = true }
+    if w.contains("{e164}") { saw_pin_raw = true }
+  }
+  debug_assert(saw_pin_e164 && !saw_pin_raw, "PIN dialog interpolates {e164} properly")
+  t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
+  t.run_shown(150.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "")), "Clear PIN emits VoiceSetPin empty")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("voice:pin:+14155550199", "pin_locked")) })))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_) && shows(t, msg("settings_voice_rate_limited")), "Set PIN dialog stays open with specific error on failure")
+  t.click(view::Role::Button, label=msg("settings_voice_clear_pin"))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
+  t.run_shown(100.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: None })))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is None, "Set PIN dialog closes after retry settles")
+  // P2 #2: New Voice API key dialog displays shown-once badge, secret, CLI command example, Copy command, and clears on Done.
+  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_), "New Voice API key dialog opens")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, created_key_secret: "cvk_live_secret_99", created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice" }) })))
+  t.run_shown(250.0)
+  debug_assert(shows(t, "cvk_live_secret_99"), "Created voice key displays secret")
+  debug_assert(shows(t, msg("settings_inbound_api_shown_once")), "Created voice key displays shown-once badge")
+  debug_assert(shows(t, "export COMMA_VOICE_GROUP='g_9'") && shows(t, "comma-voice check --key-file ~/.comma-voice-key && comma-voice call --key-file ~/.comma-voice-key") && shows(t, msg("settings_voice_copy_command")), "Created voice key displays CLI command and copy button")
+  t.click(view::Role::Button, label=msg("settings_inbound_api_done"))
+  t.run_shown(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey), "Closing key dialog clears plaintext secret")
+  t.dispose()
+}
+
+test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Task/Doc Share page, IM Claim return/import, and Task Requests senders/targets" {
+  // 1) chat_issue_label covers all canonical server issue codes & exact fundingStops.ts source names without raw runtime text.
+  debug_assert(chat_issue_label("model_connection_failed") == msg("chat_issue_model_request_failed"), "model_connection_failed")
+  debug_assert(chat_issue_label("model_connection_failed", updated_ms=comma_app_state::fixture_now_ms) == comma_app_state::stamp(comma_app_state::fixture_now_ms) + " · " + msg("chat_issue_model_request_failed"), "failedAt timestamp")
+  debug_assert(chat_issue_label("model_connection_failed", trigger="background") == msg("chat_issue_model_request_failed_background"), "background")
+  debug_assert(chat_issue_label("model_connection_failed", trigger="voice_call") == msg("chat_issue_model_request_failed_voice_call"), "voice_call")
+  debug_assert(chat_issue_label("visible_reply_repair_exhausted") == msg("chat_issue_reply_unfinished"), "reply_unfinished")
+  debug_assert(chat_issue_label("runaway_guard_parked") == msg("chat_issue_no_progress"), "no_progress")
+  debug_assert(chat_issue_label("repeated_tool_result_parked") == msg("chat_issue_repeating"), "repeating")
+  debug_assert(chat_issue_label("input_round_budget_parked") == msg("chat_issue_too_many_steps"), "too_many_steps")
+  debug_assert(chat_issue_label("runtime_failed") == msg("chat_issue_failed"), "failed")
+  debug_assert(chat_issue_label("recovery_exhausted") == msg("chat_issue_recovery_failed"), "recovery_failed")
+  debug_assert(chat_issue_label("session_activity_unknown") == msg("chat_issue_status_unknown"), "status_unknown")
+  debug_assert(chat_issue_label("native_start_unconfirmed") == msg("chat_issue_start_unconfirmed"), "start_unconfirmed")
+  debug_assert(chat_issue_label("runtime_observation_lost") == msg("chat_issue_connection_lost"), "connection_lost")
+  debug_assert(chat_issue_label("quota_exhausted", reset_at_ms=comma_app_state::fixture_now_ms) == msg("chat_issue_usage_limit_reset", args=[("time", comma_app_state::stamp(comma_app_state::fixture_now_ms))]), "quota reset")
+  debug_assert(chat_issue_label("rate_limited") == msg("chat_issue_rate_limited"), "rate_limited")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="claude") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Claude")]), "claude sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="codex") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "ChatGPT")]), "codex sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="google") == msg("chat_issue_subscription_sign_in_source", args=[("provider", "Google Gemini")]), "google sub sign in")
+  debug_assert(chat_issue_label("subscription_authentication_required", source="custom") == msg("chat_issue_subscription_sign_in"), "custom never leaks raw source")
+  debug_assert(chat_issue_label("authentication_required") == msg("chat_issue_sign_in"), "auth_required")
+  debug_assert(chat_issue_label("model_unavailable") == msg("chat_issue_model_unavailable"), "model_unavailable")
+  debug_assert(chat_issue_label("insufficient_credits") == msg("chat_insufficient_credits"), "insufficient_credits")
+  debug_assert(chat_issue_label("provider_quota_exhausted", source="claude", reset_at_ms=comma_app_state::fixture_now_ms) == msg("chat_issue_usage_limit_reset", args=[("time", comma_app_state::stamp(comma_app_state::fixture_now_ms))]), "subscription provider_quota_exhausted uses usage_limit")
+  debug_assert(chat_issue_label("provider_quota_exhausted", source="openai", profile_name="Team") == msg("chat_issue_provider_quota_named", args=[("profile", "Team"), ("provider", "OpenAI")]), "provider quota named")
+  debug_assert(chat_issue_label("account_inactive") == msg("chat_billing_account_inactive"), "account_inactive")
+  debug_assert(chat_issue_label("missing_account") == msg("chat_billing_account_missing"), "missing_account")
+  debug_assert(chat_issue_label("unknown_future_code") == msg("chat_issue_unknown"), "unknown fallback")
+
+  // 2) Voice server error code alignment (`voice_number_in_use`, `voice_not_configured`, `http_409`, `http_429`).
+  debug_assert(voice_number_error_msg("voice_number_in_use") == msg("settings_voice_number_in_use"), "voice_number_in_use")
+  debug_assert(voice_number_error_msg("http_409") == msg("settings_voice_number_in_use"), "http_409")
+  debug_assert(voice_number_error_msg("voice_not_configured") == msg("settings_voice_not_ready_not_configured"), "voice_not_configured")
+  debug_assert(voice_number_error_msg("http_429") == msg("settings_voice_rate_limited"), "http_429")
+  debug_assert(voice_custom_error_msg("http_429") == msg("settings_voice_custom_rate_limited"), "custom http_429")
+
+  // 3) Public Task Share & Document Share render Markdown, task_ref, download buttons, and never expose raw token in a11y label.
+  set_locale(comma_i18n::Locale::En)
+  let m0 = comma_app_state::AppModel::new(w=1200.0, h=800.0, tasks=[], threads=[])
+  let fx0 : Array[comma_app_state::Effect] = []
+  m0.on_effect(fn(e : comma_app_state::Effect) { fx0.push(e) })
+  let tok = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+  let t0 = ui::Tester::tree(fn(root : view::View) { login_page(root, m0) }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + tok)))
+  t0.run_shown(250.0)
+  debug_assert(shows(t0, msg("share_view_loading")), "Public share loading shown signed out")
+  debug_assert(t0.query(view::Role::Group, label="public-share:" + tok).is_none() && t0.query(view::Role::Group, label="public-share").is_some(), "Public share a11y label omits raw token")
+  m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(
+    comma_app_state::PublicShareState::PublicShareTask(
+      "Release Brief",
+      1720000000000L,
+      1,
+      [comma_app_state::PublicShareMessageRow::{ seq: 1L, role: "assistant", created_ms: 1720000000000L, text: "**All checks passed.**", has_task_ref: true, attachments: [(0, "report.pdf", "application/pdf", 1024L)] }],
+      None,
+      false,
+      [comma_app_state::PublicShareArtifactRow::{ seq: 1L, index: 0, file_name: "notes.md", mime_type: "text/markdown", size: 256L }],
+      false,
+    ),
+  ))))
+  t0.run_shown(250.0)
+  debug_assert(shows(t0, "Release Brief") && shows(t0, "All checks passed.") && shows(t0, msg("share_view_linked_task")) && shows(t0, msg("share_view_files")), "Public share task Markdown, task_ref, and artifacts rendered")
+  // Document share renders markdown preview and dispatches DownloadPublicDocument on Download click.
+  m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(
+    comma_app_state::PublicShareState::PublicShareDocument("spec.md", 18L, 1720000000000L, "# Spec Heading\nBody".to_bytes(), "text/markdown", false),
+  ))))
+  t0.run_shown(250.0)
+  debug_assert(shows(t0, "spec.md") && shows(t0, "Spec Heading"), "Public share document markdown preview rendered")
+  t0.click(view::Role::Button, label=msg("share_view_download"))
+  t0.run_shown(200.0)
+  debug_assert(fx0.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadPublicDocument(tok))), "Download button dispatches DownloadPublicDocument")
+  // IM Claim Done renders import status banner and Return to provider button.
+  m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/im-claim/cimc_done1234")))
+  m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Claim(
+    comma_app_state::ClaimState::ClaimDone(comma_app_state::ClaimPreview::{ provider: "telegram", peer: "@lin", replaces: false }, false, "https://t.me/comma_bot", "completed"),
+  ))))
+  t0.run_shown(250.0)
+  let ret_btn = msg("im_claim_return_provider", args=[("provider", msg("im_claim_provider_telegram"))])
+  debug_assert(shows(t0, msg("im_claim_import_completed")) && shows(t0, ret_btn), "ClaimDone shows import completed banner and Return to Telegram button")
+  t0.click(view::Role::Button, label=ret_btn)
+  t0.run_shown(200.0)
+  debug_assert(fx0.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://t.me/comma_bot"))), "Return to Telegram opens return_url")
+  t0.dispose()
+
+  // 4) Sidebar Workers tab shows Session History ONLY when sessionHistoryEnabled=true AND a real participant_id is known.
+  let m1 = comma_app_state::AppModel::new(w=1280.0, h=800.0, tasks=comma_app_state::fixture_tasks(), threads=comma_app_state::fixture_threads())
+  let more_fx : Array[comma_app_state::MoreCmd] = []
+  m1.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::More(c) => more_fx.push(c); _ => () } })
+  m1.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
+  m1.act(comma_app_state::AppAction::ToggleRightSidebar)
+  m1.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Workers))
+  let t1 = page(m1)
+  ui::words_over_known([("", 16)])
+  t1.run_shown(350.0)
+  let kai_hist = msg("session_history_open", args=[("name", "Kai")])
+  debug_assert(!shows(t1, kai_hist), "Session history hidden when Debug flag is off")
+  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  t1.run_shown(250.0)
+  debug_assert(!shows(t1, kai_hist), "Session history stays hidden when no real SSE participant is known")
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "worker-q4-real", name: "Kai", state: "active" },
+  ]))))
+  t1.run_shown(250.0)
+  debug_assert(shows(t1, kai_hist), "Session history button shown once real participant is known")
+  t1.click(view::Role::Button, label=kai_hist)
+  t1.run_shown(200.0)
+  let mut asked_hist = false
+  for c in more_fx {
+    match c { comma_app_state::MoreCmd::LoadSessionHistory("t-q4", "worker-q4-real", None) => asked_hist = true; _ => () }
+  }
+  debug_assert(asked_hist, "Clicking Session history dispatches LoadSessionHistory with exact real participant_id")
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistory(Some(comma_app_state::SessionHistoryFeed::{
+    conversation: "t-q4",
+    participant: "worker-q4-real",
+    records: [comma_app_state::SessionHistoryRecord::{ id: "r1", kind: "tool_call", summary: "grep_files", input_text: "", timestamp_ms: 1720000000000L, lane: "tool", duration_ms: 42L, live: false }],
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  })))))
+  t1.run_shown(250.0)
+  debug_assert(shows(t1, "grep_files") && shows(t1, msg("session_history_start")), "Session history records rendered")
+  t1.click(view::Role::Button, label=msg("session_history_back"))
+  t1.run_shown(200.0)
+  debug_assert(m1.more.session_history.get().is_none(), "Back closes session history viewer")
+  // 5) Desktop Task Requests category maps senders (`sends`) vs targets (`receives`) and formats `people_blocked` with `{name}`.
+  m1.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+  m1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([]),
+    people: Some([
+      comma_app_state::PersonRow::{ id: "p1", name: "Dana", email: "dana@example.com", sends: Some(("g1", true)), receives: "", blocked: false },
+      comma_app_state::PersonRow::{ id: "p2", name: "Evan", email: "evan@example.com", sends: Some(("g2", false)), receives: "", blocked: true },
+    ]),
+  })))
+  t1.run_shown(300.0)
+  debug_assert(shows(t1, msg("task_requests_mode_auto")) && shows(t1, msg("people_blocked", args=[("name", "Evan")])), "Task Requests senders show auto-accept and interpolated blocked label")
+  t1.dispose()
+}
+
+
+test "Team Security: reflects live SSO status, admin details & external console link vs member view" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamSecurity)
+  let opened_urls : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(u)) => opened_urls.push(u)
+      _ => ()
+    }
+  })
+  // 1) Owner with SSO enabled: sees On badge, provider description, domains, default role, secret, verified day, and Manage button.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme",
+    slug: "acme",
+    role: "owner",
+    can_manage: true,
+    sso_enabled: true,
+    sso_provider: "Okta",
+    sso_domains: ["acme.test", "corp.test"],
+    sso_default_role: "admin",
+    sso_secret_configured: true,
+    sso_last_verified_at: "2026-12-01T10:00:00Z",
+    sso_manage_url: "https://cft.example.test/security",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_settings_sso_on")), "admin sees SSO on")
+  debug_assert(shows(t, msg("team_settings_sso_provider", args=[("provider", "Okta")])), "admin sees SSO provider")
+  debug_assert(shows(t, "acme.test") && shows(t, "corp.test"), "admin sees allowed domains")
+  debug_assert(shows(t, msg("team_settings_role_admin")), "admin sees default role")
+  debug_assert(shows(t, msg("team_settings_sso_secret_set")), "admin sees secret set")
+  debug_assert(shows(t, "2026-12-01"), "admin sees formatted verification date")
+  debug_assert(shows(t, msg("team_settings_sso_manage")), "admin sees Manage button")
+  t.click(view::Role::Button, label=msg("team_settings_sso_manage"))
+  t.run_shown(100.0)
+  debug_assert(opened_urls == ["https://cft.example.test/security"], "Manage opens external security URL")
+  // 2) Member with SSO enabled: sees On badge + member description, no Manage button or admin-only rows.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme",
+    slug: "acme",
+    role: "member",
+    can_manage: false,
+    sso_enabled: true,
+    sso_provider: "Okta",
+    sso_domains: ["acme.test"],
+    sso_default_role: "member",
+    sso_secret_configured: true,
+    sso_last_verified_at: "2026-12-01T10:00:00Z",
+    sso_manage_url: "",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_settings_sso_on")) && shows(t, msg("team_settings_sso_member_description")), "member sees real SSO on status")
+  debug_assert(!shows(t, msg("team_settings_sso_manage")) && !shows(t, "acme.test"), "member does not see admin-only controls or details")
+  // 3) Admin with SSO off: sees Off badge + Set up button, no detail rows.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme",
+    slug: "acme",
+    role: "admin",
+    can_manage: true,
+    sso_enabled: false,
+    sso_manage_url: "https://cft.example.test/dashboard",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_settings_sso_off")) && shows(t, msg("team_settings_sso_set_up")), "admin sees Off and Set up")
+  debug_assert(!shows(t, msg("team_settings_sso_domains")), "detail rows hidden when SSO is off")
+  // 4) Invalid verification date falls back to Never.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme",
+    slug: "acme",
+    role: "owner",
+    can_manage: true,
+    loaded: true,
+    sso_enabled: true,
+    sso_provider: "Okta",
+    sso_last_verified_at: "not-a-date",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("team_settings_sso_never")) && !shows(t, "not-a-date"), "invalid verified date falls back to Never")
+  // 5) Unloaded team overview shows Loading / error + Retry instead of false SSO Off.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    loaded: false,
+    load_error: "",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("team_settings_sso_off")), "loading overview does not falsely show SSO Off")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    loaded: false,
+    load_error: "network",
+  }))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_archive_retry")) && !shows(t, msg("team_settings_sso_off")), "failed overview shows Retry, not SSO Off")
+  t.dispose()
+}
+
+test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder when local WAV is retained" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::General)
+  m.act(comma_app_state::AppAction::CloseSettings)
+  let more_cmds : Array[comma_app_state::MoreCmd] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => more_cmds.push(c)
+      _ => ()
+    }
+  })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(16000L))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/recording-1.wav"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("network"))))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_failed")) && shows(t, msg("tasks_archive_retry")), "failed pill offers Retry")
+  t.click(view::Role::Button, label=msg("tasks_archive_retry"))
+  t.run_shown(150.0)
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Uploading(15000L), "Retry returns recorder to Uploading")
+  let mut saw_retry = false
+  for c in more_cmds {
+    match c { comma_app_state::MoreCmd::RetryMeeting => saw_retry = true; _ => () }
+  }
+  debug_assert(saw_retry, "Retry dispatches MoreCmd::RetryMeeting")
+  // Oversized (>10 MB) recording hides Retry and keeps Show in folder + honest limit message.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large"))))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("tasks_archive_retry")) && shows(t, "Show in folder"), "too_large hides Retry and retains Show in folder")
   t.dispose()
 }

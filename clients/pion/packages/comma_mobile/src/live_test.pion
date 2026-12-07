@@ -609,3 +609,21 @@ test "Mobile stream: split UTF-8 and CRLF preserve one event and drop an incompl
   reader.finish()
   debug_assert(titles == ["你好"], "one intact event arrived before EOF")
 }
+
+test "live: Settings Signed-in devices loads sessions from core and revokes a device via HTTP" {
+  let (app, b, nav, t) = live_phone(false)
+  demo_sign_in(b)
+  t.run_shown(600.0)
+  nav.select(Tab::Settings)
+  t.run_shown(600.0)
+  t.act(view::Role::Button, view::Action::Activate, label="Signed-in devices")
+  t.run_shown(600.0)
+  debug_assert(nav.settings_path.get() == [SettingsPage::Sessions], "Signed-in devices pushed")
+  let words = drawn_words(t)
+  debug_assert(words.contains("MacBook Pro") && words.contains("iPhone") && words.contains("Chrome"), "core sessions rendered via OpenArea(\"privacy\"): \{words.join(" | ")}")
+  t.click(view::Role::Button, label="iPhone")
+  t.run_shown(400.0)
+  debug_assert(posted(app, "DELETE", "/v1/comma/auth/sessions/s_phone") == 1, "revoking iPhone sends DELETE to core")
+  debug_assert(!drawn_words(t).contains("iPhone"), "revoked iPhone disappears from list")
+  t.dispose()
+}

@@ -17,8 +17,6 @@ fn gate_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
-  ui::words_over_known([("", 8)])
-  ui::sizes_across_known([("", 1)])
   t.run_shown(600.0)
   t
 }
@@ -247,7 +245,7 @@ test "parity gate: Settings' dialog at (130, 75, 1180, 750); a Team Workspace's 
   let m = comma_app_state::AppModel::new()
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Release", color: "#3B82F6", description: "", created_ms: 0L }]),
+    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Release", color: "#3B82F6", description: "", created_ms: 0L, task_count: None }]),
   })))
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
   let t = gate_page(m)
@@ -308,7 +306,7 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = gate_page(m)
   let row = fn(id : String, title : String, text : String, url : String) -> comma_app_state::RoutineItem {
-    comma_app_state::RoutineItem::{ id, title, text, action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt: "Look into " + title, href: "" }), source_id: if url == "" { "" } else { "s-" + id }, source_url: url, image_url: "" }
+    comma_app_state::RoutineItem::{ id, title, text, action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt: "Look into " + title, href: "" }), source_id: if url == "" { "" } else { "s-" + id }, source_url: url, image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, quote: text, link_href: url } }
   }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
@@ -332,17 +330,13 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
   let (ax, ay, _aw, ah) = t.all(view::Role::Button, label=msg("home_review_action_start_task"))[0].rect
   let (cx, cy, _cw, ch) = t.all(view::Role::Button, label="Mark as done")[0].rect
   debug_assert((ay + ah / 2.0 - (cy + ch / 2.0)).abs() < 0.5 && cx > ax + 200.0, "one footer line, the round actions at its end")
-  // (Edit in chat puts its prompt in the composer; Remind later takes the card away for now)
+  // (Edit in chat stages its prompt as a tile in Home's composer, its words left as they are; Remind later takes the
+  // card away for now)
   let (ex, ey, ew, eh) = t.all(view::Role::Button, label=msg("home_review_edit_in_chat"))[0].rect
   t.tap(ex + ew / 2.0, ey + eh / 2.0)
   t.run_shown(200.0)
-  let mut staged = false
-  for f in t.all(view::Role::TextField) {
-    if f.value == "Look into Review the next mock issue" {
-      staged = true
-    }
-  }
-  debug_assert(staged, "its prompt in Home's composer:\n\{gate_dump(t)}")
+  debug_assert(m.snippets_for("home").length() == 1 && m.snippets_for("home")[0].text == "Look into Review the next mock issue", "its prompt staged in Home's composer:\n\{gate_dump(t)}")
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_show_in_text_field_named", args=[("name", "Look into Review the next mock issue")])) is Some(_), "its tile")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeReview("routine:r2", m.clock.get() + 3600000L)))
   t.run_shown(400.0)
   debug_assert(!gate_shows(t, "Team follow-ups") && gate_shows(t, "1"), "snoozed: gone till later, the count follows")
@@ -602,4 +596,132 @@ test "parity gate: Settings Team Members search input is 36px (ControlSm), windo
   let (_lx, _ly, lw, lh) = gate_rect(lt, view::Role::Group, "Comma")
   debug_assert(lw == 64.0 && lh == 64.0 && lm.app_channel() == "staging", "web login logo is 64x64 on staging channel: \{lw}x\{lh}")
   lt.dispose()
+}
+
+test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popover, and Loops join active pill & grouped sections" {
+  let base = comma_app_state::fixture_tasks()[0]
+  let mk = fn(id : String, title : String, state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ ..base, id, title, state }
+  }
+  // 1) Two NeedsReview items + 1 InProgress + 1 Loop
+  let m = comma_app_state::AppModel::new(tasks=[
+    mk("r-1", "Approve release notes", comma_app_state::TaskState::NeedsReview),
+    mk("r-2", "Confirm staging budget", comma_app_state::TaskState::NeedsReview),
+    mk("p-1", "Build client bundle", comma_app_state::TaskState::InProgress),
+    mk("l-1", "Hourly health check", comma_app_state::TaskState::Loops),
+  ])
+  let t = gate_page(m)
+  // +1 button opens attention popover with both NeedsReview tasks
+  let more_aria = msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])
+  debug_assert(gate_shows(t, "+1") && t.query(view::Role::Button, label=more_aria) is Some(_), "focus strip shows +1 attention button")
+  t.click(view::Role::Button, label=more_aria)
+  t.run_shown(300.0)
+  debug_assert(gate_shows(t, msg("chat_dock_attention_title", args=[("formattedCount", "2")])) && gate_shows(t, "Confirm staging budget"), "attention popover lists all NeedsReview items")
+  // Close attention popover, then open active pill and verify In progress & Loops sections
+  t.click(view::Role::Button, label=msg("chat_dock_close"))
+  t.run_shown(200.0)
+  debug_assert(!gate_shows(t, msg("chat_dock_attention_title", args=[("formattedCount", "2")])), "closing attention popover hides it")
+  t.tap_text("2 running")
+  t.run_shown(300.0)
+  debug_assert(gate_shows(t, msg("chat_dock_section_in_progress")) && gate_shows(t, msg("chat_dock_section_loops")) && gate_shows(t, "Hourly health check"), "active popover splits In progress and Loops sections")
+  // Close active popover, then click the focus strip button inside the dock panel to open top NeedsReview task
+  t.click(view::Role::Button, label=msg("chat_dock_close"))
+  t.run_shown(200.0)
+  let (dx, dy, dw, dh) = gate_rect(t, view::Role::Group, msg("chat_task_panel_label"))
+  let mut clicked_focus = false
+  for b in t.all(view::Role::Button, label="Approve release notes") {
+    let (bx, by, bw, bh) = b.rect
+    if bx >= dx && bx + bw <= dx + dw + 1.0 && by >= dy && by + bh <= dy + dh + 1.0 {
+      t.tap(bx + bw / 2.0, by + bh / 2.0)
+      clicked_focus = true
+      break
+    }
+  }
+  t.run_shown(300.0)
+  debug_assert(clicked_focus && m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("r-1")), "clicking focus strip opens top NeedsReview task")
+  t.dispose()
+  // 2) Loops-only active tasks use chat_dock_active_loops_count ("1 Loop")
+  let ml = comma_app_state::AppModel::new(tasks=[
+    mk("l-only", "Nightly backup loop", comma_app_state::TaskState::Loops),
+  ])
+  let tl = gate_page(ml)
+  debug_assert(gate_shows(tl, "1 Loop"), "loops-only dock pill shows 1 Loop: \{gate_words(tl).join(" | ")}")
+  tl.dispose()
+}
+
+test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog resets & handles sole_owner_must_transfer, Web prompts for desktop app" {
+  // 1) Inbox renders Team Workspace invitations and dispatches Accept with binding_version
+  let mi = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+  let inv_fx : Array[comma_app_state::Effect] = []
+  mi.on_effect(fn(e : comma_app_state::Effect) { inv_fx.push(e) })
+  gate_more(mi, comma_app_state::MoreFeed::Invitations([
+    comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 2L, org_name: "Acme Lab", invited_by: "Alex", comma_email: "lin@acme.comma.surf" },
+  ], []))
+  let ti = gate_page(mi)
+  ui::words_over_known([("", 4)])
+  debug_assert(gate_shows(ti, msg("workspace_invitation_section")) && gate_shows(ti, msg("workspace_invitation_title", args=[("orgName", "Acme Lab")])), "Inbox shows pending workspace invitation")
+  ti.click(view::Role::Button, label=msg("workspace_invitation_accept"))
+  ti.run_shown(200.0)
+  debug_assert(inv_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AcceptInvitation("b-inv-1", 2L))), "Accept dispatches AcceptInvitation with binding_version")
+  ti.dispose()
+
+  // 2) Org General Leave Team opens confirmation dialog, handles real sole_owner_must_transfer code, and resets error on reopen
+  let mt = comma_app_state::AppModel::new()
+  let team_fx : Array[comma_app_state::Effect] = []
+  mt.on_effect(fn(e : comma_app_state::Effect) { team_fx.push(e) })
+  mt.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  mt.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  let base_team = comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme Studio",
+    slug: "acme",
+    role: "member",
+    can_manage: false,
+    member_count: 2,
+    seat_limit: 10,
+  }
+  gate_more(mt, comma_app_state::MoreFeed::Team(base_team))
+  let tt = gate_page(mt)
+  tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  tt.run_shown(300.0)
+  debug_assert(gate_shows(tt, msg("team_settings_leave_title")), "Leave button opens confirmation dialog")
+  tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  tt.run_shown(200.0)
+  debug_assert(team_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LeaveTeam)), "confirming dialog dispatches LeaveTeam")
+  // Server refuses with sole_owner_must_transfer: dialog stays open and shows transfer prompt
+  gate_more(mt, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..base_team, leave_failed: "sole_owner_must_transfer" }))
+  tt.run_shown(300.0)
+  debug_assert(gate_shows(tt, msg("team_settings_sole_owner_title")) && tt.query(view::Role::Button, label=msg("team_settings_go_to_members")) is Some(_), "sole_owner_must_transfer keeps dialog open with Go to members action")
+  // Cancel and reopen: stale blocked state is cleared
+  tt.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  tt.run_shown(300.0)
+  tt.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  tt.run_shown(300.0)
+  debug_assert(gate_shows(tt, msg("team_settings_leave_title")) && !gate_shows(tt, msg("team_settings_sole_owner_title")), "reopening Leave dialog resets prior blocked state")
+  tt.dispose()
+
+  // 3) Web General settings keeps desktop-only rows visible and opens DesktopAppPrompt on toggle (matching React)
+  let mw = comma_app_state::AppModel::new(platform=comma_app_state::Platform::Linux)
+  let web_fx : Array[comma_app_state::Effect] = []
+  mw.on_effect(fn(e : comma_app_state::Effect) { web_fx.push(e) })
+  gate_more(mw, comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))
+  mw.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let tw = gate_page(mw)
+  debug_assert(gate_shows(tw, msg("settings_launch_at_login")) && gate_shows(tw, msg("settings_show_in_dock")), "Web keeps desktop-only rows visible to offer the desktop app")
+  tw.click(view::Role::Switch, label=msg("settings_launch_at_login"))
+  tw.run_shown(300.0)
+  debug_assert(gate_shows(tw, msg("desktop_app_required_title")), "toggling Launch at login on Web opens DesktopAppPrompt")
+  debug_assert(!web_fx.contains(comma_app_state::Effect::LaunchAtLogin(true)), "Web toggle never dispatches native LaunchAtLogin")
+  tw.click(view::Role::Button, label=msg("desktop_app_required_download"))
+  tw.run_shown(300.0)
+  debug_assert(web_fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://comma.surf/download"))), "Download opens https://comma.surf/download")
+  tw.dispose()
+
+  // 4) Deep-linked task not in paged tasks falls back to ThreadTitleLoaded in task_detail_page header
+  let md = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-unpaged-42")), tasks=[])
+  md.act(comma_app_state::AppAction::ThreadTitleLoaded("t-unpaged-42", "Quarterly Security Review"))
+  let td = gate_page(md)
+  debug_assert(gate_shows(td, "Quarterly Security Review"), "task_detail_page header renders ThreadTitleLoaded fallback when task is not in paged m.tasks")
+  td.dispose()
 }

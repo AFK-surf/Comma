@@ -1,0 +1,216 @@
+// Drive's preview gates (drive.pion): a PDF fills the panel's height and a picture its width, the file's facts
+// below them; a file's text arriving leaves the list scrolled where it was with the same rows; plain text, a table,
+// YAML, a web page's source, an SVG, audio and video each preview, audio playing in the player.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn dpg_drawn_has(t : ui::Tester, needle : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+fn dpg_file(id : String, name : String, kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther, size~ : Int64 = 2048L, body~ : String = "") -> comma_app_state::DriveFile {
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body }
+}
+
+fn dpg_reader(bytes : Map[String, Bytes]) -> Unit {
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
+    match bytes.get(id) {
+      Some(b) => Some(Ok(b))
+      None => None
+    }
+  }))
+}
+
+fn dpg_three(n : Int) -> String {
+  if n < 10 { "00\{n}" } else if n < 100 { "0\{n}" } else { "\{n}" }
+}
+
+test "P1-014 preview: a PDF fills the panel's height below its bars, a picture its width at its own ratio, the facts below" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = m.files.get().copy()
+  files.push(dpg_file("p-plan", "ten-pages.pdf", kind=comma_app_state::FileKind::KindPdf, size=409600L))
+  files.push(dpg_file("p-wide", "wide-1600x1200.png", kind=comma_app_state::FileKind::KindImage, size=4096L))
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  let bytes : Map[String, Bytes] = Map::new()
+  dpg_reader(bytes)
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-plan")))
+  t.run_shown(600.0)
+  let panel = t.get(view::Role::Group, label=msg("drive_preview_sidebar")).rect
+  let area = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
+  let pdf = t.get(view::Role::Group, label="web-view-host:p-plan").rect
+  // (old: the slot was `h-72`, 288 tall, whatever the panel's height)
+  debug_assert((pdf.3 - (panel.3 - 44.0 - 44.0)).abs() <= 1.0 && pdf.3 >= 600.0, "the PDF is the panel less its two bars: pdf \{pdf.3}, panel \{panel.3}")
+  debug_assert((pdf.3 - area.3).abs() <= 1.0 && (pdf.2 - area.2).abs() <= 1.0, "it fills what scrolls, edge to edge: pdf \{pdf.2}×\{pdf.3}, area \{area.2}×\{area.3}")
+  let size_row = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(size_row.1 >= pdf.1 + pdf.3 - 1.0, "the facts below it: \{size_row.1} under \{pdf.1 + pdf.3}")
+  t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 400.0)
+  t.run_shown(400.0)
+  let seen_row = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(seen_row.1 > area.1 && seen_row.1 + seen_row.3 <= area.1 + area.3 + 1.0, "scrolled to, the facts in sight: \{seen_row.1} in \{area.1}..\{area.1 + area.3}")
+  // (a 4:3 picture, 1600 × 1200's ratio: across the 408 the panel's `p-xl` leaves, 306 tall; old: within `h-56`, 224)
+  bytes.set("p-wide", png_of(160, 120, fn(_x : Int, _y : Int) { 0x3366CC }))
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-wide")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_shown(600.0)
+  let pic = t.get(view::Role::Group, label="wide-1600x1200.png").rect
+  debug_assert((pic.2 - 408.0).abs() <= 4.0 && (pic.3 - pic.2 * 1200.0 / 1600.0).abs() <= 2.0, "the picture across the width at its ratio: \{pic.2}×\{pic.3}")
+  let meta = match t.rect_of(msg("drive_preview_meta_size")) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(meta.1 >= pic.1 + pic.3, "the facts below the picture")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "P1-049 list: a Markdown file's text arriving leaves the list scrolled where it was, the row opened the same node" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<200 {
+    files.push(dpg_file("md-\{i}", "x-" + dpg_three(i) + ".md", kind=comma_app_state::FileKind::KindMarkdown, size=120L))
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "s-smoke", name: "Smoke Workspace", remote: true, synced: true }], files))
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(400.0)
+  let first = t.get(view::Role::Button, label="x-000.md").rect
+  let second = t.get(view::Role::Button, label="x-001.md").rect
+  let pitch = second.1 - first.1
+  let list = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
+  t.wheel(list.0 + list.2 / 2.0, list.1 + list.3 / 2.0, 2000.0)
+  t.run_shown(600.0)
+  // (the row in the middle of what shows now)
+  let mut opened = ""
+  let mut k = 0
+  for i in 0..<200 {
+    match t.query(view::Role::Button, label="x-" + dpg_three(i) + ".md") {
+      Some(n) => if opened == "" && n.rect.1 >= list.1 + list.3 / 2.0 { opened = "x-" + dpg_three(i) + ".md"; k = i }
+      None => ()
+    }
+  }
+  debug_assert(opened != "", "a row in the middle")
+  let before = t.get(view::Role::Button, label=opened)
+  let offset = first.1 + k.to_double() * pitch - before.rect.1
+  debug_assert((offset - 2000.0).abs() <= 1.0, "scrolled to 2000: \{offset}")
+  t.click(view::Role::Button, label=opened)
+  t.run_shown(600.0)
+  // (the list's row, not the preview's tab of the same name)
+  let in_list = fn() { t.get(view::Role::Button, label=opened, within=t.get(view::Role::ScrollArea, label=msg("drive_files"))) }
+  let clicked = in_list()
+  // (the text read for the preview: the listing given again with it, as the bridge gives it)
+  let with_text : Array[comma_app_state::DriveFile] = []
+  for f in m.files.get() {
+    with_text.push(if f.id == "md-\{k}" { comma_app_state::DriveFile::{ ..f, body: "# Read\n\nThe text arrived.\n" } } else { f })
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), with_text))
+  t.run_shown(600.0)
+  debug_assert(shows(t, "The text arrived."), "the text in the preview")
+  let after = in_list()
+  // (old: the whole list made again for the new text, scrolled back to its top, every row a new node)
+  debug_assert((after.rect.1 - clicked.rect.1).abs() <= 1.0, "where it was: \{clicked.rect.1} -> \{after.rect.1}")
+  debug_assert(after.id == clicked.id, "the same row: node \{clicked.id} -> \{after.id}")
+  t.dispose()
+}
+
+test "P1-102 preview: text, a table, YAML, a web page, an SVG, audio (played) and video each show; none says there is no preview" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let files = m.files.get().copy()
+  let kinds : Array[(String, String, String)] = [
+    ("k-txt", "a.txt", "plain words from a.txt"),
+    ("k-csv", "a.csv", "name,qty\napples,3\n\"pears, ripe\",5\n"),
+    ("k-yaml", "a.yaml", "release_channel: staging\nreplicas: 3\n"),
+    ("k-html", "a.html", "<html><body><h1>page_heading_here</h1></body></html>"),
+    ("k-log", "a.log", "2026-12-07 boot finished"),
+    ("k-svg", "a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\"><rect width=\"200\" height=\"100\" fill=\"#36c\"/></svg>"),
+  ]
+  for x in kinds {
+    files.push(dpg_file(x.0, x.1, size=x.2.length().to_int64()))
+  }
+  files.push(dpg_file("k-wav", "a.wav", size=4096L))
+  files.push(dpg_file("k-mp4", "a.mp4", size=4096L))
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+  let bytes : Map[String, Bytes] = Map::new()
+  for x in kinds {
+    bytes.set(x.0, x.2.to_bytes())
+  }
+  bytes.set("k-wav", "RIFF0000WAVEfmt ".to_bytes())
+  bytes.set("k-mp4", "0000ftypisom".to_bytes())
+  dpg_reader(bytes)
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_shown(400.0)
+  let open = fn(id : String) {
+    m.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+    t.run_shown(500.0)
+  }
+  let unavailable = msg("file_preview_unavailable")
+  open("k-txt")
+  debug_assert(dpg_drawn_has(t, "plain words from a.txt") && !shows(t, unavailable), "the text as it is")
+  open("k-csv")
+  debug_assert(t.query(view::Role::Table, label="a.csv") is Some(_) && shows(t, "qty") && shows(t, "apples") && shows(t, "pears, ripe") && shows(t, "5"), "a table, a quoted cell whole")
+  open("k-yaml")
+  debug_assert(dpg_drawn_has(t, "release_channel") && dpg_drawn_has(t, "staging"), "the YAML as code")
+  open("k-html")
+  debug_assert(dpg_drawn_has(t, "page_heading_here") && !shows(t, unavailable), "the page's source")
+  open("k-log")
+  debug_assert(dpg_drawn_has(t, "boot finished"), "the log as it is")
+  open("k-svg")
+  let svg = t.get(view::Role::Group, label="a.svg").rect
+  debug_assert((svg.3 - svg.2 / 2.0).abs() <= 2.0 && svg.2 > 300.0 && !shows(t, unavailable), "the SVG across the width at its viewBox's 2:1: \{svg.2}×\{svg.3}")
+  open("k-wav")
+  debug_assert(t.query(view::Role::Group, label="a.wav") is Some(_) && t.query(view::Role::Slider, label="Seek") is Some(_), "the player: \{t.views().length()}")
+  let before = t.views().length()
+  t.click(view::Role::Button, label="Play")
+  let mut player = -1
+  let seen = t.views()
+  for i in before..<seen.length() {
+    let line = seen[i]
+    if line.starts_with("control ") && line.ends_with(" 1 0") {
+      let parts = line.split(" ")
+      match parts[1].to_string().to_double() {
+        Some(v) => player = v.to_int()
+        None => ()
+      }
+    }
+  }
+  debug_assert(player >= 0, "Play asks the host's player to play")
+  t.set_player(player, duration=10000.0, position=3000.0, playing=true)
+  t.run_shown(200.0)
+  debug_assert(shows(t, "0:03") && t.query(view::Role::Button, label="Pause") is Some(_), "playing, its time gone on")
+  open("k-mp4")
+  debug_assert(t.query(view::Role::Group, label="a.mp4") is Some(_) && !shows(t, unavailable), "the video in the player")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "P1-102 kinds: names map to their previews; a CSV's quotes, line breaks and bounds" {
+  debug_assert(comma_app_state::preview_as("a.TXT") == comma_app_state::PreviewAs::AsText && comma_app_state::preview_as("x.log") == comma_app_state::PreviewAs::AsText, "text")
+  debug_assert(comma_app_state::preview_as("a.csv") == comma_app_state::PreviewAs::AsTable && comma_app_state::preview_as("a.tsv") == comma_app_state::PreviewAs::AsTable, "tables")
+  debug_assert(comma_app_state::preview_as("a.yaml") == comma_app_state::PreviewAs::AsCode && comma_app_state::preview_as("a.yml") == comma_app_state::PreviewAs::AsCode, "YAML as code")
+  debug_assert(comma_app_state::preview_as("a.html") == comma_app_state::PreviewAs::AsHtml && comma_app_state::preview_as("a.htm") == comma_app_state::PreviewAs::AsHtml, "web pages")
+  debug_assert(comma_app_state::preview_as("a.svg") == comma_app_state::PreviewAs::AsSvg, "SVG")
+  for e in ["mp3", "wav", "ogg", "aac", "m4a", "flac"] {
+    debug_assert(comma_app_state::preview_as("a." + e) == comma_app_state::PreviewAs::AsAudio, "audio: \{e}")
+  }
+  for e in ["mp4", "webm", "mov", "m4v"] {
+    debug_assert(comma_app_state::preview_as("a." + e) == comma_app_state::PreviewAs::AsVideo, "video: \{e}")
+  }
+  debug_assert(comma_app_state::preview_as("a.zip") == comma_app_state::PreviewAs::AsNone && !comma_app_state::preview_reads_bytes("a.zip"), "no preview, nothing read")
+  debug_assert(comma_app_state::preview_reads_bytes("a.wav") && !comma_app_state::preview_reads_bytes("a.md") && !comma_app_state::preview_reads_bytes("a.ts"), "bytes for the new kinds; Markdown and code by their text")
+  let (rows, cut) = table_rows("a,\"b,c\"\r\n\"say \"\"hi\"\"\",\"two\nlines\"\nlast", 0x2C)
+  debug_assert(!cut && rows == [["a", "b,c"], ["say \"hi\"", "two\nlines"], ["last"]], "quotes, CRLF, a line break in a field: \{rows.length()} rows")
+  let long = StringBuilder::new()
+  for i in 0..<(sheet_rows_max + 5) {
+    long.write_string("r\{i}\n")
+  }
+  let (many, more) = table_rows(long.to_string(), 0x2C)
+  debug_assert(many.length() == sheet_rows_max && more, "at most \{sheet_rows_max} rows, said cut")
+  debug_assert(svg_ratio("<svg width=\"300px\" height=\"150px\">") == Some(2.0) && svg_ratio("<svg viewBox=\"0 0 30 60\">") == Some(0.5) && svg_ratio("<svg>") == None, "an SVG's ratio")
+}

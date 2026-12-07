@@ -107,7 +107,7 @@ export function stationTaskIndex(store: StationStore): (host: string) => Station
   return (host) => ({
     epoch: () => store.taskIndexEpoch(),
     rev: () => store.taskIndexRev(),
-    since: (since, limit) => store.taskIndexSince(since, limit),
+    since: (since, limit) => store.taskIndexSince(since, limit, host),
     prune: (through) => {
       held.set(host, through);
       store.pruneTaskIndexTombstones(Math.min(...held.values()));
@@ -187,7 +187,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string, onOwnC
                 tasks,
                 agentsIdle: () => stationIdle(store),
                 archive: stationArchiveState(cfg.root, data, () => store.listSessions().length),
-                relay,
+                relay: typeof relay.forHost === "function" ? relay.forHost(host) : relay,
                 profiles,
                 place: place ? stationPlace(data) : undefined,
                 access,

@@ -152,15 +152,47 @@ defmodule CommaWeb.IMessageIntegration do
   defp release_photon_assignment(_link), do: :ok
 
   @doc """
-  Authenticates a Photon webhook delivery and wakes the Photon receiver.
+  Authenticates a Photon webhook delivery, logs asynchronous send failures,
+  and wakes the Photon receiver for inbound messages.
   The delivery is a wake-up signal only: the receiver reads received Messages
   from the Photon API, so the payload grants nothing.
   """
   def photon_webhook(raw_body, id, timestamp, signature) do
     with :ok <- require_configured("photon"),
          :ok <- PhotonIMessage.verify_webhook(raw_body, id, timestamp, signature) do
-      CommaWeb.IMessagePhotonRuntime.poke(PhotonIMessage.webhook_message(raw_body))
+      case PhotonIMessage.webhook_event(raw_body) do
+        {:received, message} ->
+          CommaWeb.IMessagePhotonRuntime.poke(message)
+
+        {:failed, info} ->
+          log_photon_message_failed(info)
+          :ok
+
+        :ignore ->
+          :ok
+      end
     end
+  end
+
+  defp log_photon_message_failed(%{content_type: type} = info)
+       when type in ["space.typing.update", "space.profile.share"] do
+    Logger.info("imessage_photon_auxiliary_message_failed",
+      message_id: info.message_id,
+      space_id: info.space_id,
+      content_type: info.content_type,
+      failure_code: info.failure_code
+    )
+  end
+
+  defp log_photon_message_failed(info) do
+    Logger.warning("imessage_photon_message_failed",
+      message_id: info.message_id,
+      space_id: info.space_id,
+      content_type: info.content_type,
+      failure_code: info.failure_code,
+      failure_message: info.failure_message,
+      message_transport: info.message_transport
+    )
   end
 
   def handle_event(%{"type" => "message", "message" => message} = event) when is_map(message) do

@@ -154,11 +154,11 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
     for (const row of [replyOne, replyTwo]) {
       await expect(row.locator(".comma-chat-assistant-source-avatar")).toHaveCSS(
         "width",
-        "16px"
+        "24px"
       );
       await expect(row.locator(".comma-chat-assistant-source-avatar")).toHaveCSS(
         "height",
-        "16px"
+        "24px"
       );
     }
     const [a, b, c, d] = await Promise.all([

@@ -61,11 +61,6 @@ const providerPages = {
     callbackPort: 54545,
     path: "/callback",
   },
-  gemini: {
-    authorize: "https://accounts.google.com/o/oauth2/v2/auth",
-    callbackPort: 51121,
-    path: "/oauth-callback",
-  },
 } as const;
 
 const loopbackUrl = (
@@ -84,7 +79,7 @@ const providerPage = (provider: keyof typeof providerPages, state = "expected") 
 };
 
 describe("a subscription's sign-in through the desktop's loopback listener", () => {
-  it.each(["codex", "claude", "gemini"] as const)(
+  it.each(["codex", "claude"] as const)(
     "%s: the browser's return with the sign-in's state finishes it, once; another state is shown invalid",
     async (provider) => {
       const t = setup();

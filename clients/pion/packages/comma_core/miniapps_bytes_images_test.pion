@@ -1,0 +1,112 @@
+// An app's bytes kept byte for byte through the broker (P1-190): a Drive file written from an ArrayBuffer and read
+// back, a backend request's Uint8Array body; and an app's icon and cover read with the access path (P1-083).
+
+import "comma_protocol"
+import "json"
+
+let MB_APP : String = "{\"id\":\"a_pix\",\"slug\":\"pix\",\"workspace_id\":\"ws_1\",\"name\":\"Pix\",\"description\":\"\",\"visibility\":\"workspace\",\"status\":\"active\",\"live_version\":2,\"latest_version\":2,\"capabilities\":[\"identity.basic\",\"drive.app_folder\"],\"grants\":[\"identity.basic\",\"drive.app_folder\"],\"storage\":[],\"has_backend\":true}"
+
+fn mb_opened() -> FakeHost {
+  let h = signed_in_host()
+  ma_cmd(h, MiniAppCmd::OpenSession("k", "main", "a_pix", comma_protocol::MiniAppVia::ViaWorkspace("ws_1"), "mac", None))
+  debug_assert(h.respond("POST", "/v1/comma/apps/a_pix/open", 200, "{\"app\":" + MB_APP + ",\"version\":2,\"digest\":\"sha256:pix2\",\"viewer\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"guest\":false}"), "opened")
+  h
+}
+
+// (a PNG's signature cut short, a 0xFF and a NUL: none of it UTF-8 text)
+fn mb_bytes() -> Bytes {
+  let b = Bytes::new(6)
+  let xs = [0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00]
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn mb_body(h : FakeHost, method : String, path : String) -> Option[(Bytes, String)] {
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(path) {
+      match r.req.body {
+        Some(b) => return Some((b.to_bytes(), comma_protocol::header_value(r.req.headers, "content-type").unwrap_or("")))
+        None => return Some((Bytes::new(0), ""))
+      }
+    }
+  }
+  None
+}
+
+test "mini apps P1-190: bytes written to Drive go byte for byte and read back the same" {
+  let h = mb_opened()
+  let b64 = comma_protocol::mini_app_bytes_json(mb_bytes())
+  let args = comma_protocol::encode(comma_protocol::jobj([("path", comma_protocol::jstr("logo.png")), ("data", b64)]))
+  ma_cmd(h, MiniAppCmd::Invoke("k", "1", "drive.write", args, false))
+  match mb_body(h, "PUT", "/v1/comma/apps/a_pix/drive/file?path=logo.png") {
+    Some((body, kind)) => {
+      debug_assert(body == mb_bytes(), "the PUT's body is the app's 6 bytes: \{body.length()}")
+      debug_assert(kind == "application/octet-stream", "sent as bytes, not text: " + kind)
+    }
+    None => debug_assert(false, "no PUT")
+  }
+  debug_assert(h.respond("PUT", "/v1/comma/apps/a_pix/drive/file", 200, "{\"status\":\"ok\"}"), "written")
+  debug_assert(ma_take(h, "1").get_str("status") == Some("done"), "done")
+  ma_cmd(h, MiniAppCmd::Invoke("k", "2", "drive.read", "{\"path\":\"logo.png\"}", false))
+  debug_assert(h.respond_bytes("GET", "/v1/comma/apps/a_pix/drive/file?path=logo.png", 200, mb_bytes()), "read")
+  let back = ma_take(h, "2").get("value").unwrap_or(json::Json::Null).get("data").unwrap_or(json::Json::Null)
+  debug_assert(comma_protocol::encode(back) == comma_protocol::encode(comma_protocol::mini_app_bytes_json(mb_bytes())), "read back the same bytes")
+  // (text stays text)
+  ma_cmd(h, MiniAppCmd::Invoke("k", "3", "drive.write", "{\"path\":\"a.txt\",\"data\":\"héllo\"}", false))
+  match mb_body(h, "PUT", "/v1/comma/apps/a_pix/drive/file?path=a.txt") {
+    Some((body, kind)) => debug_assert(body.to_string() == "héllo" && kind.starts_with("text/plain"), "text as UTF-8 text")
+    None => debug_assert(false, "no text PUT")
+  }
+}
+
+test "mini apps P1-190: a backend request's bytes body reaches the backend byte for byte" {
+  let h = mb_opened()
+  let args = comma_protocol::encode(comma_protocol::jobj([("path", comma_protocol::jstr("/upload")), ("method", comma_protocol::jstr("POST")), ("headers", comma_protocol::jobj([("content-type", comma_protocol::jstr("image/png"))])), ("body", comma_protocol::mini_app_bytes_json(mb_bytes()))]))
+  ma_cmd(h, MiniAppCmd::Invoke("k", "1", "backend.fetch", args, false))
+  match mb_body(h, "POST", "/v1/comma/apps/a_pix/backend/upload") {
+    Some((body, kind)) => debug_assert(body == mb_bytes() && kind == "image/png", "the backend gets the 6 bytes")
+    None => debug_assert(false, "no backend request")
+  }
+  // (anything else is no body)
+  ma_cmd(h, MiniAppCmd::Invoke("k", "2", "backend.fetch", "{\"path\":\"/x\",\"method\":\"POST\",\"body\":{\"n\":1}}", false))
+  debug_assert(ma_take(h, "2").get_str("code") == Some("invalid"), "an object is refused")
+}
+
+test "mini apps P1-083: an app's icon and cover are read once through the access path; other URLs never" {
+  let h = signed_in_host()
+  let via = comma_protocol::MiniAppVia::ViaWorkspace("ws_1")
+  let cover = "/v1/comma/apps/a_pix/cover?v=2"
+  ma_cmd(h, MiniAppCmd::ReadImage(cover, via))
+  debug_assert(h.core.mini_app_image(cover, via) == Some(MiniAppImage::ImageLoading), "being read")
+  debug_assert(ma_sent_header(h, cover, "x-comma-app-via") == "workspace/ws_1", "with the access path")
+  let png = mb_bytes()
+  match h.find("GET", cover) {
+    Some(r) => h.answer_id(r.id, 200, [("content-type", "image/png")], png)
+    None => debug_assert(false, "not asked")
+  }
+  debug_assert(h.core.mini_app_image(cover, via) == Some(MiniAppImage::ImageReady(png, "image/png")), "read")
+  let asked = h.sent.length()
+  ma_cmd(h, MiniAppCmd::ReadImage(cover, via))
+  debug_assert(h.sent.length() == asked, "kept: never read again")
+  // (none to show: a 404, or not an image)
+  let icon = "/v1/comma/apps/a_pix/icon?v=2"
+  ma_cmd(h, MiniAppCmd::ReadImage(icon, via))
+  debug_assert(h.respond("GET", icon, 404, "{\"error\":\"not_found\"}"), "icon asked")
+  debug_assert(h.core.mini_app_image(icon, via) == Some(MiniAppImage::ImageNone), "none")
+  ma_cmd(h, MiniAppCmd::ReadImage("https://evil.example/x.png", via))
+  ma_cmd(h, MiniAppCmd::ReadImage("/v1/comma/me/profile", via))
+  debug_assert(h.sent.length() == asked + 1, "only an app's image paths are read")
+}
+
+test "mini apps P1-185: the list says whether it was read" {
+  let h = signed_in_host()
+  ma_cmd(h, MiniAppCmd::OpenApps)
+  debug_assert(!h.core.mini_apps().loaded && h.core.mini_apps().loading, "being read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/apps", 500, "{\"error\":\"boom\"}"), "asked")
+  debug_assert(!h.core.mini_apps().loaded && h.core.mini_apps().error is Some(_), "not read")
+  ma_cmd(h, MiniAppCmd::OpenApps)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/apps", 200, "{\"data\":[]}"), "asked again")
+  debug_assert(h.core.mini_apps().loaded && h.core.mini_apps().apps.length() == 0, "read: none")
+}

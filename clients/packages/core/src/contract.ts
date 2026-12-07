@@ -2379,7 +2379,12 @@ export interface StationsValue {
   workspace: string;
   stations: StationRow[];
   /** This device's connections to the stations of the person's own computers, when the host keeps them. */
-  ownComputers?: { id: string; link: StationRow["link"] }[];
+  ownComputers?: {
+    id: string;
+    name?: string;
+    deviceId?: string;
+    link: StationRow["link"];
+  }[];
   /** The first read is under way with nothing kept. */
   loading: boolean;
   /** Why the last read failed. */
@@ -7501,7 +7506,7 @@ export interface Calls {
     result: ModelProfile;
   };
   /**
-   * Signs a Codex, Claude or Gemini subscription in through the browser, which comes back to the desktop app's loopback
+   * Signs a Codex or Claude subscription in through the browser, which comes back to the desktop app's loopback
    * listener; the profiles are read again. One at a time (a newer call replaces an earlier one); cancelled with the
    * call. Fails `authorization_port_in_use`, `authorization_denied`, `authorization_expired` (15 minutes, or the
    * session ended) or `authorization_failed`.
@@ -7509,7 +7514,7 @@ export interface Calls {
   "models.signIn.loopback": {
     params: {
       workspace: string;
-      provider: "codex" | "claude" | "gemini";
+      provider: "codex" | "claude";
       account?: string;
       version?: string;
     };

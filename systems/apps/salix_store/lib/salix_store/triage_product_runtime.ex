@@ -84,11 +84,13 @@ defmodule SalixStore.TriageProductRuntime do
   defp claim_obligations_from(lane, holder, opts) do
     limit = Keyword.get(opts, :limit, @default_claim)
     lease_ms = Keyword.get(opts, :lease_ms, @default_lease_ms)
+    fresh_only? = Keyword.get(opts, :fresh_only, false)
 
-    if valid_holder?(holder) and valid_limit?(limit) and valid_lease?(lease_ms) do
+    if valid_holder?(holder) and valid_limit?(limit) and valid_lease?(lease_ms) and
+         is_boolean(fresh_only?) do
       token = "triage-product-claim-" <> ULID.generate()
 
-      case Repo.query(claim_sql(lane), [limit, token, lease_ms]) do
+      case Repo.query(claim_sql(lane, fresh_only?), [limit, token, lease_ms]) do
         {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &claim_row(&1, holder))}
         {:error, _reason} -> {:error, :unavailable}
       end
@@ -1238,15 +1240,21 @@ defmodule SalixStore.TriageProductRuntime do
       ),
       do: {:error, :invalid}
 
-  defp claim_sql(lane) do
+  defp claim_sql(lane, fresh_only?) do
     table = obligation_table(lane)
+
+    where_clause =
+      if fresh_only? do
+        "state = 'pending' AND attempts = 0"
+      else
+        "state = 'pending' OR (state = 'claimed' AND lease_until <= statement_timestamp())"
+      end
 
     """
     WITH candidates AS (
       SELECT namespace_key, run_id
       FROM #{table}
-      WHERE state = 'pending'
-         OR (state = 'claimed' AND lease_until <= statement_timestamp())
+      WHERE #{where_clause}
       ORDER BY inserted_at, namespace_key, run_id
       LIMIT $1
       FOR UPDATE SKIP LOCKED

@@ -63,3 +63,173 @@ test "the address names the page: route, and Settings open on Appearance" {
     debug_assert(br.model.app_channel() == pair.1, "Bridge feeds CommaChannel \{pair.1} to AppModel::app_channel")
   }
 }
+
+test "web deep-link routes resolve from pathname, hash, and query and drive MoreAct::OpenRoute" {
+  debug_assert(resolve_web_route("/im-claim/tok_ABCdef123", "") == Some("/im-claim/tok_ABCdef123"), "pathname im-claim")
+  debug_assert(resolve_web_route("/", "#/im-claim/tok_ABCdef123") == Some("/im-claim/tok_ABCdef123"), "hash im-claim")
+  debug_assert(resolve_web_route("/a/applink_1234", "") == Some("/apps/link/applink_1234"), "pathname /a/<token>")
+  debug_assert(resolve_web_route("/", "#/apps/link/applink_5678") == Some("/apps/link/applink_5678"), "hash /apps/link/<token>")
+  debug_assert(resolve_web_route("/", "#/collaborations/g1/t1/apps/app-notes") == Some("/collaborations/g1/t1/apps/app-notes"), "hash collaboration app")
+  debug_assert(resolve_web_route("/", "#/documents/window?w=w1&g=g1&c=c1&n=Plan%20v2.md") == Some("/documents/window?w=w1&g=g1&c=c1&n=Plan%20v2.md"), "hash document window")
+  debug_assert(resolve_web_route("/", "", query_route="/im-claim/tok_Query123") == Some("/im-claim/tok_Query123"), "query fallback")
+  debug_assert(resolve_web_route("/", "#/unknown") == None, "unknown hash ignored")
+  let b = start_app("login", Some(false), false)
+  debug_assert(apply_web_location(b, "/im-claim/tok_ABCdef123", ""), "im-claim applies while signed out")
+  debug_assert(b.model.more.route.get() == Some(comma_app_state::WebRoute::ImClaim("tok_ABCdef123")), "im-claim stored in model.more.route")
+  debug_assert(apply_web_location(b, "/", "#/documents/window?w=w1&g=g1&c=c1&n=Notes.md"), "document window applies")
+  debug_assert(b.model.more.route.get() == Some(comma_app_state::WebRoute::DocumentWindow("w1", "g1", "c1", "Notes.md")), "document window route stored")
+}
+
+test "live web session resolves Prod/Staging/Dev channel from API origin and explicit channel" {
+  debug_assert(channel_for_api("https://salix.comma.surf") == comma_protocol::CommaChannel::Prod, "prod api -> Prod")
+  debug_assert(channel_for_api("https://salix.comma.surf/") == comma_protocol::CommaChannel::Prod, "prod api trailing slash -> Prod")
+  debug_assert(channel_for_api("https://salix-staging.comma.surf") == comma_protocol::CommaChannel::Staging, "staging api -> Staging")
+  debug_assert(channel_for_api("http://127.0.0.1:4200") == comma_protocol::CommaChannel::Dev, "local api -> Dev")
+  debug_assert(channel_for_api("", explicit="prod") == comma_protocol::CommaChannel::Prod, "explicit prod -> Prod")
+  debug_assert(channel_for_api("", explicit="staging") == comma_protocol::CommaChannel::Staging, "explicit staging -> Staging")
+  debug_assert(channel_for_api("https://custom.example.com", explicit="prod") == comma_protocol::CommaChannel::Dev, "custom api stays Dev so devApi override works")
+  let b_prod = start_live("https://salix.comma.surf", Some(false))
+  debug_assert(b_prod.model.app_channel() == "prod", "start_live prod feeds prod channel")
+  let b_staging = start_live("https://salix-staging.comma.surf", Some(false))
+  debug_assert(b_staging.model.app_channel() == "staging", "start_live staging feeds staging channel")
+  let b_dev = start_live("http://127.0.0.1:4200", Some(false))
+  debug_assert(b_dev.model.app_channel() == "dev", "start_live local feeds dev channel")
+  let hi = host_info(comma_protocol::CommaChannel::Prod, 1L)
+  debug_assert(hi.client_kind == comma_protocol::ClientKind::Web && hi.client.kind == "web", "web host uses ClientKind::Web")
+  debug_assert(hi.client.platform != "web" && ["android", "ios", "watchos", "windows", "macos", "linux", "unknown"].contains(hi.client.platform), "valid client_platform: " + hi.client.platform)
+  debug_assert(!b_prod.model.version.contains("-pion"), "display version must not leak protocol -pion suffix")
+}
+
+test "web client_platform_from_ua matches React clientMetadata with explicit override" {
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)") == "macos", "macOS UA")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64)") == "windows", "Windows UA")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (X11; Linux x86_64)") == "linux", "Linux UA")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (Linux; Android 15; Pixel 9)") == "android", "Android UA takes priority over Linux")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)") == "ios", "iOS UA takes priority over Mac OS")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)") == "ios", "iPad UA")
+  debug_assert(client_platform_from_ua("CustomAgent/1.0") == "unknown", "unknown UA")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (X11; Linux x86_64)", explicit="mac") == "macos", "explicit ?platform=mac overrides UA")
+  debug_assert(client_platform_from_ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", explicit="win") == "windows", "explicit ?platform=win overrides UA")
+}
+
+test "web two-way hash router: parses React routes, syncs both directions without self-bounce, preserves signed-out hash" {
+  debug_assert(parse_shell_hash("#/") == Some(ShellHash::Home), "root hash")
+  debug_assert(parse_shell_hash("#/tasks?view=list&status=needs_review") == Some(ShellHash::Tasks(Some(comma_app_state::TasksView::List), Some(comma_app_state::TaskState::NeedsReview))), "tasks view+status")
+  debug_assert(parse_shell_hash("#/tasks/ws1/g1/t1") == Some(ShellHash::TaskDetail("ws1", "g1", "t1")), "task detail")
+  debug_assert(parse_shell_hash("#/tasks/../g1/t1") == None, "rejects traversal in task detail")
+  debug_assert(parse_shell_hash("#/inbox/ws1/g1/c1") == Some(ShellHash::InboxDetail("ws1", "g1", "c1")), "inbox detail")
+  debug_assert(parse_shell_hash("#/settings?category=appearance") == Some(ShellHash::Settings(comma_app_state::SettingsTab::Appearance)), "settings category")
+  debug_assert(parse_shell_hash("#/drive") == Some(ShellHash::Drive) && parse_shell_hash("#/plugins") == Some(ShellHash::Plugins) && parse_shell_hash("#/apps") == Some(ShellHash::Apps), "rail routes")
+
+  // 1) Signed-in bidirectional sync + zero self-bounce.
+  let b = start_app("home", Some(false), false)
+  let pushed : Array[String] = []
+  let replaced : Array[String] = []
+  let mut browser_hash = "#/"
+  let set_hash = fn(h : String, replace : Bool) {
+    browser_hash = h
+    if replace {
+      replaced.push(h)
+    } else {
+      pushed.push(h)
+    }
+  }
+  let r = WebRouter::new(b, "/", browser_hash)
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(pushed.length() == 0 && replaced.length() == 0, "initial home hash already matches without push/replace")
+
+  // Model -> hash: Drive, Settings, then back to Tasks + open task.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(browser_hash == "#/drive" && pushed.length() == 1, "model Drive -> #/drive: " + browser_hash)
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(pushed.length() == 1, "no self-bounce on second tick")
+
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(browser_hash == "#/settings?category=appearance", "Settings -> #/settings?category=appearance: " + browser_hash)
+
+  // Browser Back -> #/drive closes Settings and restores Drive without echoing a push.
+  let before_back = pushed.length()
+  browser_hash = "#/drive"
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(b.model.settings.get().is_none() && b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "browser back restored Drive and closed Settings")
+  debug_assert(pushed.length() == before_back, "browser back did not echo pushState")
+
+  // Browser-initiated non-canonical hashes (#/settings, extra query params, empty hash) never trap Back via pushState.
+  browser_hash = "#/settings"
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(b.model.settings.get() == Some(comma_app_state::SettingsTab::General), "#/settings opens General")
+  debug_assert(browser_hash == "#/settings" && pushed.length() == before_back, "non-canonical #/settings does not pushState")
+  browser_hash = "#/settings?category=usage-billing&from=credits"
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(b.model.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "usage-billing with extra param opens UsageBilling")
+  debug_assert(browser_hash == "#/settings?category=usage-billing&from=credits" && pushed.length() == before_back, "extra query params preserved without pushState")
+  browser_hash = ""
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(b.model.settings.get().is_none() && b.model.route.get() == comma_app_state::Route::Home, "empty hash on Back lands on Home")
+  debug_assert(browser_hash == "" && pushed.length() == before_back, "empty hash never re-pushes #/")
+
+  // Model -> hash with loaded task emits #/tasks/<ws>/<group>/<id>.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  b.act(comma_app_state::AppAction::SelectTask(Some("t-smoke")))
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(browser_hash.starts_with("#/tasks/") && browser_hash.ends_with("/t-smoke"), "open task formatted with ws/group/id: " + browser_hash)
+
+  // Deep link to a task in another workspace/group preserves the URL and never falls back to workspace default group.
+  let before_deep = pushed.length()
+  let deep_hash = "#/tasks/ws-other/g-other/t-unloaded-99"
+  browser_hash = deep_hash
+  r.tick(b, "/", browser_hash, set_hash)
+  debug_assert(browser_hash == deep_hash && pushed.length() == before_deep, "cross-ws deep link hash preserved without pushState")
+  debug_assert(b.task_location("t-completely-unknown") == ("", ""), "unknown task returns empty location, never workspace default group")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-completely-unknown"))))
+  debug_assert(format_web_hash(b) == None, "format_web_hash returns None when task group is unknown")
+
+  // 2) Signed-out deep hash is preserved during Login and applied automatically upon sign-in without pushState.
+  let b2 = start_app("login", Some(false), false)
+  let pushed2 : Array[String] = []
+  let replaced2 : Array[String] = []
+  let mut bh2 = "#/settings?category=privacy"
+  let set2 = fn(h : String, replace : Bool) {
+    bh2 = h
+    if replace { replaced2.push(h) } else { pushed2.push(h) }
+  }
+  let r2 = WebRouter::new(b2, "/", bh2)
+  r2.tick(b2, "/", bh2, set2)
+  debug_assert(bh2 == "#/settings?category=privacy" && pushed2.length() == 0, "signed-out hash not clobbered")
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  r2.tick(b2, "/", bh2, set2)
+  debug_assert(b2.model.settings.get() == Some(comma_app_state::SettingsTab::Privacy), "pending settings hash applied right after sign-in")
+  debug_assert(pushed2.length() == 0, "pending hash applied without pushing duplicate history entry")
+
+  // 3) Signed-out empty hash uses replaceState (never pushState) when landing on Home after sign-in.
+  let b3 = start_app("login", Some(false), false)
+  let pushed3 : Array[String] = []
+  let replaced3 : Array[String] = []
+  let mut bh3 = ""
+  let set3 = fn(h : String, replace : Bool) {
+    bh3 = h
+    if replace { replaced3.push(h) } else { pushed3.push(h) }
+  }
+  let r3 = WebRouter::new(b3, "/", bh3)
+  b3.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b3.act(comma_app_state::AppAction::SubmitEmail)
+  b3.act(comma_app_state::AppAction::TypeCode("424242"))
+  r3.tick(b3, "/", bh3, set3)
+  debug_assert(bh3 == "#/" && replaced3.length() == 1 && pushed3.length() == 0, "empty-hash sign-in normalizes via replaceState only")
+}
+
+test "Wave 8A web: Public Task Share /s/<43-char-token> resolves, formats, and opens signed out" {
+  let tok = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+  debug_assert(resolve_web_route("/s/" + tok, "") == Some("/s/" + tok), "pathname /s/<token> resolves")
+  debug_assert(resolve_web_route("/", "#/s/" + tok) == Some("/s/" + tok), "hash #/s/<token> resolves")
+  debug_assert(resolve_web_route("/s/too_short", "") == None, "non-43-char share token rejected")
+  debug_assert(comma_app_state::adopt_link_location("/s/" + tok) == Some("/#/s/" + tok), "adopt_link_location rewrites /s/")
+  let b = start_app("login", Some(false), false)
+  let _ = WebRouter::new(b, "/s/" + tok, "")
+  debug_assert(b.model.more.route.get() == Some(comma_app_state::WebRoute::PublicShare(tok)), "WebRouter opens PublicShare signed out")
+  debug_assert(format_web_hash(b) == Some("#/s/" + tok), "format_web_hash formats PublicShare")
+}

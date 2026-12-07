@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
-import { Button, Dialog, DialogActions } from "../index";
+import { Button, Dialog, DialogActions, DialogShortcutIcon } from "../index";
 
 const meta = {
   title: "App components/Dialog",
@@ -102,7 +102,13 @@ export const Compose: Story = {
           What should it do?
         </p>
         <div className="flex justify-end">
-          <Button hierarchy="primary" size="xs">
+          <Button
+            adornmentTrailing={
+              <DialogShortcutIcon shortcut="mod+enter" tone="onPrimary" />
+            }
+            hierarchy="primary"
+            size="xs"
+          >
             Create task
           </Button>
         </div>

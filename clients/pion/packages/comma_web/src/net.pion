@@ -8,7 +8,9 @@
 //   reload signs out.
 // - The cache (`StorePut`, ...) is the page's memory too; timers are the page's clock (`hostapi::wall_ms`), fired as a
 //   frame begins (`ui::wake_after` asks for that frame).
-// - Google sign-in needs the desktop's loopback listener: the page answers it `unsupported`.
+// - Google sign-in runs through the host page's Google Identity Services (GIS) bridge when `__google_available` is
+//   exposed (`index.html`), delivering the GIS ID token `credential` back to `comma_core`; in headless tests without a
+//   GIS host it answers `unsupported`.
 //
 // The API must allow the page's origin (CORS, the `authorization` header included); a request the browser refuses
 // ends as a network failure, as the core expects.
@@ -45,6 +47,8 @@ pub struct WebApp {
   mut gate : Option[comma_protocol::SessionLease]
   timers : Map[Int, Int64]
   reqs : Map[Int, WebReq]
+  google_enabled : Bool
+  google_pending : Map[Int, Bool]
   inputs : Array[comma_core::Input]
   mut busy : Bool
   api : String
@@ -55,9 +59,50 @@ pub struct WebApp {
   mut after_step : () -> Unit
 }
 
-pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit) -> WebApp {
-  // (no Google sign-in in the page: it needs the desktop's loopback listener)
-  let core = comma_core::Core::new(comma_core::HostInfo::{ ..host_info(comma_protocol::CommaChannel::Dev, seed), google: false })
+///|
+/// Chooses the `CommaChannel` for a live browser session from `?api=` and optional `?channel=`:
+/// matches prod (`https://salix.comma.surf`) and staging (`https://salix-staging.comma.surf`), falling back to `Dev`
+/// whenever a custom API origin is supplied (since only `Dev` honors `devApi` overrides in `comma_protocol`).
+pub fn channel_for_api(api : String, explicit~ : String = "") -> comma_protocol::CommaChannel {
+  let mut norm = api.trim(" ").to_string()
+  while norm.ends_with("/") {
+    norm = norm.slice(0, norm.length() - 1)
+  }
+  let lower_api = comma_protocol::ascii_lower(norm)
+  let prod_url = comma_protocol::config_for(comma_protocol::CommaChannel::Prod).api_base_url
+  let staging_url = comma_protocol::config_for(comma_protocol::CommaChannel::Staging).api_base_url
+  let ch = comma_protocol::ascii_lower(explicit.trim(" ").to_string())
+  if ch == "prod" && (lower_api == "" || lower_api == prod_url) {
+    comma_protocol::CommaChannel::Prod
+  } else if ch == "staging" && (lower_api == "" || lower_api == staging_url) {
+    comma_protocol::CommaChannel::Staging
+  } else if ch == "dev" {
+    comma_protocol::CommaChannel::Dev
+  } else if lower_api == prod_url {
+    comma_protocol::CommaChannel::Prod
+  } else if lower_api == staging_url {
+    comma_protocol::CommaChannel::Staging
+  } else {
+    comma_protocol::CommaChannel::Dev
+  }
+}
+
+///|
+/// Whether the host browser page exposes the Google Identity Services (GIS) sign-in bridge.
+pub fn google_available() -> Bool {
+  ui::env("__google_available") == "1"
+}
+
+pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None) -> WebApp {
+  let resolved = match channel {
+    Some(c) => c
+    None => channel_for_api(api)
+  }
+  let google_enabled = match google {
+    Some(g) => g
+    None => google_available()
+  }
+  let core = comma_core::Core::new(comma_core::HostInfo::{ ..host_info(resolved, seed), google: google_enabled })
   WebApp::{
     core,
     signals: comma_core::CoreSignals::new(core),
@@ -66,6 +111,8 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     gate: None,
     timers: Map::new(),
     reqs: Map::new(),
+    google_enabled,
+    google_pending: Map::new(),
     inputs: [],
     busy: false,
     api,
@@ -94,8 +141,12 @@ pub fn WebApp::start(self : WebApp) -> Unit {
     }
   })
   let _ = ui::on_before_frame(fn() { self.fire_due() })
-  let settings = comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))]))
-  self.input(comma_core::Input::Start([(comma_core::SETTINGS_KEY, settings)]))
+  let init_store : Array[(String, String)] = if self.api != "" && self.core.config().channel == comma_protocol::CommaChannel::Dev {
+    [(comma_core::SETTINGS_KEY, comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))])))]
+  } else {
+    []
+  }
+  self.input(comma_core::Input::Start(init_store))
 }
 
 pub fn WebApp::dispatch(self : WebApp, c : comma_core::CoreCmd) -> Unit {
@@ -154,6 +205,37 @@ fn WebApp::fire_due(self : WebApp) -> Unit {
     self.timers.remove(id)
     self.input(comma_core::Input::TimerFired(id))
   }
+  self.poll_google_with(fn(id : Int) { ui::env("__google_poll:" + id.to_string()) })
+}
+
+///|
+/// Polls pending browser GIS attempts via `read(id)` (`"ok:<token>"` or `"err:<code>"`).
+pub fn WebApp::poll_google_with(self : WebApp, read : (Int) -> String) -> Unit {
+  let gids : Array[Int] = []
+  for id in self.google_pending.keys() {
+    gids.push(id)
+  }
+  for id in gids {
+    let raw = read(id)
+    if raw.starts_with("ok:") {
+      self.deliver_google(id, Ok(raw.slice(3, raw.length())))
+    } else if raw.starts_with("err:") {
+      self.deliver_google(id, Err(raw.slice(4, raw.length())))
+    }
+  }
+}
+
+///|
+/// Delivers a GIS ID token (`Ok(credential)`) or failure (`Err(code)`) for a pending browser Google sign-in attempt.
+pub fn WebApp::deliver_google(self : WebApp, id : Int, res : Result[String, String]) -> Unit {
+  if self.google_pending.get(id).is_none() {
+    return
+  }
+  self.google_pending.remove(id)
+  match res {
+    Ok(token) => self.input(comma_core::Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::from_id_token(token, grant="gis-" + id.to_string()))))
+    Err(why) => self.input(comma_core::Input::GoogleGranted(id, Err(why)))
+  }
 }
 
 fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
@@ -180,8 +262,25 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
       self.inputs.push(comma_core::Input::VaultChanged(id, answer))
     }
     comma_core::Effect::Gate(lease) => self.gate = lease
-    comma_core::Effect::GoogleSignIn(id, _, _) => self.inputs.push(comma_core::Input::GoogleGranted(id, Err("unsupported")))
-    comma_core::Effect::CancelGoogle(_) | comma_core::Effect::GoogleDone(_, _) => ()
+    comma_core::Effect::GoogleSignIn(id, client_id, nonce) =>
+      if self.google_enabled {
+        self.google_pending.set(id, true)
+        let payload = comma_protocol::encode(json::Json::obj([
+          ("id", json::Json::Str(id.to_string())),
+          ("client_id", json::Json::Str(client_id)),
+          ("nonce", json::Json::Str(nonce)),
+        ]))
+        let _ = ui::env("__google_start:" + payload)
+      } else {
+        self.inputs.push(comma_core::Input::GoogleGranted(id, Err("unsupported")))
+      }
+    comma_core::Effect::CancelGoogle(id) => {
+      self.google_pending.remove(id)
+      let _ = ui::env("__google_cancel:" + id.to_string())
+    }
+    comma_core::Effect::GoogleDone(_, _) => ()
+    // (a page keeps no downloads folder of its own: the bridge saves a file it read instead)
+    comma_core::Effect::Download(id, _, _) => self.inputs.push(comma_core::Input::DownloadDone(id, Err("unsupported")))
     comma_core::Effect::StorePut(k, v) => self.store.set(k, v)
     comma_core::Effect::StoreDelete(k) => self.store.remove(k)
     comma_core::Effect::StoreDeletePrefix(p) => {
@@ -326,11 +425,17 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
 }
 
 // The app on the API at `api` (signed out at the start): the core on this host, the bridge to comma_app's model.
-pub fn start_live(api : String, dark : Option[Bool]) -> comma_bridge::Bridge {
-  let app = WebApp::new(api, hostapi::wall_ms().to_int64(), comma_bridge::apply_settings)
+pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> comma_bridge::Bridge {
+  let gis = google_available()
+  let app = WebApp::new(api, hostapi::wall_ms().to_int64(), comma_bridge::apply_settings, channel=Some(channel_for_api(api, explicit=channel)), google=Some(gis))
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now()))
   // (sign-in is the browser's here: comma_app's page is LegacyLoginScreen's)
-  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  let abilities : Array[String] = if gis {
+    [comma_app_state::web_sign_in, comma_app_state::web_google_sign_in]
+  } else {
+    [comma_app_state::web_sign_in]
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(abilities))))
   app.on_step(fn() { b.sync() })
   app.start()
   match dark {

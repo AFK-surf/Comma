@@ -1661,6 +1661,60 @@ defmodule CommaWeb.Router do
     end
   end
 
+  get "/v1/comma/admin/users/:id/workspaces/always-on" do
+    with_admin_query(conn, fn ->
+      case CommaWeb.AdminWorkspaceSandboxCommands.always_on(conn, id) do
+        {:ok, view} ->
+          conn
+          |> put_resp_header("cache-control", "no-store")
+          |> send_json(200, view)
+
+        {:error, reason} ->
+          admin_workspace_sandbox_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/admin/users/:id/workspaces/always-on-limit" do
+    result =
+      observe_admin_command(
+        CommaWeb.AdminWorkspaceSandboxCommands.set_always_on_action(),
+        fn ->
+          CommaWeb.AdminWorkspaceSandboxCommands.set_always_on_limit(conn, id)
+        end
+      )
+
+    case result do
+      {:ok, applied} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> send_json(200, applied)
+
+      {:error, reason} ->
+        admin_workspace_sandbox_error(conn, reason)
+    end
+  end
+
+  post "/v1/comma/admin/users/:id/workspaces/always-on/:workload_id/release" do
+    result =
+      observe_admin_command(
+        CommaWeb.AdminWorkspaceSandboxCommands.release_always_on_action(),
+        fn ->
+          CommaWeb.AdminWorkspaceSandboxCommands.release_always_on(conn, id, workload_id)
+        end
+      )
+
+    case result do
+      {:ok, applied} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> send_json(200, applied)
+
+      {:error, reason} ->
+        admin_workspace_sandbox_error(conn, reason)
+    end
+  end
+
   patch "/v1/comma/admin/users/:id" do
     result =
       run_admin_command(
@@ -1694,6 +1748,45 @@ defmodule CommaWeb.Router do
     case result do
       {:ok, user} -> send_json(conn, 200, user)
       {:error, reason} -> admin_command_error(conn, reason)
+    end
+  end
+
+  # Audited operator immediate account deletion (e.g. verified GDPR Art. 17
+  # erasure request): bypasses the 7-day grace window and email code while
+  # enforcing sole-owner and renewing-subscription guards.
+  post "/v1/comma/admin/users/:id/delete" do
+    result =
+      run_admin_command(
+        conn,
+        "delete_user",
+        "user",
+        id,
+        "delete-user:#{id}",
+        fn actor, _attrs -> Comma.Admin.delete_user(actor, id) end
+      )
+
+    case result do
+      {:ok, {body, effects}} ->
+        Comma.AccountDeletion.run_post_commit(id, effects)
+        send_json(conn, 200, body)
+
+      {:error, {:sole_owner_must_transfer, orgs}} ->
+        send_json(conn, 409, %{
+          "error" => "sole_owner_must_transfer",
+          "orgs" =>
+            Enum.map(orgs, fn org ->
+              %{"id" => org.org_id, "name" => org.org_name, "slug" => org.org_slug}
+            end)
+        })
+
+      {:error, reason} when reason in [:subscription_active, :cannot_delete_self] ->
+        send_error(conn, 409, reason)
+
+      {:error, :bft_subsystem_unavailable} ->
+        send_error(conn, 503, :bft_subsystem_unavailable)
+
+      {:error, reason} ->
+        admin_command_error(conn, reason)
     end
   end
 
@@ -5405,7 +5498,14 @@ defmodule CommaWeb.Router do
              ) do
         send_json(conn, 200, result)
       else
-        {:error, reason} -> comma_error(conn, reason)
+        {:error, {:precondition_failed, message}} ->
+          send_json(conn, 412, %{error: message})
+
+        {:error, {:internal, _message}} ->
+          send_error(conn, 503, :plugins_unavailable)
+
+        {:error, reason} ->
+          comma_error(conn, reason)
       end
     end)
   end
@@ -6244,7 +6344,7 @@ defmodule CommaWeb.Router do
       {:ok, stream_context} ->
         stream_context =
           stream_context
-          |> with_station_tasks(conn.query_params["with"])
+          |> with_station_tasks(conn.query_params["with"], user)
           |> with_task_requests(conn.query_params["with"], user)
           |> with_swarm_task_requests(conn.query_params["with"], user, session)
           |> with_team_colleagues(conn.query_params["with"])
@@ -6260,19 +6360,25 @@ defmodule CommaWeb.Router do
   # `?with=station_tasks`: the stream also says when the Group's
   # station-hosted Tasks changed (`station_tasks_invalidated`). Only clients
   # that ask get the event; one that cannot subscribe gets the stream without it.
-  defp with_station_tasks(%{conversation_id: nil} = stream_context, with)
+  defp with_station_tasks(%{conversation_id: nil} = stream_context, with, user)
        when is_binary(with) do
-    if "station_tasks" in String.split(with, ","),
-      do:
-        Map.put(
-          stream_context,
-          :station_tasks,
-          Comma.Conversations.subscribe_station_tasks(stream_context.workspace) == :ok
-        ),
-      else: stream_context
+    if "station_tasks" in String.split(with, ",") do
+      workspace =
+        if is_map(user) and is_binary(user["id"]),
+          do: Map.put(stream_context.workspace, "viewer_user_id", user["id"]),
+          else: stream_context.workspace
+
+      Map.put(
+        stream_context,
+        :station_tasks,
+        Comma.Conversations.subscribe_station_tasks(workspace) == :ok
+      )
+    else
+      stream_context
+    end
   end
 
-  defp with_station_tasks(stream_context, _with), do: stream_context
+  defp with_station_tasks(stream_context, _with, _user), do: stream_context
 
   # `?with=task_requests`: the stream also says when a request to the
   # Workspace came or was withdrawn, and when a request the person sent was
@@ -7512,6 +7618,7 @@ defmodule CommaWeb.Router do
 
   defp admin_command_outcome({:error, reason}) do
     CommaWeb.AdminOrganizationCommands.telemetry_outcome(reason) ||
+      CommaWeb.AdminWorkspaceSandboxCommands.telemetry_outcome(reason) ||
       admin_command_base_outcome(reason)
   end
 
@@ -7567,6 +7674,27 @@ defmodule CommaWeb.Router do
 
   defp admin_organization_error(conn, reason) do
     case CommaWeb.AdminOrganizationCommands.http_status(reason) do
+      nil -> admin_command_error(conn, reason)
+      status -> send_error(conn, status, reason)
+    end
+  end
+
+  defp admin_workspace_sandbox_error(
+         conn,
+         {:revision_conflict, %{"limit" => limit, "revision" => rev}}
+       ),
+       do:
+         send_json(conn, 409, %{
+           error: "revision_conflict",
+           always_on_limit: limit,
+           always_on_revision: rev
+         })
+
+  defp admin_workspace_sandbox_error(conn, :admin_user_not_found),
+    do: send_error(conn, 404, :not_found)
+
+  defp admin_workspace_sandbox_error(conn, reason) do
+    case CommaWeb.AdminWorkspaceSandboxCommands.http_status(reason) do
       nil -> admin_command_error(conn, reason)
       status -> send_error(conn, status, reason)
     end
@@ -10044,62 +10172,61 @@ defmodule CommaWeb.Router do
       conn
       |> put_resp_header("cache-control", "no-cache")
       |> put_resp_header("connection", "keep-alive")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> put_resp_content_type("text/event-stream")
-      |> send_chunked(200)
 
-    CommaProduct.Telemetry.emit_operation(
-      :sse_connect,
-      :ok,
-      SystemsClock.monotonic_time() - started
-    )
+    SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+      CommaProduct.Telemetry.emit_operation(
+        :sse_connect,
+        :ok,
+        SystemsClock.monotonic_time() - started
+      )
 
-    conn =
-      case chunk_event(conn, "snapshot", snapshot) do
-        {:ok, conn} ->
-          CommaProduct.Telemetry.emit_operation(
-            :sse_first_event,
-            :ok,
-            SystemsClock.monotonic_time() - started
-          )
-
-          with {:ok, conn} <- chunk_events(conn, events),
-               {:ok, conn, nil, initial_display_status} <-
-                 chunk_participant_status(
-                   conn,
-                   Map.delete(participant_status, "draft"),
-                   stream_context,
-                   nil
-                 ),
-               {:ok, conn, draft_state} <-
-                 chunk_started_participant_draft(conn, initial_draft, stream_context) do
-            now_ms = SystemsClock.monotonic_time(:millisecond)
-
-            stream_context =
-              Map.put(stream_context, :participant_public_status, initial_display_status)
-
-            comma_sse_loop(
-              conn,
-              now_ms + wait_ms,
-              stream_context,
-              draft_state,
-              now_ms + comma_sse_heartbeat_ms()
+      conn =
+        case chunk_event(conn, "snapshot", snapshot) do
+          {:ok, conn} ->
+            CommaProduct.Telemetry.emit_operation(
+              :sse_first_event,
+              :ok,
+              SystemsClock.monotonic_time() - started
             )
-          else
-            _ -> conn
-          end
 
-        _ ->
-          CommaProduct.Telemetry.emit_operation(
-            :sse_first_event,
-            :error,
-            SystemsClock.monotonic_time() - started
-          )
+            with {:ok, conn} <- chunk_events(conn, events),
+                 {:ok, conn, nil, initial_display_status} <-
+                   chunk_participant_status(
+                     conn,
+                     Map.delete(participant_status, "draft"),
+                     stream_context,
+                     nil
+                   ),
+                 {:ok, conn, draft_state} <-
+                   chunk_started_participant_draft(conn, initial_draft, stream_context) do
+              now_ms = SystemsClock.monotonic_time(:millisecond)
 
-          conn
-      end
+              stream_context =
+                Map.put(stream_context, :participant_public_status, initial_display_status)
 
-    conn
+              comma_sse_loop(
+                conn,
+                now_ms + wait_ms,
+                stream_context,
+                draft_state,
+                now_ms + comma_sse_heartbeat_ms()
+              )
+            else
+              _ -> conn
+            end
+
+          _ ->
+            CommaProduct.Telemetry.emit_operation(
+              :sse_first_event,
+              :error,
+              SystemsClock.monotonic_time() - started
+            )
+
+            conn
+        end
+
+      conn
+    end)
   end
 
   defp send_task_list_sse(conn, stream_context, wait_ms) do
@@ -10153,24 +10280,23 @@ defmodule CommaWeb.Router do
       conn
       |> put_resp_header("cache-control", "no-cache")
       |> put_resp_header("connection", "keep-alive")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> put_resp_content_type("text/event-stream")
-      |> send_chunked(200)
 
-    with {:ok, conn} <- chunk_task_list_resync(conn, stream_context),
-         {:ok, conn, stream_context} <- chunk_task_participant_statuses(conn, stream_context) do
-      deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
+    SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+      with {:ok, conn} <- chunk_task_list_resync(conn, stream_context),
+           {:ok, conn, stream_context} <- chunk_task_participant_statuses(conn, stream_context) do
+        deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
 
-      task_list_sse_loop(
-        conn,
-        deadline_ms,
-        stream_context,
-        owner_ref,
-        now_ms + comma_sse_heartbeat_ms()
-      )
-    else
-      _error -> conn
-    end
+        task_list_sse_loop(
+          conn,
+          deadline_ms,
+          stream_context,
+          owner_ref,
+          now_ms + comma_sse_heartbeat_ms()
+        )
+      else
+        _error -> conn
+      end
+    end)
   end
 
   # The Group change feed (`?changes=1`): a resync barrier, then one frame per
@@ -10185,32 +10311,31 @@ defmodule CommaWeb.Router do
       conn
       |> put_resp_header("cache-control", "no-cache")
       |> put_resp_header("connection", "keep-alive")
-      |> put_resp_header("x-accel-buffering", "no")
-      |> put_resp_content_type("text/event-stream")
-      |> send_chunked(200)
 
-    resync = %{
-      "type" => "conversation_changes_resync_required",
-      "group_id" => context.group_id,
-      "version" => context.version
-    }
+    SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+      resync = %{
+        "type" => "conversation_changes_resync_required",
+        "group_id" => context.group_id,
+        "version" => context.version
+      }
 
-    case chunk_event(conn, resync["type"], resync) do
-      {:ok, conn} ->
-        now_ms = SystemsClock.monotonic_time(:millisecond)
-        deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
+      case chunk_event(conn, resync["type"], resync) do
+        {:ok, conn} ->
+          now_ms = SystemsClock.monotonic_time(:millisecond)
+          deadline_ms = if wait_ms == :infinity, do: nil, else: now_ms + wait_ms
 
-        group_change_loop(
-          conn,
-          deadline_ms,
-          context,
-          owner_ref,
-          now_ms + comma_sse_heartbeat_ms()
-        )
+          group_change_loop(
+            conn,
+            deadline_ms,
+            context,
+            owner_ref,
+            now_ms + comma_sse_heartbeat_ms()
+          )
 
-      _error ->
-        conn
-    end
+        _error ->
+          conn
+      end
+    end)
   end
 
   defp group_change_loop(conn, deadline_ms, context, owner_ref, heartbeat_at_ms) do
@@ -10237,6 +10362,12 @@ defmodule CommaWeb.Router do
             else: heartbeat_at_ms - now_ms
 
         SystemsClock.vreceive do
+          {SalixWeb.EventStream, :draining} ->
+            conn
+
+          {:EXIT, _parent, :shutdown} = exit_message ->
+            SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
           {:group_conversation_mutated, group_id, mutation, version}
           when group_id == context.group_id ->
             case Comma.Conversations.change_frame(context, mutation, version) do
@@ -10526,6 +10657,12 @@ defmodule CommaWeb.Router do
           |> Enum.min()
 
         SystemsClock.vreceive do
+          {SalixWeb.EventStream, :draining} ->
+            conn
+
+          {:EXIT, _parent, :shutdown} = exit_message ->
+            SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
           {:group_conversation_list_invalidated, group_id, kind, conversation_id, version} ->
             # A member's stream says nothing of the host's other Tasks.
             if group_id == stream_context[:group_id] and kind == stream_context[:kind] and
@@ -10870,6 +11007,12 @@ defmodule CommaWeb.Router do
         timeout = min(deadline_ms - now_ms, heartbeat_at_ms - now_ms)
 
         SystemsClock.vreceive do
+          {SalixWeb.EventStream, :draining} ->
+            conn
+
+          {:EXIT, _parent, :shutdown} = exit_message ->
+            SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
           {:conversation_message_created, _group_id, _salix_id, _message_id, _salix_seq} ->
             chunk_conversation_invalidation(
               conn,
@@ -11708,16 +11851,12 @@ defmodule CommaWeb.Router do
   defp send_profile_error(conn, _reason), do: send_error(conn, 500, :profile_unavailable)
 
   defp send_error(conn, _status, {:billing_unavailable, decision}) do
-    send_json(conn, 402, %{
-      error: "billing_unavailable",
-      reason: decision_reason(decision)
-    })
+    {status, body} = CommaWeb.BillingErrors.billing_response(decision)
+    send_json(conn, status, body)
   end
 
   defp send_error(conn, status, reason),
     do: send_json(conn, status, %{error: error_reason(reason)})
-
-  defp decision_reason(decision), do: CommaWeb.BillingErrors.billing_reason(decision)
 
   defp error_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp error_reason(reason) when is_binary(reason), do: reason

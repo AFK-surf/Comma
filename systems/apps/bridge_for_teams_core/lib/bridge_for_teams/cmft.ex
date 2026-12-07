@@ -1506,13 +1506,18 @@ defmodule BridgeForTeams.Cmft do
   dashboard's token usage (`BridgeForTeams.DashboardProjection`): one indexed
   aggregate read.
   """
-  def usage_totals(project_id) when is_binary(project_id) do
+  def usage_totals(project_id, since \\ nil) when is_binary(project_id) do
     case Ecto.UUID.cast(project_id) do
       {:ok, uuid} ->
+        scope =
+          if since,
+            do:
+              from(u in CmftTurnUsage, where: u.project_id == ^uuid and u.occurred_at >= ^since),
+            else: from(u in CmftTurnUsage, where: u.project_id == ^uuid)
+
         [input, output, cache_read, cache_write] =
           Repo.one(
-            from(u in CmftTurnUsage,
-              where: u.project_id == ^uuid,
+            from(u in scope,
               select: [
                 sum(u.input_tokens),
                 sum(u.output_tokens),

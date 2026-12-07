@@ -1,14 +1,18 @@
 // Home's Routines: a workspace's daily briefing (the recommendations envelope), 1:1 with
 // `clients/packages/core/src/recommendations.ts` and `@comma/recommendation-contract` (`recommendationEnvelopeSchema`,
-// with its snapshot's `prompts` expanded as `expandRecommendationPrompts` does). The projection keeps what Home's
-// rail shows and acts on (`homeReviewModels.ts`): each card's rows with their title, words, action and the source a
-// row can be marked handled or dismissed by (`dismissSource`: its first inline link's `sourceId` and `href`).
+// with its snapshot's `prompts` expanded as `expandRecommendationPrompts` does, their `briefs` and `origins` with
+// them). The projection keeps what Home's deck shows and acts on (`homeReviewModels.ts`): each card's rows with their
+// title, words, action and the source a row can be marked handled or dismissed by (`dismissSource`: its first inline
+// link's `sourceId` and `href`); that link's decision brief, where its words came from (`origin`) and the words it
+// quotes (`previewText`, read into `quote` lines as `recommendationSourceQuote` does); and the settings' sources by
+// connection, with the app each is (`appId`, the deck's brand colour and mark).
 //
 // Routes: `GET /v1/comma/workspaces/:ws/recommendations[?timezone=]`; `POST …/refresh` `{}` answering
 // `{envelope}`; `POST …/dismissals` `{sourceId, sourceUrl, reason?}` answering the envelope without that item (#6497:
 // `handled` hides only what came before it, `dismissed` for good). `recommendations_path` is in workspace_extra.pion.
 
 import "json"
+import "url"
 
 pub fn recommendations_read_path(workspace : String, timezone : String) -> String {
   if timezone == "" {
@@ -24,6 +28,17 @@ pub fn recommendations_refresh_path(workspace : String) -> String {
 
 pub fn recommendations_dismiss_path(workspace : String) -> String {
   recommendations_path(workspace) + "/dismissals"
+}
+
+// A Task's review accepted from Home's deck (`tasks.accept`, tasks-archive.ts: `POST …/accept {review_version}`,
+// Comma.Conversations.accept_task_review): `review_version` is the version of the review the member saw (the Task's
+// `review_version`, else its `updated_at`); the Task is done once the server took it.
+pub fn task_accept_path(group : String, conversation : String) -> String {
+  conversation_path(group, conversation) + "/accept"
+}
+
+pub fn task_accept_body(review_version : Int64) -> json::Json {
+  jobj([("review_version", jint(review_version))])
 }
 
 // Why a member no longer needs to see an item.
@@ -62,6 +77,58 @@ pub struct RecommendationAction {
   pub source_url : Option[String]
 }
 
+// One run of a quote line (`recommendationQuoteRunSchema`): words, a Slack mention or channel, or a link; `href` only
+// where it may open (an http(s) URL without credentials, or a Slack id in the link's own Slack workspace); a link
+// whose label is a shortened URL keeps the whole address as its `title`.
+#derive(Eq, Debug)
+pub struct RecommendationQuoteRun {
+  // text | mention | channel | link
+  pub kind : String
+  pub text : String
+  pub href : Option[String]
+  pub title : Option[String]
+}
+
+// One line of a quote (`recommendationQuoteLineSchema`): a list item when its source line began "• ".
+#derive(Eq, Debug)
+pub struct RecommendationQuoteLine {
+  pub list_item : Bool
+  pub runs : Array[RecommendationQuoteRun]
+}
+
+// Where an item's words came from (`recommendationOriginSchema`), each part as the collector verified it.
+#derive(Eq, Debug)
+pub struct RecommendationOrigin {
+  pub author : Option[String]
+  // The author's picture, read through the link-preview avatar route (never a URL to fetch as it is).
+  pub author_avatar_ref : Option[String]
+  pub channel : Option[String]
+  // When it was said (ms).
+  pub occurred_at : Option[Int64]
+  // mentioned_you | direct_message_to_you | awaiting_your_reply | … (`formatOriginRelationship`)
+  pub relationship : Option[String]
+  pub subject : Option[String]
+}
+
+// One way the member can decide (`recommendationBriefOptionSchema`): its words, the reply or note it proposes, and
+// whether it answers the source (`reply`) or asks Comma for work (`task`).
+#derive(Eq, Debug)
+pub struct RecommendationBriefOption {
+  pub label : String
+  pub draft : Option[String]
+  // reply | task
+  pub effect : String
+}
+
+// The decision brief (`recommendationBriefSchema`): what Comma understood, how a reply would go out (the server
+// verified it: send | send_as_bot | draft | prepare) and one to three options.
+#derive(Eq, Debug)
+pub struct RecommendationBrief {
+  pub delivery_mode : String
+  pub understanding : String
+  pub options : Array[RecommendationBriefOption]
+}
+
 // An inline link of a row's words (`recommendationInlineLinkSchema`, its prompt expanded).
 #derive(Eq, Debug)
 pub struct RecommendationLink {
@@ -70,6 +137,11 @@ pub struct RecommendationLink {
   pub source_id : Option[String]
   pub objective : Option[String]
   pub task_prompt : Option[String]
+  pub brief : Option[RecommendationBrief]
+  pub origin : Option[RecommendationOrigin]
+  // The source's words as the server quoted them (at most 601), and those words read into lines.
+  pub preview_text : Option[String]
+  pub quote : Array[RecommendationQuoteLine]
 }
 
 // One row of a card.
@@ -84,6 +156,22 @@ pub struct RecommendationItem {
   pub link : Option[RecommendationLink]
   // A media row's picture (credential-free https only).
   pub image_url : Option[String]
+}
+
+// The row's first link's decision brief, if it has one.
+pub fn RecommendationItem::brief(self : RecommendationItem) -> Option[RecommendationBrief] {
+  match self.link {
+    Some(l) => l.brief
+    None => None
+  }
+}
+
+// Where the row's first link's words came from, if said.
+pub fn RecommendationItem::origin(self : RecommendationItem) -> Option[RecommendationOrigin] {
+  match self.link {
+    Some(l) => l.origin
+    None => None
+  }
 }
 
 // The source a row is marked handled or dismissed by (`dismissSource`: its first link's `sourceId` and `href`).
@@ -121,12 +209,23 @@ pub struct RecommendationSnapshot {
   pub warnings : Array[String]
 }
 
+// A source of the briefing by its connection (`recommendationSourceSchema`): the app it is (`appId`, e.g. gmail,
+// linear, slack) and that app's name.
+#derive(Eq, Debug)
+pub struct RecommendationSourceApp {
+  pub connection_id : String
+  pub app_id : String
+  pub app_name : String
+}
+
 #derive(Eq, Debug)
 pub struct RecommendationEnvelope {
   // empty | fresh | refreshing | stale | error
   pub state : String
   pub last_error : Option[String]
   pub settings : BriefingSettings
+  // The settings' sources with their apps, in the settings' order.
+  pub sources : Array[RecommendationSourceApp]
   // When the sources were last checked (ISO time), None while not yet.
   pub sources_checked_at : Option[String]
   pub snapshot : Option[RecommendationSnapshot]
@@ -141,12 +240,29 @@ pub fn RecommendationEnvelope::any_source_enabled(self : RecommendationEnvelope)
   false
 }
 
-// (an expanded snapshot prompt: `{sourceId, sourceUrl?, objective, context, contextLabel}`)
+// The source a link or row names (`resolveSource`, homeReviewModels.ts): the one of that connection, else the first
+// of that app.
+pub fn RecommendationEnvelope::source_of(self : RecommendationEnvelope, id : String) -> Option[RecommendationSourceApp] {
+  if id == "" {
+    return None
+  }
+  for s in self.sources {
+    if s.connection_id == id || s.app_id == id {
+      return Some(s)
+    }
+  }
+  None
+}
+
+// (an expanded snapshot prompt: `{sourceId, sourceUrl?, objective, context, contextLabel}`, with the brief and the
+// origin the snapshot keeps under its id)
 struct Prompt {
   source_id : String
   source_url : Option[String]
   objective : String
   context : String
+  brief : Option[RecommendationBrief]
+  origin : Option[RecommendationOrigin]
 }
 
 fn Prompt::text(self : Prompt) -> String {
@@ -177,6 +293,23 @@ fn decode_prompts(v : json::Json, path : String) -> Result[Map[String, Prompt], 
           source_url: opt_str(p, "sourceUrl", pp)?,
           objective: req_str_bounded(p, "objective", pp, 1, 100)?,
           context: req_str(p, "context", pp)?,
+          // (`expandRecommendationPrompts`: an entry of `briefs` or `origins` the schema refuses is left out)
+          brief: match v.get("briefs") {
+            Some(m) =>
+            match m.get(k) {
+              Some(b) => ok_or_none(decode_brief(b, path + ".briefs." + k))
+              None => None
+            }
+            None => None
+          },
+          origin: match v.get("origins") {
+            Some(m) =>
+            match m.get(k) {
+              Some(o) => ok_or_none(decode_origin(o, path + ".origins." + k))
+              None => None
+            }
+            None => None
+          },
         })
       }
       if out.keys().length() > 18 {
@@ -185,6 +318,424 @@ fn decode_prompts(v : json::Json, path : String) -> Result[Map[String, Prompt], 
       Ok(out)
     }
   }
+}
+
+fn ok_or_none[T](r : Result[T, DecodeError]) -> Option[T] {
+  match r {
+    Ok(x) => Some(x)
+    Err(_) => None
+  }
+}
+
+// An optional string of `lo`..`hi` bytes (`z.string().min(lo).max(hi).optional()`).
+fn opt_str_bounded(v : json::Json, key : String, path : String, lo : Int, hi : Int) -> Result[Option[String], DecodeError] {
+  match opt_str(v, key, path)? {
+    Some(x) =>
+    if x.length() < lo || x.length() > hi {
+      Err(DecodeError::new(path + "." + key, "string out of bounds"))
+    } else {
+      Ok(Some(x))
+    }
+    None => Ok(None)
+  }
+}
+
+// `recommendationOriginSchema` (its strings bounded as the schema says, in bytes; `occurredAt` a whole ms ≥ 0).
+fn decode_origin(v : json::Json, path : String) -> Result[RecommendationOrigin, DecodeError] {
+  let _ = obj_of(v, path)?
+  let occurred_at = opt_int(v, "occurredAt", path)?
+  match occurred_at {
+    Some(t) => if t < 0L { return Err(DecodeError::new(path + ".occurredAt", "expected a time")) }
+    None => ()
+  }
+  Ok(RecommendationOrigin::{
+    author: opt_str_bounded(v, "author", path, 1, 80 * 4)?,
+    author_avatar_ref: opt_str_bounded(v, "authorAvatarRef", path, 1, 1024)?,
+    channel: opt_str_bounded(v, "channel", path, 1, 80 * 4)?,
+    occurred_at,
+    relationship: opt_str_bounded(v, "relationship", path, 1, 64)?,
+    subject: opt_str_bounded(v, "subject", path, 1, 120 * 4)?,
+  })
+}
+
+// `recommendationBriefSchema`: a delivery mode, what Comma understood, and one to three options.
+fn decode_brief(v : json::Json, path : String) -> Result[RecommendationBrief, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "options", path)?
+  if rows.length() < 1 || rows.length() > 3 {
+    return Err(DecodeError::new(path + ".options", "expected 1..3 options"))
+  }
+  let options : Array[RecommendationBriefOption] = []
+  for i, r in rows {
+    let rp = path + ".options[" + i.to_string() + "]"
+    let _ = obj_of(r, rp)?
+    options.push(RecommendationBriefOption::{
+      label: req_str_bounded(r, "label", rp, 1, 60 * 4)?,
+      draft: opt_str_bounded(r, "draft", rp, 1, 1200 * 4)?,
+      effect: req_enum(r, "effect", rp, ["reply", "task"])?,
+    })
+  }
+  Ok(RecommendationBrief::{
+    delivery_mode: req_enum(v, "deliveryMode", path, ["send", "send_as_bot", "draft", "prepare"])?,
+    understanding: req_str_bounded(v, "understanding", path, 1, 360 * 4)?,
+    options,
+  })
+}
+
+// --- A source's quote (`recommendationSourceQuote`) ---------------------------------------------------------------
+//
+// The server writes every product's quote in one markup (CommaWeb.RecommendationSourceQuote): one line per source
+// line, "• " before a list item, `<https://…|label>` links, Slack `<@U…|name>` and `<#C…|name>` mentions, and `&lt;`
+// `&gt;` `&amp;` for literal characters. Only these tokens and bare http(s) URLs are read; everything else stays text.
+
+///|
+/// `text` (a link's `previewText`) read into quote lines, each source line trimmed, blank ones left out.
+pub fn recommendation_source_quote(text : String, source_href : String) -> Array[RecommendationQuoteLine] {
+  let out : Array[RecommendationQuoteLine] = []
+  for raw in quote_source_lines(text) {
+    let line = raw.trim(" \t\r\n").to_string()
+    if line == "" {
+      continue
+    }
+    if line.starts_with("• ") {
+      out.push(RecommendationQuoteLine::{ list_item: true, runs: quote_runs(line.slice("• ".length(), line.length()), source_href) })
+    } else {
+      out.push(RecommendationQuoteLine::{ list_item: false, runs: quote_runs(line, source_href) })
+    }
+  }
+  out
+}
+
+///|
+/// A quote's words as plain text, a line each (`quoteToPlainText`).
+pub fn quote_plain_text(lines : Array[RecommendationQuoteLine]) -> String {
+  let sb = StringBuilder::new()
+  for i, l in lines {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    for r in l.runs {
+      sb.write_string(r.text)
+    }
+  }
+  sb.to_string().trim(" \t\r\n").to_string()
+}
+
+fn quote_source_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for i in 0..<text.length() {
+    if text.code_unit_at(i) == 0x0A {
+      out.push(text.slice(from, i))
+      from = i + 1
+    }
+  }
+  out.push(text.slice(from, text.length()))
+  out
+}
+
+// (`&lt;` `&gt;` then `&amp;`: tokens are read before entities are decoded, so escaped text stays text)
+fn decode_quote(t : String) -> String {
+  if !t.contains("&") {
+    return t
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let n = t.length()
+  // (lt and gt first, then amp: `&amp;lt;` reads `&lt;` as JS's chained replaces do)
+  let first = StringBuilder::new()
+  while i < n {
+    if t.code_unit_at(i) == 0x26 && i + 4 <= n && (t.slice(i, i + 4) == "&lt;" || t.slice(i, i + 4) == "&gt;") {
+      first.write_string(if t.slice(i, i + 4) == "&lt;" { "<" } else { ">" })
+      i = i + 4
+    } else {
+      first.write_substring(t, i, i + 1)
+      i = i + 1
+    }
+  }
+  let u = first.to_string()
+  i = 0
+  while i < u.length() {
+    if u.code_unit_at(i) == 0x26 && i + 5 <= u.length() && u.slice(i, i + 5) == "&amp;" {
+      sb.write_string("&")
+      i = i + 5
+    } else {
+      sb.write_substring(u, i, i + 1)
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+// (JS `\s` over UTF-8: the ASCII spaces, then the Unicode ones by their lead bytes)
+fn space_at(t : String, i : Int) -> Int {
+  let c = t.code_unit_at(i)
+  if c == 0x20 || (c >= 0x09 && c <= 0x0D) {
+    return 1
+  }
+  let n = t.length()
+  if c == 0xC2 && i + 1 < n && t.code_unit_at(i + 1) == 0xA0 {
+    return 2
+  }
+  if (c == 0xE1 || c == 0xE2 || c == 0xE3 || c == 0xEF) && i + 2 < n {
+    let b1 = t.code_unit_at(i + 1)
+    let b2 = t.code_unit_at(i + 2)
+    let cp = ((c & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    if cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+      return 3
+    }
+  }
+  0
+}
+
+fn http_at(t : String, i : Int) -> Int {
+  let n = t.length()
+  if i + 7 <= n && t.slice(i, i + 7) == "http://" {
+    7
+  } else if i + 8 <= n && t.slice(i, i + 8) == "https://" {
+    8
+  } else {
+    0
+  }
+}
+
+fn upper_or_digit(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39)
+}
+
+// The token at `i` (`quoteTokens`), as its end, or -1: `<@ID|name>` / `<#ID|name>`, `<http(s)://…>`, or a bare
+// http(s) URL up to white space, `<`, `>`, a quote or an escaped angle bracket.
+fn quote_token_end(t : String, i : Int) -> Int {
+  let n = t.length()
+  let c = t.code_unit_at(i)
+  if c == 0x3C && i + 1 < n {
+    let d = t.code_unit_at(i + 1)
+    if d == 0x40 || d == 0x23 {
+      let mut j = i + 2
+      while j < n && upper_or_digit(t.code_unit_at(j)) {
+        j = j + 1
+      }
+      if j == i + 2 || j >= n {
+        return -1
+      }
+      if t.code_unit_at(j) == 0x3E {
+        return j + 1
+      }
+      if t.code_unit_at(j) != 0x7C {
+        return -1
+      }
+      let mut k = j + 1
+      while k < n && t.code_unit_at(k) != 0x3C && t.code_unit_at(k) != 0x3E {
+        k = k + 1
+      }
+      if k == j + 1 || k >= n || t.code_unit_at(k) != 0x3E {
+        return -1
+      }
+      return k + 1
+    }
+    let h = http_at(t, i + 1)
+    if h == 0 {
+      return -1
+    }
+    let mut k = i + 1 + h
+    while k < n && t.code_unit_at(k) != 0x3C && t.code_unit_at(k) != 0x3E {
+      k = k + 1
+    }
+    if k == i + 1 + h || k >= n || t.code_unit_at(k) != 0x3E {
+      return -1
+    }
+    return k + 1
+  }
+  let h = http_at(t, i)
+  if h == 0 {
+    return -1
+  }
+  let mut k = i + h
+  while k < n {
+    let e = t.code_unit_at(k)
+    if e == 0x3C || e == 0x3E || e == 0x22 || e == 0x27 || space_at(t, k) > 0 {
+      break
+    }
+    if e == 0x26 && k + 4 <= n && (t.slice(k, k + 4) == "&lt;" || t.slice(k, k + 4) == "&gt;") {
+      break
+    }
+    k = k + 1
+  }
+  if k == i + h { -1 } else { k }
+}
+
+// `safeHttpUrl`: an http(s) URL with no user or password in it, as the URL parser reads it.
+fn safe_http_url(value : String) -> Option[url::Url] {
+  match url::Url::parse(value) {
+    Ok(u) => {
+      let p = u.protocol()
+      if (p == "https:" || p == "http:") && u.username() == "" && u.password() == None {
+        Some(u)
+      } else {
+        None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+// `quoteUrlLabel`: a link with no label names its host and path; a long path keeps only its last segment.
+fn quote_url_label(u : url::Url) -> String {
+  let mut path = u.pathname()
+  if path.ends_with("/") {
+    path = path.slice(0, path.length() - 1)
+  }
+  let segments : Array[String] = []
+  let mut from = 0
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F {
+      if i > from {
+        segments.push(path.slice(from, i))
+      }
+      from = i + 1
+    }
+  }
+  if from < path.length() {
+    segments.push(path.slice(from, path.length()))
+  }
+  let host = u.host_and_port()
+  if (host + path).length() > 40 && segments.length() > 1 {
+    host + "/…/" + segments[segments.length() - 1]
+  } else {
+    host + path
+  }
+}
+
+fn index_of_bar(s : String) -> Int {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 0x7C {
+      return i
+    }
+  }
+  -1
+}
+
+// A bare URL's closing punctuation, and a bracket it did not open, belong to the words after it.
+fn trim_bare_url(raw : String) -> String {
+  let mut end = raw.length()
+  while end > 0 {
+    let c = raw.code_unit_at(end - 1)
+    if c == 0x2E || c == 0x2C || c == 0x3B || c == 0x21 || c == 0x3F {
+      end = end - 1
+      continue
+    }
+    // (。，；！？: three bytes each, EF BC xx or E3 80 82)
+    if end >= 3 {
+      let tail = raw.slice(end - 3, end)
+      if tail == "。" || tail == "，" || tail == "；" || tail == "！" || tail == "？" {
+        end = end - 3
+        continue
+      }
+    }
+    break
+  }
+  let mut u = raw.slice(0, end)
+  for pair in [(0x28, 0x29), (0x5B, 0x5D), (0x7B, 0x7D)] {
+    let (open, close) = pair
+    let mut going = true
+    while going && u.length() > 0 && u.code_unit_at(u.length() - 1) == close {
+      let mut opens = 0
+      let mut closes = 0
+      for i in 0..<u.length() {
+        let c = u.code_unit_at(i)
+        if c == open {
+          opens = opens + 1
+        } else if c == close {
+          closes = closes + 1
+        }
+      }
+      if closes > opens {
+        u = u.slice(0, u.length() - 1)
+      } else {
+        going = false
+      }
+    }
+  }
+  u
+}
+
+fn quote_runs(text : String, source_href : String) -> Array[RecommendationQuoteRun] {
+  let runs : Array[RecommendationQuoteRun] = []
+  let words = fn(v : String) {
+    if v != "" {
+      runs.push(RecommendationQuoteRun::{ kind: "text", text: decode_quote(v), href: None, title: None })
+    }
+  }
+  let mut cursor = 0
+  let mut i = 0
+  let n = text.length()
+  while i < n {
+    let end = quote_token_end(text, i)
+    if end < 0 {
+      i = i + 1
+      continue
+    }
+    words(text.slice(cursor, i))
+    let raw = text.slice(i, end)
+    let mut trailing = ""
+    if raw.starts_with("<@") || raw.starts_with("<#") {
+      let inner = raw.slice(2, raw.length() - 1)
+      let bar = index_of_bar(inner)
+      let id = if bar < 0 { inner } else { inner.slice(0, bar) }
+      let name = if bar < 0 { "" } else { inner.slice(bar + 1, inner.length()) }
+      let mention = raw.starts_with("<@")
+      // (a Slack user or channel id means something only in its own Slack workspace)
+      let href = match safe_http_url(source_href) {
+        Some(src) =>
+        if src.hostname().ends_with(".slack.com") && id != "" {
+          Some(src.protocol() + "//" + src.host_and_port() + (if mention { "/team/" } else { "/archives/" }) + id)
+        } else {
+          None
+        }
+        None => None
+      }
+      runs.push(RecommendationQuoteRun::{
+        kind: if mention { "mention" } else { "channel" },
+        text: raw.slice(1, 2) + decode_quote(if name != "" { name } else { id }),
+        href,
+        title: None,
+      })
+    } else if raw.starts_with("<") {
+      let inner = raw.slice(1, raw.length() - 1)
+      let bar = index_of_bar(inner)
+      let address = if bar < 0 { inner } else { inner.slice(0, bar) }
+      let target = safe_http_url(decode_quote(address))
+      let (label, title) = if bar >= 0 {
+        (decode_quote(inner.slice(bar + 1, inner.length())), None)
+      } else {
+        match target {
+          Some(u) => (quote_url_label(u), Some(u.href()))
+          None => (decode_quote(address), None)
+        }
+      }
+      runs.push(RecommendationQuoteRun::{
+        kind: "link",
+        text: label,
+        href: match target {
+          Some(u) => Some(u.href())
+          None => None
+        },
+        title,
+      })
+    } else {
+      let u = trim_bare_url(raw)
+      trailing = raw.slice(u.length(), raw.length())
+      match safe_http_url(decode_quote(u)) {
+        Some(target) => runs.push(RecommendationQuoteRun::{ kind: "link", text: quote_url_label(target), href: Some(target.href()), title: Some(target.href()) })
+        None => runs.push(RecommendationQuoteRun::{ kind: "link", text: decode_quote(u), href: None, title: None })
+      }
+    }
+    words(trailing)
+    cursor = end
+    i = end
+  }
+  words(text.slice(cursor, n))
+  runs
 }
 
 fn decode_action(v : json::Json, path : String, prompts : Map[String, Prompt], used : Map[String, Bool]) -> Result[RecommendationAction, DecodeError] {
@@ -259,6 +810,16 @@ fn decode_parts(
         let mut source_id = opt_str(l, "sourceId", lp)?
         let mut objective = opt_str(l, "objective", lp)?
         let mut task_prompt = opt_str(l, "taskPrompt", lp)?
+        // (the link's own brief, origin and words, strict as `recommendationInlineLinkSchema` is)
+        let mut brief = match l.get("brief") {
+          Some(b) => Some(decode_brief(b, lp + ".brief")?)
+          None => None
+        }
+        let mut origin = match l.get("origin") {
+          Some(o) => Some(decode_origin(o, lp + ".origin")?)
+          None => None
+        }
+        let mut preview_text = opt_str(l, "previewText", lp)?
         match opt_str(l, "promptId", lp)? {
           Some(id) => {
             let p = match prompts.get(id) {
@@ -278,12 +839,23 @@ fn decode_parts(
             source_id = Some(p.source_id)
             objective = Some(p.objective)
             task_prompt = Some(p.text())
+            preview_text = Some(p.context)
+            if p.brief.is_some() {
+              brief = p.brief
+            }
+            if p.origin.is_some() {
+              origin = p.origin
+            }
           }
           None => ()
         }
         sb.write_string(label)
         if first.is_none() {
-          first = Some(RecommendationLink::{ label, href, source_id, objective, task_prompt })
+          let quote = match preview_text {
+            Some(t) => if t != "" { recommendation_source_quote(t, href) } else { [] }
+            None => []
+          }
+          first = Some(RecommendationLink::{ label, href, source_id, objective, task_prompt, brief, origin, preview_text, quote })
         }
       }
       _ => {
@@ -445,10 +1017,30 @@ pub fn decode_recommendation_envelope(v : json::Json, path : String) -> Result[R
     None | Some(json::Json::Null) => None
     Some(_) => opt_str(v, "lastError", path)?
   }
+  // (the settings' sources by connection with their app: `recommendationSourceSchema`'s `appId` and `appName`)
+  let sources : Array[RecommendationSourceApp] = []
+  match v.get("settings") {
+    Some(st) =>
+    match st.get("sources") {
+      Some(json::Json::Array(rows)) => {
+        for i, r in rows {
+          let rp = path + ".settings.sources[" + i.to_string() + "]"
+          sources.push(RecommendationSourceApp::{
+            connection_id: req_str(r, "connectionId", rp)?,
+            app_id: req_str_bounded(r, "appId", rp, 1, 128)?,
+            app_name: req_str(r, "appName", rp)?,
+          })
+        }
+      }
+      _ => ()
+    }
+    None => ()
+  }
   Ok(RecommendationEnvelope::{
     state: req_enum(v, "state", path, ["empty", "fresh", "refreshing", "stale", "error"])?,
     last_error,
     settings,
+    sources,
     sources_checked_at,
     snapshot,
   })

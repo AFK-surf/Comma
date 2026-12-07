@@ -19,6 +19,8 @@ defmodule Comma.ReleaseAdapterE2ETest do
   @external_activity_revision_cutover 20_260_807_000_101
   @pending_binding_repair 20_990_101_000_007
   @slow_statement 20_990_101_000_009
+  @session_probe 20_990_101_000_010
+  @locked_alter 20_990_101_000_011
   @analytics_a 20_990_102_000_001
   @analytics_b 20_990_102_000_002
   @analytics_partial 20_990_102_000_003
@@ -652,18 +654,134 @@ defmodule Comma.ReleaseAdapterE2ETest do
       )
     end)
 
-    # The pool deadline cancels the statement on the server. The client sees
-    # either the cancel or the closed connection, whichever arrives first.
-    error =
-      catch_error(Comma.Release.execute_authorized_schema_steps([id], manifest: manifest.(1)))
-
-    assert match?(%Postgrex.Error{postgres: %{code: :query_canceled}}, error) or
-             match?(%DBConnection.ConnectionError{}, error)
+    # Postgres cancels the statement at the step deadline (`statement_timeout`)
+    # before the client pool deadline closes the connection.
+    assert %Postgrex.Error{postgres: %{code: :query_canceled}} =
+             catch_error(
+               Comma.Release.execute_authorized_schema_steps([id], manifest: manifest.(1))
+             )
 
     refute ecto_applied?(@slow_statement)
 
     assert :ok = Comma.Release.execute_authorized_schema_steps([id], manifest: manifest.(10))
     assert ecto_applied?(@slow_statement)
+  end
+
+  test "a step's Postgres session names the step and carries its budgets" do
+    dir = Process.get(:comma_release_adapter_e2e_migration_dir)
+    Process.register(self(), :comma_release_e2e_session_probe)
+
+    File.write!(Path.join(dir, "#{@session_probe}_comma_release_e2e_session_probe.exs"), """
+    defmodule Comma.ReleaseE2E.SessionProbe do
+      use Ecto.Migration
+      @disable_ddl_transaction true
+      @disable_migration_lock true
+      def up do
+        %{rows: [settings]} =
+          repo().query!(
+            "SELECT (SELECT reset_val FROM pg_settings WHERE name = 'application_name'), " <>
+              "current_setting('statement_timeout'), current_setting('lock_timeout'), " <>
+              "current_setting('client_connection_check_interval')",
+            []
+          )
+
+        send(:comma_release_e2e_session_probe, {:session, settings})
+      end
+    end
+    """)
+
+    id = "billing-#{@session_probe}"
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "DELETE FROM schema_migrations WHERE version = $1",
+        [@session_probe]
+      )
+    end)
+
+    # A nontransactional step keeps no lock budget: CONCURRENTLY waits for
+    # older transactions as lock waits.
+    manifest = %{
+      "steps" => [
+        %{
+          "id" => id,
+          "execution" => %{
+            "transactional" => false,
+            "timeoutSeconds" => 7,
+            "lockBudgetSeconds" => 2
+          }
+        }
+      ]
+    }
+
+    assert :ok = Comma.Release.execute_authorized_schema_steps([id], manifest: manifest)
+
+    # The session's own application_name (reset_val): the test-only
+    # DbClock after_connect renames every test connection after startup.
+    assert_received {:session, ["comma-release:" <> ^id, "7s", "0", "10s"]}
+  end
+
+  test "a transactional step fails at its lock budget instead of queueing behind a lock" do
+    dir = Process.get(:comma_release_adapter_e2e_migration_dir)
+
+    File.write!(Path.join(dir, "#{@locked_alter}_comma_release_e2e_locked_alter.exs"), """
+    defmodule Comma.ReleaseE2E.LockedAlter do
+      use Ecto.Migration
+      def up, do: execute("ALTER TABLE comma_release_e2e_locked ADD COLUMN probe integer")
+    end
+    """)
+
+    id = "billing-#{@locked_alter}"
+    Ecto.Adapters.SQL.query!(BillingCore.Repo, "DROP TABLE IF EXISTS comma_release_e2e_locked")
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "CREATE TABLE comma_release_e2e_locked (id bigint)"
+    )
+
+    on_exit(fn ->
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "DELETE FROM schema_migrations WHERE version = $1",
+        [@locked_alter]
+      )
+
+      Ecto.Adapters.SQL.query!(BillingCore.Repo, "DROP TABLE IF EXISTS comma_release_e2e_locked")
+    end)
+
+    manifest = %{
+      "steps" => [
+        %{
+          "id" => id,
+          "execution" => %{
+            "transactional" => true,
+            "timeoutSeconds" => 30,
+            "lockBudgetSeconds" => 1
+          }
+        }
+      ]
+    }
+
+    # Another session holds a conflicting lock, as a long transaction would.
+    {:ok, holder} =
+      BillingCore.Repo.config()
+      |> Keyword.take([:hostname, :port, :socket_dir, :username, :password, :database, :ssl])
+      |> Postgrex.start_link()
+
+    Postgrex.query!(holder, "BEGIN", [])
+    Postgrex.query!(holder, "LOCK TABLE comma_release_e2e_locked IN ACCESS SHARE MODE", [])
+
+    assert %Postgrex.Error{postgres: %{code: :lock_not_available}} =
+             catch_error(Comma.Release.execute_authorized_schema_steps([id], manifest: manifest))
+
+    refute ecto_applied?(@locked_alter)
+
+    Postgrex.query!(holder, "ROLLBACK", [])
+    GenServer.stop(holder)
+
+    assert :ok = Comma.Release.execute_authorized_schema_steps([id], manifest: manifest)
+    assert ecto_applied?(@locked_alter)
   end
 
   test "manifest-authorized stages can apply a lower Ecto version after a higher version" do

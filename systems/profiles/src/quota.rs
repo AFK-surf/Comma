@@ -7,7 +7,6 @@
 //! - codex: ChatGPT's `wham/usage` (`rate_limit.primary_window`/`secondary_window`) or the Codex app-server's
 //!   `account/rateLimits/read` (`rateLimits.primary`/`secondary`), with the reset credits either reports;
 //! - opencode-go: `zen/go/v1/usage` (`rolling`, `weekly`, `monthly`);
-//! - gemini: Antigravity's `fetchAvailableModels` (a remaining fraction per model);
 //! - grok: Grok Build's billing (`creditUsagePercent` of the current period);
 //! - kimi-code: `coding/v1/usages` (a weekly summary and rolling limits, counts maybe strings);
 //! - github-copilot: `copilot_internal/user` (`quota_snapshots`; premium requests are a window of their own).
@@ -417,25 +416,6 @@ pub fn parse(provider: &str, body: &Value, now: i64) -> Quota {
                 }
             }
         }
-        "gemini" => {
-            // proto3 JSON leaves a zero out: a model with a refill and no fraction has none left.
-            if let Some(models) = body["models"].as_object() {
-                for (id, m) in models.iter().take(200) {
-                    let info = &m["quotaInfo"];
-                    let Some(reset) = time_ms(&info["resetTime"]) else {
-                        continue;
-                    };
-                    let left = match &info["remainingFraction"] {
-                        Value::Null => 0.0,
-                        v => match number(v) {
-                            Some(f) => f * 100.0,
-                            None => continue,
-                        },
-                    };
-                    windows.extend(window(100.0 - left, Some(reset), Some(300), "", Some(id)));
-                }
-            }
-        }
         "grok" => {
             let config = &body["config"];
             let minutes = match config["currentPeriod"]["type"].as_str() {
@@ -740,23 +720,6 @@ mod tests {
 
     #[test]
     fn the_other_plans_say_theirs() {
-        let gemini = parse(
-            "gemini",
-            &json!({"models": {"gemini-3-flash": {"quotaInfo": {"resetTime": "2026-10-07T15:00:00Z"}},
-                                                        "gemini-3-pro": {"quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-10-07T15:00:00Z"}}}}),
-            NOW,
-        );
-        assert_eq!(
-            gemini
-                .windows
-                .iter()
-                .map(|w| (w.used_percent, w.model.clone().unwrap()))
-                .collect::<Vec<_>>(),
-            [
-                (100.0, "gemini-3-flash".to_string()),
-                (75.0, "gemini-3-pro".to_string())
-            ]
-        );
         let grok = parse(
             "grok",
             &json!({"subscription_tier": "SuperGrok", "config": {"creditUsagePercent": 10, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-10-10T00:00:00Z"}}}),

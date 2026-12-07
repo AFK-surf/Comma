@@ -187,7 +187,14 @@ defmodule SalixAgent.LLMMetering do
   The meter fact of a dispatch, following what served it: a platform key on
   a platform Router's route (response meta `"funding"` scope `platform`) is
   platform-funded and settled by the Router's billing (`record` or `deduct`).
+  `"model_account_id"` in the meta names the Tenant's account that served it.
   """
+  def served_by(fact, %{"model_account_id" => account} = meta) when is_binary(account),
+    do:
+      fact
+      |> Map.put(:model_account_id, account)
+      |> served_by(Map.delete(meta, "model_account_id"))
+
   def served_by(fact, %{"funding" => %{"scope" => "platform", "billing" => billing} = funding})
       when billing in ["record", "deduct"] do
     fact =

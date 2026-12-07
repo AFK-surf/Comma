@@ -49,9 +49,9 @@ function rig(withAgents = true) {
   const local = new Set<string>();
   const accounts = { machineAllowed: (runtime: string) => local.has(runtime) };
   const admin = new Admin(readers, { store, agents: withAgents ? ({ hub, jobs, accounts } as any) : undefined });
-  const ask = async (method: string, path: string, body?: unknown, query: [string, string][] = []) => {
+  const ask = async (method: string, path: string, body?: unknown, query: [string, string][] = [], host?: string | null) => {
     const raw = Buffer.isBuffer(body) ? body : Buffer.from(body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body));
-    const r: Request = { method, path, query, headers: {}, body: raw, viewer, lang: "en" };
+    const r: Request = { method, path, query, headers: {}, body: raw, viewer, lang: "en", ...(host !== undefined ? { host } : {}) };
     const a = await admin.handle(r);
     return [a.status, JSON.parse(String(a.body))] as const;
   };
@@ -340,6 +340,62 @@ test("without the agents' side: the hub's routes answer that the station is star
   try {
     assert.deepEqual(await r.ask("POST", "/sessions", { runtime: "claude" }), [503, { error: "station starting" }]);
     assert.deepEqual(await r.ask("POST", "/jobs/x/stop"), [503, { error: "station starting" }]);
+  } finally {
+    await r.close();
+  }
+});
+
+test("host-scoped desktop requests isolate threads, sessions, jobs, percent-encoded ids, body session keys, and unscoped rows fail-closed", async () => {
+  const r = rig();
+  try {
+    const [sA, madeA] = await r.ask("POST", "/sessions", { runtime: "claude", title: "wsA task" }, [], "salix:wsA");
+    const [sB, madeB] = await r.ask("POST", "/sessions", { runtime: "claude", title: "wsB task" }, [], "salix:wsB");
+    const [sLocal, madeLocal] = await r.ask("POST", "/sessions", { runtime: "claude", title: "local task" });
+    assert.deepEqual([sA, sB, sLocal], [200, 200, 200]);
+
+    const encodeDigits = (n: number) => [...String(n)].map((ch) => `%${ch.charCodeAt(0).toString(16)}`).join("");
+    const tidA = Number(madeA.thread.id);
+    const tidB = Number(madeB.thread.id);
+    const tidLocal = Number(madeLocal.thread.id);
+
+    const jobA = r.jobs.start(madeA.key, "a", "tail -f /dev/null", r.store.getSession(madeA.key)!.workspace, null, false);
+    const jobB = r.jobs.start(madeB.key, "b", "tail -f /dev/null", r.store.getSession(madeB.key)!.workspace, null, false);
+    const jobLocal = r.jobs.start(madeLocal.key, "l", "tail -f /dev/null", r.store.getSession(madeLocal.key)!.workspace, null, false);
+
+    // Percent-encoded thread IDs cannot bypass host isolation, and unscoped (host=null) threads are fail-closed.
+    assert.equal((await r.ask("GET", `/threads/${encodeDigits(tidB)}`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/threads/${encodeDigits(tidB)}/messages`, { text: "hi" }, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("PUT", `/threads/${encodeDigits(tidB)}/status`, { status: "done" }, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("GET", `/threads/${encodeDigits(tidLocal)}`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/threads/${encodeDigits(tidLocal)}/messages`, { text: "hi" }, [], "salix:wsA"))[0], 404);
+
+    // Own percent-encoded thread ID is allowed.
+    assert.equal((await r.ask("GET", `/threads/${encodeDigits(tidA)}`, undefined, [], "salix:wsA"))[0], 200);
+
+    // Sessions from another host or unscoped (host=null) are invisible.
+    assert.equal((await r.ask("GET", `/sessions/${madeB.key}`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("GET", `/sessions/${madeLocal.key}`, undefined, [], "salix:wsA"))[0], 404);
+    const [listStatus, listedSessions] = await r.ask("GET", "/sessions", undefined, [], "salix:wsA");
+    assert.equal(listStatus, 200);
+    assert.deepEqual(listedSessions.map((row: any) => row.key), [madeA.key]);
+
+    // Body `session` keys in POST /threads and POST /threads/:id/sessions cannot attach cross-host or unscoped sessions.
+    assert.equal((await r.ask("POST", "/threads", { session: madeB.key }, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", "/threads", { session: madeLocal.key }, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/threads/${tidA}/sessions`, { session: madeB.key }, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/threads/${tidA}/sessions`, { session: madeLocal.key }, [], "salix:wsA"))[0], 404);
+
+    // Jobs list, get, log and stop are isolated to `r.host` (fail-closed for other hosts and unscoped).
+    const [jobsStatus, listedJobs] = await r.ask("GET", "/jobs", undefined, [], "salix:wsA");
+    assert.equal(jobsStatus, 200);
+    assert.deepEqual(listedJobs.map((j: any) => j.id), [jobA.id]);
+    assert.equal((await r.ask("GET", `/jobs/${jobB.id}`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("GET", `/jobs/${jobLocal.id}`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("GET", `/jobs/${jobB.id}/log`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/jobs/${jobB.id}/stop`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("POST", `/jobs/${jobLocal.id}/stop`, undefined, [], "salix:wsA"))[0], 404);
+    assert.equal((await r.ask("GET", `/jobs/${jobA.id}`, undefined, [], "salix:wsA"))[0], 200);
+    assert.equal((await r.ask("POST", `/jobs/${jobA.id}/stop`, undefined, [], "salix:wsA"))[0], 200);
   } finally {
     await r.close();
   }

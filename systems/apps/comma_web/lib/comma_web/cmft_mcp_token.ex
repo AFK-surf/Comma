@@ -63,7 +63,13 @@ defmodule CommaWeb.CmftMcpToken do
   dispatch, the machine and the live Project, binding and role checks are
   the authority, not the Session's read position, so a call never reads the
   Session to decide it, and a long Worker turn keeps its person and reply
-  place.
+  place. Product-authored Triage handoffs (`provider_system`, non-person) in a
+  mixed Router turn do not require token signing because a newer frame in the
+  same turn overwrites the session's bearer token; they are selected from the
+  authenticated station's `_meta.source_message_ids` intersected with this
+  Session's dedupe rows and revalidated by `SalixIM.Triage.DelegationAuthorization`,
+  while person-impersonating `source_message_id` selection always requires a
+  signed id in the token.
 
   The signing key is derived from the Comma auth secret under its own purpose.
   The TTL is 24 hours so a long Worker turn never fails mid-way; revocation

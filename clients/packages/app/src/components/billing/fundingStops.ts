@@ -23,7 +23,6 @@ export type FundingStopKind = "credits" | "provider" | "subscription";
 const subscriptionSources = new Set([
   "claude",
   "codex",
-  "gemini",
   "grok",
   "kimi-code",
   "github-copilot",
@@ -83,7 +82,6 @@ const sources: Record<string, { name: string; billingUrl?: string }> = {
   "vercel-ai-gateway": { name: "Vercel AI Gateway" },
   claude: { name: "Claude" },
   codex: { name: "ChatGPT" },
-  gemini: { name: "Google AI" },
   grok: { name: "SuperGrok" },
   "kimi-code": { name: "Kimi Code" },
   "github-copilot": { name: "GitHub Copilot" },

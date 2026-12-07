@@ -3,13 +3,18 @@
 // session endpoint answers 401 without one, which proves the handshake, the certificate chain and HTTP/1.1 framing.
 
 import "comma_net"
+import "comma_protocol"
 import "comma_tls"
 
 fn probe_one(w : World, o : comma_net::Origin, path : String) -> String {
   let t0 = clock_monotonic_us()
   let mut status = 0
   let mut bytes = 0
-  let req = match comma_net::encode_request(o, "GET", path, [("accept", "application/json")], None, None) {
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  if path.starts_with(comma_protocol::AUTH_PATH_PREFIX) {
+    headers.push((comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_BEARER))
+  }
+  let req = match comma_net::encode_request(o, "GET", path, headers, None, None) {
     Ok(b) => b.to_string()
     Err(e) => return "{\"path\":\"" + path + "\",\"error\":\"" + e + "\"}"
   }
@@ -38,7 +43,7 @@ pub fn probe(w : World, url : String) -> Int {
   }
   let a = probe_one(w, o, "/v1/comma/auth/session")
   let b = probe_one(w, o, "/healthz")
-  let ok = a.contains("\"status\":")
+  let ok = a.contains("\"status\":401")
   io_println("{\"ok\":" + (if ok { "true" } else { "false" }) + ",\"api\":" + jstr(url) + ",\"tls_backend\":" + jstr(comma_net::tls_backend()) + ",\"exchanges\":[" + a + "," + b + "]}")
   if ok { 0 } else { 1 }
 }

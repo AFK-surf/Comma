@@ -89,6 +89,7 @@ defmodule SalixIM.Triage.Runtime do
   # agent-mention fix owned by a separate change. See
   # docs/bridge-for-teams/design.md.
   @default_agent_round_budget 2
+  @default_max_concurrent_evaluations 8
 
   @options [
     :agent_round_budget,
@@ -99,6 +100,7 @@ defmodule SalixIM.Triage.Runtime do
     :evaluation_timeout_ms,
     :evaluator_port,
     :id,
+    :max_concurrent_evaluations,
     :max_wait_ms,
     :mode,
     :name,
@@ -186,6 +188,18 @@ defmodule SalixIM.Triage.Runtime do
 
       {:review, namespace} ->
         accept_review_with_membership(server, namespace, authority, receipt)
+    end
+  end
+
+  @doc "Lock-free lookup of the Runtime's active review namespace, if published."
+  @spec admission_namespace(GenServer.server()) :: {:ok, String.t()} | :error
+  def admission_namespace(server) do
+    case published_admission_config(server) do
+      {:ok, {:review, namespace}} when is_binary(namespace) and namespace != "" ->
+        {:ok, namespace}
+
+      _other ->
+        :error
     end
   end
 
@@ -339,6 +353,8 @@ defmodule SalixIM.Triage.Runtime do
       mode: Keyword.get(opts, :mode, :off),
       debounce_ms: Keyword.get(opts, :debounce_ms, 30_000),
       max_wait_ms: Keyword.get(opts, :max_wait_ms, 120_000),
+      max_concurrent_evaluations:
+        Keyword.get(opts, :max_concurrent_evaluations, @default_max_concurrent_evaluations),
       evaluation_timeout_ms: Keyword.get(opts, :evaluation_timeout_ms, 150_000),
       review_projection: Keyword.get(opts, :review_projection, :none),
       context_port: Keyword.get(opts, :context_port),
@@ -365,6 +381,7 @@ defmodule SalixIM.Triage.Runtime do
       retry_attempts: %{},
       parked_seals: %{},
       parked_inputs: %{},
+      deferred_concurrency?: false,
       recovery_convergence_scheduled?: false,
       evaluation_disabled_logged?: false
     }
@@ -390,6 +407,8 @@ defmodule SalixIM.Triage.Runtime do
       state.namespace != "" and is_integer(state.debounce_ms) and state.debounce_ms >= 0 and
       (state.max_wait_ms == :infinity or
          (is_integer(state.max_wait_ms) and state.max_wait_ms >= 0)) and
+      (state.max_concurrent_evaluations == :infinity or
+         (is_integer(state.max_concurrent_evaluations) and state.max_concurrent_evaluations > 0)) and
       is_integer(state.evaluation_timeout_ms) and state.evaluation_timeout_ms > 0 and
       is_integer(state.recovery_page_size) and state.recovery_page_size > 0 and
       (is_nil(state.draining?) or is_function(state.draining?, 0)) and
@@ -836,8 +855,13 @@ defmodule SalixIM.Triage.Runtime do
 
           {:noreply, state}
         else
-          state = clear_retry(state, {:settle, scope_key, run_id})
-          {:noreply, schedule_pending_bucket(state, scope_key)}
+          state =
+            state
+            |> clear_retry({:settle, scope_key, run_id})
+            |> schedule_pending_bucket(scope_key)
+            |> maybe_resume_deferred_evaluations()
+
+          {:noreply, state}
         end
 
       _not_active ->
@@ -1138,7 +1162,9 @@ defmodule SalixIM.Triage.Runtime do
         {:error, _reason} -> request_recovery_convergence(state)
       end
 
-    continue_interrupted_identity_recovery(state, interrupted_identity_recovery(active, 3))
+    state
+    |> maybe_resume_deferred_evaluations()
+    |> continue_interrupted_identity_recovery(interrupted_identity_recovery(active, 3))
   end
 
   defp retry_interrupted_identity_recovery(state, pending) do
@@ -1329,6 +1355,9 @@ defmodule SalixIM.Triage.Runtime do
       draining?(state) ->
         defer_draining_evaluation(state, scope_key, generation)
 
+      evaluation_concurrency_saturated?(state) ->
+        defer_saturated_evaluation(state, scope_key, generation)
+
       true ->
         case Pipeline.build_input(sealed) do
           {:ok, input} -> start_authorized_evaluation(state, scope_key, generation, input)
@@ -1353,6 +1382,37 @@ defmodule SalixIM.Triage.Runtime do
 
     drop_local_generation_state(state, scope_key, generation)
   end
+
+  defp evaluation_concurrency_saturated?(%{max_concurrent_evaluations: :infinity}), do: false
+
+  defp evaluation_concurrency_saturated?(%{
+         max_concurrent_evaluations: limit,
+         active: active
+       }),
+       do: map_size(active) >= limit
+
+  defp defer_saturated_evaluation(state, scope_key, generation) do
+    state
+    |> drop_local_generation_state(scope_key, generation)
+    |> Map.put(:deferred_concurrency?, true)
+  end
+
+  defp maybe_resume_deferred_evaluations(%{deferred_concurrency?: true} = state) do
+    cond do
+      not evaluation_enabled?(state) or draining?(state) ->
+        state
+
+      evaluation_concurrency_saturated?(state) ->
+        state
+
+      true ->
+        state
+        |> Map.put(:deferred_concurrency?, false)
+        |> request_recovery_lane(:buckets)
+    end
+  end
+
+  defp maybe_resume_deferred_evaluations(state), do: state
 
   defp start_authorized_evaluation(state, scope_key, generation, input) do
     started_at = Telemetry.start()
@@ -1670,6 +1730,7 @@ defmodule SalixIM.Triage.Runtime do
       state
       |> clear_retry({:settle, scope_key, run_id})
       |> schedule_pending_bucket(scope_key)
+      |> maybe_resume_deferred_evaluations()
     end
   end
 
@@ -2160,17 +2221,24 @@ defmodule SalixIM.Triage.Runtime do
         generation = sealed["generation"]
         scope = bucket["bucket_scope"]
 
-        case RunFence.generation_status(state.namespace, scope, generation) do
-          :present ->
+        cond do
+          Map.has_key?(state.active, scope) ->
             state
 
-          status when status in [:missing, :released] ->
-            if Map.has_key?(state.active, scope),
-              do: state,
-              else: do_start_evaluation(state, scope, sealed)
+          evaluation_concurrency_saturated?(state) ->
+            %{state | deferred_concurrency?: true}
 
-          :unavailable ->
-            state
+          true ->
+            case RunFence.generation_status(state.namespace, scope, generation) do
+              :present ->
+                state
+
+              status when status in [:missing, :released] ->
+                do_start_evaluation(state, scope, sealed)
+
+              :unavailable ->
+                state
+            end
         end
       end)
     end)

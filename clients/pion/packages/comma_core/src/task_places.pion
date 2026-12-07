@@ -6,6 +6,14 @@
 //   CloudPlace)`.
 // - `ListTaskDevices(plugin)`: the still.fail devices a plugin connected with their workspaces' stations
 //   (`/stillfail-stations`), read when the New task window opens.
+// - `ReadTaskModels`: the models a Task in Comma's cloud can run on (the catalog, the first page of profiles and the
+//   Agents, read together as models.ts `#load` reads them; comma_protocol `cloud_task_models`), read when the New task
+//   window opens; a read under way is not asked again.
+// - `SendTaskRequest`: the New task window's Request (`taskRequests.send`, task-requests.ts:859: `POST
+//   /v1/comma/task-request-targets/:grant/requests {content, client_request_id, sender_workspace_id}`), made once
+//   under its key as a Task is (`Core::started_task`: `Started("", request)` once sent).
+// - `KeepNewTaskChoice`: the window's place and model last chosen in a workspace, kept on the device for the account
+//   (newTaskChoice.ts: at most 32 workspaces, the least recently chosen dropped first).
 // - `LoadMoreTasks`: the list's next page after the one kept (one read at a time; dropped when the list was read again
 //   from its start meanwhile).
 // - `SetTaskFacets`: labels, origins and client platforms the Task list is narrowed to (`TasksView`).
@@ -19,10 +27,32 @@ struct DevicesState {
   mut loading : Bool
   mut error : Option[String]
   mut ver : Int
+  // The cloud Task models' read: its workspace, its three answers as they come (a refused one `Some` empty, or None
+  // for the catalog and the Agents), how many are out, and what they make.
+  mut models_ws : String
+  mut catalog : Option[comma_protocol::ModelCatalog]
+  mut profiles : Array[comma_protocol::ModelProfile]
+  mut agents : Option[comma_protocol::TaskAgents]
+  mut models_out : Int
+  mut models : Array[comma_protocol::CloudTaskModel]
+  mut models_failed : Bool
 }
 
 fn new_devices_state() -> DevicesState {
-  DevicesState::{ workspace: "", devices: [], loading: false, error: None, ver: 0 }
+  DevicesState::{
+    workspace: "",
+    devices: [],
+    loading: false,
+    error: None,
+    ver: 0,
+    models_ws: "",
+    catalog: None,
+    profiles: [],
+    agents: None,
+    models_out: 0,
+    models: [],
+    models_failed: false,
+  }
 }
 
 pub struct TaskDevicesView {
@@ -79,6 +109,195 @@ fn Core::forget_task_devices(self : Core) -> Unit {
   let ver = self.devices.ver
   self.devices = new_devices_state()
   self.devices.ver = ver + 1
+}
+
+// --- The cloud Task models -------------------------------------------------------------------------------------------
+
+///|
+/// The models a Task in Comma's cloud can run on in the current workspace, the Workspace's default first (none until
+/// read, or when the read failed).
+pub fn Core::task_models(self : Core) -> Array[comma_protocol::CloudTaskModel] {
+  if self.devices.models_ws == self.current_workspace.unwrap_or("") { self.devices.models } else { [] }
+}
+
+fn Core::read_task_models(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  if self.devices.models_out > 0 && self.devices.models_ws == ws {
+    return
+  }
+  if self.devices.models_ws != ws {
+    self.devices.models = []
+  }
+  self.devices.models_ws = ws
+  self.devices.catalog = None
+  self.devices.profiles = []
+  self.devices.agents = None
+  self.devices.models_out = 0
+  for x in [
+    ("catalog", comma_protocol::MODEL_CATALOG_PATH),
+    ("profiles", comma_protocol::model_profiles_page_path(ws)),
+    ("agents", comma_protocol::agent_models_path(ws)),
+  ] {
+    if self.live_request("GET", x.1, None, LiveReq::TaskModels(ws, x.0)) {
+      self.devices.models_out = self.devices.models_out + 1
+    }
+  }
+}
+
+fn Core::on_task_models(self : Core, gen : Int, ws : String, which : String, r : HttpResult, timed_out : Bool) -> Unit {
+  if ws != self.devices.models_ws || self.devices.models_out == 0 {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if which == "catalog" {
+      match comma_protocol::decode_model_catalog(v, "$") {
+        Ok(c) => self.devices.catalog = Some(c)
+        Err(_) => ()
+      }
+    } else if which == "profiles" {
+      match comma_protocol::decode_profile_page(v, "$") {
+        Ok((ps, _)) => self.devices.profiles = ps
+        Err(_) => ()
+      }
+    } else {
+      match comma_protocol::decode_task_agents(v, "$") {
+        Ok(a) => self.devices.agents = Some(a)
+        Err(_) => ()
+      }
+    }
+  }, fn(_e : comma_protocol::ApiError) { () })
+  self.devices.models_out = self.devices.models_out - 1
+  if self.devices.models_out > 0 {
+    return
+  }
+  // (all three answered: the catalog and the Agents make the list; without either it could not be read)
+  match (self.devices.catalog, self.devices.agents) {
+    (Some(c), Some(a)) => {
+      self.devices.models = comma_protocol::cloud_task_models(c, self.devices.profiles, a)
+      self.devices.models_failed = false
+    }
+    _ => self.devices.models_failed = true
+  }
+  self.devices.ver = self.devices.ver + 1
+}
+
+// --- A Task request from the New task window -----------------------------------------------------------------------
+
+fn Core::send_task_request(self : Core, key : String, grant : String, text : String) -> Unit {
+  if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
+    return
+  }
+  match self.live.starts.get(key) {
+    Some(StartState::Starting) | Some(StartState::Started(_, _)) => return
+    _ => ()
+  }
+  let words = text.trim()
+  if words == "" || grant == "" || words.length() > 16000 {
+    self.live.starts.set(key, StartState::StartFailed("invalid", ""))
+    self.bump_starts()
+    return
+  }
+  let ws = self.current_workspace.unwrap_or("")
+  let crid = match self.live.start_ids.get(key) {
+    Some(c) => c
+    None => {
+      let c = self.random_id("people-req")
+      self.live.start_ids.set(key, c)
+      c
+    }
+  }
+  let sent = self.live_request("POST", comma_protocol::task_request_send_path(grant), Some(comma_protocol::send_request_body(words, crid, ws)), LiveReq::TaskRequest(key))
+  self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
+  self.bump_starts()
+}
+
+fn Core::on_task_request(self : Core, gen : Int, key : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    self.live.starts.set(key, StartState::Started("", v.get_str("id").unwrap_or("")))
+    self.bump_starts()
+  }, fn(e : comma_protocol::ApiError) {
+    // (what the server said, else the window's own words: task-requests `send` `(failure as Error).message`)
+    self.live.starts.set(key, StartState::StartFailed(e.code, refusal_words(r)))
+    self.bump_starts()
+  })
+}
+
+// (a refusal's own words: its `message`, or its `error`'s; "" none)
+fn refusal_words(r : HttpResult) -> String {
+  match r {
+    HttpResult::Answered(_, _, body) =>
+      match comma_protocol::parse_body(body) {
+        Some(v) =>
+          match v.get_str("message") {
+            Some(w) => w
+            None =>
+              match v.get("error") {
+                Some(e) => e.get_str("message").unwrap_or("")
+                None => ""
+              }
+          }
+        None => ""
+      }
+    HttpResult::Failed(_) => ""
+  }
+}
+
+// --- The window's last choice, per workspace ----------------------------------------------------------------------
+
+let new_task_choices_kept : Int = 32
+
+fn Core::new_task_choices(self : Core) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  match self.kept_json("new_task_choice") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match (x.get_str("workspace"), x.get_str("place"), x.get_str("model")) {
+          (Some(w), Some(p), Some(m)) => if w != "" { out.push((w, p, m)) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The New task window's place and model last chosen in `workspace` ("" the current one) on this device, as
+/// `KeepNewTaskChoice` kept them; None where nothing was chosen there.
+pub fn Core::new_task_choice(self : Core, workspace : String) -> Option[(String, String)] {
+  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
+  for c in self.new_task_choices() {
+    if c.0 == ws {
+      return Some((c.1, c.2))
+    }
+  }
+  None
+}
+
+fn Core::keep_new_task_choice(self : Core, workspace : String, place : String, model : String) -> Unit {
+  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
+  if ws == "" || ws.length() > 256 || place.length() > 1024 || model.length() > 256 {
+    return
+  }
+  let next : Array[(String, String, String)] = []
+  for c in self.new_task_choices() {
+    if c.0 != ws {
+      next.push(c)
+    }
+  }
+  next.push((ws, place, model))
+  let drop = if next.length() > new_task_choices_kept { next.length() - new_task_choices_kept } else { 0 }
+  let items : Array[json::Json] = []
+  for i, c in next {
+    if i >= drop {
+      items.push(comma_protocol::jobj([("workspace", comma_protocol::jstr(c.0)), ("place", comma_protocol::jstr(c.1)), ("model", comma_protocol::jstr(c.2))]))
+    }
+  }
+  self.put_kept("new_task_choice", json::Json::Array(items))
 }
 
 // A new Task at `place` in `workspace` ("" the current one).
@@ -241,4 +460,254 @@ pub fn Core::task_facet_options(self : Core) -> TaskFacetOptions {
     add(clients, p)
   }
   TaskFacetOptions::{ labels, origins, client_platforms: clients }
+}
+
+// --- Home "To decide" lightweight per-task message preview (`HomeTaskReviewPreview.tsx`) -------------------------
+
+#derive(Eq, Debug)
+pub enum TaskPreviewStatus {
+  Loading
+  Ready(String)
+  Failed
+}
+
+pub fn Core::task_previews(self : Core) -> Array[(String, TaskPreviewStatus)] {
+  let out : Array[(String, TaskPreviewStatus)] = []
+  for k in self.live.task_previews.keys() {
+    match self.live.task_previews.get(k) {
+      Some(st) => out.push((k, st))
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// The Messages a preview read of conversation `conv` (those a person sees, oldest first), empty while none was read
+/// (TaskConversationPreview's conversation, as the core keeps it a while).
+pub fn Core::task_preview_messages(self : Core, conv : String) -> Array[comma_protocol::SalixMessage] {
+  for p in self.live.task_preview_pages {
+    if p.0 == conv {
+      let out : Array[comma_protocol::SalixMessage] = []
+      for m in p.1 {
+        if !comma_protocol::hidden_runtime_message(m) {
+          out.push(m)
+        }
+      }
+      return out
+    }
+  }
+  []
+}
+
+// (a preview's Messages kept, the latest 16 previews' at most)
+fn Core::keep_preview_page(self : Core, conv : String, messages : Array[comma_protocol::SalixMessage]) -> Unit {
+  let pages = self.live.task_preview_pages
+  let kept : Array[(String, Array[comma_protocol::SalixMessage])] = []
+  for p in pages {
+    if p.0 != conv {
+      kept.push(p)
+    }
+  }
+  kept.push((conv, messages))
+  let drop = if kept.length() > task_preview_pages_kept { kept.length() - task_preview_pages_kept } else { 0 }
+  pages.clear()
+  for i, p in kept {
+    if i >= drop {
+      pages.push(p)
+    }
+  }
+}
+
+let task_preview_pages_kept : Int = 16
+
+pub fn Core::version_task_previews(self : Core) -> Int {
+  self.live.ver_task_previews
+}
+
+fn is_agent_protocol_text(text : String) -> Bool {
+  let t = text.trim()
+  t.starts_with("@worker") || t.starts_with("The child Task you created (") || comma_protocol::is_comma_context_message(t)
+}
+
+// `taskReviewResultText` (HomeTaskReviewPreview.tsx:24-43): latest non-empty Worker reply with words in it.
+pub fn task_review_result_text(messages : Array[comma_protocol::SalixMessage]) -> String {
+  let mut i = messages.length() - 1
+  while i >= 0 {
+    let m = messages[i]
+    let is_router = match m.role_label { Some(r) => r == "router"; None => false }
+    if m.actor_type != "user" && m.actor_type != "system" && !is_router {
+      let clean = comma_protocol::strip_comma_protocol_markers(m.text()).trim().to_string()
+      if clean != "" && !is_agent_protocol_text(clean) {
+        return clean
+      }
+    }
+    i = i - 1
+  }
+  ""
+}
+
+fn Core::load_task_preview(self : Core, group : String, conv : String) -> Unit {
+  if group == "" || conv == "" {
+    return
+  }
+  match self.live.task_previews.get(conv) {
+    Some(TaskPreviewStatus::Loading) => return
+    _ => ()
+  }
+  // If the conversation is already loaded in memory, compute immediately without HTTP!
+  match self.chats.get(conv) {
+    Some(c) =>
+      if c.messages.length() > 0 {
+        self.live.task_previews.set(conv, TaskPreviewStatus::Ready(task_review_result_text(c.messages)))
+        self.keep_preview_page(conv, c.messages)
+        self.live.ver_task_previews = self.live.ver_task_previews + 1
+        return
+      }
+    None => ()
+  }
+  if self.live_request("GET", comma_protocol::messages_path(group, conv, 20, None, None), None, LiveReq::TaskPreview(group, conv)) {
+    self.live.task_previews.set(conv, TaskPreviewStatus::Loading)
+    self.live.ver_task_previews = self.live.ver_task_previews + 1
+  }
+}
+
+fn Core::on_task_preview(self : Core, gen : Int, _group : String, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_message_page(v, "$") {
+      Ok(page) => {
+        self.live.task_previews.set(conv, TaskPreviewStatus::Ready(task_review_result_text(page.messages)))
+        self.keep_preview_page(conv, page.messages)
+        self.live.ver_task_previews = self.live.ver_task_previews + 1
+      }
+      Err(_) => {
+        self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
+        self.live.ver_task_previews = self.live.ver_task_previews + 1
+      }
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
+    self.live.ver_task_previews = self.live.ver_task_previews + 1
+  })
+}
+
+// --- Per-group canonical Task board order (`clients/packages/core/src/task-order.ts`) ----------------------------------
+
+// `placed(stored, visible)` (`task-order.ts:59-70`): keeps hidden/filtered cards in their stored slots and puts
+// `visible` cards into the slots the visible cards occupied.
+pub fn task_order_placed(stored : Array[String], visible : Array[String]) -> Array[String] {
+  let shown : Map[String, Bool] = Map::new()
+  for id in visible {
+    shown.set(id, true)
+  }
+  let out : Array[String] = []
+  let mut vi = 0
+  for id in stored {
+    if shown.contains(id) {
+      if vi < visible.length() {
+        out.push(visible[vi])
+        vi += 1
+      }
+    } else {
+      out.push(id)
+    }
+  }
+  while vi < visible.length() {
+    out.push(visible[vi])
+    vi += 1
+  }
+  out
+}
+
+pub fn Core::task_order(self : Core, group : String) -> Array[(String, Array[String])] {
+  match self.live.task_orders.get(group) {
+    Some(xs) => xs
+    None => []
+  }
+}
+
+pub fn Core::version_task_orders(self : Core) -> Int {
+  self.live.ver_task_orders
+}
+
+fn set_bucket_order(orders : Array[(String, Array[String])], bucket : String, ids : Array[String]) -> Array[(String, Array[String])] {
+  let out : Array[(String, Array[String])] = []
+  let mut found = false
+  for entry in orders {
+    if entry.0 == bucket {
+      out.push((bucket, ids))
+      found = true
+    } else {
+      out.push(entry)
+    }
+  }
+  if !found {
+    out.push((bucket, ids))
+  }
+  out
+}
+
+fn bucket_order_of(orders : Array[(String, Array[String])], bucket : String) -> Array[String] {
+  for entry in orders {
+    if entry.0 == bucket {
+      return entry.1
+    }
+  }
+  []
+}
+
+fn Core::load_task_order(self : Core, group : String) -> Unit {
+  if group == "" {
+    return
+  }
+  let drops = self.live.task_order_drops.get(group).unwrap_or(0)
+  let _ = self.live_request("GET", comma_protocol::task_order_path(group), None, LiveReq::TaskOrderRead(group, drops))
+}
+
+fn Core::set_task_order(self : Core, group : String, bucket : String, visible : Array[String]) -> Unit {
+  if group == "" || bucket == "" || visible.length() == 0 {
+    return
+  }
+  let cur = self.task_order(group)
+  let ids = task_order_placed(bucket_order_of(cur, bucket), visible)
+  let next = set_bucket_order(cur, bucket, ids)
+  let drops = self.live.task_order_drops.get(group).unwrap_or(0) + 1
+  self.live.task_order_drops.set(group, drops)
+  self.live.task_orders.set(group, next)
+  self.live.ver_task_orders = self.live.ver_task_orders + 1
+  let _ = self.live_request("PUT", comma_protocol::task_order_bucket_path(group, bucket), Some(comma_protocol::task_order_body(ids)), LiveReq::TaskOrderWrite(group, bucket, drops))
+}
+
+fn Core::on_task_order_read(self : Core, gen : Int, group : String, drops : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    // A drop since the read began is newer than what the server returned (`task-order.ts:164`).
+    if self.live.task_order_drops.get(group).unwrap_or(0) != drops {
+      return
+    }
+    match comma_protocol::decode_task_order(v, "$") {
+      Ok(orders) => {
+        self.live.task_orders.set(group, orders)
+        self.live.ver_task_orders = self.live.ver_task_orders + 1
+      }
+      Err(_) => ()
+    }
+  }, fn(_e : comma_protocol::ApiError) { () })
+}
+
+fn Core::on_task_order_write(self : Core, gen : Int, group : String, _bucket : String, drops : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    // Discard stale PUT replies when a newer drag-drop already superseded this write (`task-order.ts` `#drain`).
+    if self.live.task_order_drops.get(group).unwrap_or(0) != drops {
+      return
+    }
+    match comma_protocol::decode_task_order(v, "$") {
+      Ok(orders) => {
+        if orders.length() > 0 {
+          self.live.task_orders.set(group, orders)
+          self.live.ver_task_orders = self.live.ver_task_orders + 1
+        }
+      }
+      Err(_) => ()
+    }
+  }, fn(_e : comma_protocol::ApiError) { () })
 }

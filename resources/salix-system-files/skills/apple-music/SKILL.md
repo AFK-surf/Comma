@@ -2,6 +2,7 @@
 name: apple-music
 description: "Apple Music and Music.app on the user's Mac: play, pause, skip, current track, library songs and playlists, and adding catalog songs through music.apple.com."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 Shared procedure: `/.runtime/skills/service-access/SKILL.md`.

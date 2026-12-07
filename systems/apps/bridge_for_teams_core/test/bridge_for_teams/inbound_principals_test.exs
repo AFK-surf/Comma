@@ -36,9 +36,27 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
            %{"connect_id" => "imc_s", "provider" => "slack"}
          ],
          "lead_principals" => stored["lead_principals"] || [],
+         "department_principals" => stored["department_principals"] || [],
          "inbound_whitelist" =>
            stored["inbound_whitelist"] || %{"restricted" => false, "members" => []}
        }}
+    end
+
+    def data_policy_department_members(_tenant_id, _group_id, connect_id, rules) do
+      cond do
+        connect_id in Process.get(:dept_broken, []) ->
+          {:error, :directory_incomplete}
+
+        true ->
+          table = Process.get(:dept_members, %{})
+
+          open_ids =
+            rules
+            |> Enum.flat_map(&Map.get(table, {connect_id, &1["department_id"]}, []))
+            |> Enum.uniq()
+
+          {:ok, open_ids}
+      end
     end
 
     # The directory: an email names one open_id per connect, a missing email
@@ -379,6 +397,75 @@ defmodule BridgeForTeams.InboundPrincipalsTest do
 
       assert {:error, :inbound_whitelist_denied} =
                InboundPrincipals.authorize_sender(cxo, admin.id)
+    end
+  end
+
+  describe "department_principals sync" do
+    test "expands Feishu and Lark department rules without overwriting manual members, and preserves existing keys on directory outage",
+         %{org: org} do
+      {:ok, project} = Projects.create_project(org.id, %{name: "Eng"})
+      group = project.salix_group_id
+      drain!()
+
+      rules = [
+        %{"connect_id" => "imc_f", "department_id" => "od_eng", "include_children" => true},
+        %{"connect_id" => "imc_l", "department_id" => "od_eng_l", "include_children" => false}
+      ]
+
+      Process.put({:group, group}, %{
+        "inbound_whitelist" => %{
+          "restricted" => true,
+          "members" => ["provider_user|imc_f|ou_manual"],
+          "departments" => rules
+        }
+      })
+
+      Process.put(:dept_members, %{
+        {"imc_f", "od_eng"} => ["ou_dev1", "ou_dev2"],
+        {"imc_l", "od_eng_l"} => ["ou_lark1"]
+      })
+
+      assert {:ok, :synced} = InboundPrincipals.sync(project.id)
+
+      assert_received {:update_group, ^group,
+                       %{
+                         "department_principals" => [
+                           "provider_user|imc_f|ou_dev1",
+                           "provider_user|imc_f|ou_dev2",
+                           "provider_user|imc_l|ou_lark1"
+                         ]
+                       } = written}
+
+      # Manual members in inbound_whitelist are never overwritten by sync.
+      refute Map.has_key?(written, "inbound_whitelist")
+
+      # When imc_f transiently fails, its existing keys are preserved while imc_l updates.
+      Process.put(:dept_broken, ["imc_f"])
+      Process.put(:dept_members, %{{"imc_l", "od_eng_l"} => ["ou_lark2"]})
+
+      assert {:error, {:transient, {:connects_unread, ["imc_f"]}}} =
+               InboundPrincipals.sync(project.id)
+
+      assert_received {:update_group, ^group,
+                       %{
+                         "department_principals" => [
+                           "provider_user|imc_f|ou_dev1",
+                           "provider_user|imc_f|ou_dev2",
+                           "provider_user|imc_l|ou_lark2"
+                         ]
+                       }}
+
+      # Removing all department rules clears department_principals.
+      Process.put(:dept_broken, [])
+
+      Process.put(
+        {:group, group},
+        Process.get({:group, group})
+        |> put_in(["inbound_whitelist", "departments"], [])
+      )
+
+      assert {:ok, :synced} = InboundPrincipals.sync(project.id)
+      assert_received {:update_group, ^group, %{"department_principals" => []}}
     end
   end
 end

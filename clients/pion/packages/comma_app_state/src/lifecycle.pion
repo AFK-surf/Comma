@@ -194,6 +194,40 @@ pub fn app_link_token(pathname : String, hash : String) -> Option[String] {
 }
 
 ///|
+/// A public share link's token (`/s/<43-char>` or `#/s/<43-char>`, matching `shareTokenFromPath`).
+fn share_token_units(s : String) -> Bool {
+  if s.length() != 43 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+pub fn public_share_token(pathname : String, hash : String) -> Option[String] {
+  if pathname.starts_with("/s/") {
+    let rest = pathname.slice(3, pathname.length())
+    let t = if rest.ends_with("/") { rest.slice(0, rest.length() - 1) } else { rest }
+    if share_token_units(t) {
+      return Some(t)
+    }
+  }
+  if hash.starts_with("#/s/") {
+    let rest = hash.slice(4, hash.length())
+    let t = rest.slice(0, first_of(rest, 0x2F, 0x3F))
+    if share_token_units(t) {
+      return Some(t)
+    }
+  }
+  None
+}
+
+///|
 /// The hash route a page opened at a link's path moves to before routing (sign-in and reloads keep it), or None.
 pub fn adopt_link_location(pathname : String) -> Option[String] {
   match path_token(pathname, "/im-claim/") {
@@ -201,7 +235,11 @@ pub fn adopt_link_location(pathname : String) -> Option[String] {
     None => ()
   }
   match path_token(pathname, "/a/") {
-    Some(t) => Some("/#/apps/link/" + t)
+    Some(t) => return Some("/#/apps/link/" + t)
+    None => ()
+  }
+  match public_share_token(pathname, "") {
+    Some(t) => Some("/#/s/" + t)
     None => None
   }
 }
@@ -218,6 +256,8 @@ pub enum WebRoute {
   CollaborationApp(String, String, String)
   // A document in a window of its own (`documents/window?w=&g=&c=&n=`): workspace, group, conversation, file name.
   DocumentWindow(String, String, String, String)
+  // A credential-free Public Task or Document Share (`/s/<43-char-token>`).
+  PublicShare(String)
 }
 
 fn id_segment(s : String) -> Bool {
@@ -305,6 +345,9 @@ pub fn parse_web_route(path : String) -> Option[WebRoute] {
   if segs.length() == 2 && segs[0] == "im-claim" && token_units(segs[1]) {
     return Some(WebRoute::ImClaim(segs[1]))
   }
+  if segs.length() == 2 && segs[0] == "s" && share_token_units(segs[1]) {
+    return Some(WebRoute::PublicShare(segs[1]))
+  }
   if segs.length() == 3 && segs[0] == "apps" && segs[1] == "link" && token_units(segs[2]) {
     return Some(WebRoute::AppLink(segs[2]))
   }
@@ -329,7 +372,7 @@ pub fn parse_web_route(path : String) -> Option[WebRoute] {
 /// it).
 pub fn WebRoute::open_signed_out(self : WebRoute) -> Bool {
   match self {
-    WebRoute::ImClaim(_) | WebRoute::AppLink(_) => true
+    WebRoute::ImClaim(_) | WebRoute::AppLink(_) | WebRoute::PublicShare(_) => true
     _ => false
   }
 }

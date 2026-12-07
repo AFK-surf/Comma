@@ -5,7 +5,10 @@
 //   app's locale; `useChatSuggestions.ts` `settledReplyId`), the core's list as the model's `suggestions`;
 // - the reply target a send carries (`SendReply` → `SetReplyTo` then the send);
 // - Home's Routines opened while Home is shown (on this device's time zone), the core's view as the model's
-//   `recommendations`, its refresh and its rows handled or dismissed;
+//   `recommendations` (each row with its link's brief, origin and quote, and its source's app), its refresh and its
+//   rows handled or dismissed; leaving Home sends the deck's dismisses still in their Undo window;
+// - a Task's review accepted from the deck (`accept:<id>` of the core's areas): accepted once the core took it,
+//   refused when it failed or was never sent;
 // - Tasks' facets and next page, and the open thread's loading (a task switched to says loading at once, in the same
 //   sync as the switch, until the core knows its history: #6541);
 // - a new Task's place (`StartTaskAt`) and the still.fail devices it can run on, listed when the panel opens;
@@ -38,6 +41,9 @@ struct FollowLink {
   mut loading_seen : Bool
   mut new_task_open : Bool
   mut devices_seen : Array[comma_app_state::NewTaskDevice]
+  // The deck's Tasks being accepted: (id, whether the core was seen busy with it); the core's areas' version read.
+  accepts : Array[(String, Bool)]
+  mut accepts_ver : Int
 }
 
 fn FollowLink::new() -> FollowLink {
@@ -55,6 +61,8 @@ fn FollowLink::new() -> FollowLink {
     loading_seen: false,
     new_task_open: false,
     devices_seen: [],
+    accepts: [],
+    accepts_ver: -1,
   }
 }
 
@@ -72,6 +80,8 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.loading_seen = false
   self.new_task_open = false
   self.devices_seen = []
+  self.accepts.clear()
+  self.accepts_ver = -1
 }
 
 // The suggestions' locale tag for the app's language.
@@ -212,6 +222,8 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
       self.model_do(comma_app_state::AppAction::RecommendationsLoaded(feed))
     }
   }
+  // The deck's Tasks being accepted, told when the core settled them.
+  self.accepts_from_core()
   // The devices a new Task can run on.
   let devices = task_devices(s.task_devices.get())
   if devices != f.devices_seen {
@@ -231,6 +243,8 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     send(comma_core::CoreCmd::OpenRecommendations("", ""))
   } else if !home && f.recs_open {
     f.recs_open = false
+    // (Home left: what its deck waits to dismiss is sent now; the reader meant it)
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
     send(comma_core::CoreCmd::CloseRecommendations)
   }
   // (the New task panel opened: its devices listed again)
@@ -239,6 +253,60 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     send(comma_core::CoreCmd::ListTaskDevices(TASK_DEVICES_PLUGIN))
   }
   f.new_task_open = open
+}
+
+// The deck's accepts as the core's areas say: busy while the request is out; then accepted, unless its `accept:<id>`
+// failed or it was never sent (the core had no Task or no lease for it). Read only while one waits, once per change.
+fn Bridge::accepts_from_core(self : Bridge) -> Unit {
+  let f = self.follow
+  let waiting = self.model.ui.accepting.get()
+  if waiting.length() == 0 && f.accepts.length() == 0 {
+    return
+  }
+  let core = self.ports.core
+  let mut fresh = false
+  for id in waiting {
+    let mut known = false
+    for a in f.accepts {
+      if a.0 == id {
+        known = true
+      }
+    }
+    if !known {
+      f.accepts.push((id, false))
+      fresh = true
+    }
+  }
+  if !fresh && core.version_extra() == f.accepts_ver {
+    return
+  }
+  f.accepts_ver = core.version_extra()
+  let v = core.extra()
+  let keep : Array[(String, Bool)] = []
+  let told : Array[(String, Bool)] = []
+  for a in f.accepts {
+    let (id, seen) = a
+    if !waiting.contains(id) {
+      continue
+    }
+    let key = "accept:" + id
+    if v.busy.contains(key) {
+      keep.push((id, true))
+      continue
+    }
+    let refused = match v.failed {
+      Some((k, _)) => k == key
+      None => false
+    }
+    told.push((id, seen && !refused))
+  }
+  f.accepts.clear()
+  for a in keep {
+    f.accepts.push(a)
+  }
+  for t in told {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ReviewAccepted(t.0, t.1)))
+  }
 }
 
 // A task switched to: loading at once, in the sync of the switch, so no frame shows it empty.
@@ -350,6 +418,72 @@ fn task_devices(v : comma_core::TaskDevicesView) -> Array[comma_app_state::NewTa
   out
 }
 
+// (`resolveExactConnectionId`: the id when it is a source's connection, else "")
+fn exact_connection(e : comma_protocol::RecommendationEnvelope, id : String) -> String {
+  if id == "" {
+    return ""
+  }
+  for s in e.sources {
+    if s.connection_id == id {
+      return id
+    }
+  }
+  ""
+}
+
+// A row's link as the deck reads it (homeReviewModels.ts buildHomeReviewItems): the source it names (its link's
+// `sourceId`, else the card's only source, by connection or app), the exact connection, the link's address, label,
+// quote as plain text, origin and brief.
+fn routine_detail(e : comma_protocol::RecommendationEnvelope, c : comma_protocol::RecommendationCard, it : comma_protocol::RecommendationItem) -> comma_app_state::RoutineDetail {
+  let card_source = if c.source_ids.length() == 1 { e.source_of(c.source_ids[0]) } else { None }
+  let card_conn = if c.source_ids.length() == 1 { exact_connection(e, c.source_ids[0]) } else { "" }
+  match it.link {
+    Some(l) => {
+      let sid = l.source_id.unwrap_or("")
+      let source = match e.source_of(sid) {
+        Some(s) => Some(s)
+        None => card_source
+      }
+      let own_conn = exact_connection(e, sid)
+      let conn = if own_conn != "" { own_conn } else { card_conn }
+      comma_app_state::RoutineDetail::{
+        app_id: match source { Some(s) => s.app_id; None => "" },
+        source_name: match source { Some(s) => s.app_name; None => "" },
+        connection_id: conn,
+        link_href: l.href,
+        link_label: l.label,
+        quote: comma_protocol::quote_plain_text(l.quote),
+        origin: match l.origin {
+          Some(o) => comma_app_state::RoutineOrigin::{
+            author: o.author.unwrap_or(""),
+            avatar_ref: o.author_avatar_ref.unwrap_or(""),
+            channel: o.channel.unwrap_or(""),
+            relationship: o.relationship.unwrap_or(""),
+            subject: o.subject.unwrap_or(""),
+            occurred_at: o.occurred_at.unwrap_or(-1L),
+          }
+          None => comma_app_state::routine_origin_none
+        },
+        brief: match l.brief {
+          Some(b) => {
+            let options : Array[comma_app_state::RoutineBriefOption] = []
+            for o in b.options {
+              options.push(comma_app_state::RoutineBriefOption::{ label: o.label, draft: o.draft.unwrap_or(""), effect: o.effect })
+            }
+            Some(comma_app_state::RoutineBrief::{ delivery_mode: b.delivery_mode, understanding: b.understanding, options })
+          }
+          None => None
+        },
+      }
+    }
+    None =>
+    match card_source {
+      Some(s) => comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: s.app_id, source_name: s.app_name, connection_id: card_conn }
+      None => comma_app_state::routine_detail_none
+    }
+  }
+}
+
 pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::RoutinesFeed {
   let cards : Array[comma_app_state::RoutineCard] = []
   let (state, last_error, summary) = match v.envelope {
@@ -361,6 +495,7 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
           for it in c.items {
             let (src, url) = it.dismiss_source().unwrap_or(("", ""))
             items.push(comma_app_state::RoutineItem::{
+              detail: routine_detail(e, c, it),
               id: it.id,
               title: it.title,
               text: it.text,

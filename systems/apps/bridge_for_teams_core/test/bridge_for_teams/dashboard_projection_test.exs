@@ -48,9 +48,9 @@ defmodule BridgeForTeams.DashboardProjectionTest do
       [%{"provider" => "github", "status" => "enabled"}]
     end
 
-    def billing_history(agent_id, tenant_id, opts) do
-      notify({:billing_history, agent_id, tenant_id, opts})
-      {:ok, %{"data" => [%{"input_tokens" => 10, "output_tokens" => 20, "total_tokens" => 30}]}}
+    def llm_usage_totals(tenant_id, group_id, from) do
+      notify({:llm_usage_totals, tenant_id, group_id, from})
+      {:ok, %{"input" => 10, "output" => 20, "cache_read" => 0, "cache_write" => 0}}
     end
 
     def session_trace(_agent_id, _session_id, _opts), do: {:error, :not_found}
@@ -66,7 +66,7 @@ defmodule BridgeForTeams.DashboardProjectionTest do
     def list_group_conversations(_group_id, _opts), do: {:error, :unavailable}
     def list_group_meetings(_group_id), do: {:ok, []}
     def list_group_oauth_bindings(_group_id), do: []
-    def billing_history(_agent_id, _tenant_id, _opts), do: {:ok, %{"data" => []}}
+    def llm_usage_totals(_tenant_id, _group_id, _from), do: {:ok, %{}}
     def session_trace(_agent_id, _session_id, _opts), do: {:error, :not_found}
   end
 
@@ -83,7 +83,7 @@ defmodule BridgeForTeams.DashboardProjectionTest do
 
     def list_group_meetings(_group_id), do: {:ok, []}
     def list_group_oauth_bindings(_group_id), do: []
-    def billing_history(_agent_id, _tenant_id, _opts), do: {:ok, %{"data" => []}}
+    def llm_usage_totals(_tenant_id, _group_id, _from), do: {:ok, %{}}
     def session_trace(_agent_id, _session_id, _opts), do: {:error, :not_found}
   end
 
@@ -108,7 +108,6 @@ defmodule BridgeForTeams.DashboardProjectionTest do
 
   test "refresh_project performs Salix fan-out and writes the project snapshot" do
     %{org: org, project: project} = fixture()
-    [agent | _] = Agents.list_agents(project.id)
 
     assert {:ok, snapshot} = DashboardProjection.refresh_project(project)
     assert snapshot.conversation_count == 1
@@ -121,9 +120,9 @@ defmodule BridgeForTeams.DashboardProjectionTest do
 
     settle_receive({:list_group_conversations, _group_id, _opts})
     settle_receive({:list_group_meetings, _group_id})
-    settle_receive({:billing_history, agent_id, tenant_id, _opts})
-    assert agent_id == agent.salix_agent_id
+    settle_receive({:llm_usage_totals, tenant_id, group_id, _from})
     assert tenant_id == org.salix_tenant_id
+    assert group_id == project.salix_group_id
   end
 
   test "turns a CMFT machine ran count in the project's token usage" do

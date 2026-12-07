@@ -1,0 +1,63 @@
+// A chat file over the 10 MB a read holds (P1-211): on a host whose net worker writes downloads as they arrive (the
+// desktop's), Download asks the core to stream it to Downloads and says where it went; never `too_large`.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn signed_in_fake() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_sd\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_sd\",\"token\":\"t-sd\",\"user\":{\"id\":\"u_sd\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_sd\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  (host, b, settle)
+}
+
+test "a chat file over 10 MB is streamed to Downloads and said saved, never too_large" {
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let whole : Array[(String, Int)] = []
+  b.on_save(fn(name : String, bytes : Bytes) { whole.push((name, bytes.length())); Ok("/Downloads/" + name) })
+  let path = "/uploads/0123456789abcdefghijkl-big.bin"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile("file:" + path, "big.bin"))))
+  settle()
+  let big = Bytes::new(12582912)
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, big), "the file asked for")
+  settle()
+  let n = b.model.ui.notice.get()
+  debug_assert(match n { Some(x) => x.tone == comma_app_state::NoticeTone::NoticeDone && x.detail.contains("/Downloads/big.bin"); None => false }, "said saved where it went")
+  debug_assert(match host.saved.get("/Downloads/big.bin") { Some(x) => x.length() == 12582912; None => false }, "all 12 MB written")
+  debug_assert(whole.length() == 0, "never read whole to be saved")
+  // (the same file again: a second download, said again)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify("x", "", comma_app_state::NoticeTone::NoticeInfo)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile("file:" + path, "big.bin"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p" + path, 404, "{\"error\":\"not_found\"}"), "asked again")
+  settle()
+  debug_assert(match b.model.ui.notice.get() { Some(x) => x.tone == comma_app_state::NoticeTone::NoticeFailed && x.detail == "not_found"; None => false }, "the refusal said")
+}

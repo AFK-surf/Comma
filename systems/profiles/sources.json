@@ -545,19 +545,6 @@
   "group": "labs"
  },
  {
-  "id": "gemini",
-  "name": "Google AI",
-  "kind": "subscription",
-  "endpoints": {},
-  "protocols": [],
-  "endpoint_required": false,
-  "key_optional": false,
-  "auth": "bearer",
-  "session_header": false,
-  "station_only": false,
-  "group": "labs"
- },
- {
   "id": "grok",
   "name": "SuperGrok",
   "kind": "subscription",

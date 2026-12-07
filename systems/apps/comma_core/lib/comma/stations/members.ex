@@ -171,8 +171,9 @@ defmodule Comma.Stations.Members do
   # A Team Workspace's quotas are its organization's, also for one made
   # before Team Workspaces lived in the organization's tenant (its own
   # tenant then, `org_salix_tenant_id` still names the organization's). A
-  # personal or guest Workspace keeps no sandbox running; one not active
-  # answers nothing.
+  # personal (`standard`) Workspace uses its own tenant (default limit 0 until
+  # an admin grants seats). A guest Workspace keeps no sandbox running; an
+  # inactive Workspace answers nothing.
   @impl true
   def canonical_quota_tenant(tenant_id, group_id) do
     Repo.one(
@@ -186,6 +187,7 @@ defmodule Comma.Stations.Members do
       {_kind, status, _org} when status != "active" -> {:denied, :keepalive_workspace_inactive}
       {"team", _status, org} when is_binary(org) and org != "" -> {:ok, org}
       {"team", _status, _org} -> {:ok, tenant_id}
+      {"standard", _status, _org} -> {:ok, tenant_id}
       {_kind, _status, _org} -> {:denied, :keepalive_enterprise_only}
     end
   rescue

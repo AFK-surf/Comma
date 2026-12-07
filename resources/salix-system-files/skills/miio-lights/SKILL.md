@@ -2,6 +2,7 @@
 name: miio-lights
 description: "Read and control Xiaomi miIO lights on the user's local network through a gateway (Mi bedside lamp 2 / bslamp2 and Yeelight-family Mi lamps): on/off, brightness, color and color temperature. Use with the home-gateway skill when the user asks about a Mi or Yeelight lamp."
 activation: per-message
+workspace_capability: local_computers
 ---
 
 # Xiaomi miIO Lights

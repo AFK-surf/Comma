@@ -23,6 +23,7 @@ describe("BFT navigation spec", () => {
     expect(nav.map((item) => item.id)).toEqual([
       "overview",
       "swarms",
+      "schedules",
       "runners",
       "members",
       "plugins",
@@ -37,6 +38,7 @@ describe("BFT navigation spec", () => {
     expect(nav.map((item) => item.id)).toEqual([
       "overview",
       "swarms",
+      "schedules",
       "meetings",
       "daily-brief",
       "triage",
@@ -71,7 +73,7 @@ describe("BFT navigation spec", () => {
     ]);
     // The palette lists sub-pages but not the "General", "Upcoming" and
     // "Overview" duplicates of their parent.
-    expect(flattenNav(nav)).toHaveLength(12 + 1 + 5 + 2 + 2 + 1);
+    expect(flattenNav(nav)).toHaveLength(13 + 1 + 5 + 2 + 2 + 1);
   });
 
   it("lists the Settings pages", () => {
@@ -134,11 +136,12 @@ describe("BFT navigation spec", () => {
       "/skills",
       "/connections",
       "/stillfail",
+      "/usage",
       "/settings",
     ]);
     // The palette lists the swarm's pages under its name, without a duplicate Overview.
     const swarmPages = flattenNav(nav).filter((entry) => entry.parent === active);
-    expect(swarmPages).toHaveLength(8);
+    expect(swarmPages).toHaveLength(9);
     expect(swarmPages[0]?.link.label).toBe("Tasks");
 
     const outside = buildOrgNav({

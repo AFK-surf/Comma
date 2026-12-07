@@ -13,6 +13,9 @@ export type Request = {
   body: Buffer;
   viewer: Viewer;
   lang: Lang;
+  /// When the request came through a desktop computer's own mesh (`serveDeviceComma`), the connector instance host
+  /// (`salix:<id>`) for the admitted Workspace so profiles, new sessions and chats stay isolated per Workspace.
+  host?: string | null;
 };
 
 export type Answer = {

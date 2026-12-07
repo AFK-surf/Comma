@@ -282,6 +282,7 @@ defmodule SalixIM.Provider.IMessage do
             "event_id" => event["event_id"]
           }
           |> put_reply_to(message["reply_to_message_id"])
+          |> put_message_transport(message["message_transport"])
           |> put_guest_signup_url(Keyword.get(opts, :guest_signup_url)),
           current
         )
@@ -308,6 +309,12 @@ defmodule SalixIM.Provider.IMessage do
     do: Map.put(metadata, "reply_to_message_id", id)
 
   defp put_reply_to(metadata, _id), do: metadata
+
+  defp put_message_transport(metadata, transport)
+       when is_binary(transport) and transport != "",
+       do: Map.put(metadata, "message_transport", transport)
+
+  defp put_message_transport(metadata, _transport), do: metadata
 
   defp put_guest_signup_url(metadata, url) when is_binary(url) and url != "",
     do: Map.put(metadata, "guest_signup_url", url)

@@ -5,13 +5,14 @@ import {
   ModelVendorIcon,
   hasModelVendorLogo,
 } from "@comma/ui/components/model-icons/ModelVendorIcon";
-import { ApiConnectionIcon } from "@comma/ui/components/icons";
+import { ApiConnectionIcon, MacbookIcon } from "@comma/ui/components/icons";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import type { QuotaMeter } from "@comma/core-client";
 
 /**
- * A provider's logo, an endpoint's mark for Custom, or its initial where no logo exists yet. In a
- * settings icon tile (`tile`) every mark takes the tile's one ink, and the tile is the initial's box.
+ * A provider's logo, an endpoint's mark for Custom, a computer mark for a local model server, or its
+ * initial where no logo exists yet. In a settings icon tile (`tile`) every mark takes the tile's one
+ * ink, and the tile is the initial's box.
  */
 export function ProviderMark({
   brand,
@@ -23,6 +24,7 @@ export function ProviderMark({
   tile?: boolean;
 }) {
   if (brand === "custom") return <ApiConnectionIcon className="size-4 shrink-0" />;
+  if (brand === "local-model") return <MacbookIcon className="size-4 shrink-0" />;
   if (hasModelVendorLogo(brand)) return <ModelVendorIcon tint={tile} vendor={brand} />;
   if (hasModelIcon(brand)) return <ModelIcon brand={brand} />;
   return (

@@ -341,40 +341,27 @@ defmodule Salix.Control.PluginSetupTest do
              Plugins.prepare_group_setup(context.tenant_id, context.group_id, "feishu")
   end
 
-  test "Lark reuses Lark IM and binds Lark's hosted MCP for native OAuth", context do
-    assert {:ok,
-            %{"bindings" => [], "connection" => %{"kind" => "im_connect", "provider" => "lark"}}} =
-             Plugins.prepare_group_setup(context.tenant_id, context.group_id, "lark")
+  test "Feishu and Lark expose IM setup only and do not bind hosted MCP servers", context do
+    for provider <- ["feishu", "lark"] do
+      assert {:ok,
+              %{
+                "bindings" => [],
+                "connection" => %{"kind" => "im_connect", "provider" => ^provider}
+              }} =
+               Plugins.prepare_group_setup(context.tenant_id, context.group_id, provider)
 
-    assert {:ok, %{"bindings" => [binding], "connection" => connection}} =
-             Plugins.prepare_group_setup(
-               context.tenant_id,
-               context.group_id,
-               "lark",
-               "lark-native"
-             )
+      assert {:error, _} =
+               Plugins.prepare_group_setup(
+                 context.tenant_id,
+                 context.group_id,
+                 provider,
+                 provider <> "-native"
+               )
 
-    assert connection["kind"] == "native_mcp_oauth"
-    assert "offline_access" in connection["scopes"]
-    assert binding["alias"] == "lark"
-    assert binding["target_ref"] == "remote:lark"
-    assert binding["placement"] == "server"
-    assert binding["oauth_binding_refs"] == %{}
-
-    assert {:ok, _binding, definition, _connection} =
-             MCPStore.get_binding_with_definition(
-               context.tenant_id,
-               context.group_id,
-               binding["binding_id"]
-             )
-
-    assert [%{"url" => "https://mcp.larksuite.com/mcp"}] =
-             definition["server_metadata"]["remotes"]
-
-    assert %{"connections" => connections, "mcps" => [mcp]} = plugin_status(context, "lark")
-    assert Enum.find(connections, &(&1["id"] == "lark-native"))["state"] == "not_connected"
-    assert mcp["alias"] == "lark"
-    assert mcp["state"] == "waiting_for_oauth"
+      assert %{"connections" => connections, "mcps" => []} = plugin_status(context, provider)
+      assert Enum.map(connections, & &1["kind"]) == ["im_connect"]
+      refute Enum.any?(connections, &(&1["id"] == provider <> "-native"))
+    end
   end
 
   test "managed MCP OAuth requires an active credential with every declared scope", context do

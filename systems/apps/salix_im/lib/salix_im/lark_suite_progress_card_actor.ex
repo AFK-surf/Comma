@@ -8,10 +8,11 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   the Router, as `SalixIM.PrivateChatStatusActor` does. A source the Router
   takes while a turn runs joins it. The turn ends when the Router's
   activation, having held one of its sources, holds none of them, or when
-  it never showed one of them within 10 seconds (a run too short to read).
-  The card then shows the total time if the Router sent a message in this
-  chat during the turn (`SalixIM.LarkSuiteProgressCard.record_outbound/5`),
-  and is taken back if it did not.
+  the idle Router never showed one of them: at once once it sent a message
+  or Task card in this chat (`SalixIM.LarkSuiteProgressCard.record_outbound/5`,
+  a run too short to read), else after 2 minutes. The card then collapses in
+  place to the total time. It is never taken back: Feishu and Lark leave a
+  "recalled a message" notice for every deleted message.
 
   The card names a step only while every source of the Router's activation
   belongs to this chat. When the Router works on another chat's message in
@@ -28,8 +29,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
 
   Bounds per actor: 32 accepted sources, each dropped 30 minutes after the
   last read that showed the Router live; one card per turn; at most 18
-  writes per card, one kept for the final state or the take-back, which
-  waits 3 seconds for a send still on its way; at most one write every 5
+  writes per card, one kept for the final state; at most one write every 5
   seconds for a new step, and one every 15, 30 or 60 seconds for the elapsed
   time as the turn grows; at most one activity read per second. There is one actor per
   chat with a pending source, at most 1024 per node.
@@ -63,7 +63,9 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   # belongs to a lost Router.
   @live_window_ms 30 * 60_000
   @unseen_ms 10_000
-  @answer_grace_ms 3_000
+  # A card's turn waits this long for an idle Router to take its source
+  # (a queued message, a CMFT machine that starts late).
+  @card_unseen_ms 120_000
   @step_write_ms 5_000
   # Feishu and Lark cap how often one message can be edited. The card keeps
   # one write of its budget for the final state, and the elapsed time
@@ -357,7 +359,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   defp advance(%{turn: nil} = state, :idle, _now), do: state
 
   defp advance(%{turn: %{seen?: false} = turn} = state, :idle, now) do
-    if now - turn.started_at >= @unseen_ms,
+    if turn.answered? or now - turn.started_at >= @card_unseen_ms,
       do: finish(state, :done, now),
       else: state |> maybe_expire(now) |> write(now)
   end
@@ -498,14 +500,6 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     write(%{state | turn: turn}, now)
   end
 
-  # A turn that ends done without a message of the Router in this chat takes
-  # its card back, once a send still on its way has had time to arrive.
-  defp take_back?(%{final: :done, answered?: false, card_id: card_id, ended_at: ended_at})
-       when is_binary(card_id) and is_integer(ended_at),
-       do: true
-
-  defp take_back?(_turn), do: false
-
   # ---- card writes ----
 
   defp write(%{turn: %{abandoned?: true} = turn} = state, _now) do
@@ -530,12 +524,6 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
     cond do
       now < state.backoff_until ->
         state
-
-      take_back?(turn) and now - turn.ended_at < @answer_grace_ms ->
-        state
-
-      take_back?(turn) ->
-        take_back(state, now)
 
       turn.final ->
         patch(state, now)
@@ -590,33 +578,6 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       {:error, _reason} ->
         observe(:failed)
         if turn.final, do: end_turn(state), else: %{state | turn: %{turn | abandoned?: true}}
-    end
-  end
-
-  # A take-back that fails leaves the card showing the total time instead.
-  defp take_back(state, now) do
-    turn = state.turn
-
-    case state.client.delete(write_target(state), turn.card_id) do
-      :ok ->
-        observe(:taken_back)
-        end_turn(state)
-
-      {:error, :retry} ->
-        observe(:retry)
-        attempts = turn.final_attempts + 1
-
-        if attempts >= @final_attempts,
-          do: patch(%{state | turn: %{turn | answered?: true}}, now),
-          else: %{
-            state
-            | backoff_until: now + @retry_ms,
-              turn: %{turn | final_attempts: attempts}
-          }
-
-      {:error, _reason} ->
-        observe(:failed)
-        patch(%{state | turn: %{turn | answered?: true}}, now)
     end
   end
 
@@ -702,7 +663,6 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
   defp card_next_at(%{turn: turn} = state, now) do
     at =
       cond do
-        take_back?(turn) -> max(turn.ended_at + @answer_grace_ms, now)
         turn.final -> now + @retry_ms
         turn.abandoned? -> now + 60_000
         is_nil(turn.card_id) -> now
@@ -712,7 +672,7 @@ defmodule SalixIM.LarkSuiteProgressCardActor do
       end
 
     at = max(at, state.backoff_until)
-    unseen_at = turn.started_at + @unseen_ms
+    unseen_at = turn.started_at + @card_unseen_ms
     at = if turn.seen? or turn.final != nil or now >= unseen_at, do: at, else: min(at, unseen_at)
     if turn.final, do: at, else: min(at, turn.live_at + @live_window_ms)
   end

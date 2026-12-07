@@ -116,6 +116,7 @@ pub fn check_node(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle })))
     .gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) }))
+    .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     let _ = v.box(fn(c : view::View) -> Unit {
       if hint != "" {
         let _ = c.padding(view::Live::Is((0.0, tw(0.5), 0.0, 0.0)))
@@ -176,6 +177,7 @@ pub fn radio_look(b : view::View, on : () -> Bool, disabled : () -> Bool) -> Uni
 /// Comma's lone radio in `parent`, on while `on` says; pressed, `pick` is called. Read out a radio named `label`.
 pub fn radio_node(parent : view::View, on : () -> Bool, pick : () -> Unit, label : () -> String, disabled~ : () -> Bool = fn() { false }) -> view::View {
   headless::choice(parent, headless::ChoiceKind::Radio, label, on, fn(_v : view::View) { pick() }, disabled=disabled, fn(b : view::View, _c : headless::Choice) -> Unit {
+    let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     radio_look(b, on, disabled)
     ring_node(b)
   })
@@ -207,6 +209,7 @@ pub fn radio_group_node(parent : view::View, options : Array[(String, String)], 
       let (l, h) = options[at]
       choice_row(g, l, h, fn(c : view::View) {
         let _ = rg.item(c, fn() { at }, fn() { l }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+          let _ = b.cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
           radio_look(b, fn() { it.chosen() }, fn() { it.disabled() })
           ring_node(b)
         })
@@ -278,7 +281,7 @@ pub fn toggle_node(
   let far = w - inset - knob
   headless::toggle(parent, headless::ToggleKind::Switch, label, on, turn, disabled=disabled, fn(row : view::View, _t : headless::Toggle) -> Unit {
     // (Toggle.tsx: the track, then its label and hint, `gap-2` sm / `gap-3` md)
-    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle }))).gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) }))
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(if hint != "" { view::Along::Start } else { view::Along::Middle }))).gap(view::Live::Is(if size == ControlSize::ControlSm { tw(2.0) } else { tw(3.0) })).cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
     let _ = row.box(fn(v : view::View) -> Unit {
     let live = fn() { !disabled() }
     // (`opacity-50` while disabled dims the toggle as one group: the knob hides the track under it and both are seen

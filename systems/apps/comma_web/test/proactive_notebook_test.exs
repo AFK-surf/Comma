@@ -221,7 +221,16 @@ defmodule CommaWeb.ProactiveNotebookTest do
           open_threads:
             asked ++
               [
-                thread.("promise", %{kind: "promised", counterpart: "Lena", evidence_at: at.(9)}),
+                thread.("promise", %{kind: "promised", counterpart: "Lena", evidence_at: at.(6)}),
+                thread.("stale_promise", %{
+                  kind: "promised",
+                  counterpart: "Zoe",
+                  evidence_at: at.(9)
+                }),
+                thread.("past_due_stale", %{
+                  due_on: ~D[2026-09-25],
+                  evidence_at: at.(9)
+                }),
                 thread.("dated", %{due_on: ~D[2026-10-02], evidence_at: at.(20)}),
                 thread.("dismissed", %{status: "dismissed"})
               ]
@@ -229,13 +238,44 @@ defmodule CommaWeb.ProactiveNotebookTest do
       )
 
     open = section(notebook, "What you may have left open")
-    # A due date first, then a promise, then the newest questions.
+    # A due date first, then a fresh promise, then the newest questions; stale
+    # undated or past-due threads (>7d) leave the notebook.
     assert open =~
-             ~r/dated.*by 10-02\n.*promise.*you promised; with Lena\n.*asked1.*\n.*asked2.*\n.*asked3/s
+             ~r/dated.*by 10-02; from 09-10\n.*promise.*you promised; with Lena; from 09-24\n.*asked1.*from 09-29\n.*asked2.*from 09-28\n.*asked3.*from 09-27/s
 
     refute open =~ "asked4"
+    refute notebook =~ "stale_promise"
+    refute notebook =~ "past_due_stale"
     assert open =~ "1 more not listed"
     refute notebook =~ "dismissed"
+  end
+
+  test "strip_open_threads/1 removes open threads in English and Chinese while keeping other sections" do
+    at = fn days -> DateTime.from_unix!(@now - days * 24 * @hour, :millisecond) end
+
+    thread = %Comma.Data.OpenThread{
+      summary: "Upload chromium base to R2",
+      url: "https://team.slack.com/archives/C1/p1",
+      kind: "promised",
+      status: "open",
+      evidence_at: at.(1)
+    }
+
+    for locale <- ["en", "zh-CN"] do
+      rendered =
+        ProactiveNotebook.render(
+          facts(%{
+            locale: locale,
+            open_threads: [thread],
+            portrait: [%{"text" => "About you · duty: maintains browser builds · 2026-09-29"}]
+          })
+        )
+
+      assert rendered =~ "Upload chromium base to R2"
+      stripped = ProactiveNotebook.strip_open_threads(rendered)
+      refute stripped =~ "Upload chromium base to R2"
+      assert stripped =~ "maintains browser builds"
+    end
   end
 
   test "proactive.state lists every open thread the notebook counts, then the latest resolved" do

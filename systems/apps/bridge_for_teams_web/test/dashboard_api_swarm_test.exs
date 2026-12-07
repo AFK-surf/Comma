@@ -73,10 +73,46 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
     def list_schedules_for_owners(_agent_ids, _group_id),
       do: {:ok, SystemsRuntime.get_env(:bridge_for_teams_core, :test_schedules, [])}
 
+    def list_loops_for_owners(_agent_ids, _group_id) do
+      case SystemsRuntime.get_env(:bridge_for_teams_core, :test_loops, []) do
+        :unavailable -> {:error, :unavailable}
+        loops -> {:ok, loops}
+      end
+    end
+
     def delete_schedule(id) do
       put_schedules(Enum.reject(schedules(), &(&1["id"] == id)))
       :ok
     end
+
+    def update_schedule(id, changes) do
+      case Enum.find(schedules(), &(&1["id"] == id)) do
+        nil ->
+          {:error, :not_found}
+
+        current ->
+          # As Salix merges: a recurrence kind replaces the others.
+          dropped =
+            cond do
+              Map.has_key?(changes, "interval_minutes") -> ~w(cron timezone run_at)
+              Map.has_key?(changes, "cron") -> ~w(interval_minutes run_at)
+              Map.has_key?(changes, "run_at") -> ~w(interval_minutes cron timezone)
+              true -> []
+            end
+
+          updated = current |> Map.drop(dropped) |> Map.merge(changes)
+          put_schedules(Enum.map(schedules(), &if(&1["id"] == id, do: updated, else: &1)))
+          {:ok, updated}
+      end
+    end
+
+    def data_policy_describe_people(_tenant, _group, "conn_slack", ids),
+      do:
+        {:ok,
+         Map.new(ids, fn
+           "U_OWN" -> {"U_OWN", %{"name" => "Own Member", "email" => "own-member@example.com"}}
+           id -> {id, %{"name" => "Ana Lin", "email" => "lin@example.com"}}
+         end)}
 
     def update_task_schedule(_group_id, conversation_id, nil) do
       put_schedules(
@@ -458,6 +494,666 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
              } = schedules["sched-task"]
 
       assert task_href == "/orgs/#{org.slug}/projects/#{project.id}/tasks/cnv1_task_schedule"
+    end
+
+    test "shows a chat reminder's time, maker and source, and pauses and resumes it", %{
+      conn: conn,
+      org: org,
+      project: project,
+      user: user
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+      run_at = SystemsClock.system_time(:millisecond) + :timer.hours(3)
+
+      put_schedules([
+        %{
+          "id" => "sched-once",
+          "agent_id" => agent.salix_agent_id,
+          "session_id" => "ses1_chat",
+          "prompt" => "remind the team about the demo",
+          "run_at" => run_at,
+          "next_fire_at" => run_at,
+          "ifc_creator" => "provider_user|conn_slack|U123",
+          "created_at" => 1_700_000_000_000
+        }
+      ])
+
+      assert %{
+               "schedules" => [
+                 %{
+                   "recurrence" => "Once",
+                   "once" => true,
+                   "source" => "chat",
+                   "status" => "active",
+                   "next_run_at" => next_run_at,
+                   "creator" => %{
+                     "name" => "Ana Lin",
+                     "email" => "lin@example.com",
+                     "kind" => "chat"
+                   }
+                 }
+               ]
+             } =
+               conn |> get(swarm_path(org, project, "/schedules")) |> json_response(200) |> data()
+
+      assert {:ok, at, 0} = DateTime.from_iso8601(next_run_at)
+      assert DateTime.to_unix(at, :millisecond) == run_at
+
+      assert %{"schedules" => [%{"status" => "paused"}]} =
+               conn
+               |> post(swarm_path(org, project, "/schedules/sched-once/pause"))
+               |> json_response(200)
+               |> data()
+
+      assert [audit] = Observability.list_audit_logs(org.id, action: "project_schedule.paused")
+      assert audit.actor_user_id == user.id
+
+      assert %{"schedules" => [%{"status" => "active"}]} =
+               conn
+               |> post(swarm_path(org, project, "/schedules/sched-once/resume"))
+               |> json_response(200)
+               |> data()
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn(org, project)
+               |> post(swarm_path(org, project, "/schedules/sched-once/pause"))
+               |> json_response(403)
+
+      assert [%{"status" => "active"}] =
+               SystemsRuntime.get_env(:bridge_for_teams_core, :test_schedules)
+    end
+
+    test "a member reads others' private reminders only as theirs; an admin reads them all", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      reminder = fn id, creator, origin ->
+        %{
+          "id" => id,
+          "agent_id" => agent.salix_agent_id,
+          "session_id" => "ses1_chat",
+          "prompt" => "text of #{id}",
+          "interval_minutes" => 60,
+          "ifc_creator" => "provider_user|conn_slack|#{creator}",
+          "origin_chat" => origin,
+          "created_at" => 1_700_000_000_000
+        }
+      end
+
+      put_schedules([
+        reminder.("sched-dm", "U_ANA", %{"provider" => "slack", "private" => true}),
+        reminder.("sched-old", "U_ANA", nil),
+        reminder.("sched-channel", "U_ANA", %{"provider" => "slack", "private" => false}),
+        reminder.("sched-mine", "U_OWN", %{"provider" => "slack", "private" => true})
+      ])
+
+      member = user_fixture(%{email: "own-member@example.com"})
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      members_rows =
+        log_in_user(build_conn(), member)
+        |> get(swarm_path(org, project, "/schedules"))
+        |> json_response(200)
+        |> data()
+        |> Map.fetch!("schedules")
+
+      seen = Map.new(members_rows, &{&1["id"], &1})
+
+      # Private rows come last whatever their time.
+      assert members_rows
+             |> Enum.drop_while(&(&1["private"] == false))
+             |> Enum.all?(&(&1["private"] == true))
+
+      # Another person's private reminder: whose it is, nothing else.
+      assert %{"kind" => "personal", "private" => true} = seen["sched-dm"]
+
+      assert seen["sched-dm"]["creator"] == %{
+               "name" => "Ana Lin",
+               "email" => nil,
+               "kind" => "chat"
+             }
+
+      for key <- ~w(prompt recurrence next_run_at last_run_at last_outcome delivery form) do
+        refute Map.has_key?(seen["sched-dm"], key)
+      end
+
+      # No chat recorded (made before chats were): private until known.
+      assert %{"kind" => "unknown", "private" => true} = seen["sched-old"]
+
+      assert %{"kind" => "enterprise", "private" => false, "prompt" => "text of sched-channel"} =
+               seen["sched-channel"]
+
+      # Their own, named by the email their directory gives.
+      assert %{"kind" => "personal", "private" => false, "prompt" => "text of sched-mine"} =
+               seen["sched-mine"]
+
+      admin_seen =
+        conn |> get(swarm_path(org, project, "/schedules")) |> json_response(200) |> data()
+
+      assert Enum.all?(admin_seen["schedules"], &(&1["private"] == false and &1["prompt"] != nil))
+
+      # A member whose directory gives no email is still known by the chat
+      # user id they linked for their daily brief.
+      linked = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, linked.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, linked.id, "user")
+
+      BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.DailyBriefMember{
+        org_id: org.id,
+        user_id: linked.id,
+        provider: "slack",
+        slack_workspace_id: "T1",
+        slack_user_id: "U_ANA"
+      })
+
+      linked_seen =
+        log_in_user(build_conn(), linked)
+        |> get(swarm_path(org, project, "/schedules"))
+        |> json_response(200)
+        |> data()
+        |> Map.fetch!("schedules")
+        |> Map.new(&{&1["id"], &1})
+
+      assert %{"private" => false, "prompt" => "text of sched-dm"} = linked_seen["sched-dm"]
+      assert %{"private" => true} = linked_seen["sched-mine"]
+    end
+
+    test "flags the same reminder asked for twice", %{conn: conn, org: org, project: project} do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      same = %{
+        "agent_id" => agent.salix_agent_id,
+        "prompt" => "Standup in 5 minutes",
+        "cron" => "55 9 * * 1-5",
+        "timezone" => "Asia/Shanghai",
+        "next_fire_at" => 1_900_000_000_000,
+        "created_at" => 1_700_000_000_000
+      }
+
+      put_schedules([
+        Map.put(same, "id", "sched-a"),
+        # Moved to another time without removing the old one: still a duplicate.
+        same
+        |> Map.merge(%{"id" => "sched-b", "prompt" => " standup in 5 minutes "})
+        |> Map.put("cron", "0 10 * * 1-5"),
+        # Paused: not counted.
+        same |> Map.put("id", "sched-c") |> Map.put("status", "paused")
+      ])
+
+      flags =
+        conn
+        |> get(swarm_path(org, project, "/schedules"))
+        |> json_response(200)
+        |> data()
+        |> Map.fetch!("schedules")
+        |> Map.new(&{&1["id"], &1["duplicate"]})
+
+      assert flags == %{"sched-a" => true, "sched-b" => true, "sched-c" => false}
+    end
+
+    test "pages past 200 schedules; the 201st is on the next page", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      put_schedules(
+        for n <- 1..201 do
+          %{
+            "id" => "sched-#{n}",
+            "agent_id" => agent.salix_agent_id,
+            "prompt" => "reminder #{n}",
+            "interval_minutes" => 60,
+            "next_fire_at" => 1_800_000_000_000 + n,
+            "created_at" => 1_700_000_000_000
+          }
+        end
+      )
+
+      first = conn |> get(swarm_path(org, project, "/schedules")) |> json_response(200) |> data()
+      assert %{"truncated" => true, "next_cursor" => "200"} = first
+      assert length(first["schedules"]) == 200
+
+      assert %{"schedules" => [%{"id" => "sched-201"}], "next_cursor" => nil} =
+               conn
+               |> get(swarm_path(org, project, "/schedules"), %{"cursor" => "200"})
+               |> json_response(200)
+               |> data()
+    end
+
+    test "says where a reminder was asked for apart from where it posts", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      put_schedules([
+        %{
+          "id" => "sched-ops",
+          "agent_id" => agent.salix_agent_id,
+          "session_id" => "ses1_chat",
+          "prompt" => "post the 10 AM numbers to the ops group",
+          "cron" => "0 10 * * *",
+          "timezone" => "Asia/Shanghai",
+          "origin_chat" => %{"provider" => "feishu", "chat_id" => "oc_dm", "private" => true},
+          "deliver_to" => %{
+            "provider" => "feishu",
+            "chat_id" => "oc_ops",
+            "chat_name" => "运营群",
+            "private" => false
+          },
+          "created_at" => 1_700_000_000_000
+        },
+        %{
+          "id" => "sched-group",
+          "agent_id" => agent.salix_agent_id,
+          "session_id" => "ses1_chat",
+          "prompt" => "post the weekly numbers",
+          "interval_minutes" => 60,
+          "origin_chat" => %{
+            "provider" => "telegram",
+            "chat_id" => "-100support",
+            "chat_name" => "客服群",
+            "private" => false
+          },
+          "deliver_to" => %{
+            "provider" => "telegram",
+            "chat_id" => "-100ops",
+            "chat_name" => "运营群",
+            "private" => false
+          },
+          "created_at" => 1_700_000_000_000
+        },
+        %{
+          "id" => "sched-unsaid",
+          "agent_id" => agent.salix_agent_id,
+          "session_id" => "ses1_chat",
+          "prompt" => "a reminder that names no chat",
+          "interval_minutes" => 60,
+          "origin_chat" => %{"provider" => "feishu", "chat_id" => "oc_dm", "private" => true},
+          "created_at" => 1_700_000_000_000
+        }
+      ])
+
+      rows =
+        conn
+        |> get(swarm_path(org, project, "/schedules"))
+        |> json_response(200)
+        |> data()
+        |> Map.fetch!("schedules")
+        |> Map.new(&{&1["id"], &1})
+
+      # An admin: asked in a private chat, posting to the group the agent named.
+      assert %{
+               "created_in" => %{"provider" => "feishu", "private" => true},
+               "deliver_to" => %{"provider" => "feishu", "private" => false, "name" => "运营群"}
+             } = rows["sched-ops"]
+
+      # A group the provider named, and where it posts.
+      assert %{
+               "created_in" => %{"private" => false, "name" => "客服群"},
+               "deliver_to" => %{"name" => "运营群"}
+             } = rows["sched-group"]
+
+      # No recipient stated: nothing is shown as where it posts.
+      assert %{"created_in" => %{"private" => true}, "deliver_to" => nil} = rows["sched-unsaid"]
+
+      # Chat ids stay out of the answer.
+      refute inspect(rows) =~ "oc_ops"
+      refute inspect(rows) =~ "-100ops"
+
+      # A member who did not ask for it reads the group schedule without names.
+      member = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      member_rows =
+        log_in_user(build_conn(), member)
+        |> get(swarm_path(org, project, "/schedules"))
+        |> json_response(200)
+        |> data()
+        |> Map.fetch!("schedules")
+        |> Map.new(&{&1["id"], &1})
+
+      assert %{
+               "created_in" => %{"provider" => "telegram", "private" => false} = asked_in,
+               "deliver_to" => %{"provider" => "telegram", "private" => false} = posts_to
+             } = member_rows["sched-group"]
+
+      refute Map.has_key?(asked_in, "name")
+      refute Map.has_key?(posts_to, "name")
+      refute inspect(member_rows) =~ "运营群"
+    end
+
+    test "an admin moves a reminder to another time or makes it repeat; a member cannot", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      put_schedules([
+        %{
+          "id" => "sched-move",
+          "agent_id" => agent.salix_agent_id,
+          "prompt" => "demo reminder",
+          "run_at" => SystemsClock.system_time(:millisecond) + :timer.hours(1),
+          "created_at" => 1_700_000_000_000
+        }
+      ])
+
+      path = swarm_path(org, project, "/schedules/sched-move")
+
+      # Saved with its time zone, so the form shows the same wall time again.
+      assert %{
+               "schedules" => [
+                 %{
+                   "recurrence" => "Once",
+                   "form" => %{
+                     "mode" => "once",
+                     "run_at" => "2031-03-02 09:30",
+                     "timezone" => "Asia/Shanghai"
+                   }
+                 }
+               ]
+             } =
+               conn
+               |> put(path, %{
+                 "mode" => "once",
+                 "run_at" => "2031-03-02 09:30",
+                 "timezone" => "Asia/Shanghai"
+               })
+               |> json_response(200)
+               |> data()
+
+      assert [%{"run_at" => run_at}] =
+               SystemsRuntime.get_env(:bridge_for_teams_core, :test_schedules)
+
+      assert run_at == DateTime.to_unix(~U[2031-03-02 01:30:00Z], :millisecond)
+
+      assert %{"error" => %{"code" => "invalid_schedule", "message" => passed}} =
+               conn
+               |> put(path, %{
+                 "mode" => "once",
+                 "run_at" => "2020-01-01 09:00",
+                 "timezone" => "UTC"
+               })
+               |> json_response(422)
+
+      assert passed =~ "passed"
+
+      assert %{"error" => %{"message" => zone}} =
+               conn
+               |> put(path, %{
+                 "mode" => "once",
+                 "run_at" => "2031-03-02 09:30",
+                 "timezone" => "Mars/Base"
+               })
+               |> json_response(422)
+
+      assert zone =~ "time zone"
+
+      assert %{"schedules" => [%{"recurrence" => "Every day at 9 AM (Asia/Shanghai)"}]} =
+               conn
+               |> put(path, %{
+                 "mode" => "cron",
+                 "cron" => "0 9 * * *",
+                 "timezone" => "Asia/Shanghai"
+               })
+               |> json_response(200)
+               |> data()
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               member_conn(org, project)
+               |> put(path, %{
+                 "mode" => "interval",
+                 "interval_value" => "1",
+                 "interval_unit" => "hours"
+               })
+               |> json_response(403)
+
+      assert %{"recurrence" => "Once at 2031-03-02 09:30 (UTC)"} =
+               conn
+               |> get(swarm_path(org, project, "/schedules/preview"), %{
+                 "mode" => "once",
+                 "run_at" => "2031-03-02 09:30",
+                 "timezone" => "UTC"
+               })
+               |> json_response(200)
+               |> data()
+    end
+
+    test "the organization page lists the schedules of every Swarm the viewer opens", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      {:ok, other} = Projects.create_project(org.id, %{"name" => "Beta", "slug" => "beta"})
+      drain_all()
+      {:ok, other_agent} = create_agent(other, "beta router")
+      with_client(SchedulesClient)
+
+      put_schedules([
+        %{
+          "id" => "sched-acme",
+          "agent_id" => agent.salix_agent_id,
+          "prompt" => "acme digest",
+          "interval_minutes" => 60,
+          "next_fire_at" => 1_900_000_000_000,
+          "created_at" => 1_700_000_000_000
+        },
+        %{
+          "id" => "sched-beta",
+          "agent_id" => other_agent.salix_agent_id,
+          "prompt" => "beta digest",
+          "interval_minutes" => 60,
+          "next_fire_at" => 1_800_000_000_000,
+          "created_at" => 1_700_000_000_000
+        }
+      ])
+
+      data =
+        conn
+        |> get("/dashboard/api/v1/orgs/#{org.slug}/schedules")
+        |> json_response(200)
+        |> data()
+
+      assert [
+               %{"id" => "sched-beta", "swarm_name" => "Beta", "can_manage" => true},
+               %{"id" => "sched-acme", "swarm_name" => "Acme", "project" => acme_id}
+             ] = data["schedules"]
+
+      assert acme_id == project.id
+
+      assert %{
+               "unavailable" => [],
+               "loops_unavailable" => [],
+               "more" => [],
+               "next_swarm_cursor" => nil
+             } = data
+
+      # Loops that cannot be read are named, and the schedules stay listed.
+      SystemsRuntime.put_env(:bridge_for_teams_core, :test_loops, :unavailable)
+      on_exit(fn -> SystemsRuntime.delete_env(:bridge_for_teams_core, :test_loops) end)
+
+      assert %{"schedules" => [_, _], "loops_unavailable" => [_, _] = without_loops} =
+               conn
+               |> get("/dashboard/api/v1/orgs/#{org.slug}/schedules")
+               |> json_response(200)
+               |> data()
+
+      assert Enum.map(without_loops, & &1["name"]) |> Enum.sort() == ["Acme", "Beta"]
+
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :test_loops)
+
+      # A member sees only the Swarms they were given, and manages none.
+      member = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(project.id, member.id, "user")
+
+      assert %{"schedules" => [%{"id" => "sched-acme", "can_manage" => false}]} =
+               log_in_user(build_conn(), member)
+               |> get("/dashboard/api/v1/orgs/#{org.slug}/schedules")
+               |> json_response(200)
+               |> data()
+    end
+
+    test "the organization page reaches the 201st schedule of a Swarm and the 51st Swarm", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+
+      # 50 more Swarms after "Acme" by name; the last of them is the 51st.
+      others =
+        for n <- 1..50 do
+          name = "Swarm #{String.pad_leading(Integer.to_string(n), 2, "0")}"
+          {:ok, other} = Projects.create_project(org.id, %{"name" => name, "slug" => "s#{n}"})
+          other
+        end
+
+      drain_all()
+      last = List.last(others)
+      {:ok, last_agent} = create_agent(last, "last router")
+      with_client(SchedulesClient)
+
+      put_schedules([
+        %{
+          "id" => "sched-last-swarm",
+          "agent_id" => last_agent.salix_agent_id,
+          "prompt" => "the 51st Swarm's reminder",
+          "interval_minutes" => 60,
+          "created_at" => 1_700_000_000_000
+        }
+        | for n <- 1..201 do
+            %{
+              "id" => "sched-#{n}",
+              "agent_id" => agent.salix_agent_id,
+              "prompt" => "reminder #{n}",
+              "interval_minutes" => 60,
+              "next_fire_at" => 1_800_000_000_000 + n,
+              "created_at" => 1_700_000_000_000
+            }
+          end
+      ])
+
+      path = "/dashboard/api/v1/orgs/#{org.slug}/schedules"
+      first = conn |> get(path) |> json_response(200) |> data()
+
+      assert length(first["swarms"]) == 50
+      assert length(first["schedules"]) == 200
+      refute Enum.any?(first["schedules"], &(&1["id"] in ["sched-201", "sched-last-swarm"]))
+
+      # The Swarm with more schedules is named with its next page.
+      acme_id = project.id
+      assert [%{"id" => ^acme_id, "name" => "Acme", "cursor" => cursor}] = first["more"]
+
+      assert %{"schedules" => [%{"id" => "sched-201", "swarm_name" => "Acme"}], "more" => []} =
+               conn
+               |> get(path, %{"project" => acme_id, "cursor" => cursor})
+               |> json_response(200)
+               |> data()
+
+      # The next Swarms are a page away.
+      assert %{"next_swarm_cursor" => "50"} = first
+
+      assert %{
+               "swarms" => [%{"id" => last_id}],
+               "schedules" => [%{"id" => "sched-last-swarm"}],
+               "next_swarm_cursor" => nil
+             } = conn |> get(path, %{"swarm_cursor" => "50"}) |> json_response(200) |> data()
+
+      assert last_id == last.id
+    end
+
+    test "org paging visits every Schedule and Loop exactly once when fire times tie", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, agent} = create_agent(project, "router")
+      with_client(SchedulesClient)
+
+      same_time = 1_900_000_000_000
+
+      put_schedules(
+        for n <- 1..150 do
+          %{
+            "id" => "tie-sched-#{String.pad_leading(Integer.to_string(n), 3, "0")}",
+            "agent_id" => agent.salix_agent_id,
+            "prompt" => "tied schedule #{n}",
+            "interval_minutes" => 60,
+            "next_fire_at" => same_time,
+            "created_at" => 1_700_000_000_000
+          }
+        end
+      )
+
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :test_loops,
+        for n <- 1..150 do
+          %{
+            "loop_id" => "tie-loop-#{String.pad_leading(Integer.to_string(n), 3, "0")}",
+            "agent_id" => agent.salix_agent_id,
+            "group_id" => project.salix_group_id,
+            "name" => "tied loop #{n}",
+            "kind" => "agent",
+            "status" => "active",
+            "trigger" => %{"every_minutes" => 60},
+            "next_run_at" => same_time,
+            "created_at" => 1_700_000_000_000
+          }
+        end
+      )
+
+      on_exit(fn -> SystemsRuntime.delete_env(:bridge_for_teams_core, :test_loops) end)
+
+      path = "/dashboard/api/v1/orgs/#{org.slug}/schedules"
+      p1 = conn |> get(path) |> json_response(200) |> data()
+      assert length(p1["schedules"]) == 200
+      assert [%{"id" => pid, "cursor" => "200"}] = p1["more"]
+      assert pid == project.id
+
+      p2 =
+        conn |> get(path, %{"project" => pid, "cursor" => "200"}) |> json_response(200) |> data()
+
+      assert length(p2["schedules"]) == 100
+      assert p2["more"] == []
+
+      got =
+        (p1["schedules"] ++ p2["schedules"])
+        |> Enum.map(&{&1["project"], &1["type"], &1["id"]})
+
+      expected =
+        for(
+          n <- 1..150,
+          do:
+            {project.id, "schedule",
+             "tie-sched-#{String.pad_leading(Integer.to_string(n), 3, "0")}"}
+        ) ++
+          for(
+            n <- 1..150,
+            do:
+              {project.id, "loop", "tie-loop-#{String.pad_leading(Integer.to_string(n), 3, "0")}"}
+          )
+
+      assert Enum.sort(got) == Enum.sort(expected)
+      assert length(Enum.uniq(got)) == 300
     end
 
     test "deletes an agent schedule and a task schedule", %{

@@ -1,8 +1,11 @@
 // The chat's remaining capabilities, over comma_protocol's chat_more.pion:
 // - a chat file's bytes for the session (the bearer never leaves the host): whole (at most 10 MB) and kept in a bounded
 //   least-recently-used cache, a span by `Range` for a large attachment that plays or downloads in parts, and a media
-//   link (`files.ts`);
+//   link (`files.ts`); a file of any size saved where downloads go, written by the host as its bytes arrive and never
+//   held here (`DownloadMedia`);
 // - the Messages of a Task that match a query, and which match is shown (`search.ts` `search.taskMessages`);
+// - the command palette's search: the Group's Tasks and the files Agents attached that match what is typed
+//   (`search.ts` `search.tasks`, `search.taskFiles`), asked once a query has stayed typed 180 ms;
 // - the workspace's skills for the `/` menu (`skills.ts`), the Tasks a message can mention (`mention-tasks.ts`) and the
 //   hosted Drive's files for the `@` menu;
 // - a Task together: its people added, removed, sent a fresh link; an invitation answered; one Message sent into one,
@@ -26,10 +29,14 @@ pub enum ChatMoreCmd {
   LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
   MediaLink(comma_protocol::FileSource)
   ClearMedia
+  // A file saved where downloads go, streamed to disk by the host (the asker's key, the source, the file's name).
+  DownloadMedia(String, comma_protocol::FileSource, String)
   // A Task searched: group, conversation, query; the next (+1) or previous (-1) match shown; the search let go.
   Search(String, String, String)
   SearchStep(String, Int)
   ClearSearch(String)
+  // The command palette's words in Group `group` ("" let go): its Tasks and Task files asked once they stay 180 ms.
+  SearchPalette(String, String)
   // The workspace's skills shown ("" the current workspace); read again.
   OpenSkills(String)
   RefreshSkills
@@ -46,6 +53,24 @@ pub enum ChatMoreCmd {
   ResendInvite(String, String, String)
   // An invitation (its id) answered: accept | decline | leave.
   AnswerCollaboration(String, String)
+  // IM guest claim: anonymous preview (token), authenticated redeem (token, optional workspace, replace_existing).
+  CheckImClaim(String)
+  RedeemImClaim(String, Option[String], Bool)
+  // Worker session history (group, conversation, participant, optional before cursor); clear.
+  LoadSessionHistory(String, String, String, Option[String])
+  ClearSessionHistory
+  // Credential-free Public Task / Document Share: load summary (+ first messages page), load next messages page.
+  LoadPublicShare(String)
+  LoadPublicShareMore(String, Int64)
+}
+
+#derive(Eq)
+enum PublicReq {
+  ImClaimPreview(String)
+  PublicShareSummary(String)
+  PublicShareDocument(String)
+  // (token, after_seq, append, empty_follows_remaining)
+  PublicShareMessages(String, Int64, Bool, Int)
 }
 
 #derive(Eq)
@@ -57,6 +82,9 @@ enum ChatXReq {
   Link(String)
   // (conversation, query)
   Search(String, String)
+  // (palette query)
+  PaletteTasks(String)
+  PaletteFiles(String)
   Skills(String)
   Mentions(String)
   // (epoch, workspace, memberships | hosted)
@@ -67,6 +95,51 @@ enum ChatXReq {
   Removed(String)
   Resend(String)
   Answer(String)
+  // (token, fallback_provider, workspace_id, replace_existing, attempt)
+  ImClaimRedeem(String, String, Option[String], Bool, Int)
+  // (history_gen, group, conversation, participant, before)
+  SessionHistory(Int, String, String, String, Option[String])
+}
+
+// Transient 409 retry schedule matching `clients/packages/core/src/im-guest.ts` `RETRY_DELAYS_MS` (60s total).
+let IM_CLAIM_RETRY_MS : FixedArray[Int64] = [
+  1000L, 2000L, 3000L, 5000L, 5000L, 5000L, 5000L, 5000L, 5000L, 5000L, 5000L, 5000L, 5000L, 4000L,
+]
+
+let EMPTY_PAGE_FOLLOW_LIMIT : Int = 5
+
+#derive(Eq, Debug)
+pub enum ImClaimCoreState {
+  ImClaimLoading
+  ImClaimInvalid
+  ImClaimUnavailable
+  ImClaimReady(comma_protocol::ImClaimPreview, Bool)
+  ImClaimConnecting(comma_protocol::ImClaimPreview, Bool)
+  // (preview, already_redeemed, return_url, import_status)
+  ImClaimDone(comma_protocol::ImClaimPreview, Bool, Option[String], Option[String])
+  // (preview, replaces, error_i18n_key)
+  ImClaimFailed(comma_protocol::ImClaimPreview, Bool, String)
+}
+
+#derive(Eq, Debug)
+pub struct SessionHistoryCoreView {
+  pub group : String
+  pub conversation : String
+  pub participant : String
+  pub records : Array[comma_protocol::HistoryRecord]
+  pub loading : Bool
+  pub has_more : Bool
+  pub next_before : Option[String]
+  pub error : String
+}
+
+#derive(Eq, Debug)
+pub enum PublicShareCoreState {
+  PublicShareLoading
+  PublicShareTask(String, Int64, Int, Array[comma_protocol::PublicShareMessage], Option[Int64], Bool, Array[comma_protocol::PublicShareArtifact], Bool)
+  // (file_name, size, shared_ms, bytes, mime_type, loading)
+  PublicShareDocument(String, Int64, Int64, Bytes, String, Bool)
+  PublicShareFailed(String)
 }
 
 ///|
@@ -76,6 +149,16 @@ pub enum MediaRead {
   MediaLoading
   MediaReady(comma_protocol::FileSpan)
   MediaFailed(String)
+}
+
+///|
+/// A file being saved where downloads go (`DownloadMedia`), by the asker's key.
+#derive(Eq, Debug)
+pub enum MediaDownload {
+  Downloading
+  // where it went, its bytes
+  Downloaded(String, Int64)
+  DownloadFailed(String)
 }
 
 pub enum SearchStatus {
@@ -92,6 +175,18 @@ pub struct ConversationSearch {
   // The matching Messages, in the server's order, and the one shown (-1 none).
   pub ids : Array[String]
   pub at : Int
+}
+
+///|
+/// The command palette's search (`useTaskSearch`, `useTaskFileSearch`): the words it is for, and what each of its two
+/// asks answered (searching until then).
+pub struct PaletteSearch {
+  pub query : String
+  pub group : String
+  pub tasks : SearchStatus
+  pub hits : Array[comma_protocol::TaskSearchHit]
+  pub files_status : SearchStatus
+  pub files : Array[comma_protocol::TaskFile]
 }
 
 pub struct SkillsView {
@@ -117,7 +212,14 @@ struct ChatXState {
   failed : Map[String, String]
   spans : Map[String, comma_protocol::FileSpan]
   links : Map[String, comma_protocol::MediaLink]
+  // Downloads by the asker's key, and those under way by request id (the lease they went under, the key).
+  downloads : Map[String, MediaDownload]
+  download_ids : Map[Int, (Int, String)]
   searches : Map[String, ConversationSearch]
+  mut palette : Option[PaletteSearch]
+  // (the palette's wait: its timer, and which query it waits for)
+  mut palette_timer : Option[Int]
+  mut palette_gen : Int
   mut skills_ws : String
   mut skills : Option[Array[comma_protocol::Skill]]
   mut skills_at : Int64
@@ -135,6 +237,16 @@ struct ChatXState {
   forwards : Map[String, SendState]
   rosters : Map[String, comma_protocol::Roster]
   changes : Map[String, SendState]
+  mut im_claim_gen : Int
+  mut im_claim_token : String
+  mut im_claim : Option[ImClaimCoreState]
+  mut im_claim_retry : Option[(String, String, Option[String], Bool)]
+  mut history_gen : Int
+  mut history : Option[SessionHistoryCoreView]
+  mut public_share_gen : Int
+  mut public_share_token : String
+  mut public_share : Option[PublicShareCoreState]
+  mut public_ver : Int
   mut ver : Int
 }
 
@@ -147,7 +259,12 @@ fn new_chatx_state() -> ChatXState {
     failed: Map::new(),
     spans: Map::new(),
     links: Map::new(),
+    downloads: Map::new(),
+    download_ids: Map::new(),
     searches: Map::new(),
+    palette: None,
+    palette_timer: None,
+    palette_gen: 0,
     skills_ws: "",
     skills: None,
     skills_at: 0L,
@@ -163,6 +280,16 @@ fn new_chatx_state() -> ChatXState {
     forwards: Map::new(),
     rosters: Map::new(),
     changes: Map::new(),
+    im_claim_gen: 0,
+    im_claim_token: "",
+    im_claim: None,
+    im_claim_retry: None,
+    history_gen: 0,
+    history: None,
+    public_share_gen: 0,
+    public_share_token: "",
+    public_share: None,
+    public_ver: 0,
     ver: 0,
   }
 }
@@ -171,17 +298,85 @@ pub fn Core::version_chat_more(self : Core) -> Int {
   self.chatx.ver
 }
 
+pub fn Core::version_public(self : Core) -> Int {
+  self.chatx.public_ver
+}
+
+pub fn Core::im_claim_state(self : Core) -> Option[(String, ImClaimCoreState)] {
+  match self.chatx.im_claim {
+    Some(st) => Some((self.chatx.im_claim_token, st))
+    None => None
+  }
+}
+
+pub fn Core::session_history(self : Core) -> Option[SessionHistoryCoreView] {
+  self.chatx.history
+}
+
+pub fn Core::public_share(self : Core) -> Option[(String, PublicShareCoreState)] {
+  match self.chatx.public_share {
+    Some(st) => Some((self.chatx.public_share_token, st))
+    None => None
+  }
+}
+
+pub fn Core::task_participants(self : Core, conv : String) -> Array[comma_protocol::TaskParticipantEntry] {
+  match self.tasks.participants.get(conv) {
+    Some(ps) => ps
+    None => []
+  }
+}
+
+pub fn Core::all_task_participants(self : Core) -> Array[comma_protocol::TaskParticipantEntry] {
+  let out : Array[comma_protocol::TaskParticipantEntry] = []
+  for k in self.tasks.participants.keys() {
+    match self.tasks.participants.get(k) {
+      Some(ps) => { for p in ps { out.push(p) } }
+      None => ()
+    }
+  }
+  out
+}
+
 fn Core::bump_chatx(self : Core) -> Unit {
   self.chatx.ver = self.chatx.ver + 1
 }
 
+fn Core::bump_public(self : Core) -> Unit {
+  self.chatx.public_ver = self.chatx.public_ver + 1
+  self.chatx.ver = self.chatx.ver + 1
+}
+
 // Another account (or none): nothing of the one before is shown, its answers dropped.
+// Anonymous public state (IM claim preview, Public Task Share) is preserved across sign-in/sign-out,
+// while any in-flight redemption (`ImClaimConnecting`) is cancelled back to `ImClaimReady` so it never hangs.
 fn Core::forget_chat_more(self : Core) -> Unit {
+  // (a download under way stops with the account)
+  for id in self.chatx.download_ids.keys() {
+    self.emit(Effect::Abort(id))
+  }
   let e = self.chatx.epoch
   let v = self.chatx.ver
+  let pver = self.chatx.public_ver
+  let ic_gen = self.chatx.im_claim_gen
+  let ic_tok = self.chatx.im_claim_token
+  let ic = match self.chatx.im_claim {
+    Some(ImClaimCoreState::ImClaimConnecting(p, _)) => Some(ImClaimCoreState::ImClaimReady(p, false))
+    other => other
+  }
+  let ps_gen = self.chatx.public_share_gen
+  let ps_tok = self.chatx.public_share_token
+  let ps = self.chatx.public_share
   self.chatx = new_chatx_state()
   self.chatx.epoch = e + 1
   self.chatx.ver = v + 1
+  self.chatx.public_ver = pver + 1
+  self.chatx.im_claim_gen = ic_gen
+  self.chatx.im_claim_token = ic_tok
+  self.chatx.im_claim = ic
+  self.chatx.public_share_gen = ps_gen
+  self.chatx.public_share_token = ps_tok
+  self.chatx.public_share = ps
 }
 
 // The lease closed: what was under way stops (the cache stays: it is this account's).
@@ -191,6 +386,17 @@ fn Core::close_chat_more(self : Core) -> Unit {
   x.mentions_reading.clear()
   x.skills_loading = false
   x.targets_waiting = 0
+  // (a download under way stops: the host's request ends, and it is said failed)
+  for id in x.download_ids.keys() {
+    match x.download_ids.get(id) {
+      Some((_, key)) => {
+        self.emit(Effect::Abort(id))
+        x.downloads.set(key, MediaDownload::DownloadFailed("signed_out"))
+      }
+      None => ()
+    }
+  }
+  x.download_ids.clear()
   self.bump_chatx()
 }
 
@@ -213,6 +419,12 @@ pub fn Core::media(self : Core, src : comma_protocol::FileSource) -> MediaRead {
     Some(c) => MediaRead::MediaFailed(c)
     None => MediaRead::MediaNone
   }
+}
+
+///|
+/// How the download asked under `key` stands (None: none asked).
+pub fn Core::media_download(self : Core, key : String) -> Option[MediaDownload] {
+  self.chatx.downloads.get(key)
 }
 
 ///|
@@ -276,6 +488,16 @@ fn Core::chatx_request(self : Core, method : String, path : String, extra : Arra
 
 fn Core::chatx_json(self : Core, method : String, path : String, body : Option[json::Json], req : ChatXReq) -> Bool {
   self.chatx_request(method, path, [], body, req, comma_protocol::REQUEST_TIMEOUT_MS)
+}
+
+// Credential-free GET to public endpoints (no lease, no cookies/bearer; works signed-out and signed-in).
+fn Core::public_get(self : Core, path : String, gen : Int, req : PublicReq, timeout : Int64) -> Unit {
+  let id = self.fresh_id()
+  let headers : Array[(String, String)] = [("accept", "application/json")]
+  self.pending.set(id, Pending::Public(gen, req))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  self.emit(Effect::Http(id, HttpRequest::{ method: "GET", path, headers, body: None, lease: None, credential: None }, timeout))
 }
 
 fn Core::cache_touch(self : Core, key : String) -> Option[comma_protocol::FileSpan] {
@@ -355,6 +577,58 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
   self.bump_chatx()
 }
 
+// The source's bytes saved as `name` where downloads go: the host writes them as they arrive, whatever their size (one
+// download per key at a time).
+fn Core::download_media(self : Core, key : String, src : comma_protocol::FileSource, name : String) -> Unit {
+  let x = self.chatx
+  if x.downloads.get(key) == Some(MediaDownload::Downloading) {
+    return
+  }
+  let path = match self.source_path(src) {
+    Some(p) => p
+    None => {
+      x.downloads.set(key, MediaDownload::DownloadFailed("invalid"))
+      return self.bump_chatx()
+    }
+  }
+  match self.lease() {
+    None => x.downloads.set(key, MediaDownload::DownloadFailed("signed_out"))
+    Some(lease) => {
+      let id = self.fresh_id()
+      let headers = self.base_headers()
+      x.download_ids.set(id, (lease.generation, key))
+      x.downloads.set(key, MediaDownload::Downloading)
+      self.emit(Effect::Download(id, HttpRequest::{ method: "GET", path, headers, body: None, lease: Some(lease), credential: None }, name))
+    }
+  }
+  self.bump_chatx()
+}
+
+// A download's end; one under a lease since closed (or another account's) is dropped.
+fn Core::on_download_done(self : Core, id : Int, r : Result[(String, Int64), String]) -> Unit {
+  let x = self.chatx
+  let (gen, key) = match x.download_ids.get(id) {
+    Some(g) => g
+    None => return
+  }
+  x.download_ids.remove(id)
+  if gen != self.lease_gen() {
+    return
+  }
+  match r {
+    Ok((path, size)) => x.downloads.set(key, MediaDownload::Downloaded(path, size))
+    Err(code) => {
+      if code == "unauthorized" {
+        self.product_unauthorized()
+      } else if code == "session_changed" {
+        self.product_session_changed()
+      }
+      x.downloads.set(key, MediaDownload::DownloadFailed(code))
+    }
+  }
+  self.bump_chatx()
+}
+
 fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64, length : Int64) -> Unit {
   let key = comma_protocol::file_source_key(src)
   if offset < 0L || length <= 0L || length > comma_protocol::FILE_READ_MAX.to_int64() {
@@ -407,6 +681,63 @@ fn Core::search_conversation(self : Core, group : String, conv : String, query :
   self.bump_chatx()
 }
 
+///|
+/// The command palette's search now, if words are typed in it.
+pub fn Core::palette_search(self : Core) -> Option[PaletteSearch] {
+  self.chatx.palette
+}
+
+// (the words changed: what was asked for the words before is let go; new words wait 180 ms before they are asked)
+fn Core::search_palette(self : Core, group : String, query : String) -> Unit {
+  let x = self.chatx
+  let q = comma_protocol::bounded_search_query(query)
+  // (the same words again: what was asked for them stands)
+  match x.palette {
+    Some(p) => if q != "" && p.query == q && p.group == group { return }
+    None => ()
+  }
+  match x.palette_timer {
+    Some(t) => {
+      self.cancel_timer(t)
+      x.palette_timer = None
+    }
+    None => ()
+  }
+  x.palette_gen = x.palette_gen + 1
+  if q == "" || group == "" {
+    x.palette = None
+    return self.bump_chatx()
+  }
+  x.palette = Some(PaletteSearch::{ query: q, group, tasks: SearchStatus::Searching, hits: [], files_status: SearchStatus::Searching, files: [] })
+  x.palette_timer = Some(self.set_timer(Timer::PaletteSearch(x.epoch, x.palette_gen), comma_protocol::PALETTE_SEARCH_DEBOUNCE_MS))
+  self.bump_chatx()
+}
+
+fn Core::on_palette_wait(self : Core, epoch : Int, gen : Int) -> Unit {
+  let x = self.chatx
+  if epoch != x.epoch || gen != x.palette_gen {
+    return
+  }
+  x.palette_timer = None
+  match x.palette {
+    Some(p) => {
+      let tasks_went = self.chatx_json("GET", comma_protocol::task_search_path(p.group, p.query), None, ChatXReq::PaletteTasks(p.query))
+      let files_went = self.chatx_json("GET", comma_protocol::task_file_search_path(p.group, p.query), None, ChatXReq::PaletteFiles(p.query))
+      x.palette = Some(PaletteSearch::{
+        ..p,
+        tasks: if tasks_went { SearchStatus::Searching } else { SearchStatus::SearchError },
+        files_status: if files_went { SearchStatus::Searching } else { SearchStatus::SearchError },
+      })
+      self.bump_chatx()
+    }
+    None => ()
+  }
+}
+
+fn search_status_of(code : Int) -> SearchStatus {
+  if code == 400 { SearchStatus::SearchInvalid } else { SearchStatus::SearchError }
+}
+
 fn Core::search_step(self : Core, conv : String, by : Int) -> Unit {
   match self.chatx.searches.get(conv) {
     Some(s) => {
@@ -424,6 +755,17 @@ fn Core::search_step(self : Core, conv : String, by : Int) -> Unit {
 }
 
 // --- Skills, mentions and the `@` menu -----------------------------------------------------------------------------------
+
+///|
+/// The locations of the workspace's skills `text` tags with `/<skill id>` (Composer.tsx:574-581
+/// `deriveMentionedSkills(value, skills)`): what a message's `skills` carries so its Agent reads them (none while the
+/// catalog is not read).
+pub fn Core::mentioned_skills(self : Core, text : String) -> Array[String] {
+  match self.chatx.skills {
+    Some(ss) => comma_protocol::derive_mentioned_skills(text, ss)
+    None => []
+  }
+}
 
 pub fn Core::skills(self : Core) -> SkillsView {
   let x = self.chatx
@@ -611,6 +953,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
   let x = self.chatx
   match cmd {
     ChatMoreCmd::LoadMedia(src) => self.load_media(src)
+    ChatMoreCmd::DownloadMedia(key, src, name) => self.download_media(key, src, name)
     ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
     ChatMoreCmd::MediaLink(src) => self.media_link_ask(src)
     ChatMoreCmd::ClearMedia => {
@@ -621,6 +964,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     }
     ChatMoreCmd::Search(group, conv, query) => self.search_conversation(group, conv, query)
     ChatMoreCmd::SearchStep(conv, by) => self.search_step(conv, by)
+    ChatMoreCmd::SearchPalette(group, query) => self.search_palette(group, query)
     ChatMoreCmd::ClearSearch(conv) => {
       x.searches.remove(conv)
       self.bump_chatx()
@@ -690,6 +1034,102 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
         None => x.changes.set(k, SendState::SendFailed("invalid"))
       }
       self.bump_chatx()
+    }
+    ChatMoreCmd::CheckImClaim(token) => {
+      let t = token.trim(" ").to_string()
+      x.im_claim_gen = x.im_claim_gen + 1
+      x.im_claim_token = t
+      x.im_claim_retry = None
+      if t == "" || t.length() > 256 {
+        x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+      } else {
+        x.im_claim = Some(ImClaimCoreState::ImClaimLoading)
+        self.public_get(comma_protocol::im_claim_preview_path(t), x.im_claim_gen, PublicReq::ImClaimPreview(t), comma_protocol::IM_CLAIM_PREVIEW_TIMEOUT_MS)
+      }
+      self.bump_public()
+    }
+    ChatMoreCmd::RedeemImClaim(token, ws, replace_existing) => {
+      let prev = match x.im_claim {
+        Some(ImClaimCoreState::ImClaimReady(p, _)) | Some(ImClaimCoreState::ImClaimFailed(p, _, _)) | Some(ImClaimCoreState::ImClaimConnecting(p, _)) => p
+        _ => comma_protocol::ImClaimPreview::{ provider: "telegram", peer_hint: "", expires_at: 1L }
+      }
+      x.im_claim_retry = None
+      match comma_protocol::im_claim_redeem_body(token, ws, replace_existing) {
+        Ok(body) => {
+          x.im_claim_token = token
+          if self.chatx_json("POST", comma_protocol::IM_CLAIM_REDEEM_PATH, Some(body), ChatXReq::ImClaimRedeem(token, prev.provider, ws, replace_existing, 0)) {
+            x.im_claim = Some(ImClaimCoreState::ImClaimConnecting(prev, replace_existing))
+          } else {
+            x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+          }
+        }
+        Err(_) => x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+      }
+      self.bump_public()
+    }
+    ChatMoreCmd::LoadSessionHistory(group, conv, participant, before) => {
+      x.history_gen = x.history_gen + 1
+      let g = x.history_gen
+      let cur_records = match (before, x.history) {
+        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.records.copy()
+        _ => []
+      }
+      let cur_more = match (before, x.history) {
+        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.has_more
+        _ => false
+      }
+      let cur_next = match (before, x.history) {
+        (Some(_), Some(h)) if h.conversation == conv && h.participant == participant => h.next_before
+        _ => None
+      }
+      let path = comma_protocol::session_history_path(group, conv, participant, before, 50)
+      if self.chatx_json("GET", path, None, ChatXReq::SessionHistory(g, group, conv, participant, before)) {
+        x.history = Some(SessionHistoryCoreView::{
+          group,
+          conversation: conv,
+          participant,
+          records: cur_records,
+          loading: true,
+          has_more: cur_more,
+          next_before: cur_next,
+          error: "",
+        })
+      } else {
+        x.history = Some(SessionHistoryCoreView::{
+          group,
+          conversation: conv,
+          participant,
+          records: cur_records,
+          loading: false,
+          has_more: cur_more,
+          next_before: cur_next,
+          error: "unavailable",
+        })
+      }
+      self.bump_chatx()
+    }
+    ChatMoreCmd::ClearSessionHistory => {
+      x.history_gen = x.history_gen + 1
+      x.history = None
+      self.bump_chatx()
+    }
+    ChatMoreCmd::LoadPublicShare(token) => {
+      let t = token.trim(" ").to_string()
+      x.public_share_gen = x.public_share_gen + 1
+      x.public_share_token = t
+      x.public_share = Some(PublicShareCoreState::PublicShareLoading)
+      self.public_get(comma_protocol::public_share_summary_path(t), x.public_share_gen, PublicReq::PublicShareSummary(t), comma_protocol::REQUEST_TIMEOUT_MS)
+      self.bump_public()
+    }
+    ChatMoreCmd::LoadPublicShareMore(token, after_seq) => {
+      match x.public_share {
+        Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, msgs, next_seq, loading_more, artifacts, trunc)) if x.public_share_token == token && !loading_more => {
+          x.public_share = Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, msgs, next_seq, true, artifacts, trunc))
+          self.public_get(comma_protocol::public_share_messages_path(token, after_seq), x.public_share_gen, PublicReq::PublicShareMessages(token, after_seq, true, EMPTY_PAGE_FOLLOW_LIMIT), comma_protocol::REQUEST_TIMEOUT_MS)
+          self.bump_public()
+        }
+        _ => ()
+      }
     }
   }
 }
@@ -783,6 +1223,37 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
               Err(_) => ConversationSearch::{ query, status: SearchStatus::SearchError, ids: [], at: -1 }
             }
             x.searches.set(conv, next)
+          }
+        None => ()
+      }
+    // (only the words the palette shows take their answer)
+    ChatXReq::PaletteTasks(query) =>
+      match x.palette {
+        Some(p) =>
+          if p.query == query {
+            x.palette = Some(match r {
+              Ok(v) =>
+                match comma_protocol::decode_task_search_hits(v, "$") {
+                  Ok(hits) => PaletteSearch::{ ..p, tasks: SearchStatus::SearchReady, hits }
+                  Err(_) => PaletteSearch::{ ..p, tasks: SearchStatus::SearchError, hits: [] }
+                }
+              Err((_, code)) => PaletteSearch::{ ..p, tasks: search_status_of(code), hits: [] }
+            })
+          }
+        None => ()
+      }
+    ChatXReq::PaletteFiles(query) =>
+      match x.palette {
+        Some(p) =>
+          if p.query == query {
+            x.palette = Some(match r {
+              Ok(v) =>
+                match comma_protocol::decode_task_files_page(v, "$") {
+                  Ok(page) => PaletteSearch::{ ..p, files_status: SearchStatus::SearchReady, files: page.files }
+                  Err(_) => PaletteSearch::{ ..p, files_status: SearchStatus::SearchError, files: [] }
+                }
+              Err((_, code)) => PaletteSearch::{ ..p, files_status: search_status_of(code), files: [] }
+            })
           }
         None => ()
       }
@@ -902,6 +1373,283 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
     }
     ChatXReq::Resend(k) | ChatXReq::Answer(k) =>
       x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
+    ChatXReq::ImClaimRedeem(token, fallback_provider, ws, replace_existing, attempt) => {
+      if x.im_claim_token != token {
+        return
+      }
+      let prev = match x.im_claim {
+        Some(ImClaimCoreState::ImClaimConnecting(p, _)) | Some(ImClaimCoreState::ImClaimReady(p, _)) | Some(ImClaimCoreState::ImClaimFailed(p, _, _)) => p
+        _ => comma_protocol::ImClaimPreview::{ provider: fallback_provider, peer_hint: "", expires_at: 1L }
+      }
+      match r {
+        Ok(v) => {
+          x.im_claim_retry = None
+          match comma_protocol::decode_im_claim_redeem(v, "$") {
+            Ok(red) => {
+              let done_prev = comma_protocol::ImClaimPreview::{ ..prev, provider: red.provider }
+              x.im_claim = Some(ImClaimCoreState::ImClaimDone(done_prev, red.already_redeemed, red.return_url, red.import_status))
+              self.request_workspaces()
+            }
+            Err(_) => x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+          }
+        }
+        Err((code, status)) =>
+          if status == 409 && code == "channel_already_linked" {
+            x.im_claim_retry = None
+            x.im_claim = Some(ImClaimCoreState::ImClaimReady(prev, true))
+          } else if status == 409 && (code == "workspace_provisioning" || code == "imessage_link_busy" || code == "telegram_link_busy") {
+            if attempt < IM_CLAIM_RETRY_MS.length() {
+              x.im_claim = Some(ImClaimCoreState::ImClaimConnecting(prev, replace_existing))
+              x.im_claim_retry = Some((token, prev.provider, ws, replace_existing))
+              let _ = self.set_timer(Timer::ImClaimRetry(self.lease_gen(), attempt), IM_CLAIM_RETRY_MS[attempt])
+            } else {
+              x.im_claim_retry = None
+              x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_busy_error"))
+            }
+          } else if status == 404 || code == "im_guest_claim_invalid" || code == "not_found" {
+            x.im_claim_retry = None
+            x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+          } else if status == 403 || code == "guest_forbidden" || code == "forbidden" {
+            x.im_claim_retry = None
+            x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_forbidden_error"))
+          } else {
+            x.im_claim_retry = None
+            x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+          }
+      }
+      self.bump_public()
+    }
+    ChatXReq::SessionHistory(hgen, group, conv, participant, before) => {
+      if hgen != x.history_gen {
+        return
+      }
+      let existing = match x.history {
+        Some(h) if h.conversation == conv && h.participant == participant => h.records
+        _ => []
+      }
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_history_page(v, "$") {
+            Ok(page) => {
+              let cursor_stuck = page.has_more && (page.next_before.unwrap_or("") == "" || page.next_before == before || page.records.length() == 0)
+              if page.conversation_id != conv || page.participant_id != participant || cursor_stuck {
+                x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: "unavailable" })
+              } else {
+                // Merge records (older page prepended before existing, deduplicated by id).
+                let merged : Array[comma_protocol::HistoryRecord] = []
+                let seen : Array[String] = []
+                if before.is_some() {
+                  for rec in page.records {
+                    if !seen.contains(rec.id) {
+                      seen.push(rec.id)
+                      merged.push(rec)
+                    }
+                  }
+                  for rec in existing {
+                    if !seen.contains(rec.id) {
+                      seen.push(rec.id)
+                      merged.push(rec)
+                    }
+                  }
+                } else {
+                  for rec in page.records {
+                    if !seen.contains(rec.id) {
+                      seen.push(rec.id)
+                      merged.push(rec)
+                    }
+                  }
+                }
+                x.history = Some(SessionHistoryCoreView::{
+                  group,
+                  conversation: conv,
+                  participant,
+                  records: merged,
+                  loading: false,
+                  has_more: page.has_more,
+                  next_before: page.next_before,
+                  error: "",
+                })
+              }
+            }
+            Err(_) => x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: "unavailable" })
+          }
+        Err((_, status)) => {
+          let err = if status == 403 { "forbidden" } else { "unavailable" }
+          x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, loading: false, has_more: false, next_before: None, error: err })
+        }
+      }
+    }
     ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => ()
+  }
+}
+
+fn Core::on_im_claim_retry(self : Core, gen : Int, attempt : Int) -> Unit {
+  let x = self.chatx
+  if gen != self.lease_gen() {
+    x.im_claim_retry = None
+    return
+  }
+  let (token, provider, ws, replace_existing) = match x.im_claim_retry {
+    Some(it) => it
+    None => return
+  }
+  if x.im_claim_token != token {
+    x.im_claim_retry = None
+    return
+  }
+  let prev = match x.im_claim {
+    Some(ImClaimCoreState::ImClaimConnecting(p, _)) => p
+    _ => {
+      x.im_claim_retry = None
+      return
+    }
+  }
+  match comma_protocol::im_claim_redeem_body(token, ws, replace_existing) {
+    Ok(body) => {
+      if !self.chatx_json("POST", comma_protocol::IM_CLAIM_REDEEM_PATH, Some(body), ChatXReq::ImClaimRedeem(token, provider, ws, replace_existing, attempt + 1)) {
+        x.im_claim_retry = None
+        x.im_claim = Some(ImClaimCoreState::ImClaimFailed(prev, replace_existing, "im_claim_failed_error"))
+        self.bump_public()
+      }
+    }
+    Err(_) => {
+      x.im_claim_retry = None
+      x.im_claim = Some(ImClaimCoreState::ImClaimInvalid)
+      self.bump_public()
+    }
+  }
+}
+
+fn Core::on_public_http(self : Core, gen : Int, req : PublicReq, r : HttpResult, _timed_out : Bool) -> Unit {
+  let x = self.chatx
+  match req {
+    PublicReq::ImClaimPreview(token) => {
+      if gen != x.im_claim_gen || x.im_claim_token != token {
+        return
+      }
+      x.im_claim = Some(match r {
+        HttpResult::Failed(_) => ImClaimCoreState::ImClaimUnavailable
+        HttpResult::Answered(status, _, body) =>
+          if status == 404 {
+            ImClaimCoreState::ImClaimInvalid
+          } else if status >= 200 && status < 300 {
+            match comma_protocol::parse_body(body) {
+              Some(v) =>
+                match comma_protocol::decode_im_claim_preview(v, "$") {
+                  Ok(p) => ImClaimCoreState::ImClaimReady(p, false)
+                  Err(_) => ImClaimCoreState::ImClaimUnavailable
+                }
+              None => ImClaimCoreState::ImClaimUnavailable
+            }
+          } else {
+            ImClaimCoreState::ImClaimUnavailable
+          }
+      })
+      self.bump_public()
+    }
+    PublicReq::PublicShareSummary(token) => {
+      if gen != x.public_share_gen || x.public_share_token != token {
+        return
+      }
+      match r {
+        HttpResult::Failed(_) => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+        HttpResult::Answered(status, _, body) =>
+          if status == 404 {
+            x.public_share = Some(PublicShareCoreState::PublicShareFailed("not_found"))
+          } else if status == 429 {
+            x.public_share = Some(PublicShareCoreState::PublicShareFailed("rate_limited"))
+          } else if status >= 200 && status < 300 {
+            match comma_protocol::parse_body(body) {
+              Some(v) =>
+                match comma_protocol::decode_public_share_summary(v, "$") {
+                  Ok(comma_protocol::PublicShareSummary::DocumentSummary(file_name, size, shared_ms)) => {
+                    x.public_share = Some(PublicShareCoreState::PublicShareDocument(file_name, size, shared_ms, Bytes::new(0), "", true))
+                    self.public_get(comma_protocol::public_share_document_path(token), gen, PublicReq::PublicShareDocument(token), comma_protocol::FILE_READ_TIMEOUT_MS)
+                  }
+                  Ok(comma_protocol::PublicShareSummary::TaskSummary(title, shared_ms, count, artifacts, trunc)) => {
+                    x.public_share = Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, [], None, true, artifacts, trunc))
+                    self.public_get(comma_protocol::public_share_messages_path(token, 0L), gen, PublicReq::PublicShareMessages(token, 0L, false, EMPTY_PAGE_FOLLOW_LIMIT), comma_protocol::REQUEST_TIMEOUT_MS)
+                  }
+                  Err(_) => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+                }
+              None => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+            }
+          } else {
+            x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+          }
+      }
+      self.bump_public()
+    }
+    PublicReq::PublicShareDocument(token) => {
+      if gen != x.public_share_gen || x.public_share_token != token {
+        return
+      }
+      match x.public_share {
+        Some(PublicShareCoreState::PublicShareDocument(file_name, size, shared_ms, _, _, _)) => {
+          match r {
+            HttpResult::Failed(_) => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+            HttpResult::Answered(status, headers, body) =>
+              if status == 404 {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("not_found"))
+              } else if status == 429 {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("rate_limited"))
+              } else if status >= 200 && status < 300 {
+                let mime = comma_protocol::header_value(headers, "content-type").unwrap_or("")
+                x.public_share = Some(PublicShareCoreState::PublicShareDocument(file_name, size, shared_ms, body, mime, false))
+              } else {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+              }
+          }
+          self.bump_public()
+        }
+        _ => ()
+      }
+    }
+    PublicReq::PublicShareMessages(token, after_seq, append, follow_left) => {
+      if gen != x.public_share_gen || x.public_share_token != token {
+        return
+      }
+      match x.public_share {
+        Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, existing, _old_next, _, artifacts, trunc)) => {
+          match r {
+            HttpResult::Failed(_) => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+            HttpResult::Answered(status, _, body) =>
+              if status == 404 {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("not_found"))
+              } else if status == 429 {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("rate_limited"))
+              } else if status >= 200 && status < 300 {
+                match comma_protocol::parse_body(body) {
+                  Some(v) =>
+                    match comma_protocol::decode_public_share_page(v, "$") {
+                      Ok(page) => {
+                        let merged : Array[comma_protocol::PublicShareMessage] = if append { existing.copy() } else { [] }
+                        for m in page.messages {
+                          merged.push(m)
+                        }
+                        // Follow up to EMPTY_PAGE_FOLLOW_LIMIT empty pages automatically so we never show
+                        // "no shared messages" while `next_after_seq` still points to later messages.
+                        let should_follow = page.messages.length() == 0 && follow_left > 0 && match page.next_after_seq { Some(ns) => ns > after_seq; None => false }
+                        if should_follow {
+                          let ns = match page.next_after_seq { Some(n) => n; None => after_seq }
+                          x.public_share = Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, merged, page.next_after_seq, true, artifacts, trunc))
+                          self.public_get(comma_protocol::public_share_messages_path(token, ns), gen, PublicReq::PublicShareMessages(token, ns, true, follow_left - 1), comma_protocol::REQUEST_TIMEOUT_MS)
+                        } else {
+                          x.public_share = Some(PublicShareCoreState::PublicShareTask(title, shared_ms, count, merged, page.next_after_seq, false, artifacts, trunc))
+                        }
+                      }
+                      Err(_) => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+                    }
+                  None => x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+                }
+              } else {
+                x.public_share = Some(PublicShareCoreState::PublicShareFailed("unavailable"))
+              }
+          }
+          self.bump_public()
+        }
+        _ => ()
+      }
+    }
   }
 }

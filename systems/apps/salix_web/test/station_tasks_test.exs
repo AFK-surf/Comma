@@ -1405,6 +1405,11 @@ defmodule SalixWeb.StationTasksTest do
       {:ok, _device} = Registry.mark_disconnected(run_id)
       vm!(context.group, &Map.merge(&1, %{"status" => "archived", "archived_at" => 1}))
 
+      # give_all/0 sees every Session in the test database, including earlier fixtures.
+      SalixStore.Repo.query!("DELETE FROM station_task_sessions WHERE group_id <> $1", [
+        context.group
+      ])
+
       # Salix starts: the station has nothing to take, so its VM is not woken.
       assert :ok = StationTasks.give_all()
       settle_refute_receive({:billing_asked, _}, @no_retry_ms)

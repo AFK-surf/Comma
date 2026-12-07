@@ -9,6 +9,11 @@ import type {
 } from "@comma/core/contract";
 import { modelsView } from "@comma/core/testing";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
+import type {
+  LocalStationAccounts,
+  LocalStationRuntimeAccounts,
+  LocalStationSetAccountSourceInput,
+} from "@comma/native-bridge";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { act, render, screen, waitFor, within } from "@comma/test-utils/render";
@@ -509,6 +514,42 @@ it("shows an expired plan's switch off and locked, on or off, with renewal besid
     ).toBe(email === "on@example.com");
     await backToModels(user);
   }
+});
+
+it("points an existing cloud Gemini plan to a Station, and keeps it viewable and removable", async () => {
+  await openModels({
+    catalog: {
+      ...catalog,
+      sources: {
+        ...catalog.sources,
+        google: { name: "Google Gemini", kind: "api_key" },
+      },
+    },
+    profiles: [
+      {
+        ...structuredClone(codex),
+        id: "profile-gemini",
+        source: "gemini",
+        provider: "gemini",
+        name: "gemini@example.com",
+        email: "gemini@example.com",
+        quota: null,
+      },
+    ],
+  });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  // The catalog no longer lists the plan: it shows under Google.
+  expect(row("profile-gemini")).toHaveTextContent("Google Gemini · Gemini");
+  expect(row("profile-gemini")).toHaveTextContent("Moved to Station");
+  await openProfile(user, "gemini@example.com");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Add this account on a Station to use it there."
+  );
+  // Cloud cannot renew it; removal stays.
+  expect(settingsContent().queryByRole("button", { name: "Sign in again" })).toBeNull();
+  expect(
+    pageRow("manage.remove").getByRole("button", { name: "Remove" })
+  ).toBeEnabled();
 });
 
 it("retries an unconfirmed quota reset until it is confirmed", async () => {
@@ -1399,4 +1440,386 @@ it("clears a prior profile action error after re-authorizing a subscription", as
       version: "v1",
     },
   ]);
+});
+
+const emptyLocalRuntime = (
+  overrides: Partial<LocalStationRuntimeAccounts> = {}
+): LocalStationRuntimeAccounts => ({
+  source: "none",
+  chosen: false,
+  workspaceAvailable: false,
+  workspaceAccounts: [],
+  local: null,
+  endpoint: null,
+  ...overrides,
+});
+
+function installLocalStation(
+  initial: Partial<
+    Record<"codex" | "claude", Partial<LocalStationRuntimeAccounts>>
+  > = {},
+  options: {
+    onSet?: (
+      input: LocalStationSetAccountSourceInput,
+      state: LocalStationAccounts
+    ) => LocalStationAccounts | void;
+  } = {}
+) {
+  let state: LocalStationAccounts = {
+    workspaces: [
+      {
+        workspaceId: workspace,
+        name: "Personal",
+        runtimes: {
+          codex: emptyLocalRuntime(initial.codex),
+          claude: emptyLocalRuntime(initial.claude),
+        },
+      },
+    ],
+  };
+  const calls: LocalStationSetAccountSourceInput[] = [];
+  installNativeBridgeMock({
+    platform: "electron",
+    localStation: {
+      accounts: async () => structuredClone(state),
+      setAccountSource: async (input) => {
+        calls.push(input);
+        const custom = options.onSet?.(input, state);
+        if (custom) {
+          state = custom;
+          return structuredClone(state);
+        }
+        const ws = state.workspaces[0]!;
+        const rt = input.runtime as "codex" | "claude";
+        if (input.source === "endpoint") {
+          ws.runtimes[rt] = {
+            ...ws.runtimes[rt],
+            source: "endpoint",
+            chosen: true,
+            endpoint: {
+              address: input.endpoint ?? ws.runtimes[rt].endpoint?.address ?? "",
+              keyed: input.key ? true : (ws.runtimes[rt].endpoint?.keyed ?? false),
+              state: "ok",
+              detail: "",
+              models: ["qwen3:32b", "gemma3"],
+            },
+          };
+        } else {
+          ws.runtimes[rt] = {
+            ...ws.runtimes[rt],
+            source: input.source,
+            chosen: true,
+          };
+        }
+        return structuredClone(state);
+      },
+    },
+  });
+  return { calls, state: () => state };
+}
+
+it("offers Local model in Popular on desktop, connects it, and shows it in Profiles", async () => {
+  const station = installLocalStation();
+  const t = await openModels({ profiles: [] });
+  render(<Toaster />);
+
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  const popular = within(screen.getByRole("region", { name: "Popular" }));
+  await t.user.click(popular.getByRole("button", { name: "Local model" }));
+
+  const form = settingsContent();
+  // Invalid address is caught before calling the station.
+  await t.user.click(form.getByRole("textbox", { name: "Address" }));
+  await t.user.paste("ollama.local");
+  await t.user.click(form.getByRole("button", { name: "Connect" }));
+  expect(
+    await form.findByText("Enter an address that starts with http:// or https://.")
+  ).toBeInTheDocument();
+  expect(station.calls).toEqual([]);
+
+  const addressField = form.getByRole("textbox", { name: "Address" });
+  await t.user.clear(addressField);
+  await t.user.click(addressField);
+  await t.user.paste("http://ollama.local");
+  await t.user.click(form.getByLabelText("API key (optional)"));
+  await t.user.paste("sk-local-test");
+  await t.user.click(form.getByRole("button", { name: "Connect" }));
+
+  expect(
+    await screen.findByText(
+      "Profile added. The Router can choose its models for Tasks."
+    )
+  ).toBeInTheDocument();
+  expect(station.calls).toEqual([
+    {
+      workspaceId: workspace,
+      runtime: "codex",
+      source: "endpoint",
+      endpoint: "http://ollama.local",
+      key: "sk-local-test",
+    },
+  ]);
+
+  // The enabled local model appears in Profiles with its address and model count.
+  await waitFor(() => expect(row("local-model.codex")).toBeInTheDocument());
+  expect(row("local-model.codex")).toHaveTextContent(
+    "This computer · http://ollama.local · 2 models"
+  );
+  // Adding another profile still shows the header Add profile button even with zero cloud profiles.
+  expect(screen.getByRole("button", { name: "Add profile" })).toBeInTheDocument();
+});
+
+it("opens the local model detail page to inspect models, recheck, edit, and remove", async () => {
+  const station = installLocalStation({
+    codex: {
+      source: "endpoint",
+      chosen: true,
+      endpoint: {
+        address: "http://ollama.local",
+        keyed: true,
+        state: "ok",
+        detail: "",
+        models: ["qwen3:32b", "gemma3"],
+      },
+    },
+  });
+  const t = await openModels({ profiles: [] });
+  await waitFor(() => expect(row("local-model.codex")).toBeInTheDocument());
+
+  await openProfile(t.user, "Local model · Codex");
+  const detail = settingsContent();
+  expect(detail.getByText("qwen3:32b")).toBeInTheDocument();
+  expect(detail.getByText("gemma3")).toBeInTheDocument();
+  expect(detail.getByText("http://ollama.local · API key saved")).toBeInTheDocument();
+
+  // Check now re-probes the saved address without overwriting the saved key.
+  await t.user.click(detail.getByRole("button", { name: "Check now" }));
+  await waitFor(() =>
+    expect(station.calls).toEqual([
+      {
+        workspaceId: workspace,
+        runtime: "codex",
+        source: "endpoint",
+        endpoint: "http://ollama.local",
+      },
+    ])
+  );
+
+  // Edit pre-fills the saved address and shows the kept-key placeholder.
+  await t.user.click(detail.getByRole("button", { name: "Edit" }));
+  expect(detail.getByRole("textbox", { name: "Address" })).toHaveValue(
+    "http://ollama.local"
+  );
+  expect(detail.getByLabelText("API key (optional)")).toHaveAttribute(
+    "placeholder",
+    "Saved: leave empty to keep it"
+  );
+  const addressField = detail.getByRole("textbox", { name: "Address" });
+  await t.user.clear(addressField);
+  await t.user.click(addressField);
+  await t.user.paste("http://lmstudio.local");
+  await t.user.click(detail.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(
+      detail.getByText("http://lmstudio.local · API key saved")
+    ).toBeInTheDocument()
+  );
+
+  // Remove confirms, sets source back to none, and returns to Model & API.
+  await t.user.click(detail.getByRole("button", { name: "Remove" }));
+  const confirm = panel("Remove Local model · Codex?");
+  await t.user.click(confirm.getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(row("local-model.codex")).toBeNull());
+  expect(station.calls.at(-1)).toEqual({
+    workspaceId: workspace,
+    runtime: "codex",
+    source: "none",
+  });
+});
+
+it("lands on the detail page with a diagnostic banner when a local model check fails", async () => {
+  installLocalStation(
+    {},
+    {
+      onSet: (input, state) => {
+        const ws = state.workspaces[0]!;
+        const rt = input.runtime as "codex" | "claude";
+        ws.runtimes[rt] = {
+          ...ws.runtimes[rt],
+          source: "endpoint",
+          chosen: true,
+          endpoint: {
+            address: input.endpoint ?? "",
+            keyed: false,
+            state: "failed",
+            detail: "connection refused",
+            models: [],
+          },
+        };
+        return state;
+      },
+    }
+  );
+  const t = await openModels({ profiles: [] });
+
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  await t.user.click(
+    within(screen.getByRole("region", { name: "Popular" })).getByRole("button", {
+      name: "Local model",
+    })
+  );
+  const form = settingsContent();
+  await t.user.click(form.getByRole("textbox", { name: "Address" }));
+  await t.user.paste("http://ollama.local");
+  await t.user.click(form.getByRole("button", { name: "Connect" }));
+
+  const banner = await screen.findByRole("status");
+  expect(banner).toHaveTextContent("Cannot reach server");
+  expect(banner).toHaveTextContent(
+    "Cannot use http://ollama.local: connection refused"
+  );
+  expect(
+    within(banner).getByRole("button", { name: "Edit address" })
+  ).toBeInTheDocument();
+});
+
+it("does not offer Local model in the web provider picker", async () => {
+  const t = await openModels({ profiles: [] });
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  const popular = within(screen.getByRole("region", { name: "Popular" }));
+  expect(popular.queryByRole("button", { name: "Local model" })).toBeNull();
+});
+
+it("defaults the Local model form to Claude Code when Codex is already active and supports switching runtimes", async () => {
+  const station = installLocalStation({
+    codex: {
+      source: "endpoint",
+      chosen: true,
+      endpoint: {
+        address: "http://ollama.local",
+        keyed: false,
+        state: "ok",
+        detail: "",
+        models: ["qwen3:32b"],
+      },
+    },
+    claude: {
+      source: "none",
+      chosen: false,
+      endpoint: {
+        address: "http://proxy.local",
+        keyed: true,
+        state: "ok",
+        detail: "",
+        models: ["claude-local"],
+      },
+    },
+  });
+  const t = await openModels({ profiles: [] });
+  await waitFor(() => expect(row("local-model.codex")).toBeInTheDocument());
+
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  await t.user.click(
+    within(screen.getByRole("region", { name: "Popular" })).getByRole("button", {
+      name: "Local model",
+    })
+  );
+  const form = settingsContent();
+  // Codex is already enabled, so the form defaults to Claude Code and pre-fills its saved address.
+  expect(form.getByRole("textbox", { name: "Address" })).toHaveValue(
+    "http://proxy.local"
+  );
+  expect(form.getByLabelText("API key (optional)")).toHaveAttribute(
+    "placeholder",
+    "Saved: leave empty to keep it"
+  );
+  await t.user.click(form.getByRole("button", { name: "Connect" }));
+  await waitFor(() => expect(row("local-model.claude")).toBeInTheDocument());
+  expect(station.calls).toEqual([
+    {
+      workspaceId: workspace,
+      runtime: "claude",
+      source: "endpoint",
+      endpoint: "http://proxy.local",
+    },
+  ]);
+});
+
+it("avoids a computer sign-in by default and warns before replacing it with a local model", async () => {
+  installLocalStation({
+    codex: {
+      source: "local",
+      chosen: true,
+    },
+    claude: {
+      source: "none",
+      chosen: false,
+    },
+  });
+  const t = await openModels({ profiles: [] });
+
+  await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  await t.user.click(
+    within(screen.getByRole("region", { name: "Popular" })).getByRole("button", {
+      name: "Local model",
+    })
+  );
+  const form = settingsContent();
+  // Codex uses this computer's sign-in, so the form defaults to Claude Code with no warning.
+  expect(form.queryByText("Replaces this computer's Codex sign-in")).toBeNull();
+  const agentPicker = form.getByRole("button", { name: /Coding agent/ });
+  expect(agentPicker).toHaveTextContent("Claude Code");
+
+  // Switching to Codex surfaces the replacement warning immediately.
+  await t.user.click(agentPicker);
+  await t.user.click(await screen.findByRole("option", { name: /Codex/ }));
+  const banner = await screen.findByRole("status");
+  expect(banner).toHaveTextContent("Replaces this computer's Codex sign-in");
+  expect(banner).toHaveTextContent(
+    "This workspace currently uses your signed-in Codex account on this computer."
+  );
+});
+
+it("handles unverified and detail-free failed local model endpoints cleanly", async () => {
+  installLocalStation({
+    codex: {
+      source: "endpoint",
+      chosen: true,
+      endpoint: {
+        address: "http://ollama.local",
+        keyed: false,
+        state: "unknown",
+        detail: "",
+        models: [],
+      },
+    },
+    claude: {
+      source: "endpoint",
+      chosen: true,
+      endpoint: {
+        address: "http://proxy.local",
+        keyed: false,
+        state: "failed",
+        detail: "",
+        models: [],
+      },
+    },
+  });
+  const t = await openModels({ profiles: [] });
+  await waitFor(() => expect(row("local-model.codex")).toBeInTheDocument());
+
+  await openProfile(t.user, "Local model · Codex");
+  const codexBanner = await screen.findByRole("status");
+  expect(codexBanner).toHaveTextContent("Not checked yet");
+  expect(codexBanner).toHaveTextContent(
+    "http://ollama.local hasn't been checked yet. Use Check now to load its models."
+  );
+
+  await t.user.click(settingsContent().getByRole("button", { name: "Model & API" }));
+  await openProfile(t.user, "Local model · Claude Code");
+  const claudeBanner = await screen.findByRole("status");
+  expect(claudeBanner).toHaveTextContent("Cannot reach server");
+  expect(claudeBanner).toHaveTextContent(
+    "Cannot reach http://proxy.local. Check that the server is running and try again."
+  );
 });

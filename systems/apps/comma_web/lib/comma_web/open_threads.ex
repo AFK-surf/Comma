@@ -5,22 +5,24 @@ defmodule CommaWeb.OpenThreads do
   notebook lists the open ones; nothing here interrupts the owner, spends the
   automatic message budget or reaches the proactive check.
 
-  At most once a day, beside the portrait, it does two things:
+  At most once an hour, beside member source ingestion, it does two things:
 
-  - Discovery, best effort: of the newest 100 own Slack messages, the
+  - Discovery, best effort: of the newest 300 own Slack messages, the
     Router model reads those sent since the source's cursor (the first
     refresh starts a day back), each with the start of the thread it
     answered and the thread's later messages, and the open threads already
-    followed, without tools, in batches that each fit (`batches/1`). The
-    cursor then moves to the newest message sent. More than 100 messages
+    followed, without tools, in chronological oldest-first batches that
+    each fit (`batches/1`) and carry open state forward across batches. The
+    cursor then moves to the newest message sent. More than 300 messages
     since the last refresh leave the older ones unread. The server keeps a
     thread only when it cites a permalink of those messages, and keys it by
     the Slack thread, so a later message in the same thread updates it
     (`Comma.OpenThreads`).
-  - Tracking: for at most 10 open threads, read longest ago first, it reads
-    each thread's messages since its last check, one thread at a time, and
-    asks the model once which threads they close. A thread without news
-    costs no model call; a thread the model did not judge is read again.
+  - Tracking: at most once every 12 hours per thread, for up to 10 open
+    threads read longest ago first, it reads each thread's messages since
+    its last check, one thread at a time, and asks the model once which
+    threads they close. A thread without news costs no model call; a thread
+    the model did not judge is read again.
 
   It runs only while the owner has automatic messages on and is the
   Workspace's only member; otherwise it deletes the owner's threads.
@@ -33,7 +35,7 @@ defmodule CommaWeb.OpenThreads do
     queue: :comma_external,
     max_attempts: 3,
     unique: [
-      period: 86_400,
+      period: 3_600,
       fields: [:worker, :args],
       states: [
         :available,
@@ -63,12 +65,14 @@ defmodule CommaWeb.OpenThreads do
   @own_limit 60
   @own_bytes 24_000
   @own_max_fetched 300
+  @previous_limit 40
   @quote_chars 300
   @timeout_ms 60_000
   @discover_budget_ms 150_000
+  @track_interval_s 12 * 3_600
   @github_issue_url ~r<https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/\d+>
 
-  @doc "Queues the day's open thread refresh; later calls the same day join it."
+  @doc "Queues the hour's open thread refresh; later calls the same hour join it."
   def enqueue(%RecommendationProfile{} = profile),
     do: %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
 
@@ -144,27 +148,34 @@ defmodule CommaWeb.OpenThreads do
                  since_ts: cursor
                ),
              true <- subject["provider_user_id"] == identity["provider_user_id"],
-             fresh = fresh(own, cursor, SystemsClock.utc_now()),
+             now = SystemsClock.utc_now(),
+             fresh = fresh(own, cursor, now),
              open =
                Enum.filter(
-                 Comma.OpenThreads.list(profile.id),
+                 Comma.OpenThreads.list(profile.id, now),
                  &(&1.source_id == source_id and &1.status == "open")
                ),
              discover_deadline = SystemsClock.monotonic_time(:millisecond) + @discover_budget_ms,
-             {:ok, entries, processed_until, paused?} <-
+             {:ok, entries, discover_closed, processed_until, paused?} <-
                discover(workspace, profile, fresh, open, subject["handle"], discover_deadline) do
-          {tracked, checked, closed} = track(workspace, profile, source, source_id)
+          {tracked, checked, track_closed} =
+            track(workspace, profile, source, source_id,
+              now: now,
+              skip_ids: Enum.map(discover_closed, & &1.id)
+            )
+
           gap?(own, cursor) && Logger.info("open_threads skipped messages older than the read")
 
           if paused?,
             do: Logger.info("open_threads discover paused at time budget; advancing cursor")
 
           Comma.OpenThreads.record(profile.id, source_id, source["toolkit"] || "slack", entries,
+            now: now,
             current?: &current?(&1, source_id, identity),
             read_until: newest_ts([cursor, processed_until]),
             tracked: tracked,
             checked: checked,
-            closed: closed
+            closed: discover_closed ++ track_closed
           )
         else
           false -> {:error, :member_source_changed}
@@ -214,14 +225,15 @@ defmodule CommaWeb.OpenThreads do
   # New messages in chronological oldest-first bounded batches, with the open
   # threads followed. Stops cleanly before exhausting the worker timeout so
   # completed batches advance the cursor instead of losing progress.
-  defp discover(_workspace, _profile, [], _open, _handle, _deadline), do: {:ok, [], nil, false}
+  defp discover(_workspace, _profile, [], _open, _handle, _deadline),
+    do: {:ok, [], [], nil, false}
 
   defp discover(workspace, profile, fresh, open, handle, deadline) do
     fresh
     |> Enum.sort_by(&ts_seconds(&1["ts"]), :asc)
     |> batches()
-    |> discover_batches(deadline, fn batch ->
-      extract(workspace, profile, input(batch, open, handle))
+    |> discover_batches_with_state(open, deadline, fn batch, current_open ->
+      extract(workspace, profile, input(batch, current_open, handle))
     end)
   end
 
@@ -234,23 +246,228 @@ defmodule CommaWeb.OpenThreads do
       )
       when is_list(batches) and is_integer(deadline_ms) and is_function(extract_fun, 1) and
              is_function(now_fun, 0) do
-    batches
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, [], nil, false}, fn {batch, idx}, {:ok, found, until_ts, _} ->
-      if idx > 0 and now_fun.() >= deadline_ms do
-        {:halt, {:ok, found, until_ts, true}}
-      else
-        case extract_fun.(batch) do
-          {:ok, entries} ->
-            next_until = newest_ts([until_ts | Enum.map(batch, & &1["ts"])])
-            {:cont, {:ok, found ++ entries, next_until, false}}
+    case discover_batches_with_state(
+           batches,
+           [],
+           deadline_ms,
+           fn batch, _open ->
+             case extract_fun.(batch) do
+               {:ok, entries} -> {:ok, entries, []}
+               other -> other
+             end
+           end,
+           now_fun
+         ) do
+      {:ok, found, _closed, until_ts, paused?} -> {:ok, found, until_ts, paused?}
+      error -> error
+    end
+  end
 
-          error ->
-            {:halt, error}
+  @doc false
+  def discover_batches_with_state(
+        batches,
+        open,
+        deadline_ms,
+        extract_fun,
+        now_fun \\ fn -> SystemsClock.monotonic_time(:millisecond) end
+      )
+      when is_list(batches) and is_list(open) and is_integer(deadline_ms) and
+             is_function(extract_fun, 2) and is_function(now_fun, 0) do
+    initial = %{
+      open: Enum.filter(open, &match?(%OpenThread{status: "open"}, &1)),
+      entries: [],
+      pending: %{},
+      closed: %{},
+      until_ts: nil
+    }
+
+    case batches
+         |> Enum.with_index()
+         |> Enum.reduce_while({:ok, initial, false}, fn {batch, idx}, {:ok, state, _paused?} ->
+           if idx > 0 and now_fun.() >= deadline_ms do
+             {:halt, {:ok, state, true}}
+           else
+             case extract_fun.(batch, state.open) do
+               {:ok, batch_entries, batch_closures} ->
+                 next_state =
+                   state
+                   |> apply_batch_closures(batch_closures)
+                   |> apply_batch_entries(batch_entries)
+                   |> Map.put(
+                     :until_ts,
+                     newest_ts([state.until_ts | Enum.map(batch, & &1["ts"])])
+                   )
+
+                 {:cont, {:ok, next_state, false}}
+
+               error ->
+                 {:halt, error}
+             end
+           end
+         end) do
+      {:ok, state, paused?} ->
+        {:ok, state.entries, Map.values(state.closed), state.until_ts, paused?}
+
+      error ->
+        error
+    end
+  end
+
+  defp apply_batch_closures(state, closures) do
+    Enum.reduce(closures, state, fn
+      %{id: id} = closure, acc ->
+        case Map.pop(acc.pending, id) do
+          {nil, _pending} ->
+            %{
+              acc
+              | open: Enum.reject(acc.open, &(&1.id == id)),
+                closed: Map.update(acc.closed, id, closure, &newer_closure(&1, closure))
+            }
+
+          {key, pending} ->
+            updated_entries =
+              Enum.map(acc.entries, fn entry ->
+                if {entry["thread_key"], entry["kind"]} == key do
+                  Map.merge(entry, %{
+                    "status" => "resolved",
+                    "url" => closure.url || entry["url"],
+                    "quote" =>
+                      if(is_binary(closure.quote) and closure.quote != "",
+                        do: closure.quote,
+                        else: entry["quote"]
+                      ),
+                    "evidence_at" => later_datetime(entry["evidence_at"], closure.evidence_at),
+                    "checked_ts" => later_ts(entry["checked_ts"], closure.checked_ts)
+                  })
+                else
+                  entry
+                end
+              end)
+
+            %{
+              acc
+              | open: Enum.reject(acc.open, &(&1.id == id)),
+                pending: pending,
+                entries: updated_entries
+            }
         end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp apply_batch_entries(state, batch_entries) do
+    Enum.reduce(batch_entries, state, fn entry, acc ->
+      key = {entry["thread_key"], entry["kind"]}
+      entries = upsert_batch_entry(acc.entries, entry)
+
+      case entry["status"] do
+        "open" ->
+          case Enum.find(acc.open, &({&1.thread_key, &1.kind} == key)) do
+            %OpenThread{id: existing_id} = existing ->
+              updated = %OpenThread{
+                existing
+                | summary: entry["summary"],
+                  url: entry["url"],
+                  evidence_at: later_datetime(existing.evidence_at, entry["evidence_at"])
+              }
+
+              open = Enum.map(acc.open, &if(&1.id == existing_id, do: updated, else: &1))
+              %{acc | entries: entries, open: open}
+
+            nil ->
+              id = pending_id(key)
+
+              synthetic = %OpenThread{
+                id: id,
+                thread_key: entry["thread_key"],
+                kind: entry["kind"],
+                status: "open",
+                summary: entry["summary"],
+                url: entry["url"],
+                evidence_at: entry["evidence_at"]
+              }
+
+              %{
+                acc
+                | entries: entries,
+                  open: [synthetic | acc.open],
+                  pending: Map.put(acc.pending, id, key)
+              }
+          end
+
+        "resolved" ->
+          open = Enum.reject(acc.open, &({&1.thread_key, &1.kind} == key))
+          pending = Map.reject(acc.pending, fn {_id, pending_key} -> pending_key == key end)
+          %{acc | entries: entries, open: open, pending: pending}
+
+        _ ->
+          %{acc | entries: entries}
       end
     end)
   end
+
+  defp upsert_batch_entry(entries, %{"thread_key" => thread_key, "kind" => kind} = entry)
+       when is_binary(thread_key) and is_binary(kind) do
+    key = {thread_key, kind}
+
+    case Enum.find_index(entries, &({&1["thread_key"], &1["kind"]} == key)) do
+      nil ->
+        entries ++ [entry]
+
+      idx ->
+        List.update_at(entries, idx, fn prev ->
+          status =
+            SalixStore.ProactiveKernel.merge_thread_status(
+              prev["status"],
+              prev["evidence_at"],
+              false,
+              entry["status"],
+              entry["evidence_at"]
+            )
+
+          checked_ts = later_ts(prev["checked_ts"], entry["checked_ts"])
+
+          if prev["status"] == "resolved" and status == "resolved" and
+               DateTime.compare(entry["evidence_at"], prev["evidence_at"]) != :gt do
+            Map.put(prev, "checked_ts", checked_ts)
+          else
+            entry
+            |> Map.put("status", status)
+            |> Map.put("evidence_at", later_datetime(prev["evidence_at"], entry["evidence_at"]))
+            |> Map.put("checked_ts", checked_ts)
+          end
+        end)
+    end
+  end
+
+  defp upsert_batch_entry(entries, entry), do: entries ++ [entry]
+
+  defp pending_id({thread_key, kind}) do
+    hash =
+      :crypto.hash(:sha256, "#{thread_key}:#{kind}")
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 16)
+
+    "pending:" <> hash
+  end
+
+  defp newer_closure(a, b) do
+    if DateTime.compare(b.evidence_at, a.evidence_at) != :lt, do: b, else: a
+  end
+
+  defp later_datetime(%DateTime{} = a, %DateTime{} = b),
+    do: if(DateTime.compare(b, a) == :gt, do: b, else: a)
+
+  defp later_datetime(%DateTime{} = a, _), do: a
+  defp later_datetime(_, %DateTime{} = b), do: b
+  defp later_datetime(_, _), do: nil
+
+  defp later_ts(a, b) when is_binary(a) and is_binary(b),
+    do: if(ts_seconds(b) > ts_seconds(a), do: b, else: a)
+
+  defp later_ts(a, b), do: a || b
 
   @doc """
   Splits new messages into model inputs that each fit #{@own_limit} messages
@@ -328,27 +545,104 @@ defmodule CommaWeb.OpenThreads do
   IDs whose thread was read, the newest ts read per thread the model judged,
   and the closed thread IDs.
   """
-  def track(workspace, profile, source, source_id) do
-    tracked = Map.new(Comma.OpenThreads.tracked(profile.id, source_id), &{&1.id, &1})
+  def track(workspace, profile, source, source_id, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+    skip_ids = MapSet.new(Keyword.get(opts, :skip_ids, []))
+
+    target_threads =
+      Comma.OpenThreads.tracked(profile.id, source_id)
+      |> Enum.reject(&MapSet.member?(skip_ids, &1.id))
+      |> Enum.filter(&due_for_tracking?(&1, now))
+
+    result = verify_threads(workspace, profile, source, target_threads, timeout_ms: @timeout_ms)
+    {result.read_ids, result.checked, result.closures}
+  end
+
+  @doc false
+  def due_for_tracking?(%OpenThread{tracked_at: nil}, _now), do: true
+
+  def due_for_tracking?(%OpenThread{tracked_at: %DateTime{} = tracked_at}, %DateTime{} = now),
+    do: DateTime.diff(now, tracked_at, :second) >= @track_interval_s
+
+  def due_for_tracking?(_thread, _now), do: true
+
+  @doc false
+  def partition_verification(target_threads, github_settled_ids, read_result, judge_fun)
+      when is_list(target_threads) and is_function(judge_fun, 2) do
+    tracked = Map.new(target_threads, &{&1.id, &1})
+    github_settled = MapSet.new(github_settled_ids)
+
+    {read_ids, checked, slack_closed, slack_closures} =
+      case read_result do
+        {:ok, read} when is_map(read) ->
+          news = Map.reject(read, fn {_id, messages} -> messages == [] end)
+          {judged, closed} = judge_fun.(news, tracked)
+
+          checked =
+            for {id, messages} <- news,
+                id in judged,
+                into: %{},
+                do: {id, List.last(messages)["ts"]}
+
+          closures =
+            for id <- closed do
+              case Map.get(news, id) do
+                [_ | _] = messages ->
+                  last = List.last(messages)
+
+                  %{
+                    id: id,
+                    evidence_at: ts_time(last["ts"]),
+                    checked_ts: last["ts"],
+                    quote: clean(last["text"], @quote_chars)
+                  }
+
+                _ ->
+                  id
+              end
+            end
+
+          {Map.keys(read), checked, closed, closures}
+
+        _ ->
+          {[], %{}, [], []}
+      end
+
+    settled = MapSet.to_list(github_settled)
+
+    %{
+      read_ids: Enum.uniq(read_ids ++ settled),
+      checked: checked,
+      closed_ids: Enum.uniq(slack_closed ++ settled),
+      closures: slack_closures ++ settled
+    }
+  end
+
+  defp verify_threads(_workspace, _profile, _source, [], _opts),
+    do: %{read_ids: [], checked: %{}, closed_ids: [], closures: []}
+
+  defp verify_threads(workspace, profile, source, target_threads, opts) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @timeout_ms)
 
     github_settled =
-      tracked
-      |> Enum.to_list()
+      target_threads
       |> RecommendationMemberRead.map(
-        fn {id, thread} -> {id, github_closed?(workspace, profile, thread)} end,
+        fn thread -> {thread.id, github_closed?(workspace, profile, thread)} end,
         4
       )
-      |> Enum.reduce(MapSet.new(), fn
-        {id, true}, acc -> MapSet.put(acc, id)
-        _, acc -> acc
+      |> Enum.flat_map(fn
+        {id, true} -> [id]
+        _ -> []
       end)
+
+    github_set = MapSet.new(github_settled)
 
     threads =
       Map.new(
-        Enum.flat_map(tracked, fn {id, thread} ->
-          case {MapSet.member?(github_settled, id), split_key(thread.thread_key)} do
+        Enum.flat_map(target_threads, fn thread ->
+          case {MapSet.member?(github_set, thread.id), split_key(thread.thread_key)} do
             {false, {channel, ts}} when is_binary(channel) ->
-              [{id, {channel, ts, thread.checked_ts || url_ts(thread.url) || ts}}]
+              [{thread.id, {channel, ts, thread.checked_ts || url_ts(thread.url) || ts}}]
 
             _ ->
               []
@@ -356,28 +650,21 @@ defmodule CommaWeb.OpenThreads do
         end)
       )
 
-    {read_ids, checked, slack_closed} =
-      with true <- threads != %{},
-           {:ok, read} <-
-             RecommendationOAuthSource.slack_thread_news(
-               workspace,
-               profile.user_id,
-               source,
-               threads
-             ) do
-        news = Map.reject(read, fn {_id, messages} -> messages == [] end)
-        {judged, closed} = closed(workspace, news, tracked)
-
-        checked =
-          for {id, messages} <- news, id in judged, into: %{}, do: {id, List.last(messages)["ts"]}
-
-        {Map.keys(read), checked, closed}
+    read_result =
+      if threads == %{} do
+        {:ok, %{}}
       else
-        _ -> {[], %{}, []}
+        RecommendationOAuthSource.slack_thread_news(
+          workspace,
+          profile.user_id,
+          source,
+          threads
+        )
       end
 
-    settled = MapSet.to_list(github_settled)
-    {Enum.uniq(read_ids ++ settled), checked, Enum.uniq(slack_closed ++ settled)}
+    partition_verification(target_threads, github_settled, read_result, fn news, tracked ->
+      closed(workspace, news, tracked, timeout_ms)
+    end)
   end
 
   defp github_closed?(workspace, profile, thread) do
@@ -408,9 +695,9 @@ defmodule CommaWeb.OpenThreads do
     end
   end
 
-  defp closed(_workspace, news, _tracked) when news == %{}, do: {[], []}
+  defp closed(_workspace, news, _tracked, _timeout_ms) when news == %{}, do: {[], []}
 
-  defp closed(workspace, news, tracked) do
+  defp closed(workspace, news, tracked, timeout_ms) do
     input = %{
       "items" =>
         Enum.map(news, fn {id, messages} ->
@@ -428,7 +715,7 @@ defmodule CommaWeb.OpenThreads do
 
     with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
          {:ok, %{"items" => items}} when is_list(items) <-
-           RecommendationRenderer.open_threads_check(workspace, model, input, @timeout_ms) do
+           RecommendationRenderer.open_threads_check(workspace, model, input, timeout_ms) do
       judged =
         for %{"id" => id, "open" => open} <- items,
             is_boolean(open) and Map.has_key?(news, id),
@@ -460,7 +747,9 @@ defmodule CommaWeb.OpenThreads do
     with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
          {:ok, answer} <-
            RecommendationRenderer.open_threads(workspace, model, profile, input, @timeout_ms),
-         do: build(answer, input)
+         {:ok, entries} <- build(answer, input) do
+      {:ok, entries, closed_previous(answer, input)}
+    end
   end
 
   @doc """
@@ -485,18 +774,79 @@ defmodule CommaWeb.OpenThreads do
       "member" => handle,
       "ownMessages" => own,
       "previous" =>
-        for(
-          %OpenThread{status: status} = thread <- previous,
-          status == "open",
-          do: %{
+        previous
+        |> Enum.filter(&match?(%OpenThread{status: "open"}, &1))
+        |> Enum.take(@previous_limit)
+        |> Enum.map(fn thread ->
+          %{
+            "id" => thread.id,
             "kind" => thread.kind,
-            "status" => status,
+            "status" => thread.status,
             "summary" => thread.summary,
             "evidence" => [thread.url]
           }
-        )
+          |> Map.reject(fn {_k, v} -> is_nil(v) end)
+        end)
     }
   end
+
+  @doc """
+  Returns verified closing evidence maps for `previous` open threads that the
+  discovery answer marked closed with a strictly-newer own message in the same
+  Slack channel.
+  """
+  def closed_previous(%{"closed" => closed}, input) when is_list(closed) do
+    messages = Map.new(input["ownMessages"] || [], &{&1["permalink"], &1})
+
+    previous =
+      for %{"id" => id, "evidence" => [url | _]} <- input["previous"] || [],
+          is_binary(id) and id != "",
+          {channel, prev_ts} <- [permalink_channel_ts(url)],
+          into: %{} do
+        {id, {channel, prev_ts}}
+      end
+
+    closed
+    |> Enum.reduce(%{}, fn
+      %{"id" => id, "evidence" => link}, acc when is_binary(id) and is_binary(link) ->
+        with {prev_channel, prev_ts} <- Map.get(previous, id),
+             %{} = msg <- Map.get(messages, link),
+             {msg_channel, _} <- permalink_channel_ts(link),
+             true <- msg_channel == prev_channel,
+             true <- ts_seconds(msg["ts"]) > ts_seconds(prev_ts),
+             %DateTime{} = at <- ts_time(msg["ts"]) do
+          closure = %{
+            id: id,
+            url: link,
+            quote: clean(msg["text"], @quote_chars) || "",
+            evidence_at: at,
+            checked_ts: msg["ts"]
+          }
+
+          Map.update(acc, id, closure, &newer_closure(&1, closure))
+        else
+          _ -> acc
+        end
+
+      _other, acc ->
+        acc
+    end)
+    |> Map.values()
+  end
+
+  def closed_previous(_answer, _input), do: []
+
+  defp permalink_channel_ts(permalink) when is_binary(permalink) do
+    case Regex.run(~r<slack\.com/archives/([A-Z0-9]+)/p(\d{7,})>, permalink) do
+      [_, channel, digits] ->
+        {channel, String.slice(digits, 0..-7//1) <> "." <> String.slice(digits, -6, 6)}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp permalink_channel_ts(_permalink), do: nil
 
   @doc """
   The threads of a model answer that cite at least one permalink of the

@@ -566,10 +566,6 @@
     "vendor": "anthropic",
     "protocol": "anthropic"
   },
-  "gemini": {
-    "name": "Google AI",
-    "kind": "subscription"
-  },
   "grok": {
     "name": "SuperGrok",
     "kind": "subscription",

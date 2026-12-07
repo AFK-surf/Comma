@@ -107,27 +107,24 @@ defmodule CommaWeb.BrowserEndpoints do
          {:ok, pid} <- Driver.observe(row),
          {:ok, _} <-
            Driver.request(pid, "stream_start", %{"tab_id" => tab, "viewer_id" => stream_id}) do
-      conn =
-        conn
-        |> put_resp_header("cache-control", "no-store")
-        |> put_resp_header("x-accel-buffering", "no")
-        |> put_resp_content_type("text/event-stream")
-        |> send_chunked(200)
+      conn = put_resp_header(conn, "cache-control", "no-store")
 
       deadline = SystemsClock.monotonic_time(:millisecond) + 30_000
 
       try do
-        stream_loop(
-          conn,
-          workspace_id,
-          owner,
-          pid,
-          tab,
-          deadline,
-          {SystemsClock.monotonic_time(:millisecond), row},
-          principal(user, session, viewer),
-          nil
-        )
+        SalixWeb.EventStream.open(conn, CommaWeb.EventStreams, fn conn ->
+          stream_loop(
+            conn,
+            workspace_id,
+            owner,
+            pid,
+            tab,
+            deadline,
+            {SystemsClock.monotonic_time(:millisecond), row},
+            principal(user, session, viewer),
+            nil
+          )
+        end)
       after
         # The driver shares observations, so another viewer may still use it.
         # Each stream is bounded. Subsequent stream admission restarts frames.
@@ -170,21 +167,25 @@ defmodule CommaWeb.BrowserEndpoints do
                }) <> "\n\n"
            ) do
       SystemsRuntime.Proc.receive do
-      after
-        100 -> :ok
-      end
+        {SalixWeb.EventStream, :draining} ->
+          conn
 
-      stream_loop(
-        conn,
-        workspace,
-        owner,
-        pid,
-        tab,
-        deadline,
-        validation,
-        principal,
-        if(frame, do: frame["sequence"], else: previous_frame)
-      )
+        {:EXIT, _parent, :shutdown} = exit_message ->
+          SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+      after
+        100 ->
+          stream_loop(
+            conn,
+            workspace,
+            owner,
+            pid,
+            tab,
+            deadline,
+            validation,
+            principal,
+            if(frame, do: frame["sequence"], else: previous_frame)
+          )
+      end
     else
       _ -> conn
     end

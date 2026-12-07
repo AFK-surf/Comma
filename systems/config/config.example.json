@@ -185,6 +185,11 @@
       "pool_size": 8
     }
   },
+  "native_triage": {
+    "debounce_ms": 30000,
+    "max_wait_ms": 120000,
+    "max_concurrent_evaluations": 8
+  },
   "comma": {
     "apns": {
       "sandbox": {

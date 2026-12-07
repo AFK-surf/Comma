@@ -51,7 +51,10 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardSwarmSettings,
     DashboardSwarmSkills,
     DashboardSwarmStillfail,
+    DashboardUsage,
     DashboardSwarmTaskDetail,
+    DashboardOrgSchedules,
+    DashboardSwarmLoops,
     DashboardSwarmTasks,
     DashboardLarkSuiteTriage,
     DashboardCrossSwarmAsks,
@@ -272,6 +275,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         "capabilities" => %{
           "operations" => admin?,
           "group_coverage" => GroupCoverage.details_allowed?(org, user, role),
+          "usage" => admin?,
           "triage" => admin?,
           "data_policy" => admin?,
           "meetings" => admin?,
@@ -549,6 +553,12 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
 
   def project_devices(conn, %{"org" => slug, "id" => id}),
     do: swarm_action(conn, slug, id, &DashboardSwarmDevices.page/4)
+
+  def org_usage(conn, %{"org" => slug} = params),
+    do: org_action(conn, slug, 200, &DashboardUsage.org(&1, &2, &3, params))
+
+  def project_usage(conn, %{"org" => slug, "id" => id} = params),
+    do: swarm_org_action(conn, slug, id, &DashboardUsage.swarm(&1, &2, &3, &4, &5, params))
 
   def project_stillfail(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.page(&1, &2, &3, &4, params))
@@ -1134,15 +1144,70 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         DashboardSwarmTaskDetail.preview_schedule(params)
       end)
 
-  def project_schedules(conn, %{"org" => slug, "id" => id}),
+  def org_schedules(conn, %{"org" => slug} = params),
     do:
-      swarm_action(conn, slug, id, fn org, _user, project, role ->
-        DashboardSwarmTasks.schedules(org, project, role)
+      org_action(conn, slug, 200, fn org, user, _role ->
+        DashboardOrgSchedules.page(org, user, params)
+      end)
+
+  def project_schedules(conn, %{"org" => slug, "id" => id} = params),
+    do:
+      swarm_action(conn, slug, id, fn org, user, project, role ->
+        DashboardSwarmTasks.schedules(org, user, project, role, params["cursor"])
       end)
 
   def delete_project_schedule(conn, %{"org" => slug, "id" => id, "schedule_id" => schedule}),
     do:
       swarm_action(conn, slug, id, &DashboardSwarmTasks.delete_schedule(&1, &2, &3, &4, schedule))
+
+  def update_project_schedule(
+        conn,
+        %{"org" => slug, "id" => id, "schedule_id" => schedule} = params
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmTasks.edit_schedule(&1, &2, &3, &4, schedule, params)
+        )
+
+  def preview_project_schedule(conn, %{"org" => slug, "id" => id} = params),
+    do:
+      swarm_action(conn, slug, id, fn _org, _user, _project, _role ->
+        DashboardSwarmTasks.preview_schedule(params)
+      end)
+
+  def pause_project_schedule(conn, %{"org" => slug, "id" => id, "schedule_id" => schedule}),
+    do:
+      swarm_action(
+        conn,
+        slug,
+        id,
+        &DashboardSwarmTasks.set_schedule_paused(&1, &2, &3, &4, schedule, true)
+      )
+
+  def resume_project_schedule(conn, %{"org" => slug, "id" => id, "schedule_id" => schedule}),
+    do:
+      swarm_action(
+        conn,
+        slug,
+        id,
+        &DashboardSwarmTasks.set_schedule_paused(&1, &2, &3, &4, schedule, false)
+      )
+
+  def pause_project_loop(conn, params), do: manage_project_loop(conn, params, :pause)
+  def resume_project_loop(conn, params), do: manage_project_loop(conn, params, :resume)
+  def end_project_loop(conn, params), do: manage_project_loop(conn, params, :end)
+
+  defp manage_project_loop(conn, %{"org" => slug, "id" => id, "loop_id" => loop}, action),
+    do:
+      swarm_action(
+        conn,
+        slug,
+        id,
+        &DashboardSwarmLoops.manage(&1, &2, &3, &4, loop, action)
+      )
 
   def project_settings(conn, %{"org" => slug, "id" => id}),
     do:
@@ -1392,6 +1457,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
       do:
         data_policy_action(conn, slug, fn org, user ->
           DashboardDataPolicy.people(org, user, id, connect_id, params)
+        end)
+
+  def data_policy_departments(
+        conn,
+        %{"org" => slug, "project_id" => id, "connect_id" => connect_id}
+      ),
+      do:
+        data_policy_action(conn, slug, fn org, user ->
+          DashboardDataPolicy.departments(org, user, id, connect_id)
         end)
 
   def update_data_policy(conn, %{"org" => slug, "project_id" => id} = params) do

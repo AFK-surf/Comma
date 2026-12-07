@@ -42,10 +42,17 @@ defmodule SalixWeb.Application do
     SystemsRuntime.Supervisor.start_link(children(), opts)
   end
 
+  @impl true
+  def prep_stop(state) do
+    SalixWeb.EventStream.drain(SalixWeb.EventStreams)
+    state
+  end
+
   @doc false
   def children do
     [
       {Phoenix.PubSub, name: SalixWeb.PubSub},
+      SalixWeb.EventStream.registry_child(SalixWeb.EventStreams),
       {SystemsRuntime.Registry, keys: :unique, name: SalixWeb.VoiceHTTP.Registry},
       Salix.RemoteShell.Registrations,
       {SystemsRuntime.TaskSupervisor,
@@ -89,6 +96,8 @@ defmodule SalixWeb.Application do
       background(SalixWeb.L4ESRecent, :l4es_recent),
       # Coding Tasks' sandboxes: a bounded check of the due ones on a timer.
       background(SalixWeb.CodingSandboxes, :coding_sandboxes),
+      # Comma for Teams model usage by the hour, a day of ClickHouse at a time.
+      background(SalixWeb.LLMUsageRollup, :llm_usage_rollup),
       Salix.Control.PluginCatalogCache,
       # One supervised Redis connection for the Router post_message API's per-key / per-group windows.
       {Salix.App.RouterInbox.RateLimit,
@@ -120,14 +129,18 @@ defmodule SalixWeb.Application do
   def native_triage_children do
     namespace = SalixStore.TriageKeys.default_namespace()
 
-    # 30s quiet-window batching with a 2m hard cap to prevent starvation in active channels.
+    # 30s quiet-window batching with a 2m hard cap and bounded evaluation
+    # concurrency by default; tunable via runtime config for staged rollouts.
+    {debounce_ms, max_wait_ms, max_concurrent_evaluations} = native_triage_runtime_tuning()
+
     runtime_opts = [
       id: @native_triage_runtime,
       name: @native_triage_runtime,
       mode: :review,
       namespace: namespace,
-      debounce_ms: 30_000,
-      max_wait_ms: 120_000,
+      debounce_ms: debounce_ms,
+      max_wait_ms: max_wait_ms,
+      max_concurrent_evaluations: max_concurrent_evaluations,
       context_port: @native_triage_context_port,
       evaluator_port: @native_triage_evaluator_port,
       review_projection: :slack,
@@ -165,6 +178,32 @@ defmodule SalixWeb.Application do
     else
       []
     end
+  end
+
+  @default_native_triage_debounce_ms 30_000
+  @default_native_triage_max_wait_ms 120_000
+  @default_native_triage_max_concurrent_evaluations 8
+
+  defp native_triage_runtime_tuning do
+    debounce_ms =
+      case SystemsRuntime.get_env(:salix_web, :native_triage_debounce_ms) do
+        ms when is_integer(ms) and ms >= 0 -> ms
+        _ -> @default_native_triage_debounce_ms
+      end
+
+    max_wait_ms =
+      case SystemsRuntime.get_env(:salix_web, :native_triage_max_wait_ms) do
+        ms when is_integer(ms) and ms >= debounce_ms -> ms
+        _ -> max(@default_native_triage_max_wait_ms, debounce_ms)
+      end
+
+    max_concurrent_evaluations =
+      case SystemsRuntime.get_env(:salix_web, :native_triage_max_concurrent_evaluations) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_native_triage_max_concurrent_evaluations
+      end
+
+    {debounce_ms, max_wait_ms, max_concurrent_evaluations}
   end
 
   @doc "HTTP listen port (app config / 4000)."

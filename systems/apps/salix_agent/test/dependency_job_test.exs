@@ -299,6 +299,155 @@ defmodule SalixAgent.DependencyJobTest do
     :ok = DependencyJob.cancel(held)
   end
 
+  test "a waiter runs only when granted a slot, waiters are bounded, and a cancelled one never runs" do
+    previous = SystemsRuntime.get_env(:salix_agent, :dependency_max_waiting_per_tenant)
+    SystemsRuntime.put_env(:salix_agent, :dependency_max_waiting_per_tenant, 1)
+    on_exit(fn -> restore_env(:dependency_max_waiting_per_tenant, previous) end)
+
+    tenant = "waiting-tenant"
+    test_pid = SystemsRuntime.Proc.self()
+    ran = fn label -> fn -> SystemsRuntime.Proc.send(test_pid, {:ran, label}) end end
+
+    {:ok, held} = DependencyJob.start(:llm, tenant, fn -> SystemsClock.sleep(:infinity) end)
+    assert {:ok, cancelled} = DependencyJob.start(:tool, tenant, ran.(:cancelled), wait: true)
+
+    assert {:error, :dependency_saturated} =
+             DependencyJob.start(:tool, tenant, ran.(:over_bound), wait: true)
+
+    :ok = DependencyJob.cancel(cancelled)
+    assert {:ok, waiter} = DependencyJob.start(:tool, tenant, ran.(:waiter), wait: true)
+    settle_refute_receive({:ran, _label})
+
+    :ok = DependencyJob.cancel(held)
+    settle_receive({:ran, :waiter})
+    settle_receive({:dependency_job_result, token, _result})
+    assert token == waiter.token
+    :ok = DependencyJob.complete(waiter)
+    settle_refute_receive({:ran, _label})
+  end
+
+  test "a release admits the oldest waiter before it wakes a capacity watch" do
+    tenant = "waiting-order-tenant"
+    test_pid = SystemsRuntime.Proc.self()
+
+    run = fn label ->
+      fn ->
+        SystemsRuntime.Proc.send(test_pid, {:ran, label, SystemsRuntime.Proc.self()})
+
+        SystemsRuntime.Proc.receive do
+          :finish -> :ok
+        end
+      end
+    end
+
+    {:ok, held} = DependencyJob.start(:llm, tenant, fn -> SystemsClock.sleep(:infinity) end)
+    {:ok, first} = DependencyJob.start(:tool, tenant, run.(:first), wait: true)
+    {:ok, second} = DependencyJob.start(:tool, tenant, run.(:second), wait: true)
+    watch = SystemsRuntime.Proc.make_ref()
+    assert :ok = DependencyAdmission.watch_capacity(tenant, :llm, watch)
+
+    :ok = DependencyJob.cancel(held)
+    settle_receive({:ran, :first, first_pid})
+    settle_refute_receive({:ran, :second, _pid})
+    settle_refute_receive({:dependency_capacity_available, ^watch})
+
+    SystemsRuntime.Proc.send(first_pid, :finish)
+    settle_receive({:ran, :second, second_pid})
+    settle_refute_receive({:dependency_capacity_available, ^watch})
+
+    SystemsRuntime.Proc.send(second_pid, :finish)
+    settle_receive({:dependency_capacity_available, ^watch})
+    Enum.each([first, second], &DependencyJob.complete/1)
+  end
+
+  defmodule ChatSends do
+    @moduledoc false
+    @behaviour SalixAgent.Tools.ImRouter
+
+    @impl true
+    def list_connects(_agent_id),
+      do: {:ok, [%{"connect_id" => "chat", "provider" => "chat"}]}
+
+    @impl true
+    def provider_manual("chat") do
+      {:ok,
+       %{
+         "provider" => "chat",
+         "apis" => [
+           %{
+             "name" => "chat.send_message",
+             "safety" => "write",
+             "description" => "Send a direct message.",
+             "parameters" => %{"user_id" => "Recipient.", "text" => "Message body."},
+             "required_params" => ["user_id", "text"]
+           }
+         ]
+       }}
+    end
+
+    def provider_manual(_provider), do: {:error, :unsupported}
+
+    @impl true
+    def call_api(_agent_id, "chat", "chat.send_message", args),
+      do: {:ok, %{"sent_to" => args["params"]["user_id"]}}
+  end
+
+  # A round that sends more direct messages than the Tenant has slots, while
+  # other work holds them, must send every message once slots free up
+  # instead of failing the calls it could not admit at once.
+  test "a round's tool calls wait for a Tenant slot instead of failing" do
+    previous_im = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, ChatSends)
+    SystemsRuntime.put_env(:salix_agent, :dependency_max_children, 8)
+    on_exit(fn -> restore_env(:im_provider_mod, previous_im) end)
+
+    tenant = "broadcast-tenant"
+    {:ok, held} = DependencyJob.start(:llm, tenant, fn -> SystemsClock.sleep(:infinity) end)
+
+    ctx =
+      %{
+        agent_id: "a1",
+        session_id: "s1",
+        role: "worker",
+        runtime_kind: :internal,
+        tenant_id: tenant,
+        visible_reply_guard: :clean,
+        visible_reply_phase: :clean
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    ctx =
+      Map.put(
+        ctx,
+        :tool_disclosure,
+        SalixAgent.ToolDisclosure.materialize("worker", :internal, ctx)
+      )
+
+    calls =
+      for user <- ["u1", "u2", "u3"] do
+        %{
+          "id" => "send-" <> user,
+          "name" => "im_api.chat.send_message",
+          "args" => %{"connect_id" => "chat", "user_id" => user, "text" => "Report at 17:00."}
+        }
+      end
+
+    test_pid = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Proc.spawn(fn ->
+      SystemsRuntime.Proc.send(test_pid, {:sent, SalixAgent.Tools.execute(calls, ctx)})
+    end)
+
+    settle_refute_receive({:sent, _results})
+    :ok = DependencyJob.cancel(held)
+    settle_receive({:sent, results})
+
+    for {result, user} <- Enum.zip(results, ["u1", "u2", "u3"]) do
+      refute result.error, result.content
+      assert result.content =~ user
+    end
+  end
+
   defp eventually_start(tenant_id, attempts \\ 3000)
 
   defp eventually_start(_tenant_id, 0), do: {:error, :admission_not_released}

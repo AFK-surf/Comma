@@ -5,7 +5,7 @@
 import { createReadStream } from "node:fs";
 import { access, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { type Answer, type Request, error, param, percentDecode } from "../request.ts";
+import { type Answer, type Request, error, json, param, percentDecode } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
 import { ioMessage } from "../../read/sessions.ts";
 import { dir as thumbsDir, thumbnail } from "../../sessions/thumbs.ts";
@@ -131,11 +131,16 @@ async function posterOf(read: Tools["read"], r: Request, key: string, dataDir: s
   return made === null ? error(404, "no poster") : fromDisk("image/jpeg", made);
 }
 
-export const routes = ({ read, agents }: Tools): Route[] => [
+export const routes = ({ read, agents, store }: Tools): Route[] => [
   {
     method: "GET",
     pattern: /^\/sessions$/,
-    handle: (r) => read(r, "sessions", { connect: param(r, "connect") ?? null, archived: param(r, "archived") === "1", lang: r.lang }),
+    handle: async (r) => {
+      const answer = await read(r, "sessions", { connect: param(r, "connect") ?? null, archived: param(r, "archived") === "1", lang: r.lang });
+      if (!r.host || !store || answer.status !== 200 || !Buffer.isBuffer(answer.body)) return answer;
+      const rows = JSON.parse(answer.body.toString("utf8")) as Array<{ key?: unknown }>;
+      return json(200, JSON.stringify(rows.filter((row) => typeof row.key === "string" && store.sessionHostOf(row.key) === r.host)));
+    },
   },
   {
     method: "GET",
@@ -152,7 +157,19 @@ export const routes = ({ read, agents }: Tools): Route[] => [
       return noRoute(r);
     },
   },
-  { method: "GET", pattern: /^\/threads$/, handle: (r) => read(r, "threads", { viewer: r.viewer, session: param(r, "session") ?? null, lang: r.lang }) },
+  {
+    method: "GET",
+    pattern: /^\/threads$/,
+    handle: async (r) => {
+      const answer = await read(r, "threads", { viewer: r.viewer, session: param(r, "session") ?? null, lang: r.lang });
+      if (!r.host || !store || answer.status !== 200 || !Buffer.isBuffer(answer.body)) return answer;
+      const rows = JSON.parse(answer.body.toString("utf8")) as Array<{ id?: unknown }>;
+      return json(
+        200,
+        JSON.stringify(rows.filter((row) => typeof row.id === "number" && store.threadHostOf(row.id) === r.host)),
+      );
+    },
+  },
   {
     // GET /threads/:id/entries is the chats' (routes/chats.ts); any other action is none, once the thread is there.
     method: "GET",
@@ -165,7 +182,19 @@ export const routes = ({ read, agents }: Tools): Route[] => [
       return noRoute(r);
     },
   },
-  { method: "GET", pattern: /^\/jobs$/, handle: (r) => read(r, "openJobs", { viewer: r.viewer, lang: r.lang }) },
+  {
+    method: "GET",
+    pattern: /^\/jobs$/,
+    handle: async (r) => {
+      const answer = await read(r, "openJobs", { viewer: r.viewer, lang: r.lang });
+      if (!r.host || !store || answer.status !== 200 || !Buffer.isBuffer(answer.body)) return answer;
+      const rows = JSON.parse(answer.body.toString("utf8")) as Array<{ session?: unknown }>;
+      return json(
+        200,
+        JSON.stringify(rows.filter((row) => typeof row.session === "string" && store.sessionHostOf(row.session) === r.host)),
+      );
+    },
+  },
   {
     method: "GET",
     pattern: /^\/*jobs\/+([^/]+)(?:\/+([^/]+))?(?:\/.*)?$/,

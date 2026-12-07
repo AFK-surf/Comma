@@ -184,8 +184,9 @@ pub fn call_bar(parent : view::View, f : Frame) -> Unit {
 
 ///|
 /// The meeting recorder as a floating bar (the recorder notch's state in the window): a meeting detected offers to
-/// record; recording shows its length, Pause or Resume and Stop (a microphone that dropped warned of); saving; saved on
-/// this device (Show in folder); failed, said why, let go (Dismiss): the capture kept nothing to send again.
+/// record; recording shows its length, Pause or Resume and Stop (a microphone that dropped warned of); saving while
+/// uploading to cloud files; saved once confirmed (Show in folder); failed with Retry + Show in folder for retryable
+/// upload failures, or Show in folder + Dismiss when the recording exceeds the 10 MB upload limit and is kept locally.
 pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let meet = fn(e : comma_app_state::MeetingEvent) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e))) }
@@ -218,17 +219,33 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
             pill_words(p, fn() { msg("ui_meeting_recorder_saving") }, fn() { "" })
           }
           comma_app_state::MeetingRecorder::Saved(path) => {
+            let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
+            let reveal_target = if local_path != "" { local_path } else { path }
             let _ = comma_ui::icon_node(p, ic("CircleCheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_success_primary })
             pill_words(p, fn() { msg("ui_meeting_recorder_saved") }, fn() { "" })
-            // (the recording is kept on this device: shown in its folder, never opened as a Task)
-            if path != "" {
-              let _ = comma_ui::button_node(p, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(path)))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+            if reveal_target != "" {
+              let _ = comma_ui::button_node(p, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
             }
             let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { meet(comma_app_state::MeetingEvent::Acknowledge) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
           }
-          comma_app_state::MeetingRecorder::UploadFailed(_, len) => {
+          comma_app_state::MeetingRecorder::UploadFailed(why, len) => {
+            let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
+            let can_retry = local_path != "" && why != "too_large" && why != "denied" && why != "microphone" && why != "no_audio" && why != "missing_recording"
+            let title_fn = fn() {
+              if why == "too_large" {
+                en_zh("Recording exceeds 10 MB limit — saved locally", "录音超过 10 MB 上限，已保存在本地")
+              } else {
+                msg("ui_meeting_recorder_failed")
+              }
+            }
             let _ = comma_ui::icon_node(p, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_error_primary })
-            pill_words(p, fn() { msg("ui_meeting_recorder_failed") }, fn() { clock_words(len) }, ink=fn() { comma_ui::colors().text_error_primary })
+            pill_words(p, title_fn, fn() { clock_words(len) }, ink=fn() { comma_ui::colors().text_error_primary })
+            if can_retry {
+              let _ = comma_ui::button_node(p, fn() { msg("tasks_archive_retry") }, fn() { meet(comma_app_state::MeetingEvent::Retry) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+            }
+            if local_path != "" {
+              let _ = comma_ui::button_node(p, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(local_path)))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+            }
             let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { meet(comma_app_state::MeetingEvent::Discard) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
           }
           comma_app_state::MeetingRecorder::NotRecording => ()

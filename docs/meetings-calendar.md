@@ -156,13 +156,10 @@ Do not reopen or resend settled rows.
 
 ## Meeting execution and notes
 
-Automatic placement tries the Group's VMM Station, another connected meeting runtime, then the native runtime.
-A Group with an authorized Agent VMM Host has its VMM Station made and woken for a join, and waits at most 15 seconds for it to connect with its meeting runtime.
-The VMM Station runs meet-native beside the station, so the Group's meetings share it.
+Automatic placement uses the native runtime (`salix_meet_native`) directly; connected `meet-native` runtimes and VMM Stations are not used for automatic joins.
 Comma and BFT use the same placement and dispatch rules.
 
 Each join attempt keeps its selected target before dispatch. Chat, status, and termination follow that target.
-Placement can try another target after a confirmed failure before acceptance, such as a readiness deadline before dispatch.
 After a join request is sent, a timeout or unknown outcome keeps the original target.
 An accepted join cannot move to another runtime. Explicit runtime selection keeps its named source.
 

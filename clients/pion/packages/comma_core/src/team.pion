@@ -6,9 +6,12 @@
 // - Settings › Team Workspace: the overview and a page of members, and the writes an owner or admin makes, each then
 //   read again; leaving the organization (`team-admin.ts`);
 // - a Task's always-on sandbox (1..30 days, the seats it takes; `coding.ts`, Cue #6434);
-// - Drive's System Files: listed, read, written and deleted under the hash read (`system-files.ts`).
+// - Drive's System Files (`system-files.ts`): loaded whole (each root the server lists, page by page, the Router's
+//   instructions and the workspace's skills), read, written and deleted under the hash read; a file made by its path
+//   only where none is: what is there is read first and opened, never replaced by an empty file.
 //
-// Bounds: each change one request, then at most one read of what it changed; a page of members or files at a time.
+// Bounds: each change one request, then at most one read of what it changed; a page of members at a time; a System
+// Files load at most `SYSTEM_FILES_MAX_PAGES` pages per root, the instructions and the skills read once.
 
 import "comma_protocol"
 import "json"
@@ -32,8 +35,9 @@ pub enum TeamCmd {
   CheckTeamSlug(String)
   CreateTeam(String, String)
   ReadInvitations
-  AcceptInvitation(String)
-  DeclineInvitation(String)
+  // (binding_id, binding_version > 0)
+  AcceptInvitation(String, Int64)
+  DeclineInvitation(String, Int64)
   // Settings › Team Workspace (workspace, members' limit, offset, query).
   OpenTeamAdmin(String, Int, Int, String)
   SaveTeamName(String, String)
@@ -54,12 +58,48 @@ pub enum TeamCmd {
   ReadTaskKeepalive(String, String)
   SetTaskKeepalive(String, String, Int)
   EndTaskKeepalive(String, String)
-  // System Files of the current workspace's Group: a directory's page (cursor "" the first), a file read, written under
-  // the hash read ("" none), deleted under it.
-  ListSystemFiles(String, String)
+  // System Files of the current workspace's Group: everything loaded (`system_files`); a file read; written under the
+  // hash read ("" none); made where no file is (`CreateSystemFile`); deleted under the hash read. A path is a VFS path
+  // or `SYSTEM_INSTRUCTIONS_PATH` or one under `SYSTEM_SKILLS_DIR` (`system_skill_path`).
+  LoadSystemFiles
   ReadSystemFile(String)
   WriteSystemFile(String, String, String)
+  CreateSystemFile(String)
   DeleteSystemFile(String, String)
+}
+
+///|
+/// The Router's instructions as System Files shows them, beside the VFS roots (`Instructions.md`, system-files.ts:9).
+pub let SYSTEM_INSTRUCTIONS_PATH : String = "/Instructions.md"
+
+///|
+/// Where System Files shows the workspace's skills, one read-only file each (`Skills/`, system-files.ts:8).
+pub let SYSTEM_SKILLS_DIR : String = "/Skills/"
+
+///|
+/// A skill's file under `SYSTEM_SKILLS_DIR`: its name, a `/` in it a `-` (system-files.ts:120).
+pub fn system_skill_path(name : String) -> String {
+  let mut out = SYSTEM_SKILLS_DIR
+  let mut from = 0
+  let mut i = 0
+  while i < name.length() {
+    if name.code_unit_at(i) == 0x2F {
+      out = out + name.slice(from, i) + "-"
+      from = i + 1
+    }
+    i = i + 1
+  }
+  out + name.slice(from, name.length()) + ".md"
+}
+
+///|
+/// System Files as last loaded: every entry once all of it was read (each root's files in the server's order, then a
+/// file per skill, then the instructions), None while it is read or when it could not be; `failed` the first refusal's
+/// code ("" none).
+pub struct SystemFilesLoad {
+  pub files : Option[Array[comma_protocol::SystemFile]]
+  pub loading : Bool
+  pub failed : String
 }
 
 #derive(Eq)
@@ -79,10 +119,15 @@ enum TeamReq {
   Leave(String)
   // (workspace/task, read | set | end)
   Keepalive(String, String)
-  // (group, directory, a next page)
-  SysList(String, String, Bool)
+  // (group, root, load, the page's number from 1)
+  SysList(String, String, Int, Int)
+  // (group, load)
+  SysInstructions(String, Int)
+  SysSkills(String, Int)
   // (group, path)
   SysRead(String, String)
+  // (group, path): a create's read of what is there
+  SysProbe(String, String)
   // (path, the text written)
   SysWrite(String, String)
   SysDelete(String)
@@ -110,15 +155,22 @@ struct TeamState {
   mut created : Option[(comma_protocol::Workspace, comma_protocol::TeamOrg)]
   mut invitations : Option[Array[comma_protocol::TeamInvitation]]
   mut invitations_degraded : Bool
+  accepted_ws : Map[String, String]
   overviews : Map[String, comma_protocol::TeamOverview]
   members : Map[String, comma_protocol::TeamMemberPage]
   pages : Map[String, (Int, Int, String)]
   keepalives : Map[String, comma_protocol::TaskKeepalive]
-  mut sys_dir : String
-  mut sys_files : Option[Array[comma_protocol::SystemFile]]
-  mut sys_cursor : Option[String]
-  // A file read: path, content, hash.
+  // System Files: the load under way or last (its number, the answers it waits for, why it failed), each root's
+  // files as listed, the instructions (text, hash), the skills.
+  mut sys_load : Int
+  mut sys_waiting : Int
+  mut sys_failed : String
+  sys_roots : Map[String, Array[comma_protocol::SystemFile]]
+  mut sys_instructions : Option[(String, Option[String])]
+  mut sys_skills : Array[comma_protocol::Skill]
+  // A file read: path, content, hash; a read refused: path, its code.
   sys_reads : Map[String, (String, Option[String])]
+  sys_read_failed : Map[String, String]
   // Each change by its key, and how it went.
   changes : Map[String, SendState]
   mut ver : Int
@@ -137,14 +189,19 @@ fn new_team_state() -> TeamState {
     created: None,
     invitations: None,
     invitations_degraded: false,
+    accepted_ws: Map::new(),
     overviews: Map::new(),
     members: Map::new(),
     pages: Map::new(),
     keepalives: Map::new(),
-    sys_dir: "",
-    sys_files: None,
-    sys_cursor: None,
+    sys_load: 0,
+    sys_waiting: 0,
+    sys_failed: "",
+    sys_roots: Map::new(),
+    sys_instructions: None,
+    sys_skills: [],
     sys_reads: Map::new(),
+    sys_read_failed: Map::new(),
     changes: Map::new(),
     ver: 0,
   }
@@ -177,10 +234,15 @@ fn Core::group_current(self : Core, group : String) -> Bool {
 // Another workspace worked in: its Group's System Files are not this one's.
 fn Core::forget_team_files(self : Core) -> Unit {
   let t = self.team
-  t.sys_dir = ""
-  t.sys_files = None
-  t.sys_cursor = None
+  // (a load under way is let go: its answers carry the old number)
+  t.sys_load = t.sys_load + 1
+  t.sys_waiting = 0
+  t.sys_failed = ""
+  t.sys_roots.clear()
+  t.sys_instructions = None
+  t.sys_skills = []
   t.sys_reads.clear()
+  t.sys_read_failed.clear()
   self.bump_team()
 }
 
@@ -221,6 +283,10 @@ pub fn Core::team_invitations(self : Core) -> (Option[Array[comma_protocol::Team
   (self.team.invitations, self.team.invitations_degraded)
 }
 
+pub fn Core::accepted_invitation_workspace(self : Core, binding : String) -> Option[String] {
+  self.team.accepted_ws.get(binding)
+}
+
 pub fn Core::team_overview(self : Core, ws : String) -> Option[comma_protocol::TeamOverview] {
   self.team.overviews.get(ws)
 }
@@ -233,12 +299,102 @@ pub fn Core::task_keepalive(self : Core, ws : String, task : String) -> Option[c
   self.team.keepalives.get(ws + "/" + task)
 }
 
-pub fn Core::system_files(self : Core) -> (String, Option[Array[comma_protocol::SystemFile]], Bool) {
-  (self.team.sys_dir, self.team.sys_files, self.team.sys_cursor.is_some())
+pub fn Core::system_files(self : Core) -> SystemFilesLoad {
+  let t = self.team
+  let loading = t.sys_waiting > 0
+  if loading || t.sys_failed != "" || t.sys_load == 0 {
+    return SystemFilesLoad::{ files: None, loading, failed: t.sys_failed }
+  }
+  let out : Array[comma_protocol::SystemFile] = []
+  for root in comma_protocol::SYSTEM_FILE_ROOTS {
+    for f in t.sys_roots.get(root).unwrap_or([]) {
+      out.push(f)
+    }
+  }
+  for sk in t.sys_skills {
+    out.push(comma_protocol::SystemFile::{ path: system_skill_path(sk.name), size: 0.0, hash: None, modified_at: None })
+  }
+  match t.sys_instructions {
+    Some((text, hash)) => out.push(comma_protocol::SystemFile::{ path: SYSTEM_INSTRUCTIONS_PATH, size: utf8_len(text).to_double(), hash, modified_at: None })
+    None => ()
+  }
+  SystemFilesLoad::{ files: Some(out), loading: false, failed: "" }
 }
 
 pub fn Core::system_file(self : Core, path : String) -> Option[(String, Option[String])] {
   self.team.sys_reads.get(path)
+}
+
+///|
+/// Why the last read of `path` was refused (None: it was not).
+pub fn Core::system_file_read_failed(self : Core, path : String) -> Option[String] {
+  self.team.sys_read_failed.get(path)
+}
+
+// The skill a path under `SYSTEM_SKILLS_DIR` shows.
+fn Core::sys_skill_id(self : Core, path : String) -> Option[String] {
+  for sk in self.team.sys_skills {
+    if system_skill_path(sk.name) == path {
+      return Some(sk.skill_id)
+    }
+  }
+  None
+}
+
+// One request of a System Files load, counted until it is answered.
+fn Core::sys_ask(self : Core, path : String, req : TeamReq) -> Unit {
+  if self.team_request("GET", path, None, req) {
+    self.team.sys_waiting = self.team.sys_waiting + 1
+  } else if self.team.sys_failed == "" {
+    self.team.sys_failed = "signed_out"
+  }
+}
+
+// An answer of the load `load` taken: false when it is another load's (let go).
+fn Core::sys_answered(self : Core, load : Int, group : String) -> Bool {
+  if load != self.team.sys_load || !self.group_current(group) {
+    return false
+  }
+  self.team.sys_waiting = self.team.sys_waiting - 1
+  true
+}
+
+fn Core::sys_fail(self : Core, code : String) -> Unit {
+  if self.team.sys_failed == "" {
+    self.team.sys_failed = code
+  }
+}
+
+// A file written or found where the listing did not have it: put in its root's list, in path order.
+fn Core::sys_listed(self : Core, f : comma_protocol::SystemFile) -> Unit {
+  for root in comma_protocol::SYSTEM_FILE_ROOTS {
+    if f.path.starts_with(root) {
+      match self.team.sys_roots.get(root) {
+        Some(fs) => {
+          let next : Array[comma_protocol::SystemFile] = []
+          let mut placed = false
+          for x in fs {
+            if x.path == f.path {
+              next.push(comma_protocol::SystemFile::{ ..x, size: f.size, hash: f.hash })
+              placed = true
+            } else {
+              if !placed && f.path < x.path {
+                next.push(f)
+                placed = true
+              }
+              next.push(x)
+            }
+          }
+          if !placed {
+            next.push(f)
+          }
+          self.team.sys_roots.set(root, next)
+        }
+        None => ()
+      }
+      return
+    }
+  }
 }
 
 ///|
@@ -367,10 +523,20 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
     TeamCmd::ReadInvitations => {
       let _ = self.team_request("GET", comma_protocol::TEAM_INVITATIONS_PATH, None, TeamReq::Invitations)
     }
-    TeamCmd::AcceptInvitation(b) =>
-      self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "accept"), Some(comma_protocol::jobj([])), TeamReq::Invitation(b, "accept"))
-    TeamCmd::DeclineInvitation(b) =>
-      self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "decline"), Some(comma_protocol::jobj([])), TeamReq::Invitation(b, "decline"))
+    TeamCmd::AcceptInvitation(b, ver) =>
+      if ver <= 0L {
+        self.team_refuse("invitation:" + b, "invalid_binding_version")
+      } else {
+        let body = comma_protocol::jobj([("binding_version", comma_protocol::jint(ver))])
+        self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "accept"), Some(body), TeamReq::Invitation(b, "accept"))
+      }
+    TeamCmd::DeclineInvitation(b, ver) =>
+      if ver <= 0L {
+        self.team_refuse("invitation:" + b, "invalid_binding_version")
+      } else {
+        let body = comma_protocol::jobj([("binding_version", comma_protocol::jint(ver))])
+        self.team_change_go("invitation:" + b, "POST", comma_protocol::team_invitation_path(b, "decline"), Some(body), TeamReq::Invitation(b, "decline"))
+      }
     TeamCmd::OpenTeamAdmin(ws, limit, offset, query) => {
       t.pages.set(ws, (limit, offset, query))
       self.read_team_admin(ws)
@@ -403,36 +569,101 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
       }
     TeamCmd::EndTaskKeepalive(ws, task) =>
       self.team_change_go("keepalive:" + ws + "/" + task, "DELETE", comma_protocol::task_keepalive_path(ws, task), None, TeamReq::Keepalive(ws + "/" + task, "end"))
-    TeamCmd::ListSystemFiles(dir, cursor) =>
+    TeamCmd::LoadSystemFiles =>
       match self.current_ws() {
+        // (each load anew: what an earlier one still waits for carries its number and is let go, so a load whose
+        // answers never came cannot hold the next back)
         Some(w) => {
-          let more = cursor != ""
-          if !more || dir != t.sys_dir {
-            t.sys_dir = dir
-            t.sys_files = None
-            t.sys_cursor = None
+          t.sys_load = t.sys_load + 1
+          t.sys_waiting = 0
+          t.sys_failed = ""
+          t.sys_roots.clear()
+          t.sys_instructions = None
+          t.sys_skills = []
+          let load = t.sys_load
+          // (the server lists only its roots and refuses `/`: each root listed, beside the instructions and skills)
+          for root in comma_protocol::SYSTEM_FILE_ROOTS {
+            t.sys_roots.set(root, [])
+            self.sys_ask(comma_protocol::system_files_list_path(w.group_id, root, None), TeamReq::SysList(w.group_id, root, load, 1))
           }
-          let _ = self.team_request("GET", comma_protocol::system_files_list_path(w.group_id, dir, if more { Some(cursor) } else { None }), None, TeamReq::SysList(w.group_id, dir, more))
+          self.sys_ask(comma_protocol::router_instructions_path(w.group_id), TeamReq::SysInstructions(w.group_id, load))
+          self.sys_ask(comma_protocol::skills_path(w.id), TeamReq::SysSkills(w.group_id, load))
+          self.bump_team()
         }
         None => ()
       }
     TeamCmd::ReadSystemFile(p) =>
       match self.current_ws() {
         Some(w) => {
-          let _ = self.team_request("GET", comma_protocol::system_file_content_path(w.group_id, p, None), None, TeamReq::SysRead(w.group_id, p))
+          let path = if p == SYSTEM_INSTRUCTIONS_PATH {
+            Some(comma_protocol::router_instructions_path(w.group_id))
+          } else if p.starts_with(SYSTEM_SKILLS_DIR) {
+            match self.sys_skill_id(p) {
+              Some(id) => Some(comma_protocol::skill_detail_path(w.id, id))
+              None => None
+            }
+          } else {
+            Some(comma_protocol::system_file_content_path(w.group_id, p, None))
+          }
+          match path {
+            Some(path) => {
+              t.sys_read_failed.remove(p)
+              let _ = self.team_request("GET", path, None, TeamReq::SysRead(w.group_id, p))
+            }
+            None => t.sys_read_failed.set(p, "not_found")
+          }
+          self.bump_team()
         }
         None => ()
       }
     TeamCmd::WriteSystemFile(p, content, hash) =>
       match self.current_ws() {
-        Some(w) =>
-          self.team_change_go("system-file:" + p, "PUT", comma_protocol::system_files_path(w.group_id) + "/content", Some(comma_protocol::system_file_write_body(p, content, if hash == "" { None } else { Some(hash) })), TeamReq::SysWrite(p, content))
+        Some(w) => {
+          let h = if hash == "" { None } else { Some(hash) }
+          if p == SYSTEM_INSTRUCTIONS_PATH {
+            self.team_change_go("system-file:" + p, "PUT", comma_protocol::router_instructions_path(w.group_id), Some(comma_protocol::instructions_body(content, h)), TeamReq::SysWrite(p, content))
+          } else if p.starts_with(SYSTEM_SKILLS_DIR) {
+            self.team_refuse("system-file:" + p, "read_only")
+          } else {
+            self.team_change_go("system-file:" + p, "PUT", comma_protocol::system_files_path(w.group_id) + "/content", Some(comma_protocol::system_file_write_body(p, content, h)), TeamReq::SysWrite(p, content))
+          }
+        }
+        None => self.team_refuse("system-file:" + p, "no_workspace")
+      }
+    TeamCmd::CreateSystemFile(p) =>
+      match self.current_ws() {
+        Some(w) => {
+          let key = "system-file:" + p
+          if p == SYSTEM_INSTRUCTIONS_PATH || p.starts_with(SYSTEM_SKILLS_DIR) {
+            self.team_refuse(key, "exists")
+          } else {
+            match t.changes.get(key) {
+              Some(SendState::Sending) => return
+              _ => ()
+            }
+            // (what is there is read first: a file found is opened, never replaced by an empty one; only a 404 makes it)
+            t.sys_read_failed.remove(p)
+            if self.team_request("GET", comma_protocol::system_file_content_path(w.group_id, p, None), None, TeamReq::SysProbe(w.group_id, p)) {
+              t.changes.set(key, SendState::Sending)
+            } else {
+              t.changes.set(key, SendState::SendFailed("signed_out"))
+            }
+            self.bump_team()
+          }
+        }
         None => self.team_refuse("system-file:" + p, "no_workspace")
       }
     TeamCmd::DeleteSystemFile(p, hash) =>
       match self.current_ws() {
-        Some(w) =>
-          self.team_change_go("system-file:" + p, "DELETE", comma_protocol::system_file_content_path(w.group_id, p, if hash == "" { None } else { Some(hash) }), None, TeamReq::SysDelete(p))
+        Some(w) => {
+          let h = if hash == "" { None } else { Some(hash) }
+          // (the instructions are replaced, never deleted; a skill is read-only)
+          if p == SYSTEM_INSTRUCTIONS_PATH || p.starts_with(SYSTEM_SKILLS_DIR) {
+            self.team_refuse("system-file:" + p, "read_only")
+          } else {
+            self.team_change_go("system-file:" + p, "DELETE", comma_protocol::system_file_content_path(w.group_id, p, h), None, TeamReq::SysDelete(p))
+          }
+        }
         None => self.team_refuse("system-file:" + p, "no_workspace")
       }
   }
@@ -595,7 +826,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
     TeamReq::Invitation(binding, answer) => {
       self.team_done("invitation:" + binding, r)
       match r {
-        Ok(_) => {
+        Ok(v) => {
           match t.invitations {
             Some(list) => {
               let keep : Array[comma_protocol::TeamInvitation] = []
@@ -609,6 +840,13 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
             None => ()
           }
           if answer == "accept" {
+            let ws_id = match v.get("workspace") {
+              Some(w) => w.get_str("id").unwrap_or("")
+              None => v.get_str("workspace_id").unwrap_or("")
+            }
+            if ws_id != "" {
+              t.accepted_ws.set(binding, ws_id)
+            }
             self.request_workspaces()
           }
         }
@@ -619,11 +857,14 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
       match r {
         Ok(v) =>
           match comma_protocol::decode_team_overview(v, "$") {
-            Ok(o) => t.overviews.set(ws, o)
-            Err(_) => ()
+            Ok(o) => {
+              t.overviews.set(ws, o)
+              t.changes.set("overview:" + ws, SendState::Sent)
+            }
+            Err(_) => t.changes.set("overview:" + ws, SendState::SendFailed("bad_response"))
           }
-        // (what was read stays shown)
-        Err(_) => ()
+        // (what was read stays shown; record failure so loading surfaces can offer retry)
+        Err((c, _)) => t.changes.set("overview:" + ws, SendState::SendFailed(c))
       }
     TeamReq::Members(ws) =>
       match r {
@@ -678,21 +919,57 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
           Err((c, _)) => t.changes.set("keepalive:" + k, SendState::SendFailed(c))
         }
       }
-    TeamReq::SysList(group, dir, more) => {
-      if dir != t.sys_dir || !self.group_current(group) {
+    TeamReq::SysList(group, root, load, page) => {
+      if !self.sys_answered(load, group) {
         return
       }
       match r {
         Ok(v) =>
           match comma_protocol::decode_system_files(v, "$") {
             Ok((files, next)) => {
-              let all : Array[comma_protocol::SystemFile] = if more { t.sys_files.unwrap_or([]).copy() } else { [] }
+              let all = t.sys_roots.get(root).unwrap_or([])
+              // (a listing is of what is under its directory: anything else is not this root's)
               for f in files {
-                all.push(f)
+                if f.path.starts_with(root) {
+                  all.push(f)
+                }
               }
-              t.sys_files = Some(all)
-              t.sys_cursor = next
+              t.sys_roots.set(root, all)
+              match next {
+                // (the next page while the bound holds: past it the root shows what was listed)
+                Some(c) => if c != "" && page < comma_protocol::SYSTEM_FILES_MAX_PAGES && t.sys_failed == "" {
+                  self.sys_ask(comma_protocol::system_files_list_path(group, root, Some(c)), TeamReq::SysList(group, root, load, page + 1))
+                }
+                None => ()
+              }
             }
+            Err(_) => self.sys_fail("bad_response")
+          }
+        Err((c, _)) => self.sys_fail(c)
+      }
+    }
+    TeamReq::SysInstructions(group, load) => {
+      if !self.sys_answered(load, group) {
+        return
+      }
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_instructions(v, "$") {
+            Ok(x) => t.sys_instructions = Some(x)
+            Err(_) => self.sys_fail("bad_response")
+          }
+        Err((c, _)) => self.sys_fail(c)
+      }
+    }
+    TeamReq::SysSkills(group, load) => {
+      if !self.sys_answered(load, group) {
+        return
+      }
+      // (skills that could not be read show none, as system-files.ts's caller does: drive/index.ts:1232)
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_page(v, "$", comma_protocol::decode_skill) {
+            Ok(page) => t.sys_skills = page.data
             Err(_) => ()
           }
         Err(_) => ()
@@ -702,54 +979,109 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
       if !self.group_current(group) {
         ()
       } else {
+        match r {
+          Ok(v) => {
+            let read = if p == SYSTEM_INSTRUCTIONS_PATH {
+              match comma_protocol::decode_instructions(v, "$") {
+                Ok(x) => Some(x)
+                Err(_) => None
+              }
+            } else if p.starts_with(SYSTEM_SKILLS_DIR) {
+              match comma_protocol::decode_skill_content(v, "$") {
+                Ok(text) => Some((text, None))
+                Err(_) => None
+              }
+            } else {
+              match comma_protocol::decode_system_file(v, "$") {
+                Ok((_, content, hash)) => Some((content, hash))
+                Err(_) => None
+              }
+            }
+            match read {
+              Some(x) => {
+                t.sys_reads.set(p, x)
+                t.sys_read_failed.remove(p)
+              }
+              None => t.sys_read_failed.set(p, "bad_response")
+            }
+          }
+          Err((c, _)) => t.sys_read_failed.set(p, c)
+        }
+      }
+    TeamReq::SysProbe(group, p) => {
+      let key = "system-file:" + p
+      if !self.group_current(group) {
+        t.changes.set(key, SendState::SendFailed("no_workspace"))
+        return
+      }
       match r {
         Ok(v) =>
           match comma_protocol::decode_system_file(v, "$") {
-            Ok((_, content, hash)) => t.sys_reads.set(p, (content, hash))
-            Err(_) => ()
-          }
-        Err(_) => ()
-      }
-      }
-    TeamReq::SysWrite(p, content) =>
-      match r {
-        Ok(v) =>
-          match comma_protocol::decode_system_file_written(v, "$") {
-            Ok(w) => {
-              t.changes.set("system-file:" + p, SendState::Sent)
-              // (what was written is the file now, under the hash the server gave it)
-              t.sys_reads.set(p, (content, w.hash))
-              match t.sys_files {
-                Some(fs) => {
-                  let next : Array[comma_protocol::SystemFile] = []
-                  for f in fs {
-                    next.push(if f.path == p { comma_protocol::SystemFile::{ ..f, size: w.size, hash: w.hash } } else { f })
-                  }
-                  t.sys_files = Some(next)
-                }
-                None => ()
-              }
+            // (a file is there: opened as it is, and listed)
+            Ok((_, content, hash)) => {
+              t.sys_reads.set(p, (content, hash))
+              self.sys_listed(comma_protocol::SystemFile::{ path: p, size: utf8_len(content).to_double(), hash, modified_at: None })
+              t.changes.set(key, SendState::SendFailed("exists"))
             }
-            Err(_) => t.changes.set("system-file:" + p, SendState::SendFailed("bad_response"))
+            Err(_) => t.changes.set(key, SendState::SendFailed("bad_response"))
           }
-        Err((c, _)) => t.changes.set("system-file:" + p, SendState::SendFailed(c))
+        // (none: made, empty)
+        Err((_, 404)) =>
+          if !self.team_request("PUT", comma_protocol::system_files_path(group) + "/content", Some(comma_protocol::system_file_write_body(p, "", None)), TeamReq::SysWrite(p, "")) {
+            t.changes.set(key, SendState::SendFailed("signed_out"))
+          }
+        Err((c, _)) => t.changes.set(key, SendState::SendFailed(c))
+      }
+    }
+    TeamReq::SysWrite(p, content) =>
+      if p == SYSTEM_INSTRUCTIONS_PATH {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_instructions(v, "$") {
+              Ok((text, hash)) => {
+                t.changes.set("system-file:" + p, SendState::Sent)
+                t.sys_reads.set(p, (text, hash))
+                if t.sys_instructions.is_some() {
+                  t.sys_instructions = Some((text, hash))
+                }
+              }
+              Err(_) => t.changes.set("system-file:" + p, SendState::SendFailed("bad_response"))
+            }
+          Err((c, _)) => t.changes.set("system-file:" + p, SendState::SendFailed(c))
+        }
+      } else {
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_system_file_written(v, "$") {
+              Ok(w) => {
+                t.changes.set("system-file:" + p, SendState::Sent)
+                // (what was written is the file now, under the hash the server gave it; a new one is listed)
+                t.sys_reads.set(p, (content, w.hash))
+                self.sys_listed(comma_protocol::SystemFile::{ path: p, size: w.size, hash: w.hash, modified_at: None })
+              }
+              Err(_) => t.changes.set("system-file:" + p, SendState::SendFailed("bad_response"))
+            }
+          Err((c, _)) => t.changes.set("system-file:" + p, SendState::SendFailed(c))
+        }
       }
     TeamReq::SysDelete(p) => {
       self.team_done("system-file:" + p, r)
       match r {
         Ok(_) => {
           t.sys_reads.remove(p)
-          match t.sys_files {
-            Some(fs) => {
-              let keep : Array[comma_protocol::SystemFile] = []
-              for f in fs {
-                if f.path != p {
-                  keep.push(f)
+          for root in comma_protocol::SYSTEM_FILE_ROOTS {
+            match t.sys_roots.get(root) {
+              Some(fs) => {
+                let keep : Array[comma_protocol::SystemFile] = []
+                for f in fs {
+                  if f.path != p {
+                    keep.push(f)
+                  }
                 }
+                t.sys_roots.set(root, keep)
               }
-              t.sys_files = Some(keep)
+              None => ()
             }
-            None => ()
           }
         }
         Err(_) => ()

@@ -514,11 +514,7 @@
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "due"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 4,
@@ -543,7 +539,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 17,
@@ -554,7 +550,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 18,
@@ -565,7 +561,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 19,
@@ -576,7 +572,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 20,
@@ -587,7 +583,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 21,
@@ -599,7 +595,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 22,
@@ -610,7 +606,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 5,
@@ -651,28 +647,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 7,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 6,
@@ -693,7 +668,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -719,7 +694,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 23,
@@ -730,7 +705,64 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 18,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 19,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 22,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 7,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 12,
@@ -757,7 +789,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 24,
@@ -769,7 +801,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 25,
@@ -780,7 +812,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 26,
@@ -791,7 +823,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 27,
@@ -803,7 +835,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 28,
@@ -814,7 +846,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 29,
@@ -827,7 +859,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 30,
@@ -840,7 +872,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 31,
@@ -854,7 +886,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 32,
@@ -865,7 +897,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
     "id": 33,
@@ -876,81 +908,7 @@
    }
   },
   {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 34,
-    "call": "chatView.setDraft",
-    "params": {
-     "draft": "请完成冒烟任务",
-     "workspace": "ws-smoke",
-     "group": "grp-smoke",
-     "conversation": "cnv_public_chat_smoke",
-     "surface": "web:06a4525f-9f1b-40b5-8a0c-75bacd0b89aa",
-     "session": {
-      "sessionId": "e2e-session:smoke@comma.local",
-      "audience": "http://comma-stub.test"
-     }
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 18,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 19,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 22,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 33,
-    "ok": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 34,
-    "ok": {
-     "revision": 3,
-     "draftEpoch": 1
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 17,
@@ -971,7 +929,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -990,7 +948,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 21,
@@ -998,7 +956,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 16,
@@ -1014,164 +972,11 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 24,
-    "value": {
-     "activeWorkspaceId": "ws-smoke",
-     "workspaces": [
-      {
-       "group_id": "grp-smoke",
-       "id": "ws-smoke",
-       "name": "Smoke Workspace"
-      }
-     ],
-     "hasMore": false,
-     "items": [],
-     "lastSyncedAt": 1768478400050,
-     "source": "live-sync"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 25,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 26,
-    "value": null
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 27,
-    "value": {
-     "workspace": "ws-smoke",
-     "envelope": null,
-     "failure": null,
-     "discovering": false,
-     "refreshing": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 28,
-    "value": {
-     "status": "loading"
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 29,
-    "value": {
-     "catalog": null,
-     "error": false,
-     "loading": true
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 30,
-    "value": {
-     "workspace": "ws-smoke",
-     "envelope": null,
-     "failure": null,
-     "discovering": false,
-     "refreshing": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "value": {
-     "session": {
-      "sessionId": "e2e-session:smoke@comma.local",
-      "audience": "http://comma-stub.test"
-     },
-     "revision": 3,
-     "draftEpoch": 1,
-     "lease": {
-      "leaseId": "cb343acc-fbdc-40d7-a089-306b3196cbe1",
-      "subscriberId": "web:06a4525f-9f1b-40b5-8a0c-75bacd0b89aa:grp-smoke/cnv_public_chat_smoke"
-     },
-     "state": {
-      "awaitingReply": false,
-      "awaitingTimedOut": false,
-      "connection": "connecting",
-      "draft": "请完成冒烟任务",
-      "draftAttachments": [],
-      "lastBackoffMs": 0,
-      "locallyAwaitingReply": false,
-      "messages": [],
-      "pending": [],
-      "reply": {
-       "coming": false,
-       "thinking": false,
-       "streaming": false,
-       "working": false,
-       "failed": false,
-       "timedOut": false
-      },
-      "serverMessages": [],
-      "status": "loading"
-     }
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 32,
-    "value": {
-     "status": "loading",
-     "skills": []
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 4,
-    "delta": [
-     {
-      "path": [
-       "selected"
-      ],
-      "set": true
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 23,
@@ -1185,11 +990,19 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 33,
+    "ok": null
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 20,
@@ -1210,7 +1023,164 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 24,
+    "value": {
+     "activeWorkspaceId": "ws-smoke",
+     "workspaces": [
+      {
+       "group_id": "grp-smoke",
+       "id": "ws-smoke",
+       "name": "Smoke Workspace"
+      }
+     ],
+     "hasMore": false,
+     "items": [],
+     "lastSyncedAt": 1768478400050,
+     "source": "live-sync"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 25,
+    "value": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 26,
+    "value": null
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 27,
+    "value": {
+     "workspace": "ws-smoke",
+     "envelope": null,
+     "failure": null,
+     "discovering": false,
+     "refreshing": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 28,
+    "value": {
+     "status": "loading"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 29,
+    "value": {
+     "catalog": null,
+     "error": false,
+     "loading": true
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 30,
+    "value": {
+     "workspace": "ws-smoke",
+     "envelope": null,
+     "failure": null,
+     "discovering": false,
+     "refreshing": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "value": {
+     "session": {
+      "sessionId": "e2e-session:smoke@comma.local",
+      "audience": "http://comma-stub.test"
+     },
+     "revision": 3,
+     "draftEpoch": 0,
+     "lease": {
+      "leaseId": "cb343acc-fbdc-40d7-a089-306b3196cbe1",
+      "subscriberId": "web:06a4525f-9f1b-40b5-8a0c-75bacd0b89aa:grp-smoke/cnv_public_chat_smoke"
+     },
+     "state": {
+      "awaitingReply": false,
+      "awaitingTimedOut": false,
+      "connection": "connecting",
+      "draft": "",
+      "draftAttachments": [],
+      "lastBackoffMs": 0,
+      "locallyAwaitingReply": false,
+      "messages": [],
+      "pending": [],
+      "reply": {
+       "coming": false,
+       "thinking": false,
+       "streaming": false,
+       "working": false,
+       "failed": false,
+       "timedOut": false
+      },
+      "serverMessages": [],
+      "status": "loading"
+     }
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 32,
+    "value": {
+     "status": "loading",
+     "skills": []
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 4,
+    "delta": [
+     {
+      "path": [
+       "selected"
+      ],
+      "set": true
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 26,
@@ -1218,7 +1188,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 27,
@@ -1248,7 +1218,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 28,
@@ -1282,7 +1252,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 29,
@@ -1303,7 +1273,7 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 30,
@@ -1333,7 +1303,57 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 4
+     },
+     {
+      "path": [
+       "state",
+       "conversation"
+      ],
+      "set": {
+       "created_at": 1720000000,
+       "group_id": "grp-smoke",
+       "id": "cnv_public_chat_smoke",
+       "kind": "user_chat",
+       "messages": [],
+       "status": "active",
+       "title": "聊天",
+       "updated_at": 1720000000
+      }
+     },
+     {
+      "path": [
+       "state",
+       "status"
+      ],
+      "set": "ready"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "out",
+   "data": {
+    "id": 34,
+    "subscribe": {
+     "topic": "agentRequests",
+     "group": "grp-smoke",
+     "conversation": "cnv_public_chat_smoke"
+    }
+   }
+  },
+  {
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 32,
@@ -1394,77 +1414,11 @@
    }
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 4
-     },
-     {
-      "path": [
-       "state",
-       "conversation"
-      ],
-      "set": {
-       "created_at": 1720000000,
-       "group_id": "grp-smoke",
-       "id": "cnv_public_chat_smoke",
-       "kind": "user_chat",
-       "messages": [],
-       "status": "active",
-       "title": "聊天",
-       "updated_at": 1720000000
-      }
-     },
-     {
-      "path": [
-       "state",
-       "status"
-      ],
-      "set": "ready"
-     }
-    ]
-   }
-  },
-  {
-   "at": 100,
-   "dir": "out",
-   "data": {
-    "id": 35,
-    "subscribe": {
-     "topic": "agentRequests",
-     "group": "grp-smoke",
-     "conversation": "cnv_public_chat_smoke"
-    }
-   }
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 100,
-   "dir": "in",
-   "data": {
-    "id": 35,
-    "value": {
-     "requests": [],
-     "loading": true,
-     "error": false
-    }
-   }
-  },
-  {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1540,10 +1494,10 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "out",
    "data": {
-    "id": 36,
+    "id": 35,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1553,10 +1507,26 @@
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 34,
+    "value": {
+     "requests": [],
+     "loading": true,
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 34,
     "delta": [
      {
       "path": [
@@ -1574,23 +1544,97 @@
    }
   },
   {
-   "at": 100,
-   "dir": "rest"
-  },
-  {
-   "at": 100,
+   "at": 50,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 35,
     "value": null
    }
   },
   {
-   "at": 100,
+   "at": 50,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 35,
+    "value": {
+     "browser": null
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "rest"
+  },
+  {
+   "at": 80,
+   "dir": "out",
+   "data": {
+    "id": 36,
+    "call": "chatView.setDraft",
+    "params": {
+     "draft": "请完成冒烟任务",
+     "workspace": "ws-smoke",
+     "group": "grp-smoke",
+     "conversation": "cnv_public_chat_smoke",
+     "surface": "web:06a4525f-9f1b-40b5-8a0c-75bacd0b89aa",
+     "session": {
+      "sessionId": "e2e-session:smoke@comma.local",
+      "audience": "http://comma-stub.test"
+     }
+    }
+   }
+  },
+  {
+   "at": 80,
+   "dir": "rest"
+  },
+  {
+   "at": 80,
+   "dir": "in",
+   "data": {
+    "id": 36,
+    "ok": {
+     "revision": 8,
+     "draftEpoch": 1
+    }
+   }
+  },
+  {
+   "at": 80,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "draftEpoch"
+      ],
+      "set": 1
+     },
+     {
+      "path": [
+       "state",
+       "draft"
+      ],
+      "set": "请完成冒烟任务"
+     }
+    ]
+   }
+  },
+  {
+   "at": 80,
+   "dir": "rest"
+  },
+  {
+   "at": 100,
+   "dir": "due"
+  },
+  {
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 37,
@@ -1611,11 +1655,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 37,
@@ -1625,21 +1669,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
-   "dir": "in",
-   "data": {
-    "id": 36,
-    "value": {
-     "browser": null
-    }
-   }
-  },
-  {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 31,
@@ -1668,7 +1702,7 @@
        "state",
        "awaitingSince"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      },
      {
       "path": [
@@ -1702,7 +1736,7 @@
       "put": {
        "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
        "attachments": [],
-       "createdAt": 1768478400128,
+       "createdAt": 1768478400144,
        "delivery": "sending",
        "messageId": "pending:5f1c4033-bc75-4cd7-ae52-0272053b9bab",
        "display": {
@@ -1734,7 +1768,7 @@
       ],
       "put": {
        "clientRequestId": "5f1c4033-bc75-4cd7-ae52-0272053b9bab",
-       "createdAt": 1768478400128,
+       "createdAt": 1768478400144,
        "status": "sending",
        "text": "请完成冒烟任务"
       },
@@ -1744,11 +1778,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 37,
@@ -1759,11 +1793,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 31,
@@ -8486,7 +8520,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 38,
@@ -8498,7 +8532,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 39,
@@ -8511,7 +8545,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "out",
    "data": {
     "id": 40,
@@ -8523,11 +8557,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 7,
@@ -8566,13 +8600,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 17,
@@ -8611,13 +8645,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 24,
@@ -8656,13 +8690,13 @@
       "path": [
        "lastSyncedAt"
       ],
-      "set": 1768478400128
+      "set": 1768478400144
      }
     ]
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 38,
@@ -8688,7 +8722,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 29,
@@ -8703,7 +8737,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 39,
@@ -8715,7 +8749,7 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 40,
@@ -8723,15 +8757,11 @@
    }
   },
   {
-   "at": 128,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 150,
-   "dir": "due"
-  },
-  {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 29,
@@ -8746,7 +8776,7 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 39,
@@ -8761,7 +8791,7 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "in",
    "data": {
     "id": 40,
@@ -8776,19 +8806,15 @@
    }
   },
   {
-   "at": 150,
+   "at": 144,
    "dir": "rest"
   },
   {
-   "at": 178,
+   "at": 190,
    "dir": "due"
   },
   {
-   "at": 240,
-   "dir": "due"
-  },
-  {
-   "at": 240,
+   "at": 190,
    "dir": "in",
    "data": {
     "id": 31,
@@ -8826,15 +8852,19 @@
    }
   },
   {
-   "at": 240,
+   "at": 190,
    "dir": "rest"
   },
   {
-   "at": 380,
+   "at": 194,
    "dir": "due"
   },
   {
-   "at": 380,
+   "at": 330,
+   "dir": "due"
+  },
+  {
+   "at": 330,
    "dir": "in",
    "data": {
     "id": 31,
@@ -8868,11 +8898,53 @@
    }
   },
   {
-   "at": 380,
+   "at": 330,
    "dir": "rest"
   },
   {
-   "at": 464,
+   "at": 470,
+   "dir": "due"
+  },
+  {
+   "at": 470,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 14
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 470,
+   "dir": "rest"
+  },
+  {
+   "at": 480,
    "dir": "step",
    "data": {
     "name": "stub.commitThinkingReply",
@@ -8880,7 +8952,7 @@
    }
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "in",
    "data": {
     "id": 31,
@@ -8889,17 +8961,17 @@
       "path": [
        "revision"
       ],
-      "set": 15
+      "set": 16
      }
     ]
    }
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "rest"
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "in",
    "data": {
     "id": 31,
@@ -8908,7 +8980,7 @@
       "path": [
        "revision"
       ],
-      "set": 18
+      "set": 19
      },
      {
       "path": [
@@ -9018,7 +9090,7 @@
    }
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "out",
    "data": {
     "id": 41,
@@ -9029,11 +9101,11 @@
    }
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "rest"
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "in",
    "data": {
     "id": 41,
@@ -9048,19 +9120,19 @@
    }
   },
   {
-   "at": 464,
+   "at": 480,
    "dir": "rest"
   },
   {
-   "at": 514,
+   "at": 530,
    "dir": "due"
   },
   {
-   "at": 604,
+   "at": 620,
    "dir": "due"
   },
   {
-   "at": 604,
+   "at": 620,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9069,7 +9141,7 @@
       "path": [
        "revision"
       ],
-      "set": 19
+      "set": 20
      },
      {
       "path": [
@@ -9098,57 +9170,15 @@
    }
   },
   {
-   "at": 604,
+   "at": 620,
    "dir": "rest"
   },
   {
-   "at": 744,
+   "at": 760,
    "dir": "due"
   },
   {
-   "at": 744,
-   "dir": "in",
-   "data": {
-    "id": 31,
-    "delta": [
-     {
-      "path": [
-       "revision"
-      ],
-      "set": 20
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "markdown",
-       0,
-       1,
-       0
-      ],
-      "extend": "正在整理这一步的结果。"
-     },
-     {
-      "path": [
-       "state",
-       "assistantDraft",
-       "text"
-      ],
-      "extend": "正在整理这一步的结果。"
-     }
-    ]
-   }
-  },
-  {
-   "at": 744,
-   "dir": "rest"
-  },
-  {
-   "at": 884,
-   "dir": "due"
-  },
-  {
-   "at": 884,
+   "at": 760,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9182,15 +9212,15 @@
    }
   },
   {
-   "at": 884,
+   "at": 760,
    "dir": "rest"
   },
   {
-   "at": 1024,
+   "at": 900,
    "dir": "due"
   },
   {
-   "at": 1024,
+   "at": 900,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9224,23 +9254,15 @@
    }
   },
   {
-   "at": 1024,
+   "at": 900,
    "dir": "rest"
   },
   {
-   "at": 1100,
+   "at": 1040,
    "dir": "due"
   },
   {
-   "at": 1150,
-   "dir": "due"
-  },
-  {
-   "at": 1164,
-   "dir": "due"
-  },
-  {
-   "at": 1164,
+   "at": 1040,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9274,15 +9296,23 @@
    }
   },
   {
-   "at": 1164,
+   "at": 1040,
    "dir": "rest"
   },
   {
-   "at": 1304,
+   "at": 1050,
    "dir": "due"
   },
   {
-   "at": 1304,
+   "at": 1100,
+   "dir": "due"
+  },
+  {
+   "at": 1180,
+   "dir": "due"
+  },
+  {
+   "at": 1180,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9316,15 +9346,15 @@
    }
   },
   {
-   "at": 1304,
+   "at": 1180,
    "dir": "rest"
   },
   {
-   "at": 1444,
+   "at": 1320,
    "dir": "due"
   },
   {
-   "at": 1444,
+   "at": 1320,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9358,15 +9388,15 @@
    }
   },
   {
-   "at": 1444,
+   "at": 1320,
    "dir": "rest"
   },
   {
-   "at": 1584,
+   "at": 1460,
    "dir": "due"
   },
   {
-   "at": 1584,
+   "at": 1460,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9400,15 +9430,15 @@
    }
   },
   {
-   "at": 1584,
+   "at": 1460,
    "dir": "rest"
   },
   {
-   "at": 1724,
+   "at": 1600,
    "dir": "due"
   },
   {
-   "at": 1724,
+   "at": 1600,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9442,15 +9472,15 @@
    }
   },
   {
-   "at": 1724,
+   "at": 1600,
    "dir": "rest"
   },
   {
-   "at": 1864,
+   "at": 1740,
    "dir": "due"
   },
   {
-   "at": 1864,
+   "at": 1740,
    "dir": "in",
    "data": {
     "id": 31,
@@ -9484,11 +9514,53 @@
    }
   },
   {
-   "at": 1864,
+   "at": 1740,
    "dir": "rest"
   },
   {
-   "at": 1920,
+   "at": 1880,
+   "dir": "due"
+  },
+  {
+   "at": 1880,
+   "dir": "in",
+   "data": {
+    "id": 31,
+    "delta": [
+     {
+      "path": [
+       "revision"
+      ],
+      "set": 29
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "markdown",
+       0,
+       1,
+       0
+      ],
+      "extend": "正在整理这一步的结果。"
+     },
+     {
+      "path": [
+       "state",
+       "assistantDraft",
+       "text"
+      ],
+      "extend": "正在整理这一步的结果。"
+     }
+    ]
+   }
+  },
+  {
+   "at": 1880,
+   "dir": "rest"
+  },
+  {
+   "at": 1936,
    "dir": "out",
    "data": {
     "id": 42,
@@ -9500,11 +9572,11 @@
    }
   },
   {
-   "at": 1920,
+   "at": 1936,
    "dir": "rest"
   },
   {
-   "at": 1920,
+   "at": 1936,
    "dir": "in",
    "data": {
     "id": 42,
@@ -9517,7 +9589,7 @@
    }
   },
   {
-   "at": 1920,
+   "at": 1936,
    "dir": "rest"
   }
  ]

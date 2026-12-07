@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { messages } from "@comma/i18n";
 import {
   inferExhaustionScopeFromSummary,
   resolveCreditsStopCopy,
 } from "../outOfCredits";
+import {
+  taskCreateBillingFailure,
+  taskRequestAcceptBillingFailure,
+} from "../billingError";
 import { fundingStopActions, stopNotice } from "../fundingStops";
+import { keepaliveErrorMessage } from "../../chat/tasks/CodingKeepaliveDialog";
+import { participantStatusLabel } from "../../chat/thread/activity/participantStatusLabel";
+import { startFailure } from "../../people/startFailure";
 import type { BillingSummary } from "@comma/core/contract";
 import type { ChatParticipantStatus } from "@comma/core/chat";
 
@@ -88,5 +96,59 @@ describe("team workspace credits stop copy and actions", () => {
         },
       })
     ).toBe("team_member_cap");
+  });
+
+  it("uses team cap and pool copy in task creation, task requests, collaboration, keepalive, and activity labels", () => {
+    const capError = {
+      status: 402,
+      code: "billing_unavailable",
+      detail: {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_member_cap",
+      },
+    };
+    const poolError = {
+      status: 402,
+      code: "billing_unavailable",
+      detail: {
+        error: "billing_unavailable",
+        reason: "insufficient_credits",
+        exhaustion_scope: "team_pool_exhausted",
+      },
+    };
+    const enMessages = messages as unknown as Parameters<
+      typeof taskCreateBillingFailure
+    >[1];
+
+    expect(taskCreateBillingFailure(capError, enMessages, "task")).toBe(
+      messages.billing_team_member_cap_detail()
+    );
+    expect(taskCreateBillingFailure(poolError, enMessages, "sandbox")).toBe(
+      messages.billing_team_pool_exhausted_detail()
+    );
+    expect(taskRequestAcceptBillingFailure(capError, enMessages)).toBe(
+      messages.billing_team_member_cap_detail()
+    );
+    expect(startFailure(poolError, enMessages)).toBe(
+      messages.billing_team_pool_exhausted_detail()
+    );
+    expect(keepaliveErrorMessage(enMessages, capError, "fallback")).toBe(
+      messages.billing_team_member_cap_detail()
+    );
+    expect(
+      participantStatusLabel(
+        enMessages,
+        creditsStopStatus({ exhaustionScope: "team_member_cap" }),
+        "en"
+      )
+    ).toBe(messages.billing_team_member_cap_title());
+    expect(
+      participantStatusLabel(
+        enMessages,
+        creditsStopStatus({ exhaustionScope: "team_pool_exhausted" }),
+        "en"
+      )
+    ).toBe(messages.billing_team_pool_exhausted_title());
   });
 });

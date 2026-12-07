@@ -1,5 +1,5 @@
 import type { FocusEvent, HTMLAttributes, MouseEvent } from "react";
-import { placeCaretAfterToken } from "../dom/caret";
+import { placeCaretAfterToken, snapCaretPastTrailingTokenSpacer } from "../dom/caret";
 import { closestTokenElement } from "../tokens/tokenElement";
 import type { EditorEventContext } from "./editorEventContext";
 
@@ -76,6 +76,9 @@ export function createPointerHandlers(
     if (!tokenElement) {
       setActiveTokenId(null);
       if (!immutable) {
+        if (editorRef.current) {
+          snapCaretPastTrailingTokenSpacer(editorRef.current);
+        }
         dismissedMenuSignatureRef.current = null;
         refreshMenu();
       }
@@ -130,6 +133,8 @@ export function createPointerHandlers(
     if (tokenElement && !immutable) {
       setActiveTokenId(tokenElement.dataset.aiInputToken ?? null);
       showTokenTooltip(tokenElement, false);
+    } else if (!immutable && editorRef.current) {
+      snapCaretPastTrailingTokenSpacer(editorRef.current);
     }
   };
 

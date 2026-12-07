@@ -746,6 +746,17 @@ defmodule BridgeForTeams.Salix.Client do
               device_id :: String.t() | nil
             ) :: result()
   @callback station_tasks(group_id :: String.t(), since :: integer()) :: result()
+  # Comma for Teams model usage of the tenant's Groups (`SalixWeb.LLMUsageReport`):
+  # a span of it by day, Group, Conversation, model, person and account, and
+  # one Group's tokens since a time.
+  @callback llm_usage(tenant_id :: String.t(), group_ids :: [String.t()], span :: map()) ::
+              result()
+  @callback llm_usage_totals(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              from :: DateTime.t()
+            ) ::
+              result()
   # The Group's still.fail stations (`SalixEnv.StillfailDevices`): those it
   # has, a new one's line to connect with, and removing one or all of them.
   @callback stillfail_stations(group_id :: String.t()) :: result()
@@ -753,6 +764,8 @@ defmodule BridgeForTeams.Salix.Client do
   @callback remove_stillfail_station(group_id :: String.t(), device_id :: String.t()) :: result()
   @callback remove_stillfail_stations(group_id :: String.t()) :: result()
   @optional_callbacks station_usage: 6,
+                      llm_usage: 3,
+                      llm_usage_totals: 3,
                       station_tasks: 2,
                       stillfail_stations: 1,
                       stillfail_connect_line: 2,
@@ -902,6 +915,22 @@ defmodule BridgeForTeams.Salix.Client do
   @callback list_schedules_for_owners(agent_ids :: [String.t()], group_id :: String.t() | nil) ::
               {:ok, [map()]} | {:error, term()}
   @callback delete_schedule(schedule_id :: String.t()) :: :ok | {:error, term()}
+  # ---- Background Loops (SalixAgent.Loops, app :salix_agent) ----
+  # A Swarm's Loops for its admin dashboard: all Loops owned by any of
+  # `agent_ids` or held by `group_id`, newest first, as owner views (no
+  # program config, checkpoint or secret). Pause, resume and end act on one
+  # Loop of `agent_id` (its owner); another owner's Loop reads as
+  # `{:error, :not_found}`. Lifecycle refusals come back as the domain error
+  # (`{:not_active, status}`, `:already_active`, `:agent_archived`,
+  # `{:quota, scope, max}`).
+  @callback list_loops_for_owners(agent_ids :: [String.t()], group_id :: String.t() | nil) ::
+              {:ok, [map()]} | {:error, term()}
+  @callback pause_loop(agent_id :: String.t(), loop_id :: String.t()) ::
+              {:ok, map()} | {:error, term()}
+  @callback resume_loop(agent_id :: String.t(), loop_id :: String.t()) ::
+              {:ok, map()} | {:error, term()}
+  @callback end_loop(agent_id :: String.t(), loop_id :: String.t()) ::
+              {:ok, map()} | {:error, term()}
   # Create one definition, create-once (`SalixCluster.Schedules.create/3`).
   # `attrs` carries the definition fields — `agent_id`, `prompt`, exactly one
   # of a positive `interval_minutes` | parseable `cron` (optional IANA
@@ -1100,6 +1129,21 @@ defmodule BridgeForTeams.Salix.Client do
               connect_id :: String.t(),
               ids :: [String.t()]
             ) :: result()
+
+  @callback data_policy_departments(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t()
+            ) :: result()
+
+  @callback data_policy_department_members(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              departments :: [map()]
+            ) :: result()
+
+  @optional_callbacks data_policy_departments: 3, data_policy_department_members: 4
 
   @optional_callbacks data_policy_people: 4, data_policy_describe_people: 4
 

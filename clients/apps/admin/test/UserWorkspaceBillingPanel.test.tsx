@@ -14,6 +14,17 @@ import { mountModel, ok, refuse, review, settle, onTestClock } from "./support";
 
 const noSignalNumber = { override: null, platform: null, effective: null };
 const defaultSandboxLimit = { override: null, default: 5, effective: 5 };
+const defaultAlwaysOn = {
+  user_id: "usr_owner",
+  workspace_id: "wsp_owner",
+  salix_tenant_id: "tnt_owner",
+  always_on_limit: 0,
+  always_on_revision: 0,
+  always_on_max: 1000,
+  occupied: 0,
+  estimated_monthly_credits_per_seat: 85_824_000,
+  workloads: [],
+};
 
 async function mountPanel(api: Partial<AdminApiShape>, user: AdminUser) {
   const view = mountModel(makeUserWorkspaceBillingModel(user), { api });
@@ -59,6 +70,7 @@ describe("UserWorkspaceBillingPanel", () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
       getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
       getUserWorkspaceAgentModels: vi
         .fn()
         .mockReturnValueOnce(ok(firstModels))
@@ -125,6 +137,7 @@ describe("UserWorkspaceBillingPanel", () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
       getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
       getUserWorkspaceAgentModels: vi
         .fn()
         .mockReturnValue(ok(workspaceAgentModelsFixture())),
@@ -168,6 +181,7 @@ describe("UserWorkspaceBillingPanel", () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
       getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
       getUserWorkspaceAgentModels: vi
         .fn()
         .mockReturnValueOnce(refuse(503, "salix_unavailable", "Salix unavailable"))
@@ -217,6 +231,7 @@ describe("UserWorkspaceBillingPanel", () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
       getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
       getUserWorkspaceAgentModels: vi
         .fn()
         .mockReturnValue(ok(workspaceAgentModelsFixture())),
@@ -292,6 +307,7 @@ describe("UserWorkspaceBillingPanel", () => {
     const api = {
       getUserWorkspaceSignalNumber: vi.fn().mockReturnValue(ok(noSignalNumber)),
       getUserWorkspaceSandboxLimit: vi.fn().mockReturnValue(ok(defaultSandboxLimit)),
+      getUserWorkspaceAlwaysOn: vi.fn().mockReturnValue(ok(defaultAlwaysOn)),
       getUserWorkspaceAgentModels: vi
         .fn()
         .mockReturnValue(ok(workspaceAgentModelsFixture())),

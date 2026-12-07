@@ -268,7 +268,7 @@ defmodule Salix.Bindings.TriageReceiptConsumerTest do
     assert {:ok, :created, after_restart_receipt} =
              ProviderReceipts.record_slack_triage_clickhouse(
                authority,
-               verified_clickhouse(authority, "1787020000.000099"),
+               verified_clickhouse(authority, "1787020000.000099", "1787020000.000001"),
                8
              )
 
@@ -283,6 +283,30 @@ defmodule Salix.Bindings.TriageReceiptConsumerTest do
                after_restart_bucket_key == bucket_key and
                  bucket["open_generation"] == bucket_before_restart["open_generation"] and
                  bucket["open_receipts"] == [receipt, after_restart_receipt]
+             else
+               _missing -> false
+             end
+           end)
+
+    assert {:ok, :created, sibling_thread_receipt} =
+             ProviderReceipts.record_slack_triage_clickhouse(
+               authority,
+               verified_clickhouse(authority, "1787020000.000199"),
+               9
+             )
+
+    sibling_bucket_key =
+      SalixStore.TriageKeys.ctl_im_triage_bucket(
+        namespace,
+        Bucketing.scope_key(sibling_thread_receipt)
+      )
+
+    assert sibling_bucket_key != bucket_key
+
+    assert eventually(fn ->
+             with {:ok, bucket} <- CasRecord.get(sibling_bucket_key) do
+               bucket["bucket_scope"] == Bucketing.scope_key(sibling_thread_receipt) and
+                 bucket["open_receipts"] == [sibling_thread_receipt]
              else
                _missing -> false
              end
@@ -430,14 +454,18 @@ defmodule Salix.Bindings.TriageReceiptConsumerTest do
     assert Bucketing.member?(sealed_bucket, receipt["receipt_ref"])
   end
 
-  defp verified_clickhouse(authority, message_ts \\ "1787020000.000001") do
+  defp verified_clickhouse(
+         authority,
+         message_ts \\ "1787020000.000001",
+         root_thread_ts \\ nil
+       ) do
     [seconds, micros] = String.split(message_ts, ".", parts: 2)
     message_ts_us = String.to_integer(seconds) * 1_000_000 + String.to_integer(micros)
 
     %{
       "workspace_id" => authority["workspace_id"],
       "channel_id" => authority["approved_channel_id"],
-      "root_thread_ts" => message_ts,
+      "root_thread_ts" => root_thread_ts || message_ts,
       "message_ts" => message_ts,
       "message_ts_us" => message_ts_us,
       "observed_version" => message_ts_us * 2,

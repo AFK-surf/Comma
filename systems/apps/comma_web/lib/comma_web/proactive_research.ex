@@ -34,6 +34,8 @@ defmodule CommaWeb.ProactiveResearch do
   @timeout_ms 12_000
   @memory_semantic_limit 8
   @memory_episode_limit 14
+  @episode_fresh_days 14
+  @episode_path_re ~r|^/memory/episodes/(\d{4}-\d{2}-\d{2})\.md$|
   @memory_file_bytes 16_384
   @memory_max_blob_bytes 65_536
   @memory_semantic_budget 32_768
@@ -57,6 +59,29 @@ defmodule CommaWeb.ProactiveResearch do
 
   @doc "The read-only research sources the screening may query."
   def allowed_sources, do: @sources
+
+  @doc false
+  def episode_path?(path),
+    do: is_binary(path) and String.starts_with?(path, "/memory/episodes/")
+
+  @doc false
+  def fresh_episode_path?(path, %Date{} = today, max_days \\ @episode_fresh_days)
+      when is_binary(path) do
+    case Regex.run(@episode_path_re, path) do
+      [_, date_str] ->
+        case Date.from_iso8601(date_str) do
+          {:ok, ep_date} ->
+            diff = Date.diff(today, ep_date)
+            diff >= -1 and diff <= max_days
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end
+  end
 
   @doc """
   Validates and bounds model-supplied research queries (at most #{@max_queries}).
@@ -149,15 +174,17 @@ defmodule CommaWeb.ProactiveResearch do
   and owner-filtered station tasks ONCE per check so screening up to 24 matters
   never repeats `AgentWorkspace` or `StationTaskIndex` reads.
   """
-  def snapshot(workspace, ctx, profile) do
+  def snapshot(workspace, ctx, profile, now \\ SystemsClock.utc_now()) do
     personal? = ProactiveOwner.personal_workspace_owner?(workspace, profile.user_id)
     agent = workspace["router_agent_id"]
+    today = DateTime.to_date(now)
 
     memory_docs =
       if personal? and is_binary(agent),
-        do: read_runtime_memory_docs(agent),
+        do: read_runtime_memory_docs(agent, today),
         else: []
 
+    local_memory_docs = Enum.reject(memory_docs, &episode_path?(&1["path"]))
     pool_docs = read_runtime_pool_docs(profile.id)
 
     station_docs =
@@ -168,9 +195,11 @@ defmodule CommaWeb.ProactiveResearch do
     %{
       personal?: personal?,
       memory_docs: memory_docs,
+      local_memory_docs: local_memory_docs,
       pool_docs: pool_docs,
       station_docs: station_docs,
       memory_index: build_doc_index(memory_docs),
+      local_memory_index: build_doc_index(local_memory_docs),
       pool_index: build_doc_index(pool_docs ++ station_docs)
     }
   end
@@ -209,15 +238,20 @@ defmodule CommaWeb.ProactiveResearch do
         end
       end,
       memory_index: Map.get(snap, :memory_index),
+      local_memory_docs: Map.get(snap, :local_memory_docs),
+      local_memory_index: Map.get(snap, :local_memory_index),
       pool_index: Map.get(snap, :pool_index)
     )
   end
 
   @doc "Builds a deterministic replay lookup environment from a replay case map."
-  def from_replay(kase, exclude_url \\ nil) do
+  def from_replay(kase, exclude_url \\ nil, opts \\ []) do
+    today = replay_today(kase, opts)
+
     memory_docs =
       for %{"path" => path, "text" => text} <- kase["memory"] || [],
           is_binary(path) and is_binary(text) and not String.starts_with?(path, "/memory/scoped/"),
+          not episode_path?(path) or is_nil(today) or fresh_episode_path?(path, today),
           do: %{"path" => path, "text" => text}
 
     pool_docs =
@@ -228,6 +262,10 @@ defmodule CommaWeb.ProactiveResearch do
           "app" => item["app"] || item["toolkit"] || "pool",
           "title" => item["title"] || "",
           "url" => item["url"],
+          "outcome" => item["outcome"] || get_in(item, ["attention", "outcome"]),
+          "at" =>
+            item["at"] || get_in(item, ["facts", "messageTimestamp"]) || item["changed_at"] ||
+              item["first_seen_at"],
           "text" =>
             [item["title"], item["excerpt"], get_in(item, ["context", "text"])]
             |> Enum.filter(&is_binary/1)
@@ -240,6 +278,8 @@ defmodule CommaWeb.ProactiveResearch do
             "app" => task["source"] || "task",
             "title" => title,
             "url" => task["url"],
+            "outcome" => task["status"] || task["outcome"],
+            "at" => task["at"],
             "text" => Enum.join(Enum.filter([title, task["note"]], &is_binary/1), "\n")
           }
         end
@@ -261,8 +301,34 @@ defmodule CommaWeb.ProactiveResearch do
     )
   end
 
+  defp replay_today(kase, opts) do
+    case Keyword.get(opts, :now) do
+      %DateTime{} = dt ->
+        DateTime.to_date(dt)
+
+      %Date{} = d ->
+        d
+
+      _ ->
+        with iso when is_binary(iso) <- kase["now"],
+             {:ok, dt, _offset} <- DateTime.from_iso8601(iso) do
+          DateTime.to_date(dt)
+        else
+          _ -> nil
+        end
+    end
+  end
+
   defp build_env(memory_docs, pool_docs, web_search_fun, web_read_fun, opts \\ []) do
     memory_index = Keyword.get(opts, :memory_index) || build_doc_index(memory_docs)
+
+    local_memory_docs =
+      Keyword.get(opts, :local_memory_docs) ||
+        Enum.reject(memory_docs, &episode_path?(&1["path"]))
+
+    local_memory_index =
+      Keyword.get(opts, :local_memory_index) || build_doc_index(local_memory_docs)
+
     pool_index = Keyword.get(opts, :pool_index) || build_doc_index(pool_docs)
 
     %{
@@ -272,8 +338,8 @@ defmodule CommaWeb.ProactiveResearch do
         |> Enum.map(&memory_match/1)
       end,
       local_memory: fn spec ->
-        memory_docs
-        |> match_local_documents(spec, 2, memory_index)
+        local_memory_docs
+        |> match_local_documents(spec, 2, local_memory_index)
         |> Enum.map(&memory_match/1)
       end,
       pool: fn query ->
@@ -339,7 +405,7 @@ defmodule CommaWeb.ProactiveResearch do
     _ -> []
   end
 
-  defp read_runtime_memory_docs(agent) do
+  defp read_runtime_memory_docs(agent, today) do
     vfs =
       case AgentWorkspace.read_state(agent) do
         {:ok, %{vfs: map}} when is_map(map) -> map
@@ -359,10 +425,7 @@ defmodule CommaWeb.ProactiveResearch do
 
     episode_paths =
       paths
-      |> Enum.filter(
-        &(String.starts_with?(&1, "/memory/episodes/") and String.ends_with?(&1, ".md"))
-      )
-      |> Enum.reject(&String.starts_with?(&1, "/memory/scoped/"))
+      |> Enum.filter(&fresh_episode_path?(&1, today))
       |> Enum.sort(:desc)
       |> Enum.take(@memory_episode_limit)
 
@@ -439,11 +502,26 @@ defmodule CommaWeb.ProactiveResearch do
         "app" => item.app || item.toolkit || "pool",
         "title" => item.title || "",
         "url" => item.url,
+        "outcome" => get_in(item.attention || %{}, ["outcome"]),
+        "at" => pool_item_timestamp(item),
         "text" => text
       }
     end)
   rescue
     _ -> []
+  end
+
+  defp pool_item_timestamp(item) do
+    case get_in(item.facts || %{}, ["messageTimestamp"]) do
+      iso when is_binary(iso) and iso != "" ->
+        iso
+
+      _ ->
+        case item.changed_at || item.first_seen_at do
+          %DateTime{} = dt -> DateTime.to_iso8601(dt)
+          _ -> nil
+        end
+    end
   end
 
   defp read_runtime_station_docs(group_id, user_id, workspace) do
@@ -454,12 +532,19 @@ defmodule CommaWeb.ProactiveResearch do
         "app" => "station_task",
         "title" => row.title || "",
         "url" => row.url,
+        "outcome" => row.status,
+        "at" => unix_ms_to_iso(row.last_activity_at || row.created_at),
         "text" => Enum.join(Enum.filter([row.title, row.note], &is_binary/1), "\n")
       }
     end)
   rescue
     _ -> []
   end
+
+  defp unix_ms_to_iso(ms) when is_integer(ms),
+    do: ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+  defp unix_ms_to_iso(_other), do: nil
 
   defp replay_web_search(web_searches, web_pages, query) do
     query_down = String.downcase(query)
@@ -514,6 +599,8 @@ defmodule CommaWeb.ProactiveResearch do
       "app" => doc["app"],
       "title" => slice_utf8(doc["title"] || "", 160),
       "url" => doc["url"],
+      "outcome" => doc["outcome"],
+      "at" => doc["at"],
       "excerpt" => slice_utf8(doc["text"] || "", @max_snippet_bytes)
     }
     |> Map.reject(fn {_k, v} -> v in [nil, ""] end)

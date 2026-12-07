@@ -34,6 +34,20 @@ func TestPlanDigestDeterministic(t *testing.T) {
 	}
 }
 
+func TestPlanRejectsStepTimeoutBeyondReleaseJobBudget(t *testing.T) {
+	plan := testPlan(t, ModeOnline)
+	plan.PendingSteps[0].Execution.TimeoutSeconds = MaxStepTimeoutSeconds
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("a step at the budget must validate: %v", err)
+	}
+	// A step longer than the budget would outlive its release Job: Kubernetes
+	// kills the Pod first and the Postgres statement keeps running.
+	plan.PendingSteps[0].Execution.TimeoutSeconds = MaxStepTimeoutSeconds + 1
+	if err := plan.Validate(); err == nil || !strings.Contains(err.Error(), "exceeds the 1800 s step budget") {
+		t.Fatalf("over-budget step validated: %v", err)
+	}
+}
+
 func TestPlanPreservesManifestDependencyOrder(t *testing.T) {
 	repair := testMigrationStep("comma-20260723000014", "expand")
 	dependent := testMigrationStep("comma-20260723000007", "expand")

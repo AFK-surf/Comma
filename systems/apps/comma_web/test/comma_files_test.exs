@@ -152,8 +152,14 @@ defmodule CommaWeb.CommaFilesTest do
     # Parts go to the real blob store (S3 fake), keyed by the workspace.
     @impl true
     def begin_agent_file_upload(workspace, size) do
-      with {:ok, upload_id} <- SalixStore.Blob.begin_parts(workspace["id"], size) do
-        {:ok, %{upload_id: upload_id, part_size: SalixStore.Blob.upload_part_size()}}
+      case Process.get(:begin_agent_file_upload_result) do
+        nil ->
+          with {:ok, upload_id} <- SalixStore.Blob.begin_parts(workspace["id"], size) do
+            {:ok, %{upload_id: upload_id, part_size: SalixStore.Blob.upload_part_size()}}
+          end
+
+        override ->
+          override
       end
     end
 
@@ -747,6 +753,33 @@ defmodule CommaWeb.CommaFilesTest do
 
     assert other_owner.status == 404
     refute_received {:read_agent_file, _, _, _}
+  end
+
+  test "multipart upload billing refusal preserves exhaustion_scope through router send_error" do
+    %{session: session, workspace: workspace} = create_fixture("files-billing-scope@example.com")
+    group_id = workspace["default_group_id"]
+
+    Process.put(
+      :begin_agent_file_upload_result,
+      {:error,
+       {:billing_unavailable,
+        %{reason: "insufficient_credits", exhaustion_scope: :team_member_cap}}}
+    )
+
+    on_exit(fn -> Process.delete(:begin_agent_file_upload_result) end)
+
+    body =
+      :post
+      |> json_conn("/v1/comma/groups/#{group_id}/uploads", %{"size" => 1024})
+      |> user_auth(session["token"])
+      |> call()
+      |> expect_json(402)
+
+    assert body == %{
+             "error" => "billing_unavailable",
+             "reason" => "insufficient_credits",
+             "exhaustion_scope" => "team_member_cap"
+           }
   end
 
   defp create_fixture(email) do

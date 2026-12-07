@@ -51,9 +51,47 @@ export async function serveComma(m: Members, native: Connection): Promise<void> 
   });
 }
 
-/// What a desktop's station serves its owner on the mesh, until each further route is decided for a computer. The
-/// admin API is one for the whole machine, across every Workspace the app is signed in to.
-const servedToOwner = (method: string, path: string) => method.toUpperCase() === "GET" && path.split("?")[0] === "/overview";
+/// What a desktop's station serves its owner on the mesh: screens (handled above) plus the owner's Task and chat
+/// routes, scoped to the admitted Workspace (`admissions.hostOf(admitted.viewer.workspace)`). Machine-wide admin
+/// surfaces (Slack connects, updates, account management, previews) stay closed on device-mesh.
+export function servedToOwner(method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  const clean = path.split("?")[0] ?? "";
+  if (m === "GET") {
+    return (
+      clean === "/overview" ||
+      clean === "/events" ||
+      clean === "/chats" ||
+      clean === "/sessions" ||
+      clean === "/threads" ||
+      clean === "/jobs" ||
+      /^\/*sessions\/+[^/]+(?:\/+(?:timeline|files|parts|poster|widget-state))?\/*$/.test(clean) ||
+      /^\/*threads\/+[^/]+(?:\/+entries)?\/*$/.test(clean) ||
+      /^\/*jobs\/+[^/]+(?:\/+log)?\/*$/.test(clean)
+    );
+  }
+  if (m === "POST") {
+    return (
+      clean === "/sessions" ||
+      clean === "/threads" ||
+      clean === "/uploads" ||
+      clean === "/uploads/parts" ||
+      /^\/*sessions\/+[^/]+\/+(?:stop|evict|warm|settings|archive)\/*$/.test(clean) ||
+      /^\/*threads\/+[^/]+\/+(?:messages|sessions|run|archive)\/*$/.test(clean) ||
+      /^\/*jobs\/+[^/]+\/+stop\/*$/.test(clean)
+    );
+  }
+  if (m === "PUT") {
+    return /^\/*threads\/+[^/]+\/+(?:status|labels|title|read|dismissed|closed-card)\/*$/.test(clean);
+  }
+  if (m === "DELETE") {
+    return (
+      /^\/*sessions\/+[^/]+(?:\/+(?:archive|jobs))?\/*$/.test(clean) ||
+      /^\/*threads\/+[^/]+\/+archive\/*$/.test(clean)
+    );
+  }
+  return false;
+}
 
 /// What a client's connection to a desktop's own station is served by (device-mesh.ts): its owner, and no one else.
 /// `via`: how that connection runs now (a screen's view goes by it); `link`: what the native mesh says of it (a view's
@@ -78,7 +116,8 @@ export function deviceServing(m: Pick<Members, "admin" | "up"> & { screens?: Scr
       if (screen) return counted(await screen, open);
       // A Task's sandbox shows its Task's owner its screens, and no more of the station.
       if (admissions.looks || !servedToOwner(request.method, request.path)) return json(403, { error: "not served to this computer over the mesh" });
-      return answer(m, request.principal, request.method, request.path, request.headers, request.body, request.signal);
+      const host = admissions.hostOf(request.principal.viewer.workspace);
+      return answer(m, request.principal, request.method, request.path, request.headers, request.body, request.signal, host);
     },
     now: () => wall.now(),
     onError: (error) => log.info("mesh", "comma request failed", { error: (error as Error)?.message ?? String(error) }),
@@ -154,7 +193,7 @@ export async function serveDeviceComma(m: Pick<Members, "admin" | "up"> & { scre
 
 const json = (status: number, body: unknown): MeshReply => ({ status, headers: [["content-type", "application/json"]], body: Buffer.from(JSON.stringify(body)) });
 
-async function answer(m: Pick<Members, "admin" | "up">, admitted: Admitted, method: string, path: string, given: Headers, body: AsyncIterable<Uint8Array>, signal: AbortSignal): Promise<MeshReply> {
+async function answer(m: Pick<Members, "admin" | "up">, admitted: Admitted, method: string, path: string, given: Headers, body: AsyncIterable<Uint8Array>, signal: AbortSignal, host: string | null = null): Promise<MeshReply> {
   if (!path.startsWith("/") || path.includes("..")) return json(404, { error: "no such path" });
   if (!m.up()) return json(502, { error: "station unreachable: not started" });
   const parts: Buffer[] = [];
@@ -182,6 +221,7 @@ async function answer(m: Pick<Members, "admin" | "up">, admitted: Admitted, meth
     body: Buffer.concat(parts, size),
     viewer: admitted.viewer,
     lang: langOfCore(headers),
+    host,
   });
   const replyHeaders: Headers = Object.entries(response.headers).map(([k, v]) => [k, String(v)]);
   if (Buffer.isBuffer(response.body)) return { status: response.status, headers: replyHeaders, body: response.body };

@@ -1281,4 +1281,38 @@ describe("capture initialization ownership", () => {
     });
     await service.close();
   });
+
+  it.each(["cancel", "close"] as const)(
+    "aborts pending Drive target resolution when %s is called during startup",
+    async (action) => {
+      const { service, drive, native } = createService();
+      const entered = Promise.withResolvers<void>();
+      let receivedSignal: AbortSignal | undefined;
+      drive.target.mockImplementationOnce(
+        async (options?: { signal?: AbortSignal | undefined }) => {
+          receivedSignal = options?.signal;
+          entered.resolve();
+          await new Promise<void>((resolve) => {
+            if (options?.signal?.aborted) {
+              resolve();
+              return;
+            }
+            options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw new Error("Drive is unavailable. Open Drive and try again.");
+        }
+      );
+
+      const starting = service.start({ source: { kind: "system" } });
+      await entered.promise;
+      expect(receivedSignal?.aborted).toBe(false);
+
+      const stopping = service[action]();
+      await Promise.all([starting, stopping]);
+      expect(receivedSignal?.aborted).toBe(true);
+      await expect(service.state()).resolves.toMatchObject({ status: "idle" });
+      expect(native.taps).toHaveLength(0);
+      await service.close();
+    }
+  );
 });

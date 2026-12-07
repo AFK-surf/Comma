@@ -4,6 +4,8 @@ import {
   isSelectionAtToken,
   placeCaretAfterToken,
   placeCaretBefore,
+  snapCaretPastTrailingTokenSpacer,
+  stepArrowAcrossTokenSpacer,
 } from "../dom/caret";
 import {
   deleteAdjacentToken,
@@ -130,19 +132,19 @@ export function createKeyDownHandler(
       } else if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
         suppressedKeyUpRef.current = event.key;
+        editor.focus({ preventScroll: true });
         removeTokenAndCollapseWhitespace(tokenElement);
         setActiveTokenId(null);
         hideTokenTooltip(false);
         commitEditor();
-        editor.focus({ preventScroll: true });
         return;
       } else if (event.key === "Escape") {
         event.preventDefault();
         suppressedKeyUpRef.current = event.key;
         setActiveTokenId(null);
         hideTokenTooltip(false);
-        placeCaretAfterToken(tokenElement);
         editor.focus({ preventScroll: true });
+        placeCaretAfterToken(tokenElement);
         return;
       } else if (
         (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
@@ -179,6 +181,20 @@ export function createKeyDownHandler(
     }
 
     if (
+      (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      stepArrowAcrossTokenSpacer(editor, event.key)
+    ) {
+      event.preventDefault();
+      suppressedKeyUpRef.current = event.key;
+      context.menu.refreshMenu();
+      return;
+    }
+
+    if (
       (event.key === "Backspace" || event.key === "Delete") &&
       deleteAdjacentToken(event.key)
     ) {
@@ -193,6 +209,7 @@ export function createKeyDownHandler(
     if (event.shiftKey) {
       event.preventDefault();
       suppressedKeyUpRef.current = event.key;
+      snapCaretPastTrailingTokenSpacer(editor);
       insertTextAtSelection("\n");
       commitEditor();
       return;

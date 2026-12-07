@@ -35,4 +35,14 @@ defmodule Comma.OauthIdp.AuthorizeRequestsTest do
     assert {:ok, _consumed} = AuthorizeRequests.consume(request.id, user["id"])
     assert :error == AuthorizeRequests.consume(request.id, user["id"])
   end
+
+  test "delete_for_user removes only that user's authorize requests", %{user: user} do
+    {:ok, other} = Comma.Accounts.get_or_create_user_by_email("idp-ar-other@example.com")
+    mine = AuthorizeRequests.create!(attrs(user))
+    theirs = AuthorizeRequests.create!(attrs(other))
+
+    assert :ok = AuthorizeRequests.delete_for_user(user["id"], repo: Repo)
+    refute Repo.get(Request, mine.id)
+    assert Repo.get(Request, theirs.id)
+  end
 end

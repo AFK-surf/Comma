@@ -59,16 +59,23 @@ test "desktop shell: system events route and Drive saves go through the native h
   tester.frame(ms=16.0)
   let after_staging_link = signals::untracked(fn() { bridge.model.route.get() })
   bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  let saved : Array[(String, String)] = []
-  let prior_save = native.save_file
-  native.save_file = fn(name : String, bytes : Bytes) {
-    saved.push((name, bytes.to_string()))
-    true
-  }
+  // (a Drive file kept where downloads go through the native host's keep, its row told where it landed once the
+  // system has it; a host that keeps nothing and whose save refuses fails the row)
+  tester.set_env("MBUI_DOWNLOADS_DIR", "/home/lin/Downloads")
   let download = comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("synch:comma-drive:greet.ts"))
   bridge.act(download)
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  let saved : Array[(String, String)] = []
+  for k in tester.kept() {
+    saved.push((k.0, k.2.to_string()))
+  }
+  let prior_begin = native.kp_begin
+  let prior_save = native.save_file
+  native.kp_begin = fn(_name : String, _mime : String, _way : Int) { 0 }
   native.save_file = fn(_name : String, _bytes : Bytes) { false }
   bridge.act(download)
+  native.kp_begin = prior_begin
   native.save_file = prior_save
   let transfers = signals::untracked(fn() { bridge.model.ui.transfers.get() })
   let prior_auto_launch = native.auto_launch
@@ -97,7 +104,7 @@ test "desktop shell: system events route and Drive saves go through the native h
   debug_assert(after_staging_link == comma_app_state::Route::Home, "a matching system link opens Home")
   debug_assert(saved.length() == 1 && saved[0].0 == "greet.ts" && saved[0].1.starts_with("export function greet"), "Downloads receives the displayed name and the file bytes")
   debug_assert(transfers.length() == 2, "both requests have a result")
-  debug_assert(transfers[0].stage is comma_app_state::TransferStage::Moved(_), "successful save completes")
+  debug_assert(transfers[0].stage == comma_app_state::TransferStage::Moved("/home/lin/Downloads/greet.ts"), "successful save completes, its row the file's path")
   debug_assert(transfers[1].stage is comma_app_state::TransferStage::Refused(_), "a refused native write is shown as a failed transfer")
   debug_assert(launch_requests == [true], "request login launch through the system")
   debug_assert(!launch_at_login, "refused changes read the real system setting back")

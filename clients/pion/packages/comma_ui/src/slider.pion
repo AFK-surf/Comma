@@ -3,9 +3,12 @@
 // thumb there (`size-5 rounded-full border-2 border-slider-handle-border bg-slider-handle-bg shadow-md`, the brand
 // focus ring); `opacity-60` and the disabled handle while disabled. Dragged or stepped by the keys (headless slider).
 
+import "comma_icons"
 import "comma_tokens"
 import "headless"
+import "motion"
 import "signals"
+import "ui"
 import "view"
 
 ///|
@@ -35,6 +38,7 @@ pub fn slider_node(
       .height(view::Live::Is(Some(tw(5.0))))
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::NotAllowed } else if s.pressed() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
       let rail_inset = (tw(5.0) - tw(1.5)) / 2.0
       let _ = s.box(fn(r : view::View) -> Unit {
         let _ = r
@@ -76,5 +80,435 @@ pub fn slider_node(
         })
       })
     })
+  })
+}
+
+// (SettingsSliderField.tsx constants: unit-mass spring `motionNotchResize` (stiffness 520, damping 41 -> ratio ~0.9),
+// 400ms keyboard commit debounce, rubber-band factor 0.55, field edge stretch 0.30)
+let settings_slider_spring_stiffness : Double = 520.0
+
+let settings_slider_spring_ratio : Double = 0.9
+
+let settings_slider_spring_threshold : Double = 0.1
+
+let settings_slider_key_commit_ms : Double = 400.0
+
+let settings_slider_field_stretch : Double = 0.3
+
+fn slider_clamp_d(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn slider_rubber_band(distance : Double, limit : Double) -> Double {
+  if limit <= 0.0 || distance <= 0.0 {
+    return 0.0
+  }
+  (1.0 - 1.0 / (distance * 0.55 / limit + 1.0)) * limit
+}
+
+///|
+/// Pure shaping helper for `settings_slider_field_node`: applies edge rubber-banding past `least`/`most` (when
+/// `reduced_motion` is false) and magnetic detent snapping within `detent_distance` of `default_val`.
+/// Returns `(shaped_current, snapped)`.
+pub fn settings_slider_shape(
+  pulled : Double,
+  least : Double,
+  most : Double,
+  default_val : Double,
+  detent_distance~ : Double = 4.0,
+  rubber_band_distance~ : Double = 12.0,
+  reduced_motion~ : Bool = false,
+) -> (Double, Bool) {
+  if pulled < least {
+    let cur = if reduced_motion { least } else { least - slider_rubber_band(least - pulled, rubber_band_distance) }
+    return (cur, false)
+  }
+  if pulled > most {
+    let cur = if reduced_motion { most } else { most + slider_rubber_band(pulled - most, rubber_band_distance) }
+    return (cur, false)
+  }
+  if detent_distance > 0.0 && (pulled - default_val).abs() <= detent_distance {
+    return (default_val, true)
+  }
+  (pulled, false)
+}
+
+///|
+/// Comma's inspector-style settings slider field (`SettingsSliderField.tsx` / `SettingsSliderField.css`): a full-width
+/// field (`h-[36px] rounded-md bg-tertiary px-lg`) with an internal proportional fill bar, a default-value detent mark
+/// shown while dragging (highlighted in brand color when snapped within ±`detent_distance`), edge rubber-banding past
+/// `least`/`most`, `motionNotchResize` spring glide on press/release/reset/keys, 400ms debounced keyboard commits,
+/// label on the left, tabular value readout on the right, and a trailing secondary-gray Reset icon button disabled when
+/// already at `default_val`.
+pub fn settings_slider_field_node(
+  parent : view::View,
+  label : () -> String,
+  reset_label : () -> String,
+  value : () -> Double,
+  default_val : Double,
+  on_change : (Double) -> Unit,
+  on_commit : (Double) -> Unit,
+  least~ : Double = 0.0,
+  most~ : Double = 100.0,
+  step~ : Double = 1.0,
+  key_step~ : Double = 4.0,
+  key_page_step~ : Double = 16.0,
+  detent_distance~ : Double = 4.0,
+  rubber_band_distance~ : Double = 12.0,
+  format_value~ : (Double) -> String = fn(v : Double) { "\{v.round().to_int()}%" },
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  let _ = step
+  let span = if most > least { most - least } else { 1.0 }
+  let default_fraction = slider_clamp_d((default_val - least) / span, 0.0, 1.0)
+  let init_v = slider_clamp_d(signals::untracked(value), least, most)
+  let spring_val = motion::Eased::new(init_v)
+  let overscroll = motion::Eased::new(0.0)
+  let dragging = signals::signal(false)
+  let snapped = signals::signal(false)
+  let hand = signals::ref_new(false)
+  let committed = signals::ref_new(init_v.round())
+  let drag_current = signals::ref_new(init_v)
+  let drag_settled = signals::ref_new(init_v.round())
+  let drag_last_t = signals::ref_new(0.0)
+  let drag_last_v = signals::ref_new(init_v)
+  let drag_vel = signals::ref_new(0.0)
+  let pending_key_val : signals::Ref[Option[Double]] = signals::ref_new(None)
+  let pending_key_cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let field_h = comma_tokens::space_4xl + comma_tokens::space_xs
+
+  let commit_if_changed = fn(next : Double) -> Unit {
+    let clamped = slider_clamp_d(next.round(), least, most)
+    if (clamped - committed.v).abs() >= 0.5 {
+      committed.v = clamped
+      on_commit(clamped)
+    }
+  }
+  let cancel_key_timer = fn() -> Unit {
+    match pending_key_cancel.v {
+      Some(c) => {
+        c()
+        pending_key_cancel.v = None
+      }
+      None => ()
+    }
+  }
+  let flush_key_commit = fn() -> Unit {
+    cancel_key_timer()
+    match pending_key_val.v {
+      Some(v) => {
+        pending_key_val.v = None
+        commit_if_changed(v)
+      }
+      None => ()
+    }
+  }
+  let glide_to = fn(n : view::View, target : Double, velocity : Option[Double]) -> Unit {
+    if ui::reduced_motion() {
+      spring_val.put(target)
+    } else {
+      let spec = motion::spring(
+        ratio=settings_slider_spring_ratio,
+        stiffness=settings_slider_spring_stiffness,
+        threshold=settings_slider_spring_threshold,
+      )
+      match velocity {
+        Some(vel) => spring_val.go_by(n, target, spec, velocity=vel)
+        None => spring_val.go_by(n, target, spec)
+      }
+    }
+  }
+
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .alpha(view::Live::By(fn() { if disabled() { 0.6 } else { 1.0 } }))
+    let field_out : Array[view::View] = []
+    let _ = row.box(fn(s : view::View) -> Unit {
+      field_out.push(s)
+      let able = fn() { !disabled() }
+      let detent_alpha = eased_by(s, fn() { dragging.get() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      // Sync external value updates when not mid-drag or awaiting a debounced keyboard commit.
+      s.reacts(value, fn(ext : Double) -> Unit {
+        let clamped = slider_clamp_d(ext, least, most)
+        if !signals::untracked(fn() { dragging.get() }) && pending_key_val.v is None {
+          committed.v = clamped.round()
+          glide_to(s, clamped, None)
+        }
+      }, at_start=false)
+      // Flush pending debounced keyboard commit on blur.
+      s.reacts(fn() { s.focused() }, fn(f : Bool) -> Unit {
+        if !f {
+          flush_key_commit()
+        }
+      }, at_start=false)
+      // Flush any in-flight drag or debounced keyboard commit on unmount (Settings closing mid-interaction).
+      s.owns(fn() {
+        flush_key_commit()
+        if signals::untracked(fn() { dragging.get() }) {
+          dragging.set(false)
+          snapped.set(false)
+          commit_if_changed(drag_settled.v)
+        }
+      })
+      let _ = s
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(field_h)))
+      .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .clips(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .ground(view::Live::By(fn() { colors().bg_tertiary }))
+      .cursor(view::Live::By(fn() { Some(if disabled() { view::Cursor::Arrow } else { view::Cursor::ResizeX }) }))
+      .presses(view::Live::By(able))
+      .focusable(view::Live::By(able))
+      .says(view::Live::By(fn() {
+        let now = slider_clamp_d(value().round(), least, most)
+        let acts : Array[view::Action] = if disabled() { [] } else { [view::Action::Increment, view::Action::Decrement] }
+        Some(view::said(view::Role::Slider, label=label(), value=format_value(now), range=(least, now, most), actions=acts))
+      }))
+      // Elastic rubber-band shift when dragged past `least` or `most` (SettingsSliderField.tsx).
+      .shift(view::Live::By(fn() {
+        let ov = slider_clamp_d(overscroll.shown(s), -rubber_band_distance, rubber_band_distance)
+        if ov.abs() < 0.01 {
+          return (0.0, 0.0)
+        }
+        let (w, _) = s.laid_size()
+        if w <= 0.0 {
+          return (0.0, 0.0)
+        }
+        ((ov / span) * settings_slider_field_stretch * w * 0.5, 0.0)
+      }), ends=fn() { overscroll.end() })
+      .ring(view::Live::By(fn() { if s.focused() && !hand.v { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+      .on_step(fn(by : Int) -> Unit {
+        if disabled() {
+          return
+        }
+        hand.v = false
+        let base = pending_key_val.v.unwrap_or(slider_clamp_d(signals::untracked(value), least, most))
+        let next = slider_clamp_d((base + by.to_double() * key_step).round(), least, most)
+        cancel_key_timer()
+        pending_key_val.v = None
+        glide_to(s, next, None)
+        on_change(next)
+        commit_if_changed(next)
+      })
+      .on_drag(fn(d : view::Drag) -> Unit {
+        hand.v = true
+        match d.kind {
+          view::DragIs::Down => {
+            if disabled() || d.w <= 0.0 {
+              return
+            }
+            flush_key_commit()
+            let _ = s.ask_focus()
+            let pointed = slider_clamp_d(least + (d.x / d.w) * span, least, most)
+            let (cur, is_snapped) = settings_slider_shape(
+              pointed,
+              least,
+              most,
+              default_val,
+              detent_distance~,
+              rubber_band_distance~,
+              reduced_motion=ui::reduced_motion(),
+            )
+            let settled = slider_clamp_d(cur.round(), least, most)
+            drag_current.v = cur
+            drag_settled.v = settled
+            drag_last_t.v = d.at
+            drag_last_v.v = cur
+            drag_vel.v = 0.0
+            dragging.set(true)
+            snapped.set(is_snapped)
+            overscroll.put(0.0)
+            glide_to(s, cur, None)
+            on_change(settled)
+          }
+          view::DragIs::Moved => {
+            if !signals::untracked(fn() { dragging.get() }) || d.w <= 0.0 {
+              return
+            }
+            let pulled = least + (d.x / d.w) * span
+            let (cur, is_snapped) = settings_slider_shape(
+              pulled,
+              least,
+              most,
+              default_val,
+              detent_distance~,
+              rubber_band_distance~,
+              reduced_motion=ui::reduced_motion(),
+            )
+            let dt = d.at - drag_last_t.v
+            if dt > 0.0 {
+              let instant = (cur - drag_last_v.v) / dt * 1000.0
+              drag_vel.v = drag_vel.v * 0.6 + instant * 0.4
+            }
+            drag_last_t.v = d.at
+            drag_last_v.v = cur
+            drag_current.v = cur
+            let settled = slider_clamp_d(cur.round(), least, most)
+            drag_settled.v = settled
+            snapped.set(is_snapped)
+            let ov = if cur > most { cur - most } else if cur < least { cur - least } else { 0.0 }
+            overscroll.put(ov)
+            if spring_val.end() > d.at && !ui::reduced_motion() {
+              glide_to(s, slider_clamp_d(cur, least, most), None)
+            } else {
+              spring_val.put(slider_clamp_d(cur, least, most))
+            }
+            on_change(settled)
+          }
+          view::DragIs::Up | view::DragIs::Off => {
+            if !signals::untracked(fn() { dragging.get() }) {
+              return
+            }
+            let settled = drag_settled.v
+            let overshot = (settled - drag_current.v).abs() > 0.001
+            if overshot {
+              if ui::reduced_motion() {
+                overscroll.put(0.0)
+              } else {
+                let spec = motion::spring(
+                  ratio=settings_slider_spring_ratio,
+                  stiffness=settings_slider_spring_stiffness,
+                  threshold=settings_slider_spring_threshold,
+                )
+                overscroll.go_by(s, 0.0, spec, velocity=drag_vel.v)
+              }
+            } else {
+              overscroll.put(0.0)
+            }
+            glide_to(s, settled, if overshot { Some(drag_vel.v) } else { None })
+            on_change(settled)
+            commit_if_changed(settled)
+            dragging.set(false)
+            snapped.set(false)
+          }
+        }
+      }, captures=true)
+      .on_key(fn(k : view::Key) -> Bool {
+        if disabled() || !s.focused() || signals::untracked(fn() { dragging.get() }) {
+          return false
+        }
+        // Only allow no modifiers or Shift alone (Shift+Arrow uses `key_page_step`).
+        let shift_only = k.mods == ui::mod_shift_key
+        if k.mods != 0 && !shift_only {
+          return false
+        }
+        let from = pending_key_val.v.unwrap_or(spring_val.target())
+        let coarse = if shift_only { key_page_step } else { key_step }
+        // 3 Left, 4 Right, 5 Up, 6 Down, 8 Home, 9 End, 15 PageUp, 16 PageDown.
+        let to : Option[Double] = if k.code == 4 || k.code == 5 {
+          Some(from + coarse)
+        } else if k.code == 3 || k.code == 6 {
+          Some(from - coarse)
+        } else if k.code == 15 {
+          Some(from + key_page_step)
+        } else if k.code == 16 {
+          Some(from - key_page_step)
+        } else if k.code == 8 {
+          Some(least)
+        } else if k.code == 9 {
+          Some(most)
+        } else {
+          None
+        }
+        match to {
+          Some(raw_next) => {
+            hand.v = false
+            let next = slider_clamp_d(raw_next.round(), least, most)
+            glide_to(s, next, None)
+            cancel_key_timer()
+            pending_key_val.v = Some(next)
+            on_change(next)
+            pending_key_cancel.v = Some(ui::after(s, settings_slider_key_commit_ms, fn() {
+              pending_key_cancel.v = None
+              pending_key_val.v = None
+              commit_if_changed(next)
+            }))
+            true
+          }
+          None => false
+        }
+      })
+      // Background fill bar + default detent mark (`SettingsSliderField.css`).
+      let _ = s.box(fn(track : view::View) -> Unit {
+        let _ = track.over(view::Live::Is(true)).points(view::Live::Is(false)).row(view::Live::Is(true))
+        let _ = track.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .width_share(view::Live::By(fn() {
+            let cur = slider_clamp_d(spring_val.shown(s), least, most)
+            (cur - least) / span
+          }))
+          .height(view::Live::Is(Some(field_h)))
+          .ground(view::Live::By(fn() {
+            let a = if disabled() { 0.08 } else if dragging.get() || s.pressed() { 0.13 } else if s.pointed() { 0.11 } else { 0.08 }
+            alpha(colors().text_primary, a)
+          }))
+        })
+        let _ = track.box(fn(detent : view::View) -> Unit {
+          let detent_w = comma_tokens::space_xxs
+          let detent_h = comma_tokens::space_lg
+          let _ = detent
+          .over_at(view::Live::By(fn() {
+            let (tw_px, th_px) = track.laid_size()
+            let left = tw_px * default_fraction - detent_w * 0.5
+            let top = (th_px - detent_h) * 0.5
+            (Some(left), Some(top), None, None)
+          }))
+          .width(view::Live::Is(Some(detent_w)))
+          .height(view::Live::Is(Some(detent_h)))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(fn() { detent_alpha.shown(s) }))
+          .ground(view::Live::By(fn() {
+            let c = colors()
+            if snapped.get() { c.fg_brand_primary } else { c.fg_disabled }
+          }))
+        })
+      })
+      let _ = s.box(fn(lbl : view::View) -> Unit {
+        let _ = lbl
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .points(view::Live::Is(false))
+        .words(view::Live::By(label), look=words_in(comma_tokens::type_small, max_lines=1))
+        .ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+      let _ = s.box(fn(rd : view::View) -> Unit {
+        let _ = rd
+        .shrink(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .words(view::Live::By(fn() {
+          let shown = slider_clamp_d(spring_val.shown(s), least, most).round()
+          format_value(shown)
+        }), look=words_in(comma_tokens::type_small, max_lines=1))
+        .ink(view::Live::By(fn() { colors().text_secondary }))
+      })
+    })
+    let _ = icon_button_node(
+      row,
+      comma_icons::outlined_arrow_rotate_counter_clockwise,
+      reset_label,
+      fn() {
+        cancel_key_timer()
+        pending_key_val.v = None
+        if field_out.length() > 0 {
+          glide_to(field_out[0], default_val, None)
+        }
+        on_change(default_val)
+        commit_if_changed(default_val)
+      },
+      hierarchy=Hierarchy::SecondaryGray,
+      size=Size::Sm,
+      disabled=fn() { disabled() || (value() - default_val).abs() < 0.5 },
+    )
   })
 }

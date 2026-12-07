@@ -98,6 +98,25 @@ defmodule SalixCluster.SchedulesTest do
     end
   end
 
+  describe "upcoming_fire_ms/2" do
+    test "is the time people will see it fire: none while paused, the next cron run after a stale one" do
+      now = @t0 + :timer.hours(30)
+      once = %{"run_at" => now + 60_000, "created_at" => @t0}
+      assert Schedules.upcoming_fire_ms(once, now) == now + 60_000
+      assert Schedules.upcoming_fire_ms(Map.put(once, "status", "paused"), now) == nil
+
+      # Due interval windows fire on the next sweep.
+      interval = %{"interval_minutes" => 5, "created_at" => @t0}
+      assert Schedules.upcoming_fire_ms(interval, now) == now
+
+      # A cron occurrence older than the grace is skipped, not fired late.
+      cron = %{"cron" => "0 9 * * *", "timezone" => "UTC", "created_at" => @t0}
+      upcoming = Schedules.upcoming_fire_ms(cron, now)
+      assert upcoming > now
+      assert {:ok, ^upcoming} = SalixCluster.Cron.next_after_ms("0 9 * * *", now, "UTC")
+    end
+  end
+
   describe "due/1 math" do
     test "next fire is (last_run || created_at) + interval; boundary inclusive", %{
       id: id,

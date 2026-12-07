@@ -95,7 +95,24 @@ export class Compute {
     kernel.source("compute", {
       evictAfterMs: 0,
       start: (topic) => {
-        this.#shown.set(keyOf(topic), Compute.#empty());
+        const shown = Compute.#empty();
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#workspaceOf(account, String(topic.prefer ?? ""));
+          if (ws && !String(topic.after ?? "")) {
+            const cached = account.doc<{
+              workspace: string;
+              projection: NonNullable<ComputeValue["projection"]>;
+            }>(`compute:${ws}:`)?.value;
+            if (cached && cached.workspace === ws) {
+              shown.workspace = ws;
+              shown.projection = cached.projection;
+              shown.creation = account.meta<Creation>(creationKey(ws)) ?? null;
+              shown.deletion = this.#savedDeletion(account, ws);
+            }
+          }
+        }
+        this.#shown.set(keyOf(topic), shown);
         this.#live.run(topic, this.#keep(topic));
       },
       stop: (topic) => {
@@ -165,7 +182,14 @@ export class Compute {
           const environment = params.string(p, "environment");
           const raw = (p as { name?: unknown }).name;
           const name = typeof raw === "string" ? raw.trim().slice(0, 80) : "";
-          return this.#create(workspace, environment, name);
+          return this.#create(workspace, environment, name).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (!this.#hasShown(workspace))
+                  this.#ctx.session.current()?.deleteDoc(`compute:${workspace}:`);
+              })
+            )
+          );
         },
       },
       "compute.workload": {
@@ -231,6 +255,13 @@ export class Compute {
             "POST",
             `${workloadPath(workspace, id)}/retry`,
             { generation }
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (!this.#hasShown(workspace))
+                  this.#ctx.session.current()?.deleteDoc(`compute:${workspace}:`);
+              })
+            )
           );
         },
       },
@@ -243,7 +274,14 @@ export class Compute {
           // The last rename wins: the server compares no revision.
           return this.#change(workspace, "PATCH", workloadPath(workspace, id), {
             name,
-          });
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (!this.#hasShown(workspace))
+                  this.#ctx.session.current()?.deleteDoc(`compute:${workspace}:`);
+              })
+            )
+          );
         },
       },
       "compute.delete": {
@@ -259,10 +297,24 @@ export class Compute {
             generation,
             typeof given === "string" ? given : undefined,
             (p as { confirmLegacy?: unknown }).confirmLegacy === true
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (!this.#hasShown(workspace))
+                  this.#ctx.session.current()?.deleteDoc(`compute:${workspace}:`);
+              })
+            )
           );
         },
       },
     });
+  }
+
+  #hasShown(workspace: string): boolean {
+    for (const shown of this.#shown.values()) {
+      if (shown.workspace === workspace) return true;
+    }
+    return false;
   }
 
   static #empty(): Shown {
@@ -412,6 +464,12 @@ export class Compute {
           return;
         }
         shown.projection = projection.value;
+        if (!String(topic.after ?? ""))
+          account.value.putDoc(
+            `compute:${workspace}:`,
+            { workspace, projection: projection.value },
+            ctx.now()
+          );
         let progressed = false;
         let anyPreparing = false;
         for (const w of projection.value.workloads) {

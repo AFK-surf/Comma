@@ -706,12 +706,17 @@ export class Plugins {
     if (topic.workspace) return topic.workspace as string;
     const list = this.#workspaces.list(account);
     if (!list) return null;
-    const resolved = this.#workspaces.resolveForAccount(
-      account,
-      typeof topic.prefer === "string" ? topic.prefer : ""
-    );
+    const prefer = typeof topic.prefer === "string" ? topic.prefer : "";
+    const resolved = this.#workspaces.resolveForAccount(account, prefer);
     if (resolved && workspaceUsable(resolved)) return resolved.id;
-    return list.find(workspaceUsable)?.id ?? "";
+    // Never fall back from a lost or provisioning Team Workspace to another workspace.
+    if (resolved?.kind === "team") return "";
+    const lost = this.#workspaces.lost(account);
+    if (lost && (!prefer || prefer === lost.id)) return "";
+    return (
+      list.find((workspace) => workspaceUsable(workspace) && workspace.kind !== "team")
+        ?.id ?? ""
+    );
   }
 
   /**
@@ -741,14 +746,15 @@ export class Plugins {
         const account = yield* this.#ctx.session.account().pipe(Effect.option);
         if (Option.isNone(account)) return;
         let ok = true;
-        if (!topic.workspace) {
+        let workspace = this.#workspaceOf(topic, account.value);
+        if (!topic.workspace && !workspace) {
           ok = yield* this.#workspaces.refresh().pipe(
             Effect.as(true),
             Effect.orElseSucceed(() => false)
           );
+          workspace = this.#workspaceOf(topic, account.value);
         }
-        const workspace = this.#workspaceOf(topic, account.value);
-        if (workspace && !topic.workspace)
+        if (workspace !== null && !topic.workspace)
           this.#following.set(topicKey(topic), workspace);
         if (workspace) {
           ok = yield* this.#refreshCatalog(workspace, Priority.shown).pipe(

@@ -121,7 +121,25 @@ export class Recommendations {
     const { kernel } = ctx;
     kernel.source("recommendations", {
       start: (topic) => {
-        this.#shown.set(keyOf(topic), Recommendations.#empty(String(topic.workspace)));
+        const shown = Recommendations.#empty(String(topic.workspace));
+        const account = ctx.session.current();
+        if (account) {
+          const ws =
+            shown.workspace ||
+            this.#workspaces.resolveForAccount(account, "")?.id ||
+            "";
+          if (ws) {
+            const cached = account.doc<RecommendationEnvelope>(
+              `recommendations:${ws}`
+            )?.value;
+            if (cached) {
+              shown.workspace = ws;
+              shown.envelope = cached;
+              shown.generation = cached.snapshot?.generation ?? null;
+            }
+          }
+        }
+        this.#shown.set(keyOf(topic), shown);
         this.#live.run(topic, this.#keep(topic, true));
       },
       stop: (topic) => {
@@ -131,7 +149,26 @@ export class Recommendations {
       compute: (topic): Value => ({ ok: this.#value(topic) }),
     });
     kernel.source("proactive", {
-      start: (topic) => this.#proactiveLive.run(topic, this.#readProactive(topic)),
+      start: (topic) => {
+        const prefer = String(topic.prefer ?? "");
+        const account = ctx.session.current();
+        if (account) {
+          const ws = this.#workspaces.resolveForAccount(account, prefer);
+          if (ws) {
+            const cached = account.doc<{ enabled: boolean }>(
+              `proactive:${ws.group_id}`
+            )?.value;
+            if (cached && typeof cached.enabled === "boolean") {
+              this.#proactive.set(prefer, {
+                kind: "ready",
+                groupId: ws.group_id,
+                enabled: cached.enabled,
+              });
+            }
+          }
+        }
+        this.#proactiveLive.run(topic, this.#readProactive(topic));
+      },
       stop: (topic) => {
         this.#proactiveLive.stop(topic);
         this.#proactive.delete(String(topic.prefer ?? ""));
@@ -321,6 +358,13 @@ export class Recommendations {
               ),
               Effect.tap((saved) =>
                 Effect.sync(() => {
+                  ctx.session
+                    .current()
+                    ?.putDoc(
+                      `proactive:${group}`,
+                      { enabled: saved.enabled },
+                      ctx.now()
+                    );
                   this.#proactive.set(prefer, {
                     kind: "ready",
                     groupId: group,
@@ -385,6 +429,9 @@ export class Recommendations {
 
   /** A settings answer: every showing of that workspace takes it. */
   #adopt(workspace: string, envelope: RecommendationEnvelope): void {
+    this.#ctx.session
+      .current()
+      ?.putDoc(`recommendations:${workspace}`, envelope, this.#ctx.now());
     for (const topic of this.#topics(workspace)) {
       const shown = this.#shown.get(keyOf(topic));
       if (!shown) continue;
@@ -433,9 +480,12 @@ export class Recommendations {
         if (Option.isNone(account)) return;
         if (!shown.workspace) {
           // No workspace named: the account's first.
-          yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
           shown.workspace =
-            this.#workspaces.resolveForAccount(account.value, "")?.id ?? "";
+            (yield* this.#workspaces.resolveOrRefresh(
+              account.value,
+              "",
+              Priority.shown
+            ))?.id ?? "";
           if (!shown.workspace) {
             shown.failure = "unavailable";
             this.#changed(topic);
@@ -457,6 +507,7 @@ export class Recommendations {
         if (this.#shown.get(key) !== shown) return;
         if (Option.isSome(answer)) {
           const next = answer.value;
+          account.value.putDoc(`recommendations:${shown.workspace}`, next, ctx.now());
           shown.pollFailures = 0;
           const generation = next.snapshot?.generation ?? null;
           const generationChanged = generation !== shown.generation;
@@ -537,6 +588,9 @@ export class Recommendations {
         ),
         Effect.tap((result) =>
           Effect.gen({ self: this }, function* () {
+            ctx.session
+              .current()
+              ?.putDoc(`recommendations:${workspace}`, result.envelope, ctx.now());
             yield* done((shown) => {
               shown.lastLoadedAt = ctx.now();
               shown.serverRefreshing = result.envelope.state === "refreshing";
@@ -597,9 +651,11 @@ export class Recommendations {
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
-      yield* this.#workspaces.refresh(Priority.shown).pipe(Effect.ignore);
-      const workspace =
-        this.#workspaces.resolveForAccount(account.value, prefer) ?? null;
+      const workspace = yield* this.#workspaces.resolveOrRefresh(
+        account.value,
+        prefer,
+        Priority.shown
+      );
       let value: ProactiveValue;
       if (!workspace) value = { kind: "failed" };
       else {
@@ -620,6 +676,12 @@ export class Recommendations {
           : saved.failure.status === 403
             ? { kind: "owner-only" }
             : { kind: "failed" };
+        if (value.kind === "ready")
+          account.value.putDoc(
+            `proactive:${workspace.group_id}`,
+            { enabled: value.enabled },
+            ctx.now()
+          );
       }
       this.#proactive.set(prefer, value);
       this.#invalidateProactive(prefer);

@@ -106,7 +106,7 @@ defmodule SalixWeb.EnvDispatch do
   @android_default_lease_seconds 900
   @cloud_vm_after_first_cursor "cloud-vm:registry-first-page"
 
-  @public_device_fields ~w(device_id device_kind environment_id alias name description capabilities os arch status connected_at disconnected_at updated_at environments connector_health connector_health_updated_at device_runtimes)
+  @public_device_fields ~w(device_id device_kind station_id environment_id alias name description capabilities os arch status connected_at disconnected_at updated_at environments connector_health connector_health_updated_at device_runtimes)
 
   def create_device_install(agent_id, name, requester \\ nil) do
     with {:ok, %{"role" => "router"} = agent} <- SalixAgent.Control.get_record(agent_id) do
@@ -152,7 +152,7 @@ defmodule SalixWeb.EnvDispatch do
     with {:ok, %{group_id: group_id, tenant_id: tenant_id}} <-
            ok_or(agent_scope(agent_id), :no_environment),
          {:ok, page} <- page_devices_with_cloud_vm(group_id, tenant_id, opts, agent_id) do
-      {:ok, page}
+      {:ok, %{page | devices: Enum.map(page.devices, &put_tasks_readiness/1)}}
     end
   end
 
@@ -907,7 +907,7 @@ defmodule SalixWeb.EnvDispatch do
   defp device_summary(device) do
     Map.take(
       device,
-      ~w(device_id device_kind alias name description os arch status capabilities updated_at)
+      ~w(device_id device_kind station_id alias name description os arch status capabilities updated_at)
     )
   end
 
@@ -1091,7 +1091,26 @@ defmodule SalixWeb.EnvDispatch do
     end
   end
 
-  defp public_device(device), do: Map.take(device, @public_device_fields)
+  defp public_device(device),
+    do: device |> Map.take(@public_device_fields) |> put_tasks_readiness()
+
+  # Whether a connected device takes Tasks, as its Devices page says it, from
+  # its public fields alone. Said only while connected: `status` says when a
+  # device is not, and a Cloud VM that sleeps still takes a Task.
+  defp put_tasks_readiness(%{"status" => "connected"} = public),
+    do: Map.put(public, "tasks_readiness", tasks_readiness(public["capabilities"]))
+
+  defp put_tasks_readiness(public), do: public
+
+  # A station whose computer is below Full access reports no Tasks capability,
+  # whatever station it runs (`metadataMessage` in
+  # systems/station/src/connector/connector.ts): its user raises Access and
+  # installs nothing. The Devices page reads `access` first in the same way.
+  defp tasks_readiness(%{"access" => access}) when access in ~w(off read),
+    do: "device_needs_access"
+
+  defp tasks_readiness(capabilities),
+    do: SalixStore.StationReadiness.tasks_readiness(capabilities)
 
   defp put_persistence_scope(entry) do
     if cloud_vm_entry?(entry) do

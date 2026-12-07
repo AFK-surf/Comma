@@ -33,6 +33,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     history_known: false,
     reply_to: None,
     reply_for: Map::new(),
+    participant_status: None,
   }
 }
 
@@ -401,24 +402,68 @@ fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_p
 
 // --- Composer & sending ------------------------------------------------------------------------------------------
 
+///|
+/// How long typed words wait before they are written to the device's store: a burst of keystrokes is one write.
+pub let DRAFT_FLUSH_MS : Int64 = 500L
+
+// The composer's unsent words for `conv` (a conversation's id, or a key of the app's own such as Home's
+// `home:<workspace>`), kept for this account on the device whether or not the conversation is open: written
+// `DRAFT_FLUSH_MS` after the typing (one write for a burst); "" (sent, or all of it deleted) lets them go at once.
 fn Core::set_composer(self : Core, conv : String, text : String) -> Unit {
+  if self.account_key != "" {
+    let k = self.acct_key("draft:" + conv)
+    if text == "" {
+      self.drafts_unsaved.remove(k)
+      if self.kept.get(k) != None {
+        self.kept.remove(k)
+        self.emit(Effect::StoreDelete(k))
+      }
+    } else if self.kept.get(k) != Some(text) {
+      self.kept.set(k, text)
+      self.drafts_unsaved.set(k, text)
+      if self.drafts_timer.is_none() {
+        self.drafts_timer = Some(self.set_timer(Timer::DraftFlush, DRAFT_FLUSH_MS))
+      }
+    }
+  }
   match self.chats.get(conv) {
     Some(c) => {
       c.composer = text
-      if self.account_key != "" {
-        let k = self.acct_key("draft:" + conv)
-        if text == "" {
-          self.kept.remove(k)
-          self.emit(Effect::StoreDelete(k))
-        } else {
-          self.kept.set(k, text)
-          self.emit(Effect::StorePut(k, text))
-        }
-      }
       self.ver_chats = self.ver_chats + 1
     }
     None => ()
   }
+}
+
+// The unsent words typed since the last write, written (those let go since, or of an account signed out, are not).
+fn Core::flush_drafts(self : Core) -> Unit {
+  self.drafts_timer = None
+  for k in self.drafts_unsaved.keys() {
+    match (self.drafts_unsaved.get(k), self.kept.get(k)) {
+      (Some(v), Some(now)) if v == now => self.emit(Effect::StorePut(k, v))
+      _ => ()
+    }
+  }
+  self.drafts_unsaved.clear()
+}
+
+///|
+/// The composers' unsent words this account keeps on the device: (conversation or key, words) each.
+pub fn Core::drafts(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if self.account_key == "" {
+    return out
+  }
+  let prefix = self.acct_key("draft:")
+  for k in self.kept.keys() {
+    if k.starts_with(prefix) {
+      match self.kept.get(k) {
+        Some(v) if v != "" => out.push((k.slice(prefix.length(), k.length()), v))
+        _ => ()
+      }
+    }
+  }
+  out
 }
 
 fn Core::send(self : Core, conv : String) -> Unit {
@@ -432,6 +477,11 @@ fn Core::send(self : Core, conv : String) -> Unit {
   }
   let crid = self.random_id("cr")
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+  // Sending new input clears non-active participant error/stopped banners (`conversationChannel.ts`).
+  match c.participant_status {
+    Some(ps) if ps.state != "active" => c.participant_status = None
+    _ => ()
+  }
   // (the reply target goes with this send, and with its retries, once)
   match c.reply_to {
     Some(r) => {
@@ -450,7 +500,7 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
   // A card's answer goes as its `question_answer` (cards.pion), under the same request id each time.
   let body = match self.live.card_answers.get(crid) {
     Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
-    None => comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone)
+    None => comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
   }
   match self.api_request("POST", comma_protocol::send_message_path(c.group_id, c.conversation_id), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
     Some(_) => ()
@@ -786,6 +836,22 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     self.restart_chat_stream(c)
     return
   }
+  if is_ev("participant_status") {
+    match ev.participant_status {
+      Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
+      _ => ()
+    }
+    return
+  }
+  if is_ev("participant_status_cleared") {
+    if ev.conversation_id == Some(c.conversation_id) && ev.reason == Some("owner_unavailable") {
+      match (c.participant_status, ev.participant_id) {
+        (Some(cur), Some(pid)) if cur.participant_id == pid => c.participant_status = None
+        _ => ()
+      }
+    }
+    return
+  }
   if !is_ev("snapshot") {
     return
   }
@@ -805,4 +871,8 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
   }
   c.error = None
   c.presentation = comma_protocol::reconcile_draft_snapshot(c.presentation, c.incarnation, ev.participant_draft)
+  match ev.participant_status {
+    Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
+    _ => ()
+  }
 }

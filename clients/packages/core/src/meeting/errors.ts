@@ -34,6 +34,12 @@ function billingReason(detail: unknown): string | undefined {
   return typeof reason === "string" ? reason : undefined;
 }
 
+function billingExhaustionScope(detail: unknown): string | undefined {
+  if (typeof detail !== "object" || detail === null) return undefined;
+  const scope = (detail as { exhaustion_scope?: unknown }).exhaustion_scope;
+  return typeof scope === "string" ? scope : undefined;
+}
+
 export function meetingSubmissionError(
   stage: MeetingSubmissionStage,
   error: unknown,
@@ -41,14 +47,22 @@ export function meetingSubmissionError(
 ): string {
   let detail = "Unexpected failure. Retry this meeting.";
   if (error instanceof CoreError) {
+    if (error.code === "workspace_lost")
+      return messages.workspace_lost_title({}, { locale });
     if (
       error.status === 402 ||
       error.code === "billing_unavailable" ||
       error.code === "budget_exhausted"
     ) {
       const reason = billingReason(error.detail);
-      if (reason === "insufficient_credits" || error.code === "budget_exhausted")
+      const scope = billingExhaustionScope(error.detail);
+      if (reason === "insufficient_credits" || error.code === "budget_exhausted") {
+        if (scope === "team_member_cap")
+          return messages.billing_team_member_cap_detail({}, { locale });
+        if (scope === "team_pool_exhausted" || scope === "org_spend_cap_exceeded")
+          return messages.billing_team_pool_exhausted_detail({}, { locale });
         return messages.meeting_submission_insufficient_credits({}, { locale });
+      }
       if (reason === "account_inactive")
         return messages.meeting_submission_account_inactive({}, { locale });
       if (reason === "missing_account")

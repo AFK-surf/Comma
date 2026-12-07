@@ -680,4 +680,116 @@ defmodule CommaWeb.StationDeviceMeshTest do
     settle()
     refute_received {:asked, "station_mesh", _}
   end
+
+  test "unenrolled desktop tasks appear in Conversations.station_tasks/3 only for the device owner and reject inactive workspaces",
+       ctx do
+    assert %{"ok" => true, "mesh" => %{"owner" => owner_id}} =
+             connect_and_prove(ctx.workspace, ctx.user["id"], %{"mesh" => true})
+
+    assert owner_id == ctx.user["id"]
+    pid = Process.get(:device_mesh_connector)
+    group = ctx.workspace.salix_group_id
+
+    {:ok, other} = Accounts.create_user(%{"email" => email("other-member")})
+    member!(ctx.workspace, other, "member")
+
+    parent = SystemsRuntime.Proc.self()
+
+    other_sub =
+      SystemsRuntime.Proc.spawn(fn ->
+        :ok = SalixWeb.StationTaskIndex.subscribe(group, SystemsRuntime.Proc.self(), other["id"])
+        SystemsRuntime.Proc.send(parent, :other_subscribed)
+
+        SystemsRuntime.Proc.receive do
+          msg -> SystemsRuntime.Proc.send(parent, {:other_got, msg})
+        end
+      end)
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.alive?(other_sub), do: SystemsRuntime.Proc.exit(other_sub, :kill)
+    end)
+
+    settle_receive(:other_subscribed)
+
+    :ok =
+      SalixWeb.StationTaskIndex.subscribe(group, SystemsRuntime.Proc.self(), ctx.user["id"])
+
+    now = SystemsClock.system_time(:millisecond)
+
+    page = %{
+      "epoch" => "desk-e1",
+      "reset" => true,
+      "since" => 0,
+      "through" => 1,
+      "rows" => [
+        %{
+          "thread" => "EMBER/42",
+          "title" => "Fix desktop task list",
+          "status" => "in_progress",
+          "created_by" => ctx.user["email"],
+          "created_at" => now - 1_000,
+          "last_activity_at" => now,
+          "runtime" => "claude",
+          "model" => "opus",
+          "rev" => 1
+        }
+      ]
+    }
+
+    WebSockex.cast(
+      pid,
+      {:send,
+       %{"type" => "request", "id" => "desk-idx-1", "method" => "task.index", "params" => page}}
+    )
+
+    settle_receive(
+      {:answer, "desk-idx-1",
+       %{"type" => "response", "result" => %{"epoch" => "desk-e1", "through" => 1}}}
+    )
+
+    assert_received {:station_tasks_invalidated, ^group}
+    refute_received {:other_got, _}
+
+    # Wire a control-plane router agent onto the Group so Comma.Conversations.station_tasks/3
+    # resolves the Workspace scope through the real CommaWeb.SalixClient.
+    router =
+      SalixAgent.TestSupport.create_control_agent!(ctx.workspace.salix_router_agent_id, %{
+        "tenant_id" => ctx.workspace.salix_tenant_id,
+        "group_id" => group,
+        "role" => "router"
+      })
+
+    SalixAgent.TestSupport.create_control_group!(group, %{"router_agent_id" => router["agent_id"]})
+
+    # End-to-end through Comma.Conversations.station_tasks/3 -> CommaWeb.SalixClient ->
+    # SalixEnv.Control.page_owned_environments/4 -> SalixWeb.StationTaskIndex.list/2.
+    assert {:ok, %{"tasks" => [%{"thread" => "EMBER/42", "title" => "Fix desktop task list"}]}} =
+             Comma.Conversations.station_tasks(ctx.user, %{}, group)
+
+    assert {:ok, []} =
+             CommaWeb.SalixClient.list_station_tasks(%{
+               "salix_tenant_id" => ctx.workspace.salix_tenant_id,
+               "default_group_id" => group,
+               "viewer_user_id" => other["id"]
+             })
+
+    # An inactive (suspended) workspace rejects owned desktop task.index pushes.
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^ctx.workspace.id),
+      set: [status: "suspended"]
+    )
+
+    WebSockex.cast(
+      pid,
+      {:send,
+       %{
+         "type" => "request",
+         "id" => "desk-idx-2",
+         "method" => "task.index",
+         "params" => %{page | "reset" => false, "since" => 1, "through" => 2, "rows" => []}
+       }}
+    )
+
+    settle_receive({:answer, "desk-idx-2", %{"type" => "error", "error" => "not_this_group"}})
+  end
 end

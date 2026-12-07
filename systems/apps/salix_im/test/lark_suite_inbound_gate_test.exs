@@ -749,5 +749,169 @@ defmodule SalixIM.LarkSuiteInboundGateTest do
       refute router_input?(group_id, source(connect, "om_p2p"))
       refute_received {:mirror, _kind, _row}
     end
+
+    @tag provider: provider, kind: "standard"
+    test "#{provider}: deny_external blocks external and missing-tenant actors before mirror, triage, Router, or join requests",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+      connect = Map.put(connect, "tenant_key", "tk_gate")
+      lead_key = "provider_user|#{connect["connect_id"]}|#{@lead}"
+
+      # Even with restricted: false (or restricted: true with leads), external actors
+      # are denied hard: no mirror, no Router, and no whitelist request card.
+      for restricted <- [false, true] do
+        SalixAgent.TestSupport.create_control_group!(group_id, %{
+          "lead_principals" => [lead_key],
+          "inbound_whitelist" => %{
+            "restricted" => restricted,
+            "members" => [],
+            "deny_external" => true
+          }
+        })
+
+        external_mention =
+          put_in(mention("om_ext_m_#{restricted}"), ["event", "sender", "tenant_key"], "tk_ext")
+
+        missing_tenant_mention = mention("om_notk_#{restricted}")
+
+        external_p2p =
+          put_in(p2p("om_ext_p2p_#{restricted}"), ["event", "sender", "tenant_key"], "tk_ext")
+
+        external_card =
+          put_in(card("om_ext_card_#{restricted}"), ["event", "operator", "tenant_key"], "tk_ext")
+
+        external_join =
+          put_in(
+            chat_join("ev_ext_join_#{restricted}"),
+            ["event", "operator_tenant_key"],
+            "tk_ext"
+          )
+
+        cross_tenant_menu =
+          put_in(menu("ev_ext_menu_#{restricted}"), ["header", "tenant_key"], "tk_ext")
+
+        for env <- [
+              external_mention,
+              missing_tenant_mention,
+              external_p2p,
+              external_card,
+              external_join,
+              cross_tenant_menu
+            ] do
+          assert {:deny, :external_sender} =
+                   SalixIM.LarkSuiteInboundGate.admit(provider, connect, env)
+        end
+
+        for deliver <- [&socket/3, &request_url/3] do
+          assert ignored_answer?(
+                   provider,
+                   deliver.(provider, connect, external_mention),
+                   :external_sender
+                 )
+
+          assert ignored_answer?(
+                   provider,
+                   deliver.(provider, connect, external_p2p),
+                   :external_sender
+                 )
+        end
+
+        refute router_input?(group_id, source(connect, "om_ext_m_#{restricted}"))
+        refute router_input?(group_id, source(connect, "om_ext_p2p_#{restricted}"))
+        refute_received {:mirror, _kind, _row}
+        refute_received {:open_api, "POST", ["im", "v1", "messages"], _body}
+      end
+
+      # Same-tenant actors pass the external check (including bot menus, which carry
+      # no operator.tenant_key in the platform schema) and non-actor events pass.
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "inbound_whitelist" => %{
+          "restricted" => false,
+          "members" => [],
+          "deny_external" => true
+        }
+      })
+
+      internal_mention =
+        put_in(mention("om_int_m"), ["event", "sender", "tenant_key"], "tk_gate")
+
+      internal_card =
+        put_in(card("om_int_card"), ["event", "operator", "tenant_key"], "tk_gate")
+
+      internal_join =
+        put_in(chat_join("ev_int_join"), ["event", "operator_tenant_key"], "tk_gate")
+
+      internal_menu = menu("ev_int_menu")
+
+      for env <- [internal_mention, internal_card, internal_join, internal_menu, recall("om_r")] do
+        assert :allow = SalixIM.LarkSuiteInboundGate.admit(provider, connect, env)
+      end
+
+      assert {:ok, _} = socket(provider, connect, internal_mention)
+      assert router_input?(group_id, source(connect, "om_int_m"))
+
+      # CatchUp envelopes preserve header.tenant_key and sender.tenant_key so
+      # reconnect catch-up admits internal senders and blocks external ones.
+      catch_up_internal =
+        SalixIM.LarkSocket.CatchUp.envelope(connect, %{
+          "message_id" => "om_cu_int",
+          "chat_id" => @chat,
+          "chat_type" => "group",
+          "msg_type" => "text",
+          "body" => %{"content" => Jason.encode!(%{"text" => "hello"})},
+          "sender" => %{
+            "id" => @human,
+            "sender_type" => "user",
+            "tenant_key" => "tk_gate"
+          }
+        })
+
+      catch_up_external =
+        SalixIM.LarkSocket.CatchUp.envelope(connect, %{
+          "message_id" => "om_cu_ext",
+          "chat_id" => @chat,
+          "chat_type" => "group",
+          "msg_type" => "text",
+          "body" => %{"content" => Jason.encode!(%{"text" => "hello"})},
+          "sender" => %{
+            "id" => @human,
+            "sender_type" => "user",
+            "tenant_key" => "tk_ext"
+          }
+        })
+
+      assert :allow = SalixIM.LarkSuiteInboundGate.admit(provider, connect, catch_up_internal)
+
+      assert {:deny, :external_sender} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, catch_up_external)
+    end
+
+    @tag provider: provider, kind: "standard"
+    test "#{provider}: department_principals admits department members on standard Groups but never bypasses cxo",
+         ctx do
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+      key = "provider_user|#{connect["connect_id"]}|#{@human}"
+
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "inbound_whitelist" => %{"restricted" => true, "members" => []},
+        "department_principals" => [key]
+      })
+
+      assert :allow = SalixIM.LarkSuiteInboundGate.admit(provider, connect, mention("om_dept"))
+      assert {:ok, _} = socket(provider, connect, mention("om_dept"))
+      assert router_input?(group_id, source(connect, "om_dept"))
+
+      # cxo Groups still admit only inbound_whitelist.members (org owners).
+      SalixAgent.TestSupport.create_control_group!(group_id, %{
+        "project_kind" => "cxo",
+        "inbound_whitelist" => %{"restricted" => true, "members" => []},
+        "department_principals" => [key]
+      })
+
+      assert {:deny, :not_in_inbound_whitelist} =
+               SalixIM.LarkSuiteInboundGate.admit(provider, connect, p2p("om_cxo_dept"))
+    end
   end
 end

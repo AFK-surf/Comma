@@ -27,17 +27,14 @@ defmodule SalixWeb.CapabilityRequestSSE do
 
       case CapabilityRequests.list_group(group_id, tenant_id, status: "pending") do
         {:ok, requests} ->
-          conn =
-            conn
-            |> put_resp_header("content-type", "text/event-stream")
-            |> put_resp_header("cache-control", "no-cache")
-            |> put_resp_header("x-accel-buffering", "no")
-            |> send_chunked(200)
+          conn = put_resp_header(conn, "cache-control", "no-cache")
 
-          case emit_all(conn, Enum.map(requests, &{"request_upsert", &1})) do
-            {:ok, conn} -> loop(conn, group_id, tenant_id)
-            {:error, _reason} -> conn
-          end
+          SalixWeb.EventStream.open(conn, SalixWeb.EventStreams, fn conn ->
+            case emit_all(conn, Enum.map(requests, &{"request_upsert", &1})) do
+              {:ok, conn} -> loop(conn, group_id, tenant_id)
+              {:error, _reason} -> conn
+            end
+          end)
 
         {:error, reason} ->
           conn
@@ -59,6 +56,12 @@ defmodule SalixWeb.CapabilityRequestSSE do
 
   defp loop(conn, group_id, tenant_id) do
     SystemsClock.vreceive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:capability_request_event, ^group_id, request_id} ->
         case CapabilityRequests.get(group_id, request_id, tenant_id) do
           {:ok, request} ->

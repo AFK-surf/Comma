@@ -1454,9 +1454,11 @@ export async function createElectronMainContext(
     if (quickChat.supported)
       appPreferencesService.setQuickChatSupported(true).catch(() => undefined);
   }
+  const recordingsDir = join(dirname(deps.localFileIndexRoot), "recordings");
   const recordingDrive = new DriveRecordingStore(
     deps.synchronicityProvider ?? synchronicity,
-    deps.openDownloadedFilePath
+    deps.openDownloadedFilePath,
+    recordingsDir
   );
   const recordingTranscription = new RecordingTranscriptionService(
     recordingDrive,
@@ -1486,7 +1488,6 @@ export async function createElectronMainContext(
     clock,
     logger: deps.nativeAudioLogger,
   });
-  const recordingsDir = join(dirname(deps.localFileIndexRoot), "recordings");
   const audioCapture = new AudioCaptureService({
     clock,
     loadNative: loadNativeAudio,
@@ -1513,7 +1514,7 @@ export async function createElectronMainContext(
     guard: sessionAdmissionGuard,
     files: localFiles,
     registrar: localFileRegistrar,
-    write: (input) => (deps.synchronicityProvider ?? synchronicity).write(input),
+    write: (input) => recordingDrive.writeOutput(input),
     preferences: () => {
       const settings =
         appPreferencesService.state().clientSettings ?? defaultCommaClientSettings;

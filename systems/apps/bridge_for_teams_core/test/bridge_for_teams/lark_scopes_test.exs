@@ -132,4 +132,15 @@ defmodule BridgeForTeams.LarkScopesTest do
       refute scope in user
     end
   end
+
+  # A Team Workspace member's sign-in with the organization's app names every
+  # one of these: the sign-in page refuses a scope the app does not offer.
+  test "the import offers every user scope a member's sign-in asks for" do
+    user = Jason.decode!(LarkScopes.import_json())["scopes"]["user"]
+    member_scopes = SalixStore.OAuth.LarkDevice.member_scopes("lark")
+
+    assert "im:message:readonly" in member_scopes
+    assert "im:message:readonly" in user
+    assert member_scopes -- user == []
+  end
 end

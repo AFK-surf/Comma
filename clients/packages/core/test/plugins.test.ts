@@ -358,6 +358,61 @@ describe("the plugin catalog", () => {
     expect(t.api.seen("GET", "/v1/comma/workspaces/ws-team/plugins")).toHaveLength(1);
   });
 
+  it("never falls back to personal plugins when the active Team Workspace is lost or provisioning", async () => {
+    const t = setup();
+    let list: Array<Record<string, unknown>> = [
+      workspace,
+      {
+        ...workspace,
+        id: "ws-team",
+        kind: "team",
+        org_id: "org",
+        status: "provisioning",
+      },
+    ];
+    t.api.on("GET", "/v1/comma/workspaces", () => json(200, { data: list }));
+    t.api.on("GET", "/v1/comma/workspaces/*", { data: [] });
+    t.core.observeSession(signedIn());
+    const workspaces = t.watch({ topic: "workspaces" });
+    await t.time.pass(100);
+    expect(workspaces()).toMatchObject({ status: "ready" });
+
+    // Selecting a provisioning Team Workspace must not fall back to the personal catalog.
+    await t.client.call("workspace.select", { workspace: "ws-team" });
+    const shown = t.watch<PluginsValue>({ topic: "plugins" });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ status: "empty" });
+    expect(t.api.seen("GET", catalogPath)).toHaveLength(0);
+
+    // Losing an active Team Workspace must also not fall back to the personal catalog.
+    list = [workspace, { ...workspace, id: "ws-team", kind: "team", org_id: "org" }];
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ status: "ready", workspace: "ws-team" });
+
+    list = [workspace];
+    await t.client.call("workspace.refresh", {});
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ status: "empty" });
+    expect(t.api.seen("GET", catalogPath)).toHaveLength(0);
+  });
+
+  it("never falls back to a Team Workspace catalog when a personal workspace is provisioning", async () => {
+    const t = setup();
+    t.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { ...workspace, status: "provisioning" },
+        { ...workspace, id: "ws-team", kind: "team", org_id: "org" },
+      ],
+    });
+    t.api.on("GET", "/v1/comma/workspaces/*", { data: [] });
+    t.core.observeSession(signedIn());
+    const shown = t.watch<PluginsValue>({ topic: "plugins" });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ status: "empty" });
+    expect(t.api.seen("GET", "/v1/comma/workspaces/ws-team/plugins")).toHaveLength(0);
+  });
+
   it("keeps nothing of an account that signed out, and shows another account none of it", async () => {
     const t = setup();
     t.api.on("GET", catalogPath, { data: [plugin("github", { installed: true })] });

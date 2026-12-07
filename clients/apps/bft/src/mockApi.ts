@@ -5,6 +5,7 @@
  * production bundles never include it.
  */
 
+import { mockUsage } from "./usageMock";
 import type {
   BftAlwaysOnSandboxes,
   BftDepartment,
@@ -271,6 +272,7 @@ function context(slug: string) {
     org: { ...(preview ? previewOrg : org), role },
     capabilities: {
       operations: true,
+      usage: !member,
       triage: slug !== "globex",
       data_policy: true,
       meetings: slug !== "globex",
@@ -4734,6 +4736,19 @@ const dataPolicy = {
     writers: [] as { connect_id: string; id: string }[],
   },
   supervisors: [{ connect_id: "slack-main", id: "U01CEO" }],
+  inbound_whitelist: {
+    restricted: false,
+    deny_external: false,
+    locked: false,
+    members: [] as { connect_id: string; id: string }[],
+    departments: [] as {
+      connect_id: string;
+      department_id: string;
+      include_children: boolean;
+    }[],
+  },
+  lead_principals: [{ connect_id: "feishu-cn", id: "U01MAYA" }],
+  department_principals_count: 0,
   connects: [
     { connect_id: "slack-main", provider: "slack", name: "Acme Robotics" },
     { connect_id: "feishu-cn", provider: "feishu", name: "Acme China" },
@@ -5020,12 +5035,24 @@ const mockPeople = [
   { id: "U07GUEST", name: "Sam Rivera", email: "sam@globex.test" },
 ];
 
+const mockDepartments = [
+  { id: "od_eng", name: "Engineering", path: "Engineering", parent_id: "0" },
+  { id: "od_be", name: "Backend", path: "Engineering / Backend", parent_id: "od_eng" },
+  { id: "od_des", name: "Design", path: "Design", parent_id: "0" },
+];
+
 function dataPolicyReply(
   method: string,
   rest: string,
   body: Record<string, unknown>,
   url?: URL
 ) {
+  if (method === "GET" && rest.endsWith("/departments")) {
+    return reply(200, {
+      ok: true,
+      data: { departments: mockDepartments, complete: true },
+    });
+  }
   if (method === "GET" && rest.endsWith("/people")) {
     const query = (url?.searchParams.get("query") ?? "").toLowerCase();
     const ids = (url?.searchParams.get("ids") ?? "").split(",").filter(Boolean);
@@ -5522,37 +5549,331 @@ function swarmTaskList(slug: string, projectId: string) {
   }));
 }
 
+const minutesAhead = (minutes: number) =>
+  new Date(Date.now() + minutes * 60_000).toISOString();
+
+/** The next time a UTC wall clock reads `hour:minute`, on `weekday` (0 is Sunday) if given. */
+function nextUtc(hour: number, minute: number, weekday?: number) {
+  const at = new Date();
+  at.setUTCHours(hour, minute, 0, 0);
+  const day = weekday ?? -1;
+  for (let i = 0; i < 8; i += 1) {
+    if (at.getTime() > Date.now() && (day < 0 || at.getUTCDay() === day)) break;
+    at.setUTCDate(at.getUTCDate() + 1);
+  }
+  return at.toISOString();
+}
+
+// The server localizes recurrences; the mock picks the shown language.
+const zhRecurrence = (en: string, zh: string) =>
+  new URLSearchParams(window.location.search).get("locale") === "zh_Hans" ? zh : en;
+
+const lin = { name: "Lin Wei", email: "lin@example.com", kind: "chat" };
+const maya = { name: "Maya Chen", email: "maya@example.com", kind: "chat" };
+const sam = { name: "Sam Ortiz", email: "sam@example.com", kind: "chat" };
+
+// `?as=member` shows the view of a member who is Maya: other people's
+// personal and unrecorded schedules come back private, as the server does.
 const swarmSchedules: Record<string, Record<string, unknown>[]> = {
+  prj_oncall: [
+    {
+      id: "sch1_oncall_handoff",
+      type: "schedule",
+      target: "agent",
+      agent_name: "On-call bot",
+      prompt: "Post the on-call handoff summary to #eng-oncall",
+      recurrence: zhRecurrence(
+        "Every weekday at 6 PM (Asia/Shanghai)",
+        "每个工作日 18:00（Asia/Shanghai）"
+      ),
+      form: {
+        mode: "cron",
+        run_at: "",
+        interval_value: "1",
+        interval_unit: "days",
+        cron: "0 18 * * 1-5",
+        timezone: "Asia/Shanghai",
+      },
+      source: "dashboard",
+      kind: "enterprise",
+      delivery: null,
+      creator: null,
+      status: "active",
+      next_run_at: nextUtc(10, 0),
+      last_run_at: minutesAgo(60 * 22),
+      last_outcome: "delivered",
+      href: "/orgs/acme/projects/prj_oncall/agents/agt_oncall",
+    },
+  ],
   prj_support: [
     {
-      id: "sch1_digest",
+      id: "sch1_once",
       target: "agent",
       agent_name: "Front desk",
-      prompt: "Post the daily digest of open escalations to #support-leads",
-      recurrence: "Every day at 9 AM (Asia/Shanghai)",
-      last_run_at: minutesAgo(60 * 5),
-      href: "/orgs/acme/projects/prj_support/agents/agt_front",
-    },
-    {
-      id: "sch1_task",
-      target: "task",
-      agent_name: null,
-      prompt: null,
-      recurrence: "Every Wednesday at 6:30 PM (Asia/Shanghai)",
+      prompt: "Remind #support-leads about the 4 PM vendor demo",
+      recurrence: zhRecurrence("Once", "一次"),
+      form: {
+        mode: "once",
+        run_at: "2026-12-05 16:00",
+        interval_value: "1",
+        interval_unit: "days",
+        cron: "",
+        timezone: "Asia/Shanghai",
+      },
+      once: true,
+      source: "chat",
+      kind: "enterprise",
+      created_in: { provider: "slack", private: false, name: "#support-leads" },
+      deliver_to: { provider: "slack", private: false, name: "#support-leads" },
+      creator: lin,
+      status: "active",
+      next_run_at: minutesAhead(95),
       last_run_at: null,
-      href: "/orgs/acme/projects/prj_support/tasks/cnv1_prj_support_3",
+      last_outcome: null,
+      href: "/orgs/acme/projects/prj_support/agents/agt_front",
     },
     {
       id: "sch1_sla",
       target: "agent",
       agent_name: "Billing specialist",
       prompt: "Check refunds waiting longer than the SLA and nudge their owners",
-      recurrence: "Every hour",
+      recurrence: zhRecurrence("Every hour", "每小时"),
+      form: {
+        mode: "interval",
+        run_at: "",
+        interval_value: "1",
+        interval_unit: "hours",
+        cron: "",
+        timezone: "UTC",
+      },
+      once: false,
+      source: "dashboard",
+      kind: "enterprise",
+      created_in: null,
+      deliver_to: null,
+      creator: null,
+      status: "active",
+      next_run_at: minutesAhead(48),
       last_run_at: minutesAgo(12),
+      last_outcome: "delivered",
+      href: "/orgs/acme/projects/prj_support/agents/agt_billing",
+    },
+    {
+      id: "sch1_digest",
+      target: "agent",
+      agent_name: "Front desk",
+      prompt: "Post the daily digest of open escalations to #support-leads",
+      recurrence: zhRecurrence(
+        "Every day at 9 AM (Asia/Shanghai)",
+        "每天 9:00（Asia/Shanghai）"
+      ),
+      form: {
+        mode: "cron",
+        run_at: "",
+        interval_value: "1",
+        interval_unit: "days",
+        cron: "0 9 * * *",
+        timezone: "Asia/Shanghai",
+      },
+      once: false,
+      source: "chat",
+      kind: "enterprise",
+      created_in: { provider: "slack", private: false, name: "#support-leads" },
+      deliver_to: { provider: "slack", private: false, name: "#support-leads" },
+      creator: maya,
+      duplicate: true,
+      status: "active",
+      next_run_at: nextUtc(1, 0),
+      last_run_at: minutesAgo(60 * 5),
+      last_outcome: "delivered",
+      href: "/orgs/acme/projects/prj_support/agents/agt_front",
+    },
+    {
+      id: "sch1_digest_again",
+      target: "agent",
+      agent_name: "Front desk",
+      prompt: "Post the daily digest of open escalations to #support-leads",
+      recurrence: zhRecurrence(
+        "Every day at 9:30 AM (Asia/Shanghai)",
+        "每天 9:30（Asia/Shanghai）"
+      ),
+      form: {
+        mode: "cron",
+        run_at: "",
+        interval_value: "1",
+        interval_unit: "days",
+        cron: "30 9 * * *",
+        timezone: "Asia/Shanghai",
+      },
+      once: false,
+      source: "chat",
+      kind: "personal",
+      // Asked in a private chat, posting to a group.
+      created_in: { provider: "slack", private: true, name: "Sam Ortiz" },
+      deliver_to: { provider: "slack", private: false, name: "#ops-daily" },
+      creator: sam,
+      duplicate: true,
+      status: "active",
+      next_run_at: nextUtc(1, 30),
+      last_run_at: minutesAgo(60 * 5),
+      last_outcome: "failed",
+      href: "/orgs/acme/projects/prj_support/agents/agt_front",
+    },
+    {
+      id: "sch1_task",
+      target: "task",
+      agent_name: null,
+      task_title: "Weekly refund audit",
+      prompt: null,
+      recurrence: zhRecurrence(
+        "Every Wednesday at 6:30 PM (Asia/Shanghai)",
+        "每周三 18:30（Asia/Shanghai）"
+      ),
+      once: false,
+      source: "task",
+      kind: "enterprise",
+      created_in: null,
+      deliver_to: null,
+      creator: null,
+      status: "active",
+      next_run_at: nextUtc(10, 30, 3),
+      last_run_at: null,
+      last_outcome: null,
+      href: "/orgs/acme/projects/prj_support/tasks/cnv1_prj_support_3",
+    },
+    {
+      id: "loop_refunds",
+      type: "loop",
+      target: "task",
+      agent_name: null,
+      task_title: "Refund queue watch",
+      prompt: "Refund queue watch",
+      recurrence: zhRecurrence("Every 30 minutes", "每 30 分钟"),
+      once: false,
+      source: "loop",
+      kind: "enterprise",
+      delivery: null,
+      creator: null,
+      status: "active",
+      run_count: 14,
+      max_runs: 48,
+      actions: ["pause", "end"],
+      next_run_at: minutesAhead(21),
+      last_run_at: minutesAgo(9),
+      last_outcome: null,
+      href: "/orgs/acme/projects/prj_support/tasks/cnv1_prj_support_2",
+    },
+    {
+      id: "loop_watch",
+      type: "loop",
+      target: "agent",
+      agent_name: "Front desk",
+      prompt: "Watch the ACME escalation thread for new replies",
+      recurrence: zhRecurrence(
+        "On events: new replies in the thread",
+        "事件触发：线程里有新回复"
+      ),
+      once: false,
+      source: "loop",
+      kind: "personal",
+      delivery: { provider: "slack", private: true, chat_id: "D0MAYA" },
+      creator: maya,
+      status: "paused",
+      run_count: 3,
+      max_runs: null,
+      actions: ["resume", "end"],
+      next_run_at: null,
+      last_run_at: minutesAgo(130),
+      last_outcome: null,
+      href: "/orgs/acme/projects/prj_support/agents/agt_front",
+    },
+    {
+      id: "sch1_old",
+      target: "agent",
+      agent_name: "Billing specialist",
+      prompt: "Tell me when the March invoices are all paid",
+      recurrence: zhRecurrence(
+        "Every weekday at 8:30 AM (Asia/Shanghai)",
+        "每个工作日 8:30（Asia/Shanghai）"
+      ),
+      form: {
+        mode: "cron",
+        run_at: "",
+        interval_value: "1",
+        interval_unit: "days",
+        cron: "30 8 * * 1-5",
+        timezone: "Asia/Shanghai",
+      },
+      once: false,
+      source: "chat",
+      kind: "unknown",
+      created_in: null,
+      deliver_to: null,
+      creator: lin,
+      status: "paused",
+      next_run_at: null,
+      last_run_at: minutesAgo(60 * 30),
+      last_outcome: "skipped",
       href: "/orgs/acme/projects/prj_support/agents/agt_billing",
     },
   ],
 };
+
+// The server describes a cron in words; the mock knows the dialog's presets.
+function mockCronLabel(cron: string, zone: string) {
+  const match = /^(\d+) (\d+) \* \* (\*|1-5|\d)$/.exec(cron);
+  if (!match) return zhRecurrence(`Cron ${cron} (${zone})`, `cron ${cron}（${zone}）`);
+  const at = `${match[2]}:${(match[1] ?? "0").padStart(2, "0")}`;
+  const days: Record<string, [string, string]> = {
+    "*": ["Every day", "每天"],
+    "1-5": ["Every weekday", "每个工作日"],
+  };
+  const [en, zh] = days[match[3] ?? "*"] ?? [
+    `Every week (day ${match[3]})`,
+    `每周（第 ${match[3]} 天）`,
+  ];
+  return zhRecurrence(`${en} at ${at} (${zone})`, `${zh} ${at}（${zone}）`);
+}
+
+// Soonest first, paused (no next run) last, as the server sorts.
+const nextRunAt = (row: Record<string, unknown>) =>
+  typeof row.next_run_at === "string" ? Date.parse(row.next_run_at) : Infinity;
+
+function unnamed(place: unknown) {
+  return place && typeof place === "object" ? { ...place, name: null } : place;
+}
+
+function schedulesAs(rows: Record<string, unknown>[], asMember: boolean) {
+  const sorted = rows.toSorted((a, b) => nextRunAt(a) - nextRunAt(b));
+  const shown = sorted.map((row) =>
+    asMember && row.kind !== "enterprise" && row.creator !== maya
+      ? {
+          id: row.id,
+          kind: row.kind,
+          target: row.target,
+          agent_name: row.agent_name,
+          href: row.href,
+          private: true,
+          creator: { ...(row.creator as object), email: null },
+        }
+      : // The mock's duplicates pair with a row a member reads as private.
+        // Chat names only for who manages the row: an admin, or its maker.
+        {
+          ...row,
+          duplicate: asMember ? false : row.duplicate,
+          ...(asMember && row.creator !== maya
+            ? {
+                created_in: unnamed(row.created_in),
+                deliver_to: unnamed(row.deliver_to),
+              }
+            : {}),
+        }
+  );
+  // Private rows last, as the server lists them.
+  return shown.toSorted(
+    (a, b) => Number(a.private === true) - Number(b.private === true)
+  );
+}
 
 // Each swarm's default Task model key; none set runs the org default Task model.
 const swarmTaskModels: Record<string, string> = {};
@@ -6174,15 +6495,81 @@ function swarmPageReply(
       access: { members: (swarmGrants[projectId] ??= []), truncated: false },
     };
   };
+  const asMember = new URLSearchParams(window.location.search).get("as") === "member";
   const schedules = () => ({
-    project,
+    project: asMember ? { ...project, role: "user" } : project,
     status: down ? "unavailable" : "ok",
-    schedules: down ? [] : (swarmSchedules[projectId] ??= []),
+    schedules: down ? [] : schedulesAs((swarmSchedules[projectId] ??= []), asMember),
     truncated: false,
   });
 
   if (rest.startsWith("/tasks/") && rest !== "/tasks/targets")
     return taskDetailReply(slug, projectId, rest, method, url, body, project, down);
+
+  if (method === "GET" && rest === "/schedules/preview") {
+    const mode = url.searchParams.get("mode");
+    const zone = url.searchParams.get("timezone") ?? "";
+    const runAt = (url.searchParams.get("run_at") ?? "").trim();
+    const cron = (url.searchParams.get("cron") ?? "").trim();
+    return ok({
+      recurrence:
+        mode === "once"
+          ? /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(runAt)
+            ? zhRecurrence(`Once at ${runAt} (${zone})`, `${runAt}（${zone}）运行一次`)
+            : null
+          : mode === "cron"
+            ? cron
+              ? mockCronLabel(cron, zone)
+              : null
+            : zhRecurrence(
+                `Every ${url.searchParams.get("interval_value")} ${url.searchParams.get("interval_unit")}`,
+                `每 ${url.searchParams.get("interval_value")} ${url.searchParams.get("interval_unit")}`
+              ),
+    });
+  }
+  const editing = /^\/schedules\/([^/]+)$/.exec(rest);
+  if (method === "PUT" && editing) {
+    const found = (swarmSchedules[projectId] ?? []).find(
+      (row) => row.type !== "loop" && row.id === decodeURIComponent(editing[1] ?? "")
+    );
+    if (!found)
+      return failure(404, "schedule_not_found", "That schedule no longer exists.");
+    const form = body as Record<string, string>;
+    found.form = form;
+    found.once = form.mode === "once";
+    found.recurrence =
+      form.mode === "once"
+        ? zhRecurrence("Once", "一次")
+        : form.mode === "cron"
+          ? `cron ${form.cron} (${form.timezone})`
+          : `Every ${form.interval_value} ${form.interval_unit}`;
+    return ok(schedules());
+  }
+  const looping = /^\/loops\/([^/]+)\/(pause|resume|end)$/.exec(rest);
+  if (method === "POST" && looping) {
+    const found = (swarmSchedules[projectId] ?? []).find(
+      (row) => row.type === "loop" && row.id === decodeURIComponent(looping[1] ?? "")
+    );
+    if (!found) return failure(404, "loop_not_found", "That Loop no longer exists.");
+    const status = { pause: "paused", resume: "active", end: "ended" }[
+      looping[2] ?? "end"
+    ];
+    found.status = status;
+    found.actions = { paused: ["resume", "end"], active: ["pause", "end"], ended: [] }[
+      status ?? "ended"
+    ];
+    return ok({ status: "ok" });
+  }
+  const pausing = /^\/schedules\/([^/]+)\/(pause|resume)$/.exec(rest);
+  if (method === "POST" && pausing) {
+    const found = (swarmSchedules[projectId] ?? []).find(
+      (schedule) => schedule.id === decodeURIComponent(pausing[1] ?? "")
+    );
+    if (!found)
+      return failure(404, "schedule_not_found", "That schedule no longer exists.");
+    found.status = pausing[2] === "pause" ? "paused" : "active";
+    return ok(schedules());
+  }
 
   switch (`${method} ${rest.replace(/^\/(access|schedules)\/.+$/, "/$1/:id")}`) {
     case "GET /tasks": {
@@ -7216,6 +7603,22 @@ export const mockFetch: typeof fetch = async (input, init) => {
     typeof init?.body === "string"
       ? (JSON.parse(init.body) as Record<string, unknown>)
       : {};
+  const usage =
+    /^\/dashboard\/api\/v1\/orgs\/([^/]+)(?:\/projects\/([^/]+))?\/usage$/.exec(
+      url.pathname
+    );
+  if (usage) {
+    const slug = decodeURIComponent(usage[1] ?? "");
+    if (!orgs.some((org) => org.slug === slug)) return notFound();
+    const list = slug === "globex" ? globexProjects : projects;
+    const swarm = list.find(({ id }) => id === decodeURIComponent(usage[2] ?? ""));
+    if (usage[2] && !swarm)
+      return notFound("project_not_found", "Agent Swarm not found.");
+    return reply(200, {
+      ok: true,
+      data: mockUsage(slug, list, swarm ?? null, url.searchParams),
+    });
+  }
   const stillfail =
     /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)\/stillfail(\/line|\/stations(?:\/[^/]+)?)?$/.exec(
       url.pathname
@@ -7269,8 +7672,95 @@ export const mockFetch: typeof fetch = async (input, init) => {
       payload
     );
   }
+  const orgSchedules = /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/schedules$/.exec(
+    url.pathname
+  );
+  if (orgSchedules && method === "GET") {
+    const asMember = new URLSearchParams(window.location.search).get("as") === "member";
+    const query = url.searchParams;
+    const orgRows = (swarm: { id: string; name: string }) =>
+      schedulesAs((swarmSchedules[swarm.id] ??= []), asMember).map((row) => ({
+        ...row,
+        project: swarm.id,
+        swarm_name: swarm.name,
+        can_manage: !asMember,
+      }));
+    // A later schedule of Support Desk, and a Swarm past the first page:
+    // copies of a listed reminder, so the pages show where they come from.
+    const later = (swarm: { id: string; name: string }, id: string, prompt: string) => {
+      const row = orgRows({ id: "prj_support", name: "Support Desk" }).find(
+        (one) =>
+          one.target === "agent" &&
+          !one.private &&
+          "status" in one &&
+          one.status === "active"
+      );
+      return row
+        ? [
+            {
+              ...row,
+              id,
+              prompt,
+              duplicate: false,
+              project: swarm.id,
+              swarm_name: swarm.name,
+              // Asked in a private chat, posting to a group.
+              created_in: { provider: "feishu", private: true, name: "Lin Wei" },
+              deliver_to: { provider: "feishu", private: false, name: "运营群" },
+            },
+          ]
+        : [];
+    };
+    const page = (data: Record<string, unknown>) =>
+      reply(200, {
+        ok: true,
+        data: {
+          unavailable: [],
+          loops_unavailable: [],
+          more: [],
+          next_swarm_cursor: null,
+          page_of: null,
+          ...data,
+        },
+      });
+    if (query.get("project") === "prj_support") {
+      const swarm = { id: "prj_support", name: "Support Desk" };
+      return page({
+        schedules: later(swarm, "sch1_201st", "第 201 条：周五 17:00 提醒值班交接"),
+        swarms: [swarm],
+        page_of: swarm.id,
+      });
+    }
+    if (query.get("swarm_cursor") === "2") {
+      const swarm = { id: "prj_ops", name: "Ops Desk" };
+      return page({
+        schedules: later(
+          swarm,
+          "sch1_ops",
+          "第 51 个 Swarm：每天 10:00 把数据发到运营群"
+        ),
+        swarms: [swarm],
+      });
+    }
+    const swarms = [
+      { id: "prj_support", name: "Support Desk" },
+      { id: "prj_oncall", name: "Eng On-call" },
+    ];
+    const rows = swarms.flatMap(orgRows);
+    return page({
+      schedules: rows.toSorted(
+        (a, b) =>
+          Number(a.private === true) - Number(b.private === true) ||
+          nextRunAt(a) - nextRunAt(b)
+      ),
+      swarms,
+      unavailable: [{ id: "prj_sales", name: "Sales Assistant" }],
+      more: [{ id: "prj_support", name: "Support Desk", cursor: "200" }],
+      next_swarm_cursor: "2",
+    });
+  }
   const swarmPage =
-    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)(\/(?:tasks|schedules|websites|settings|archive|access)(?:\/[^/]+)*)$/.exec(
+    /^\/dashboard\/api\/v1\/orgs\/([^/]+)\/projects\/([^/]+)(\/(?:tasks|schedules|loops|websites|settings|archive|access)(?:\/[^/]+)*)$/.exec(
       url.pathname
     );
   if (swarmPage) {

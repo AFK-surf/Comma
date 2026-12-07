@@ -19,7 +19,13 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
   import SalixIM.GroupTriage, only: [text: 1, bounded: 2]
 
-  alias SalixIM.{FeishuThreadTaskBinding, GroupTriage, LarkThreadTaskBinding}
+  alias SalixIM.{
+    FeishuThreadTaskBinding,
+    GroupTriage,
+    LarkThreadTaskBinding,
+    ProviderObservations
+  }
+
   alias SalixIM.Provider.{Feishu, Lark}
   alias SalixStore.GroupTriage, as: Store
 
@@ -29,6 +35,15 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   @chat_page_size 100
   @max_chat_pages 3
   @chat_id ~r/\Aoc_[A-Za-z0-9_-]{1,125}\z/
+
+  # Verified official Feishu / Lark standard emoji_type tokens.
+  @standard_emojis ~w(
+    THUMBSUP OK DONE SMILE JIAYI HEART LAUGH PARTY CLAP APPLAUSE THANKS FIRE THINKING MUSCLE
+  )
+  @sample_ttl_ms :timer.minutes(10)
+  @max_sample_messages 3
+  @max_observed_reactions 32
+  @guidance "Use reactions for lightweight acknowledgement. Prefer a fitting org custom emoji from custom_emojis when its name or observed use makes the meaning clear; never invent emoji_type values outside allowed_emojis."
 
   @impl true
   def capabilities, do: %{thread_escalation: :task_thread}
@@ -76,6 +91,42 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   end
 
   def observe_ambient(_provider, _connect, _message, _sender), do: :ok
+
+  @doc """
+  Records a Feishu or Lark `im.message.reaction.created_v1` event's `emoji_type`
+  into the connect's bounded observed emoji catalog so group triage can reuse
+  the organization's custom emojis. Ignores the bot's own reactions. Best
+  effort: always `:ok`.
+  """
+  @spec observe_reaction(String.t(), map(), map()) :: :ok
+  def observe_reaction(provider, connect, envelope)
+      when provider in ["feishu", "lark"] and is_map(connect) and is_map(envelope) do
+    event = if is_map(envelope["event"]), do: envelope["event"], else: %{}
+    reaction_type = if is_map(event["reaction_type"]), do: event["reaction_type"], else: %{}
+    user_id = if is_map(event["user_id"]), do: event["user_id"], else: %{}
+    emoji_type = text(reaction_type["emoji_type"])
+    operator_type = text(event["operator_type"])
+    actor_open_id = text(user_id["open_id"])
+    bot_open_id = text(connect["bot_open_id"])
+    connect_id = text(connect["connect_id"])
+
+    bot_reaction? =
+      operator_type == "app" or (bot_open_id != "" and actor_open_id == bot_open_id)
+
+    if connect_id != "" and emoji_type != "" and not bot_reaction? do
+      _ = ProviderObservations.record_lark_suite_emoji(provider, connect_id, emoji_type)
+    end
+
+    :ok
+  rescue
+    exception ->
+      Logger.warning("group_triage_observe_reaction_failed #{inspect(exception.__struct__)}")
+      :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
+  def observe_reaction(_provider, _connect, _envelope), do: :ok
 
   defp bound_thread?(_provider, _connect, _chat_id, ""), do: false
 
@@ -325,6 +376,169 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       "text" => raw_text,
       "sent_at_ms" => sent_at_ms
     }
+  end
+
+  @doc false
+  def standard_emojis, do: @standard_emojis
+
+  @impl true
+  def expression_context(batch, connect, recent_context, opts) do
+    record = load_observed_emojis(batch, connect, recent_context, opts)
+    observed_map = if is_map(record["emojis"]), do: record["emojis"], else: %{}
+    standard_down = MapSet.new(@standard_emojis, &String.downcase/1)
+
+    custom_emojis =
+      observed_map
+      |> Map.keys()
+      |> Enum.reject(&MapSet.member?(standard_down, String.downcase(&1)))
+      |> Enum.sort()
+
+    allowed_emojis = @standard_emojis ++ custom_emojis
+    allowed_set = MapSet.new(allowed_emojis)
+
+    observed_reactions =
+      observed_map
+      |> Enum.flat_map(fn
+        {emoji, %{"count" => count}}
+        when is_binary(emoji) and is_integer(count) and count > 0 ->
+          if MapSet.member?(allowed_set, emoji),
+            do: [%{"emoji" => emoji, "count" => count}],
+            else: []
+
+        _ ->
+          []
+      end)
+      |> Enum.sort_by(fn %{"emoji" => emoji, "count" => count} -> {-count, emoji} end)
+      |> Enum.take(@max_observed_reactions)
+
+    %{
+      "standard_emojis" => @standard_emojis,
+      "custom_emojis" => custom_emojis,
+      "allowed_emojis" => allowed_emojis,
+      "observed_reactions" => observed_reactions,
+      "guidance" => @guidance
+    }
+  rescue
+    _exception -> default_expression_context()
+  catch
+    _kind, _reason -> default_expression_context()
+  end
+
+  @impl true
+  def resolve_emoji(expression_context, raw) when is_map(expression_context) do
+    candidate = text(raw)
+    allowed = List.wrap(expression_context["allowed_emojis"])
+
+    cond do
+      candidate == "" ->
+        :error
+
+      candidate in allowed ->
+        {:ok, candidate}
+
+      true ->
+        down = String.downcase(candidate)
+
+        case Enum.find(allowed, &(String.downcase(&1) == down)) do
+          nil -> :error
+          canonical -> {:ok, canonical}
+        end
+    end
+  end
+
+  def resolve_emoji(_context, _raw), do: :error
+
+  defp default_expression_context do
+    %{
+      "standard_emojis" => @standard_emojis,
+      "custom_emojis" => [],
+      "allowed_emojis" => @standard_emojis,
+      "observed_reactions" => [],
+      "guidance" => @guidance
+    }
+  end
+
+  defp load_observed_emojis(batch, connect, recent_context, opts) do
+    current =
+      case ProviderObservations.get_lark_suite_emojis(batch.provider, batch.connect_id) do
+        {:ok, %{} = rec} -> rec
+        _missing -> %{}
+      end
+
+    now_ms = SystemsClock.system_time(:millisecond)
+    last_sampled = current["last_sampled_at"]
+
+    needs_sample? =
+      is_list(recent_context) and recent_context != [] and
+        (not is_integer(last_sampled) or now_ms - last_sampled >= @sample_ttl_ms)
+
+    if needs_sample? do
+      case sample_recent_reactions(batch, connect, recent_context, opts) do
+        {:ok, sampled_emojis} ->
+          _ =
+            ProviderObservations.record_lark_suite_emojis(
+              batch.provider,
+              batch.connect_id,
+              sampled_emojis,
+              mark_sampled: true
+            )
+
+          case ProviderObservations.get_lark_suite_emojis(batch.provider, batch.connect_id) do
+            {:ok, %{} = refreshed} -> refreshed
+            _ -> current
+          end
+
+        :none ->
+          current
+      end
+    else
+      current
+    end
+  end
+
+  defp sample_recent_reactions(batch, connect, recent_context, opts) do
+    bot_open_id = text(connect["bot_open_id"])
+
+    message_ids =
+      recent_context
+      |> Enum.reverse()
+      |> Enum.map(&text(&1["message_id"]))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+      |> Enum.take(@max_sample_messages)
+
+    {succeeded?, emojis} =
+      Enum.reduce(message_ids, {false, []}, fn message_id, {ok?, acc} ->
+        case call(
+               batch,
+               connect,
+               "list_reactions",
+               %{"message_id" => message_id, "page_size" => 20},
+               opts
+             ) do
+          {:ok, %{"reactions" => reactions}} when is_list(reactions) ->
+            found =
+              Enum.flat_map(reactions, fn
+                %{} = reaction ->
+                  operator = if is_map(reaction["operator"]), do: reaction["operator"], else: %{}
+                  op_type = text(operator["operator_type"])
+                  op_id = text(operator["operator_id"])
+                  bot? = op_type == "app" or (bot_open_id != "" and op_id == bot_open_id)
+                  emoji = text(get_in(reaction, ["reaction_type", "emoji_type"]))
+                  if not bot? and emoji != "", do: [emoji], else: []
+
+                _ ->
+                  []
+              end)
+
+            {true, acc ++ found}
+
+          _unreadable ->
+            {ok?, acc}
+        end
+      end)
+
+    if succeeded?, do: {:ok, emojis}, else: :none
   end
 
   ## Effects

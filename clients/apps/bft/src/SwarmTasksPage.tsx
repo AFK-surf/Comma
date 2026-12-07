@@ -4,11 +4,10 @@ import { ScrollArea, ScrollAreaLoadMore } from "@comma/ui/components/scroll-area
 import { SearchIcon } from "@comma/ui/components/icons";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BftApiError,
   stationRuntimes,
   type BftNewTask,
-  type BftStationRuntime,
   type BftSwarmSchedules,
+  type BftStationRuntime,
   type BftSwarmTask,
   type BftSwarmTasks,
   type BftTaskTargets,
@@ -18,13 +17,8 @@ import { messages } from "./messages";
 import { State, stateLabel } from "./ProjectOverviewPage";
 import { useApi, useResource, useStateFor, type Resource } from "./resource";
 import { navigate, spaLinkClick, useSearch } from "./router";
-import {
-  FormDialog,
-  TextAreaField,
-  TextField,
-  useConfirm,
-  useWrite,
-} from "./settingsForm";
+import { FormDialog, TextAreaField, TextField, useWrite } from "./settingsForm";
+import { ScheduleList } from "./ScheduleList";
 import { ErrorState, Skeleton } from "./states";
 
 const t = messages.swarmTasks;
@@ -394,18 +388,23 @@ function TaskRows({
   );
 }
 
-/** The Scheduled view: every recurring schedule, deleted behind a confirmation. */
+/** The Scheduled view: every schedule of the swarm, the next to fire first, a page at a time. */
 function Schedules({ org, project }: { org: string; project: string }) {
   const api = useApi();
-  const [loaded, retry] = useResource(`schedules:${org}:${project}`, (signal) =>
-    api.swarmSchedules(org, project, signal)
+  const [loaded, retry, refresh] = useResource(
+    `schedules:${org}:${project}`,
+    (signal) => api.swarmSchedules(org, project, signal)
   );
-  const [latest, setLatest] = useState<BftSwarmSchedules>();
-  const confirm = useConfirm();
-  const data = latest ?? (loaded.state === "ready" ? loaded.data : undefined);
+  // Pages read after the first, until the list is read again.
+  const [later, setLater] = useState<{
+    rows: BftSwarmSchedules["schedules"];
+    cursor: string | null;
+  }>();
+  const more = useWrite();
 
-  if (loaded.state === "error" && !latest) return <ErrorState onRetry={retry} />;
-  if (!data) return <RowsSkeleton />;
+  if (loaded.state === "error") return <ErrorState onRetry={retry} />;
+  if (loaded.state !== "ready") return <RowsSkeleton />;
+  const data = loaded.data;
   if (data.status === "unavailable") {
     return (
       <div className="bft-quiet-row">
@@ -417,6 +416,15 @@ function Schedules({ org, project }: { org: string; project: string }) {
     );
   }
   const manage = data.project.role === "admin";
+  const cursor = later ? later.cursor : data.next_cursor;
+  const rows = [
+    ...new Map(
+      [...data.schedules, ...(later?.rows ?? [])].map((item) => [
+        `${item.type}:${item.id}`,
+        item,
+      ])
+    ).values(),
+  ];
   return (
     <ScrollArea
       className="bft-panel-scroll"
@@ -425,104 +433,53 @@ function Schedules({ org, project }: { org: string; project: string }) {
       scrollbarVisibility="hover"
       viewportClassName="bft-scroll-viewport"
     >
-      <p className="bft-quiet">{t.schedulesNote}</p>
-      {data.schedules.length === 0 ? (
-        <p className="bft-quiet">{t.schedulesEmpty}</p>
-      ) : (
-        <table className="bft-table">
-          <thead>
-            <tr>
-              <th className="bft-col-target" scope="col">
-                {t.columnTarget}
-              </th>
-              <th scope="col">{t.columnRecurrence}</th>
-              <th className="bft-col-refreshed" scope="col">
-                {t.columnLastRun}
-              </th>
-              {manage ? (
-                <th className="bft-col-actions" scope="col">
-                  <span className="bft-sr-only">{t.delete}</span>
-                </th>
-              ) : null}
-            </tr>
-          </thead>
-          <tbody>
-            {data.schedules.map((schedule) => {
-              const target =
-                schedule.target === "task"
-                  ? t.targetTask
-                  : (schedule.agent_name ?? messages.project.unnamedAgent);
-              return (
-                <tr key={schedule.id}>
-                  <td className="bft-col-target">
-                    <a
-                      className="bft-link"
-                      href={schedule.href}
-                      onClick={spaLinkClick}
-                      title={target}
-                    >
-                      {target}
-                    </a>
-                  </td>
-                  <td title={schedule.recurrence}>
-                    {schedule.recurrence}
-                    <div
-                      className="bft-setting-row-sub bft-truncate"
-                      title={schedule.prompt ?? undefined}
-                    >
-                      {schedule.target === "task"
-                        ? t.runsTask
-                        : (schedule.prompt ?? "—")}
-                    </div>
-                  </td>
-                  <td
-                    className="bft-col-refreshed"
-                    title={schedule.last_run_at ?? undefined}
-                  >
-                    {(schedule.last_run_at && formatRelative(schedule.last_run_at)) ||
-                      t.neverRun}
-                  </td>
-                  {manage ? (
-                    <td className="bft-col-actions">
-                      <Button
-                        aria-label={t.deleteFor(target)}
-                        hierarchy="tertiary-gray"
-                        onPress={() =>
-                          confirm.ask({
-                            title: t.deleteTitle,
-                            description: t.deleteBody,
-                            confirmLabel: t.delete,
-                            action: () =>
-                              api.deleteSchedule(org, project, schedule.id).then(
-                                setLatest,
-                                // Already gone: show the list as it is now.
-                                async (error: unknown) => {
-                                  if (
-                                    error instanceof BftApiError &&
-                                    error.code === "schedule_not_found"
-                                  )
-                                    setLatest(await api.swarmSchedules(org, project));
-                                  else throw error;
-                                }
-                              ),
-                          })
-                        }
-                        size="xs"
-                      >
-                        {t.delete}
-                      </Button>
-                    </td>
-                  ) : null}
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
-      {data.truncated ? (
-        <p className="bft-quiet">{t.schedulesTruncated(data.schedules.length)}</p>
+      {data.loops_status === "unavailable" ? (
+        <div className="bft-sched-swarm-banner">
+          <p className="bft-sched-banner">{t.loopsUnavailable}</p>
+        </div>
       ) : null}
-      {confirm.dialog}
+      <ScheduleList
+        footer={
+          more.error || cursor ? (
+            <div className="bft-sched-footer">
+              {more.error ? <p className="bft-notice">{more.error}</p> : null}
+              {cursor ? (
+                <div className="bft-sched-footer-row">
+                  <Button
+                    hierarchy="secondary-gray"
+                    isDisabled={more.busy}
+                    onPress={() =>
+                      more.run(
+                        () => api.swarmSchedules(org, project, undefined, cursor),
+                        (page) =>
+                          setLater({
+                            rows: [...(later?.rows ?? []), ...page.schedules],
+                            cursor: page.next_cursor,
+                          })
+                      )
+                    }
+                    size="xs"
+                  >
+                    {t.loadMore}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null
+        }
+        key={`${org}:${project}`}
+        onChanged={() => {
+          setLater(undefined);
+          refresh();
+        }}
+        org={org}
+        rows={rows.map((schedule) => ({
+          ...schedule,
+          project,
+          swarm_name: null,
+          can_manage: manage,
+        }))}
+      />
     </ScrollArea>
   );
 }

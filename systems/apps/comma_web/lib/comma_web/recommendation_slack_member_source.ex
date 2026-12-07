@@ -233,8 +233,15 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       _ = SlackLocalMirror.register_channels(team, user, matches)
       own = Enum.filter(matches, &(&1["user"] == user))
 
+      # Only enrich messages newer than `since_ts` so hourly incremental runs
+      # spend zero `conversations.replies` / `conversations.info` calls on idle periods.
+      read_targets =
+        if is_binary(since_ts),
+          do: Enum.filter(own, &ts_after?(&1["ts"], since_ts)),
+          else: own
+
       read =
-        own
+        read_targets
         |> Enum.flat_map(fn message ->
           case {get_in(message, ["channel", "id"]), own_thread(message, replies?)} do
             {channel, thread} when is_binary(channel) and is_binary(thread) -> [{channel, thread}]
@@ -258,7 +265,7 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       parents =
         Map.new(read, fn {key, [first | _]} -> {key, String.slice(first["text"], 0, 1_200)} end)
 
-      c_names = channel_names(request, team, user, own)
+      c_names = channel_names(request, team, user, read_targets)
 
       {:ok,
        Enum.map(own, fn message ->

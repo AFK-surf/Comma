@@ -9,6 +9,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "comma_host"
 import "hostapi"
 import "signals"
@@ -37,9 +38,16 @@ pub struct MoreHost {
   mut grab_for : Option[(String, String, Int)]
   mut grabs : Int
   // A meeting recorded on the microphone (its end told by the audio host as it comes, never looked for each frame),
-  // and whether it was stopped and its file is waited for.
+  // whether it was stopped and its local WAV is waited for, the session generation and workspace it started under,
+  // an in-flight cloud upload (key, session gen, workspace, local path, wav bytes), and a retained failed recording
+  // for offline retry (session gen, workspace, local path, wav bytes).
   mut meeting : Bool
   mut stopping : Bool
+  mut meeting_session : Int
+  mut meeting_workspace : String
+  mut meeting_upload : Option[(String, Int, String, String, ImmArray[Byte])]
+  mut failed_meeting : Option[(Int, String, String, ImmArray[Byte])]
+  mut meeting_upload_seq : Int
   mut hooked : Bool
   mut idle_hooked : Bool
 }
@@ -48,7 +56,14 @@ pub struct MoreHost {
 /// The host's side for `bridge` (`grab` the browser's picture, `reveal` a path in the file manager, `open_window` a
 /// Drive file in a window of its own).
 pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : AudioHost, open_window~ : (String) -> Bool = fn(_id : String) { false }, grab~ : () -> Option[Bytes] = grab_browser, reveal~ : (String) -> Bool = hostapi::reveal_file) -> MoreHost {
-  MoreHost::{ bridge, desk, audio, open_window, grab, reveal, reveals: [], grab_for: None, grabs: 0, meeting: false, stopping: false, hooked: false, idle_hooked: false }
+  MoreHost::{ bridge, desk, audio, open_window, grab, reveal, reveals: [], grab_for: None, grabs: 0, meeting: false, stopping: false, meeting_session: -1, meeting_workspace: "", meeting_upload: None, failed_meeting: None, meeting_upload_seq: 0, hooked: false, idle_hooked: false }
+}
+
+fn MoreHost::session_gen(self : MoreHost) -> Int {
+  match self.bridge.ports.core.lease() {
+    Some(l) => l.generation
+    None => -1
+  }
 }
 
 fn MoreHost::say(self : MoreHost, en : String, zh : String) -> Unit {
@@ -130,12 +145,17 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
         self.act(comma_app_state::MoreAct::ResetFinished)
         self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
       }
-    comma_app_state::MoreCmd::RecordMeeting =>
+    comma_app_state::MoreCmd::RecordMeeting => {
+      // Starting a new recording always discards any retained failure from a prior recording or session.
+      self.failed_meeting = None
+      self.meeting_upload = None
       match self.audio {
         Some(a) =>
           if a.start(dictation=false) {
             self.meeting = true
             self.stopping = false
+            self.meeting_session = self.session_gen()
+            self.meeting_workspace = self.bridge.ports.core.current_workspace().unwrap_or("")
             if !self.idle_hooked {
               self.idle_hooked = true
               a.on_idle(fn() { self.tick() })
@@ -145,6 +165,7 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
           }
         None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
       }
+    }
     comma_app_state::MoreCmd::StopMeeting =>
       match self.audio {
         Some(a) => {
@@ -163,6 +184,34 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
         Some(a) => if on { a.pause() } else { a.resume() }
         None => ()
       }
+    comma_app_state::MoreCmd::RetryMeeting =>
+      match self.failed_meeting {
+        Some((sgen, ws, path, bytes)) => {
+          let cur = self.session_gen()
+          if sgen < 0 || cur != sgen || bytes.length() == 0 {
+            self.failed_meeting = None
+            self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("missing_recording")))
+          } else {
+            self.failed_meeting = None
+            self.start_meeting_upload(sgen, ws, path, bytes)
+          }
+        }
+        None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("missing_recording")))
+      }
+    comma_app_state::MoreCmd::DiscardMeeting => {
+      if self.meeting {
+        match self.audio {
+          Some(a) => a.cancel()
+          None => ()
+        }
+      }
+      self.meeting = false
+      self.stopping = false
+      self.meeting_session = -1
+      self.meeting_workspace = ""
+      self.meeting_upload = None
+      self.failed_meeting = None
+    }
     comma_app_state::MoreCmd::RevealPath(path) =>
       if !(self.reveal)(path) {
         self.say("The recording could not be shown in its folder", "无法在文件夹中显示该录音")
@@ -187,7 +236,7 @@ fn MoreHost::follow(self : MoreHost) -> Unit {
 ///|
 /// Whether the host looks each frame (a picture, a reveal, a stopped meeting's file); a meeting under way does not count.
 pub fn MoreHost::waits(self : MoreHost) -> Bool {
-  self.grab_for != None || self.reveals.length() > 0 || self.stopping
+  self.grab_for != None || self.reveals.length() > 0 || self.stopping || self.meeting_upload != None
 }
 
 ///|
@@ -224,7 +273,7 @@ fn MoreHost::tick_grab(self : MoreHost) -> Unit {
             self.say("There is no page to capture", "没有可截取的页面")
           } else {
             self.grabs = self.grabs + 1
-            self.bridge.attach([("browser-" + self.grabs.to_string(), "page-" + self.grabs.to_string() + ".png", png)], true)
+            self.bridge.attach(thread, [("browser-" + self.grabs.to_string(), "page-" + self.grabs.to_string() + ".png", png)], true)
           }
         }
       }
@@ -272,27 +321,126 @@ fn MoreHost::tick_reveals(self : MoreHost) -> Unit {
   }
 }
 
-// (the meeting's recording stopped and now ended: kept, or why not, told to the model's recorder)
-fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
-  if !self.meeting {
+fn base_name(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F && path.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  let name = if i < 0 { path } else { path.slice(i + 1, path.length()) }
+  if name == "" { "meeting-recording.wav" } else { name }
+}
+
+fn MoreHost::start_meeting_upload(self : MoreHost, sgen : Int, ws : String, local_path : String, bytes : ImmArray[Byte]) -> Unit {
+  if sgen < 0 || self.session_gen() != sgen {
+    self.meeting_upload = None
+    self.failed_meeting = None
     return
   }
-  match self.audio {
-    Some(a) =>
-      if signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle {
-        self.meeting = false
-        self.stopping = false
-        if a.last_said.starts_with("saved") {
-          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(a.last_path)))
-        } else {
-          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(if a.last_said == "" { "microphone" } else { a.last_said })))
+  self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(local_path)))
+  if bytes.length() == 0 {
+    // (recording exceeded GROUP_UPLOAD_MAX or had no bytes; keep the local WAV on disk and do not offer retry)
+    self.failed_meeting = None
+    self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large")))
+    return
+  }
+  self.meeting_upload_seq = self.meeting_upload_seq + 1
+  let key = "meeting-rec-" + self.meeting_upload_seq.to_string()
+  let name = base_name(local_path)
+  self.meeting_upload = Some((key, sgen, ws, local_path, bytes))
+  if ws != "" {
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, name, bytes))
+  } else {
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, bytes))
+  }
+  // (poll synchronously in case core refused immediately, e.g., signed_out / no_workspace / too_large)
+  self.poll_meeting_upload()
+  if self.meeting_upload != None {
+    self.follow()
+    hostapi::request_frame()
+  }
+}
+
+fn MoreHost::poll_meeting_upload(self : MoreHost) -> Unit {
+  match self.meeting_upload {
+    None => ()
+    Some((key, sgen, ws, local_path, bytes)) => {
+      if sgen < 0 || self.session_gen() != sgen {
+        self.meeting_upload = None
+        self.failed_meeting = None
+        return
+      }
+      match self.bridge.ports.core.group_upload(key) {
+        Some(comma_core::GroupUpload::Uploaded(cloud_path)) => {
+          self.meeting_upload = None
+          self.failed_meeting = None
+          self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Recording saved", "录音已保存"), "", comma_app_state::NoticeTone::NoticeDone)))
+          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(cloud_path)))
+        }
+        Some(comma_core::GroupUpload::UploadFailed(why)) => {
+          self.meeting_upload = None
+          if why != "too_large" && bytes.length() > 0 {
+            self.failed_meeting = Some((sgen, ws, local_path, bytes))
+          } else {
+            self.failed_meeting = None
+          }
+          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(why)))
+        }
+        Some(comma_core::GroupUpload::Uploading) => ()
+        // Upload table entry disappeared (e.g. sign-out or reset): terminate wait instead of looping forever.
+        None => {
+          self.meeting_upload = None
+          self.failed_meeting = None
         }
       }
-    None => {
-      self.meeting = false
-      self.stopping = false
     }
   }
+}
+
+// (the meeting's recording stopped and now ended: upload to cloud files and only mark Saved once the server accepts it)
+fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
+  if self.meeting {
+    let sgen = self.meeting_session
+    let ws = self.meeting_workspace
+    if sgen < 0 || self.session_gen() != sgen {
+      // Session ended or changed while recording was active: discard without uploading into another session.
+      match self.audio {
+        Some(a) => a.cancel()
+        None => ()
+      }
+      self.meeting = false
+      self.stopping = false
+      self.meeting_session = -1
+      self.meeting_workspace = ""
+      self.meeting_upload = None
+      self.failed_meeting = None
+      return
+    }
+    match self.audio {
+      Some(a) =>
+        if signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle {
+          self.meeting = false
+          self.stopping = false
+          self.meeting_session = -1
+          self.meeting_workspace = ""
+          if a.last_said.starts_with("saved") {
+            match signals::untracked(fn() { self.bridge.model.more.meeting.get() }) {
+              comma_app_state::MeetingRecorder::Recording(at, _) => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(at)))
+              _ => ()
+            }
+            self.start_meeting_upload(sgen, ws, a.last_path, a.last_bytes)
+          } else {
+            self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(if a.last_said == "" { "microphone" } else { a.last_said })))
+          }
+        }
+      None => {
+        self.meeting = false
+        self.stopping = false
+        self.meeting_session = -1
+        self.meeting_workspace = ""
+      }
+    }
+  }
+  self.poll_meeting_upload()
 }
 
 let more_hosts : Array[MoreHost] = []

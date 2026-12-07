@@ -168,10 +168,14 @@ test("each Settings page renders from its submenu entry", async ({ page }) => {
   await expect(
     page.getByRole("heading", { level: 1, name: "AI models" })
   ).toBeVisible();
+  // Models are listed by vendor; a vendor opens to its models.
+  await page.getByRole("button", { name: "Show Anthropic models" }).click();
   await expect(page.getByRole("checkbox", { name: "Claude Sonnet" })).toBeChecked();
   await expect(page.getByRole("checkbox", { name: "Claude Opus" })).not.toBeChecked();
-  // Organization accounts are a section of the page.
-  await expect(page.getByText("No organization accounts yet.")).toBeVisible();
+  // Organization accounts are a section of the page; with none, it offers the ways to add one.
+  await expect(
+    page.getByRole("list", { name: "Ways to add an account" }).getByRole("button")
+  ).toHaveText([/Claude subscription/, /Codex subscription/, /Provider API key/]);
 
   await submenu.getByRole("link", { name: "Single sign-on" }).click();
   await expect(
@@ -399,8 +403,10 @@ test("a refused default model is shown under its field", async ({ page }) => {
       "Tasks of an Agent Swarm without its own default Task model run this model."
     )
   ).toBeVisible();
+  // A vendor's models are in its submenu.
   await page.getByRole("button", { name: /Default Task model$/ }).click();
-  await page.getByRole("option", { name: "Claude Opus" }).click();
+  await page.getByRole("menuitem", { name: "Anthropic" }).click();
+  await page.getByRole("menuitem", { name: "Claude Opus" }).click();
   await page.getByRole("button", { name: "Save" }).click();
 
   const message = "The default model must be one of the allowed models.";
@@ -430,7 +436,7 @@ test("the filter narrows the allowlist and keeps hidden models checked", async (
   await page.getByRole("searchbox", { name: "Filter models" }).fill("OpenAI");
   await expect(page.getByRole("checkbox", { name: "Claude Sonnet" })).toHaveCount(0);
   // The styled box covers the input; click its label like a user does.
-  await page.locator(".bft-checklist").getByText("GPT-5.5").click();
+  await page.locator(".bft-vendor-models").getByText("GPT-5.5").click();
   await expect(page.getByRole("checkbox", { name: "GPT-5.5" })).toBeChecked();
   await page.getByRole("searchbox", { name: "Filter models" }).fill("nothing");
   await expect(page.getByText("No models match this filter.")).toBeVisible();
@@ -460,8 +466,8 @@ const paid = (option: ReturnType<typeof catalogModel>, key_sources: string[]) =>
   choice: { ...option.choice, allow_paid: true },
 });
 
-test("allowed models are grouped by the account that serves them", async ({ page }) => {
-  // Tall enough for the Task model options to open below their field.
+test("allowed models are listed by vendor, with what serves each", async ({ page }) => {
+  // Tall enough for the Task model menu to open below its field.
   await page.setViewportSize({ width: 1280, height: 1400 });
   const astra = served(
     catalogModel("gpt-6-astra", "GPT-6 Astra", "openai"),
@@ -479,7 +485,8 @@ test("allowed models are grouped by the account that serves them", async ({ page
   ]);
   const claude = paid(sonnet, ["OpenRouter"]);
   const old = served(catalogModel("gpt-4", "GPT-4", "openai"), null);
-  const offered = [astra, sol, astraPaid, claude, old];
+  const gemini = served(catalogModel("gemini-3-pro", "Gemini 3 Pro", "google"), null);
+  const offered = [astra, sol, astraPaid, claude, old, gemini];
   const requests = await openSettings(
     page,
     "/orgs/acme/settings/models",
@@ -495,24 +502,25 @@ test("allowed models are grouped by the account that serves them", async ({ page
     }
   );
 
-  // Any served model is allowed until an admin narrows the list.
+  // Any served model is allowed until an admin narrows the list: every one shows checked.
+  const auto = page.getByRole("checkbox", { name: "Allow new models automatically" });
+  await expect(auto).toBeChecked();
+  const openai = page.getByRole("checkbox", { name: "Select every OpenAI model" });
+  await expect(openai).toBeChecked();
+  // A vendor no account serves says so and cannot be checked.
   await expect(
-    page.getByRole("radio", { name: /Any model your accounts serve/ })
-  ).toBeChecked();
-  await expect(page.getByRole("checkbox", { name: "GPT-6 Astra" })).toHaveCount(0);
-  await page.getByText("Only the models I select").click();
+    page.getByRole("checkbox", { name: "Select every Google model" })
+  ).toBeDisabled();
+  await expect(page.locator(".bft-vendor-list")).toContainText("Add an account to use");
 
   // A subscription and pay-per-use keys are separate choices of a model.
-  const codex = page.getByRole("button", { name: "Hide Codex subscription" });
-  await expect(codex).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Hide Pay-per-use: OpenRouter" })
-  ).toBeVisible();
+  await page.getByRole("button", { name: "Show OpenAI models" }).click();
   await expect(page.getByRole("checkbox", { name: "GPT-6 Astra" })).toHaveCount(2);
-  await expect(page.getByText("Also available pay-per-use: OpenRouter")).toBeVisible();
-  // A model no account serves is out of sight until asked for.
-  await expect(page.getByRole("checkbox", { name: "GPT-4" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Show 1 model no account serves" }).click();
+  // Under the vendor's sources, each row says which one serves it.
+  const rows = page.locator(".bft-vendor-models");
+  await expect(rows).toContainText("Codex subscription");
+  await expect(rows).toContainText("Pay-per-use: OpenRouter");
+  // A model no account serves can only be unchecked.
   await expect(page.getByRole("checkbox", { name: "GPT-4" })).toBeDisabled();
 
   // Search ignores case, spaces and punctuation, and finds sources too.
@@ -526,24 +534,27 @@ test("allowed models are grouped by the account that serves them", async ({ page
   await expect(page.getByRole("checkbox", { name: "GPT-6.1 Sol" })).toHaveCount(0);
   await search.fill("");
 
-  await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
-  await page
-    .getByRole("checkbox", { name: "Select every model in Codex subscription" })
-    // The styled box covers the input and takes the click, like a user's.
-    .check({ force: true });
-  await expect(page.getByText("2 of 2 selected")).toBeVisible();
-  await page.getByRole("checkbox", { name: "Claude Sonnet" }).check({ force: true });
+  // Unchecking a vendor narrows the list to what stays checked.
+  // The styled box covers the input and takes the click, like a user's.
+  await openai.uncheck({ force: true });
+  await expect(auto).not.toBeChecked();
+  await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+  await page.getByRole("button", { name: "Show OpenAI models" }).click();
+  await page.getByRole("checkbox", { name: "GPT-6.1 Sol" }).check({ force: true });
+  await expect(openai).not.toBeChecked();
 
-  // The Task model default lists only models an account serves, by source.
+  // The Task model default lists only models an account serves, by vendor.
   await page.getByRole("button", { name: /Default Task model$/ }).click();
-  await expect(page.getByRole("option", { name: "GPT-4" })).toHaveCount(0);
-  await page.getByRole("option", { name: "Claude Sonnet" }).click();
+  await page.getByRole("menuitem", { name: "OpenAI" }).click();
+  await expect(page.getByRole("menuitem", { name: /GPT-4/ })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Anthropic" }).click();
+  await page.getByRole("menuitem", { name: /Claude Sonnet/ }).click();
   await page.getByRole("button", { name: "Save" }).click();
 
   // The pay-per-use choice is saved as one, for the list and the default alike.
   expect(writes(requests).map((request) => request.body)).toEqual([
     {
-      allowed_models: [astra.choice, sol.choice, claude.choice],
+      allowed_models: [claude.choice, sol.choice],
       default_task_model: claude.choice,
       default_router_model: null,
     },

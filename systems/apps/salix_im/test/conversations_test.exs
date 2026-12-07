@@ -1915,6 +1915,108 @@ defmodule SalixIM.ConversationsTest do
     assert repaired_snippet =~ "Repair this searchable Task body"
   end
 
+  test "Messages appended before the worker runs are projected by one append job", %{
+    group_id: group_id
+  } do
+    reset_search_projection!()
+
+    assert {:ok, %{"conversation_id" => conversation_id}} =
+             SalixIM.ConversationInput.create_group_conversation(group_id, %{
+               "kind" => "agent_task",
+               "title" => "Append run",
+               "participants" => [user_participant(SystemsClock.system_time(:millisecond))]
+             })
+
+    append = fn text ->
+      assert {:ok, %{"delivery_status" => "recorded"}} =
+               ConversationServer.append_group_conversation_message(group_id, conversation_id, %{
+                 "kind" => "message",
+                 "content" => text,
+                 "client_request_id" => "append-run-" <> text
+               })
+    end
+
+    project = fn ->
+      assert {:ok, claim} = ConversationSearch.claim_one("append-projector", 30_000)
+      assert :ok = ConversationSearchProjection.process_claim(claim)
+      assert :ok = ConversationSearch.complete(claim)
+      claim
+    end
+
+    row_versions = fn ->
+      Repo.query!(
+        "SELECT document_id, xmin::text FROM conversation_search_documents " <>
+          "WHERE agent_group_id = $1 AND conversation_id = $2",
+        [group_id, conversation_id]
+      ).rows
+      |> Map.new(fn [id, version] -> {id, version} end)
+    end
+
+    append.("first searchable note")
+    project.()
+    before = row_versions.()
+    assert map_size(before) == 2
+
+    append.("second searchable note")
+    append.("third searchable note")
+    assert search_job_count(group_id, conversation_id) == 1
+    assert %{operation: :message, source_seq: 3} = project.()
+
+    # The two new Messages are added; the rows written before are not rewritten.
+    later = row_versions.()
+    assert map_size(later) == 4
+    assert Map.take(later, Map.keys(before)) == before
+
+    assert {:ok, [%{"conversation_id" => ^conversation_id, "message_seq" => 3}]} =
+             Conversations.search_group_tasks(group_id, "third searchable")
+  end
+
+  test "Task search holds a Message time in milliseconds whatever unit the record has", %{
+    group_id: group_id
+  } do
+    conversation_id = Ids.new_conversation_id()
+    seconds = 1_796_000_000
+
+    # The Conversation store refuses a time in microseconds, so seconds and
+    # milliseconds are the units a record can hold.
+    rows = [
+      Map.put(task_search_row(1, "written in seconds"), "created_at", seconds),
+      Map.put(task_search_row(2, "written in milliseconds"), "created_at", seconds * 1_000 + 1),
+      Map.put(task_search_row(3, "written in seconds later"), "created_at", seconds + 2)
+    ]
+
+    scope = SalixIM.ConversationPGStore.new(group_id, conversation_id)
+
+    assert {:ok, :inserted, _, revision} =
+             SalixIM.ConversationPGStore.create(scope, %{
+               "kind" => "agent_task",
+               "title" => "Time units",
+               "updated_at" => 1
+             })
+
+    Enum.reduce(rows, revision, fn row, current ->
+      assert {:ok, :inserted, _, _, next} =
+               SalixIM.ConversationPGStore.append(scope, current, row)
+
+      next
+    end)
+
+    conversation = task_search_conversation(group_id, conversation_id, 3)
+    milliseconds = [seconds * 1_000, seconds * 1_000 + 1, (seconds + 2) * 1_000]
+
+    assert {:ok, window} = Conversations.task_search_content_window(conversation)
+    assert Enum.map(window.messages, & &1.created_at) == milliseconds
+
+    assert {:ok, appended} =
+             Conversations.task_search_appended_messages(
+               conversation,
+               2,
+               List.last(rows)["message_id"]
+             )
+
+    assert Enum.map(appended, & &1.created_at) == tl(milliseconds)
+  end
+
   test "Task search keeps its log frontier while omitting internal delivery content", %{
     group_id: group_id
   } do

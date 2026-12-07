@@ -212,7 +212,25 @@ defmodule SalixAgent.OAuthCredentials do
   nil: an agent, or a delivery no person authored, is nobody's person.
   """
   @spec acting_for(map()) :: String.t() | nil
-  def acting_for(ctx), do: ctx |> SalixStore.ActingPerson.person!() |> origin_person()
+  def acting_for(ctx) do
+    case ctx |> SalixStore.ActingPerson.person!() |> origin_person() do
+      person when is_binary(person) -> person
+      nil -> task_oauth_requester(ctx)
+    end
+  end
+
+  defp task_oauth_requester(ctx) do
+    case SystemsRuntime.get_env(:salix_agent, :task_oauth_requester_mod) do
+      nil ->
+        nil
+
+      mod ->
+        case mod.oauth_requester(ctx) do
+          {:ok, person} when is_binary(person) and person != "" -> person
+          _ -> nil
+        end
+    end
+  end
 
   @doc "As `acting_for/1`, for a sealed origin a caller already holds."
   @spec origin_person(map() | nil) :: String.t() | nil

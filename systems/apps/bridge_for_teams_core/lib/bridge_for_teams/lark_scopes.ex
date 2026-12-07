@@ -9,6 +9,8 @@ defmodule BridgeForTeams.LarkScopes do
   meetings, notes, recordings, documents, group chats, the directory and
   calendars
   (`SalixStore.OAuth.Adapters.Lark`).
+  They include every user scope a Team Workspace member's own sign-in with
+  the organization's app asks for (`SalixStore.OAuth.LarkDevice.member_scopes/1`).
 
   Keep the names equal to the scope catalog of the Lark open platform
   (`open.larksuite.com`). A scope takes effect with the next published
@@ -260,7 +262,12 @@ defmodule BridgeForTeams.LarkScopes do
     do: %{
       "scopes" => %{
         "tenant" => required_scope_ids(),
-        "user" => Enum.uniq(@declared_user_scopes ++ user_scope_ids() ++ on_demand_user_scopes())
+        "user" =>
+          Enum.uniq(
+            @declared_user_scopes ++
+              user_scope_ids() ++
+              on_demand_user_scopes() ++ SalixStore.OAuth.LarkDevice.member_scopes("lark")
+          )
       }
     }
 

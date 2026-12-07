@@ -1,0 +1,83 @@
+// A question card's Other images and a refused answer, as QuestionCard.tsx has them: the image button asks the picker
+// for the card's own images; an answer asked for while they upload waits and goes once they have (or says an upload
+// failed); a refused answer opens the card again with what was sent, its error and Retry.
+
+fn card_uploads(id : String, status : comma_app_state::AttachmentStatus) -> comma_app_state::AppAction {
+  let a = comma_app_state::Attachments::{
+    items: [comma_app_state::DraftAttachment::{ key: "paste-1", name: "shot.png", size: 1200L, pasted: true, status }],
+    refused: None,
+  }
+  comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with(comma_app_state::card_thread(id), a))))
+}
+
+test "Question card images: the image button asks the picker for this card's images, never the composer's" {
+  let card = screenshots_question(false)
+  let (_m, fx, t) = question_page(card)
+  t.click(view::Role::Button, label="Add image")
+  t.run_shown(100.0)
+  let mut asked = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickCardImages(id))) => if id == "q-shots" { asked = true }
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach)) => debug_assert(false, "the composer's picker")
+      _ => ()
+    }
+  }
+  debug_assert(asked, "the card's own picker asked (old behavior: the image button was disabled)")
+  t.dispose()
+}
+
+test "Question card images: Send while an image uploads waits, says so, and the answer goes once it has" {
+  let card = screenshots_question(false)
+  let (m, fx, t) = question_page(card)
+  m.act(card_uploads("q-shots", comma_app_state::AttachmentStatus::Uploading))
+  // (the image's strip makes its way in before Send is pressed)
+  t.run_shown(600.0)
+  let s = m.card_state(card)
+  debug_assert(s.other_on && comma_app_state::question_picks(card, s).length() == 0, "an image chose the Other answer (QuestionCard.tsx followOther)")
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(150.0)
+  debug_assert(answered(fx, "q-shots").length() == 0, "nothing sent while it uploads")
+  debug_assert(shows(t, "The answer sends when the images finish uploading."), "the note says it waits")
+  m.act(card_uploads("q-shots", comma_app_state::AttachmentStatus::Uploaded("/uploads/shot.png")))
+  t.run_shown(200.0)
+  debug_assert(answered(fx, "q-shots") == [""], "sent once the image uploaded, by its Other answer: " + answered(fx, "q-shots").length().to_string())
+  t.dispose()
+}
+
+test "Question card images: an upload that fails while the answer waits stops it and says the upload failed" {
+  let card = screenshots_question(false)
+  let (m, fx, t) = question_page(card)
+  m.act(card_uploads("q-shots", comma_app_state::AttachmentStatus::Uploading))
+  // (the image's strip makes its way in before Send is pressed)
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(150.0)
+  m.act(card_uploads("q-shots", comma_app_state::AttachmentStatus::AttachFailed("upload_failed")))
+  t.run_shown(200.0)
+  debug_assert(answered(fx, "q-shots").length() == 0, "nothing sent")
+  debug_assert(shows(t, "Upload failed") && shows(t, "Retry"), "the note says the upload failed; the image's Retry")
+  t.dispose()
+}
+
+test "Question card: a refused answer opens the card again with its Other words, its error and Retry, which sends it again" {
+  let card = screenshots_question(false)
+  let (m, fx, t) = question_page(card)
+  t.click(view::Role::TextField, label="Other")
+  t.type_text("Only To decide")
+  t.click(view::Role::Button, label="Send")
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == [""], "sent once")
+  // (the host says the answer was refused: the card open again with what was sent)
+  let failed = comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), other_on: true, other: "Only To decide", failed: true }
+  m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id: "q-shots", state: failed }]))
+  t.run_shown(300.0)
+  let s = m.card_state(card)
+  debug_assert(s.answer == comma_app_state::CardAnswer::Open && s.other == "Only To decide" && s.other_on, "open again with its Other words (old behavior: the receipt stayed)")
+  debug_assert(shows(t, "Not sent. Your choice is kept.") && shows(t, "Retry") && shows(t, "Send"), "its error, Retry and the card")
+  t.click(view::Role::Button, label="Retry")
+  t.run_shown(300.0)
+  debug_assert(answered(fx, "q-shots") == ["", ""], "sent again: " + answered(fx, "q-shots").length().to_string())
+  debug_assert(!m.card_state(card).failed && !shows(t, "Not sent. Your choice is kept."), "the error gone once it is sent again")
+  t.dispose()
+}

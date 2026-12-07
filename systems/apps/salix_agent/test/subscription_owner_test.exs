@@ -694,16 +694,16 @@ defmodule SalixAgent.SubscriptionOwnerTest do
   } do
     server(fn _ -> flunk("must not contact provider") end)
     codex = account(tenant, %{"prepared" => true})
-    gemini = account(tenant, %{"source" => "gemini", "prepared" => true})
+    grok = account(tenant, %{"source" => "grok", "prepared" => true})
     attrs = %{"version" => codex["version"], "request_id" => Store.id()}
 
     assert {:error, :not_found} =
              AccountPool.reset_quota(SalixStore.Ids.new_tenant_id(), codex["id"], attrs)
 
     assert {:error, :invalid_input} =
-             AccountPool.reset_quota(tenant, gemini["id"], %{
+             AccountPool.reset_quota(tenant, grok["id"], %{
                attrs
-               | "version" => gemini["version"]
+               | "version" => grok["version"]
              })
 
     assert {:error, :conflict} =
@@ -1243,7 +1243,7 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     end
   end
 
-  for provider <- ["kimi-code", "grok", "gemini"] do
+  for provider <- ["kimi-code", "grok"] do
     @recovery_excluded_provider provider
     test "#{provider} keeps 401 cooldown without attempting unsupported credential recovery", %{
       tenant: tenant

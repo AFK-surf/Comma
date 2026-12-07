@@ -1101,6 +1101,12 @@ config :comma_core, :analytics,
       do: SalixStore.ConfigJson.string(salix_config, ~w(comma analytics api_key))
     ),
   host: SalixStore.ConfigJson.string(salix_config, ~w(comma analytics host)),
+  api_host: SalixStore.ConfigJson.string(salix_config, ~w(comma analytics api_host)),
+  personal_api_key:
+    if(:comma_product in enabled and System.get_env("COMMA_RELEASE_JOB") != "1",
+      do: SalixStore.ConfigJson.string(salix_config, ~w(comma analytics personal_api_key))
+    ),
+  project_id: SalixStore.ConfigJson.string(salix_config, ~w(comma analytics project_id)),
   environment: comma_environment,
   internal_email_domains:
     SalixStore.ConfigJson.get(salix_config, ~w(comma analytics internal_email_domains)) ||
@@ -2091,6 +2097,19 @@ if :salix in enabled do
       _ ->
         []
     end
+
+  if debounce_ms = SalixStore.ConfigJson.integer(salix_config, ~w(native_triage debounce_ms)) do
+    config :salix_web, native_triage_debounce_ms: debounce_ms
+  end
+
+  if max_wait_ms = SalixStore.ConfigJson.integer(salix_config, ~w(native_triage max_wait_ms)) do
+    config :salix_web, native_triage_max_wait_ms: max_wait_ms
+  end
+
+  if max_concurrent =
+       SalixStore.ConfigJson.integer(salix_config, ~w(native_triage max_concurrent_evaluations)) do
+    config :salix_web, native_triage_max_concurrent_evaluations: max_concurrent
+  end
 
   config :salix_web,
          SalixWeb.DashboardEndpoint,

@@ -33,22 +33,19 @@ defmodule SalixWeb.ConversationSSE do
       when SystemsRuntime.Proc.is_process(owner_pid) and is_binary(version) ->
         owner_ref = SystemsRuntime.Proc.monitor(owner_pid)
 
-        conn =
-          conn
-          |> put_resp_header("content-type", "text/event-stream")
-          |> put_resp_header("cache-control", "no-cache")
-          |> put_resp_header("x-accel-buffering", "no")
-          |> send_chunked(200)
+        conn = put_resp_header(conn, "cache-control", "no-cache")
 
-        case emit(
-               conn,
-               "resync_required",
-               %{"group_id" => group_id, "version" => version},
-               version
-             ) do
-          {:ok, conn} -> loop(conn, group_id, owner_ref)
-          {:error, _reason} -> conn
-        end
+        SalixWeb.EventStream.open(conn, SalixWeb.EventStreams, fn conn ->
+          case emit(
+                 conn,
+                 "resync_required",
+                 %{"group_id" => group_id, "version" => version},
+                 version
+               ) do
+            {:ok, conn} -> loop(conn, group_id, owner_ref)
+            {:error, _reason} -> conn
+          end
+        end)
 
       {:error, :not_found} ->
         conn
@@ -64,6 +61,12 @@ defmodule SalixWeb.ConversationSSE do
 
   defp loop(conn, group_id, owner_ref) do
     SystemsClock.vreceive do
+      {SalixWeb.EventStream, :draining} ->
+        conn
+
+      {:EXIT, _parent, :shutdown} = exit_message ->
+        SalixWeb.EventStream.forward_shutdown(conn, exit_message)
+
       {:group_conversation_mutated, ^group_id, mutation, version} ->
         case safe_event(group_id, mutation) do
           {:ok, event, data} ->

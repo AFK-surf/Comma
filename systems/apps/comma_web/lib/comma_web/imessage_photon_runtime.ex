@@ -346,6 +346,9 @@ defmodule CommaWeb.IMessagePhotonRuntime do
 
     reply_source = Enum.find(messages, & &1["reply_to_message_id"])
 
+    transport_source =
+      messages |> Enum.reverse() |> Enum.find(& &1["message_transport"])
+
     message =
       first["message"]
       |> Map.merge(%{
@@ -357,6 +360,15 @@ defmodule CommaWeb.IMessagePhotonRuntime do
         "reply_to_message_id" => reply_source && reply_source["reply_to_message_id"],
         "source_message_ids" => ids
       })
+      |> then(fn merged ->
+        case transport_source && transport_source["message_transport"] do
+          transport when is_binary(transport) and transport != "" ->
+            Map.put(merged, "message_transport", transport)
+
+          _other ->
+            merged
+        end
+      end)
 
     %{first | "event_id" => last_id, "message" => message}
   end

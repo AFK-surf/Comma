@@ -63,7 +63,7 @@ export const CHAT_POST = {
         "items": {
           "type": "string"
         },
-        "description": "Absolute paths of files on this machine to attach (images show inline; in a Slack thread they are uploaded below the text). Shown below the text unless the text refers to one by its file name, as ![](shot.png) or [report](report.pdf), which places it there. Up to 10, 50 MB each."
+        "description": "Absolute paths of files on this machine to attach (images show inline; in a Slack thread they are uploaded below the text). Shown below the text unless the text refers to one by its file name, as ![](shot.png) or [report](report.pdf), which places it there. Up to 10 files (up to 1 GiB total in Comma chats; 50 MB each in Slack)."
       },
       "title": {
         "type": "string",

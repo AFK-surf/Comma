@@ -6,10 +6,6 @@
 // Refresh with `node scripts/refresh-model-catalog.mjs`, then run this generator.
 // `--check` compares committed outputs without network access or npm dependencies.
 //
-// The Gemini plan runs on Antigravity, whose model ids are not AI Studio's.
-// Its routes come from scripts/antigravity-models.json, extracted from the
-// pinned CLIProxyAPI SDK registry. Refresh it when the SDK pin changes.
-//
 // scripts/model-additions.json keeps the models and routes the snapshot lacks.
 // Regenerating fails when a model or route of the previous catalog is gone and
 // `removed` there does not name it (`<model id>` or `<model id>@<source>`).
@@ -246,34 +242,6 @@ export function buildCatalog(snapshot, extra = additions) {
       if (!model.routes[source] || routeId.length < model.routes[source].model.length)
         model.routes[source] = { model: routeId, protocol };
     }
-  }
-
-  // The Gemini plan serves what the subscription worker's Antigravity executor
-  // runs, by its own ids. A model the catalog already has gains the route; any
-  // other becomes a Google model of its own. Ids such as `-high` and `-low`
-  // name a fixed thinking level, so each is a model with no efforts. Antigravity
-  // also runs some Claude and GPT-OSS models; the plan offers Gemini only.
-  const antigravity = JSON.parse(readFileSync(join(root, "scripts/antigravity-models.json"), "utf8"));
-  for (const entry of antigravity.models) {
-    if (!entry.id.startsWith("gemini-") || skipped.test(entry.id)) continue;
-    const key = modelKey("gemini", entry.id);
-    let model = models.get(key);
-    if (!model) {
-      const name = display(entry.description ?? entry.display_name ?? entry.id);
-      model = {
-        id: entry.id,
-        name,
-        family: familyOf(name, familyLabels),
-        vendor: "google",
-        efforts: [],
-        images: (entry.supportedInputModalities ?? []).includes("image"),
-        context_tokens: entry.context_length ?? null,
-        max_tokens: entry.max_completion_tokens ?? null,
-        routes: {},
-      };
-      models.set(key, model);
-    }
-    model.routes.gemini = { model: entry.id, protocol: "chat_completions" };
   }
 
   const generatedIds = new Set([...models.values()].map((model) => model.id));

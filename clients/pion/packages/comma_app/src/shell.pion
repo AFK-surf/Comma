@@ -9,6 +9,7 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "signals"
 import "ui"
 import "view"
@@ -137,10 +138,22 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
     }
   })
   let _ = r.box(fn(sw : view::View) -> Unit {
-    let _ = sw.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+    // (SidebarChrome.tsx:169 / LeftRail.tsx:47-90 / comma_ui rail_item_node: foot has no extra bottom margin because
+    // the row's `py-sm` (8) + icon slot's `py-xs` (4) already supply the 12px bottom inset)
     let face = plain_button(sw, fn() { m.account.get().workspace }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
-      let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
-      let _ = comma_ui::avatar_node(b, fn() { m.account.get().workspace }, size=comma_ui::AvatarSize::AvatarSm, square=true)
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
+      let _ = b
+      .width(view::Live::Is(Some(comma_ui::left_rail_width - comma_tokens::space_md)))
+      .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      .radius(view::Live::Is(comma_tokens::radius_lg))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = b.box(fn(slot : view::View) -> Unit {
+        let _ = slot
+        .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+        .radius(view::Live::Is(comma_tokens::radius_sm))
+        .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(b)) } }))
+        let _ = comma_ui::avatar_node(slot, fn() { m.account.get().workspace }, size=comma_ui::AvatarSize::AvatarSm, square=true)
+      })
     })
     // (the account menu: the workspaces (the one worked in checked; another one switched to), Settings, then Sign out)
     comma_ui::menu_node(f.layer, face, open, fn() {
@@ -188,7 +201,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   let order = fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }
   let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
   let _ = root.box(fn(win : view::View) -> Unit {
-    let _ = win.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+    let _ = win.fill().ground(view::Live::By(fn() { comma_ui::window_ground() }))
     let _ = comma_ui::window_bar_node(
       win,
       fn() { msg("shell_search_hint", args=[("shortcut", search_keys(m))]) },
@@ -242,9 +255,13 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           })
           // (it slides in from the panel's edge and out over the route, its room taken and given back at once:
           // RightSidebar.tsx, right-sidebar-tabs.css)
-          comma_ui::side_panel_node(inner, fn() { m.right_sidebar_open.get() }, fn() { m.sidebar_width.get() }, fn(side : view::View) {
-            chat_sidebar_node(side, frame)
-          })
+          comma_ui::side_panel_node(
+            inner,
+            fn() { m.right_sidebar_open.get() },
+            fn() { m.clamped_sidebar_width() },
+            fn(side : view::View) { chat_sidebar_node(side, frame) },
+            resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
+          )
         })
         let _ = panel.box(fn(ring : view::View) -> Unit {
           let _ = ring
@@ -356,8 +373,14 @@ pub fn notices_node(f : Frame) -> Unit {
       Some(x) =>
         if x.serial != signals::untracked(fn() { seen.get() }) {
           seen.set(x.serial)
-          let title = if x.title_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.title_zh } else { x.title }
-          toaster.show(title, description=x.detail, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; _ => comma_ui::Intent::Info })
+          let title = if x.said != "" { msg(x.said, args=x.said_args) } else if x.title_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.title_zh } else { x.title }
+          // (its buttons: each a message key and what it does, ToastActions.tsx)
+          let actions : Array[(String, () -> Unit)] = []
+          for a in x.actions {
+            let (words, act) = a
+            actions.push((msg(words), fn() { m.act(act) }))
+          }
+          toaster.show(title, description=x.detail, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; _ => comma_ui::Intent::Info }, stays=if x.stays { comma_ui::toast_stays_on } else { comma_ui::toast_stays }, actions~, key=x.key)
         }
       None => ()
     }
@@ -429,10 +452,90 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
 pub fn follow_device_prefs(root : view::View, m : comma_app_state::AppModel) -> Unit {
   // (a person's act is a cause: what it opens or closes makes its way in a window that moves only for one)
   comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
+  // (dates and times on this machine's clock: its zone and summer time, as the host says them)
+  comma_app_state::set_local_offset(fn(ms : Int64) { ui::utc_offset_min(ms.to_double()) })
+  // (desktop pointer drags select text rather than panning scroll areas; touch drags still scroll;
+  // wire in on_before_frame so it runs after Invar's view_wire_tree initializes pointer_drags_scroll)
+  let drag_wired = [false]
+  let _ = ui::on_before_frame(fn() {
+    if !drag_wired[0] && root.alive() {
+      drag_wired[0] = true
+      let _ = root.tree.pointer_drags_scroll(fn() { ui::pointing() is ui::Pointing::Finger })
+    }
+  })
   root.reacts(fn() { m.pref("fontSize", "default") }, fn(size : String) {
     ui::set_font_scale(if size == "small" || size == "large" { Some(comma_app_state::font_scale_for(size)) } else { None })
+  })
+  // (the font family: one installed here at the head of the app's words, or Comma's own; a menu's key as an older
+  // build kept it (`family:` before the name) read as its name)
+  root.reacts(fn() { font_family_pref(m) }, fn(family : String) { comma_ui::set_font_family(family) })
+  // (the theme the picker or Theme Studio chose, as the person chooses it: light or dark and the sample it is drawn
+  // in; the host's own start (the bridge) draws it as it was kept)
+  root.reacts(fn() { (m.theme.get(), m.studio.get()) }, fn(k : (comma_app_state::ThemeChoice, comma_app_state::Studio)) {
+    let (dark, sample) = appearance_of(k.0, k.1)
+    comma_ui::set_theme(sample)
+    match dark {
+      Some(_) => comma_ui::set_dark(dark)
+      // (Theme Studio's System: as the window is)
+      None => if k.0 == comma_app_state::ThemeChoice::Custom { comma_ui::set_dark(None) }
+    }
+  }, at_start=false)
+  root.reacts(fn() { m.pref_on("pointerCursors", false) }, fn(on : Bool) {
+    comma_ui::set_pointer_cursors(on)
   })
   root.reacts(fn() { m.pref_on("reducedMotion", false) }, fn(on : Bool) {
     ui::set_motion_chosen(if on { Some(true) } else { None })
   })
+  root.reacts(fn() { m.pref_on("windowTranslucency", comma_ui::window_translucency_default) }, fn(on : Bool) {
+    comma_ui::set_window_translucency(on)
+  })
+  root.reacts(fn() { m.pref("windowTransparency", "\{comma_ui::window_transparency_default}") }, fn(raw : String) {
+    let pct = match raw.to_int() {
+      Some(v) => v
+      None => comma_ui::window_transparency_default
+    }
+    comma_ui::set_window_transparency(pct)
+  })
+  // Only request native translucent window backdrop (and its clear-ground compositing pass) when the shell is
+  // actually painting a translucent ground (supported + enabled + appearance matches OS + transparency > 0).
+  root.reacts(fn() { comma_ui::window_translucency_translucent_now() }, fn(translucent : Bool) {
+    if hostapi::window_backdrop_supported() {
+      let _ = hostapi::set_window_backdrop(if translucent { hostapi::WindowBackdrop::UnderWindow } else { hostapi::WindowBackdrop::None })
+    }
+  })
+}
+
+///|
+/// The font family this device's `fontFamily` names ("" Comma's own).
+pub fn font_family_pref(m : comma_app_state::AppModel) -> String {
+  let v = m.pref("fontFamily", "")
+  if v == "default" {
+    ""
+  } else if v.starts_with("family:") {
+    v.slice(7, v.length())
+  } else {
+    v
+  }
+}
+
+///|
+/// How a theme choice `t` (with Theme Studio's sample `s`) draws the app (commaAppearance.tsx `resolveThemeName`,
+/// `resolveCommaThemeSeed`): light or dark (None: as the window is: Theme Studio's System), and its sample (None:
+/// Comma's default seeds, the light grey 500's hue at no chroma in light, the dark grey 500's in dark).
+pub fn appearance_of(t : comma_app_state::ThemeChoice, s : comma_app_state::Studio) -> (Option[Bool], Option[comma_tokens::Theme]) {
+  match t {
+    comma_app_state::ThemeChoice::Default => (Some(false), None)
+    comma_app_state::ThemeChoice::Light => (Some(false), Some(comma_ui::soft_light_theme()))
+    comma_app_state::ThemeChoice::SignalLight => (Some(false), Some(comma_ui::signal_light_theme()))
+    comma_app_state::ThemeChoice::Dark => (Some(true), None)
+    comma_app_state::ThemeChoice::SignalDark => (Some(true), Some(comma_ui::signal_dark_theme()))
+    comma_app_state::ThemeChoice::Custom => {
+      let dark = match s.scheme {
+        comma_app_state::Scheme::System => None
+        comma_app_state::Scheme::Light => Some(false)
+        comma_app_state::Scheme::Dark => Some(true)
+      }
+      (dark, Some(s.theme()))
+    }
+  }
 }

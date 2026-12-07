@@ -108,7 +108,7 @@ defmodule SalixIM.Provider.Manuals do
         "Report participant activity, device connection, and runtime availability as separate status domains. Status queries do not probe, rebind, retry, wake, or repair anything.",
         "Use internal.send_message when you need to send a visible message to the conversation.",
         "Task labeling is a Router responsibility. Select matching existing ids from the catalog in internal.task.create and pass label_ids with the initial Task. Use internal.label.assign only to change an existing Task. Existing-label assignment needs no approval and preserves labels already on the Task. A name alone never decides; skip labels without an applicable description and leave the Task unchanged if none match. Prefer reusing existing labels. If a useful classification is missing, request one or more new labels together through internal.label.propose op=create, payload {conversation_id, labels: [{name, color?, description}, ...]}. A single Task can justify a new label; explain its reusable meaning and why existing labels are insufficient. The server creates and adds them to the target Task on approval. Catalog create/update/delete and explicit full replacement proposals obey the Group approval_policy: ask waits for human confirmation, auto executes immediately even with Comma closed. Always follow returned status and application_status; never claim a pending or conflicted change applied.",
-        "Routers use internal.update_conversation for Conversation lifecycle, or whenever no visible Message is needed. Workers publish ordinary result Messages. Task status never changes from ordinary Message metadata. For a product-assigned Triage investigation, internal.triage.complete submits the decision to the product owner, which settles Task status after delivery. The Worker of a Task together never changes Task status (the Task stays active until its host marks it done or archives it); it may run repo-less, non-Mini-App sandbox sub-tasks (internal.task.create with runs_on {kind: sandbox}) for any active participant, while coding/PR sandbox sub-tasks with repo, Mini App creation or builds (internal.apps.create or mini_app), and Loops stay strictly host-only: if a non-host asks for those, explain that only the host can authorize it and ask the host to confirm. Workers cannot set Task status.",
+        "Routers use internal.update_conversation for Conversation lifecycle, or whenever no visible Message is needed. Workers publish ordinary result Messages. Task status never changes from ordinary Message metadata. For a product-assigned Triage investigation, internal.triage.complete submits the decision to the product owner, which settles Task status after delivery. The Worker of a Task together never changes Task status (the Task stays active until its host marks it done or archives it); it may run repo-less, non-Mini-App sandbox sub-tasks (internal.task.create with runs_on {kind: sandbox}) for any active participant, while coding/PR sandbox sub-tasks with repo, Mini App creation or builds (internal.apps.create or mini_app), and Loops stay strictly host-only: if a non-host asks for those, explain that only the host can authorize it and ask the host to directly mention @Comma or reply to you in this Task to confirm. Workers cannot set Task status.",
         "When the user asks in their own words to rename a Task, the Router renames it itself: find the Task with internal.search or internal.task.list unless its conversation_id is already known, then set only title with internal.update_conversation, or with internal.update_conversation_titles for several Tasks in one request. Use the title the user gave verbatim; write one in the user's language only when they describe it instead. If several Tasks could match, ask which one. Never create a replacement Task, and never ask the Worker to rename it. Report the committed title, or the error without claiming the rename.",
         "When the user asks to archive or restore Tasks, use internal.task.archive (for completed, failed, cancelled, ready_for_review, or escalated Tasks, up to 50 per call) or internal.task.unarchive (to restore archived Tasks to their saved status, up to 50 per call). Never pass archived or archive as status to internal.update_conversation. Use internal.task.dismiss only to clear finished Tasks from the chat Task panel without archiving them. Report committed counts and any failed entries truthfully.",
         "When the user asks to switch an existing Task to another model or execution place, or when a Task's model is blocked by quota, reauthorization, or availability, switch it in place with internal.task.update (passing model and/or runs_on) instead of creating a replacement Task. Omit runs_on to keep the Task's current place. A coding Task (with repo), collaborative Task, multi-session Task, completed/cancelled Task, or archived Task cannot be switched in place."
@@ -344,7 +344,7 @@ defmodule SalixIM.Provider.Manuals do
               "triage_delegation_ref" => %{
                 "type" => "string",
                 "description" =>
-                  "For a product-authored Triage handoff, copy its exact triage_delegation_ref to select that current source. Never combine it with source_message_id or invent a ref. It selects server authority, not a client request id. Do not supply a schedule. Retries keep the original obligation/ordinal across Sessions; changing content/title conflicts and must not create a replacement Task."
+                  "For a product-authored Triage handoff, copy its exact triage_delegation_ref to select that admitted handoff source. Never combine it with source_message_id or invent a ref. It selects server authority, not a client request id. Do not supply a schedule. Retries keep the original obligation/ordinal across Sessions; changing content/title conflicts and must not create a replacement Task."
               },
               "source_message_id" => %{
                 "type" => "string",
@@ -1717,7 +1717,8 @@ defmodule SalixIM.Provider.Manuals do
         "Send one plain-text answer with imessage.send_message. Images use imessage.send_image with an agent workspace path. " <>
           "Videos, audio and documents use imessage.send_file, up to 100 MiB. " <>
           imessage_send_outcome_manual() <>
-          " No SMS or groups. Comma shows the typing indicator; do not send status messages.",
+          " No groups. Comma shows the typing indicator on iMessage chats (not on SMS fallback); do not send status messages. " <>
+          "When message_transport=sms, keep each message under 300 plain ASCII characters and split longer answers.",
         "When the source context has reply_to_message_id, your reply stays in that iMessage reply thread by default. " <>
           "Otherwise, answer the latest message with an ordinary send, and set reply_to_message_id when the answer belongs to " <>
           "an earlier message or one of several waiting messages. " <>
@@ -2364,6 +2365,60 @@ defmodule SalixIM.Provider.Manuals do
           }
         },
         %{
+          "name" => "telegram.set_reaction",
+          "safety" => "write",
+          "description" =>
+            "Set or clear the bot's reaction on a Telegram message. Supports standard Telegram reaction emojis (such as 👍, 🔥, 🎉) and custom emojis (custom_emoji_id) when that custom emoji is already present on the message or explicitly allowed in the chat's available_reactions (inspect via telegram.get_chat with refresh: true).",
+          "required_params" => ["chat_id", "message_id"],
+          "parameters" => %{
+            "chat_id" => "Required Telegram chat id or channel username.",
+            "message_id" => "Required Telegram message id to react to.",
+            "emoji" =>
+              "Standard Telegram reaction emoji (e.g. 👍, 👌, 💯, 😁, ❤️, 🔥, 🎉, 👏, 🤔, 🙏). Mutually exclusive with custom_emoji_id and remove.",
+            "custom_emoji_id" =>
+              "Telegram custom emoji identifier (from chat available_reactions, telegram.get_sticker_set, or an observed reaction on the message). Mutually exclusive with emoji and remove.",
+            "remove" => %{
+              "type" => "boolean",
+              "description" =>
+                "Set true to clear the bot's reaction from the message. Mutually exclusive with emoji and custom_emoji_id."
+            },
+            "is_big" => %{
+              "type" => "boolean",
+              "description" => "Optional: play a bigger reaction animation."
+            }
+          }
+        },
+        %{
+          "name" => "telegram.get_sticker_set",
+          "safety" => "read",
+          "description" =>
+            "Inspect a Telegram sticker or custom emoji set by name (for example sticker_set_name or custom_emoji_sticker_set_name from telegram.get_chat, or set_name from an incoming sticker) to obtain file_id and custom_emoji_id entries.",
+          "required_params" => ["name"],
+          "parameters" => %{
+            "name" => "Required Telegram sticker set short name.",
+            "limit" => "Optional max stickers to return (default 50, max 100)."
+          }
+        },
+        %{
+          "name" => "telegram.send_sticker",
+          "safety" => "write",
+          "description" =>
+            "Send a Telegram sticker by file_id (obtained from telegram.get_sticker_set or an incoming sticker message) to a chat.",
+          "required_params" => ["chat_id", "sticker"],
+          "parameters" => %{
+            "chat_id" => "Required Telegram chat id or channel username.",
+            "sticker" => "Required Telegram sticker file_id.",
+            "emoji" => "Optional emoji associated with the sticker.",
+            "message_thread_id" =>
+              "Optional Telegram forum topic id; preserve the incoming topic when replying.",
+            "reply_to_message_id" => "Optional Telegram message id to reply to.",
+            "allow_sending_without_reply" => %{
+              "type" => "boolean",
+              "description" => "Send even if the referenced message no longer exists."
+            }
+          }
+        },
+        %{
           "name" => "telegram.list_chats",
           "safety" => "read",
           "description" => "List Telegram chats observed by this connect.",
@@ -2387,9 +2442,16 @@ defmodule SalixIM.Provider.Manuals do
           "name" => "telegram.get_chat",
           "safety" => "read",
           "description" =>
-            "Get an observed Telegram chat or ask Telegram Bot API for an explicit chat_id.",
+            "Get an observed Telegram chat or ask Telegram Bot API for live ChatFullInfo (including available_reactions, sticker_set_name, and custom_emoji_sticker_set_name when refresh is true).",
           "required_params" => ["chat_id"],
-          "parameters" => %{"chat_id" => "Required Telegram chat id or channel username."}
+          "parameters" => %{
+            "chat_id" => "Required Telegram chat id or channel username.",
+            "refresh" => %{
+              "type" => "boolean",
+              "description" =>
+                "Optional: when true, fetch live ChatFullInfo from Telegram Bot API and refresh cached reaction and sticker-set metadata."
+            }
+          }
         }
       ]
     }
